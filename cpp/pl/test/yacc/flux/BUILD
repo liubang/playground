@@ -15,9 +15,6 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/10/30 21:37
 
-load("@rules_bison//bison:bison.bzl", "bison", "bison_cc_library")
-load("@rules_flex//flex:flex.bzl", "flex", "flex_cc_library")
-
 # flex(
 #     name = "flux_lexer",
 #     src = "flux_lexer.l",

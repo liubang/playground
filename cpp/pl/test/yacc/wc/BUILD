@@ -15,6 +15,7 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/08/20 15:58
 
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_flex//flex:flex.bzl", "flex")
 
 flex(

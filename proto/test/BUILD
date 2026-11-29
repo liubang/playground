@@ -15,6 +15,8 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/05/25 00:28
 
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
+
 package(default_visibility = ["//visibility:public"])
 
 proto_library(

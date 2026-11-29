@@ -494,8 +494,7 @@ export class TranscriptController {
           )
           s.activeRunIds = running && this.turnRunID ? [this.turnRunID] : []
           for (const closure of s.closures) {
-            if (!running || closure.run_id !== this.turnRunID)
-              this.finishedRuns.add(closure.run_id)
+            if (!running || closure.run_id !== this.turnRunID) this.finishedRuns.add(closure.run_id)
           }
           s.unknownActivity = (running && !this.turnRunID) || !!snap.pending_requests?.length
           s.following = true
@@ -748,9 +747,9 @@ export class TranscriptController {
       while (lastAssistantIndex >= 0 && messages[lastAssistantIndex].role !== 'assistant')
         lastAssistantIndex--
       const closed = (snap.turn_closures || []).some((c) => c.run_id === lastRunId)
-      const laterPrompt = messages.slice(lastAssistantIndex + 1).some(
-        (m) => m.role === 'user' && m.metadata?.run_id !== lastRunId,
-      )
+      const laterPrompt = messages
+        .slice(lastAssistantIndex + 1)
+        .some((m) => m.role === 'user' && m.metadata?.run_id !== lastRunId)
       this.turnRunID = snap.run_id || (!closed && !laterPrompt ? lastRunId : '')
       if (this.turnRunID && lastRunId === this.turnRunID) {
         this.turnAssistantId = lastAssistantId

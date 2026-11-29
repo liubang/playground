@@ -15,6 +15,8 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/08/22 01:44
 
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
 genrule(
     name = "calc_lemon",
     srcs = [

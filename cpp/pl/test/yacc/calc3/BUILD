@@ -15,8 +15,10 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/08/20 22:40
 
-load("@rules_bison//bison:bison.bzl", "bison", "bison_cc_library")
-load("@rules_flex//flex:flex.bzl", "flex", "flex_cc_library")
+load("@rules_bison//bison:bison.bzl", "bison")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_flex//flex:flex.bzl", "flex")
 
 bison(
     name = "calc_bison",

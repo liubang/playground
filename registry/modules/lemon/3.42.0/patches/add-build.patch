@@ -1,7 +1,7 @@
 diff '--color=auto' -Nur a/BUILD.bazel b/BUILD.bazel
 --- a/BUILD.bazel	1970-01-01 08:00:00.000000000 +0800
 +++ b/BUILD.bazel	2024-06-04 22:41:07.136340583 +0800
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,37 @@
 +# Copyright (c) 2024 The Authors. All rights reserved.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,6 +17,8 @@ diff '--color=auto' -Nur a/BUILD.bazel b/BUILD.bazel
 +# limitations under the License.
 +
 +# Authors: liubang (it.liubang@gmail.com)
++
++load("@rules_cc//cc:defs.bzl", "cc_binary")
 +
 +cc_binary(
 +    name = "lemon",

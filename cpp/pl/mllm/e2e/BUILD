@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
 # End-to-end parity test against llama.cpp on real GGUF checkpoints.
 # Tagged "manual": requires llama-cli in PATH and models in /tmp/mllm_models;
 # excluded from the default test suite and CI on purpose. Run explicitly:

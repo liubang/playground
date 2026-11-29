@@ -422,7 +422,8 @@ export function TranscriptView({
       )
         currentProcessState.held.add(closure.run_id)
     }
-    for (const runId of revealedProcessRuns(blocks, revealedIds)) currentProcessState.held.add(runId)
+    for (const runId of revealedProcessRuns(blocks, revealedIds))
+      currentProcessState.held.add(runId)
     const expandedRunIds = new Set(currentProcessState.held)
     for (const [runId, open] of currentProcessState.preferences) {
       if (open) expandedRunIds.add(runId)
@@ -528,8 +529,8 @@ export function TranscriptView({
         : item.kind === 'delivery-tool'
           ? `${item.id}:${item.tool.v}:${item.review ? 'review' : 'media'}`
           : item.kind === 'process-head'
-          ? `${item.id}:${item.members.map((b) => `${b.id}.${b.v}`).join(',')}:${item.hidden ? 'closed' : 'open'}`
-          : `${item.id}:${item.tools.map((b) => `${b.id}.${b.v}`).join(',')}:${expandedGroups.get(item.firstCallId) ? 'open' : 'closed'}`,
+            ? `${item.id}:${item.members.map((b) => `${b.id}.${b.v}`).join(',')}:${item.hidden ? 'closed' : 'open'}`
+            : `${item.id}:${item.tools.map((b) => `${b.id}.${b.v}`).join(',')}:${expandedGroups.get(item.firstCallId) ? 'open' : 'closed'}`,
     [expandedGroups],
   )
   const heightOf = useCallback(
@@ -784,8 +785,12 @@ export function TranscriptView({
         if (target && target.offsetParent !== null) {
           // Correct estimates only after the original process row is mounted.
           // Actual rects include current padding and all measured predecessors.
-          desired = el.scrollTop + target.getBoundingClientRect().top -
-            el.getBoundingClientRect().top - el.clientTop - 80
+          desired =
+            el.scrollTop +
+            target.getBoundingClientRect().top -
+            el.getBoundingClientRect().top -
+            el.clientTop -
+            80
         } else {
           const current = seekGeometry.current
           const index = current.items.findIndex((item) => item.kind === 'block' && item.id === id)
@@ -945,8 +950,8 @@ export function TranscriptView({
     restoredTopRef.current = null
     // Shrinking history can clamp an up-scroll anchor near the bottom. That
     // programmatic restore is not permission to resume streaming follow.
-    if (pendingAnchor.current ||
-      (restoredTop != null && Math.abs(el.scrollTop - restoredTop) < 1)) return
+    if (pendingAnchor.current || (restoredTop != null && Math.abs(el.scrollTop - restoredTop) < 1))
+      return
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight
     controller.setFollowing(gap < FOLLOW_THRESHOLD_PX)
   })
@@ -966,9 +971,12 @@ export function TranscriptView({
       onScroll={(event) => {
         // Our own estimate/correction scroll is expected. Any other scroll
         // intent cancels the pending seek synchronously, before a timer can fire.
-        if (pendingAnchor.current &&
+        if (
+          pendingAnchor.current &&
           (anchorScrollTop.current == null ||
-            Math.abs(event.currentTarget.scrollTop - anchorScrollTop.current) > 1)) cancelAnchor()
+            Math.abs(event.currentTarget.scrollTop - anchorScrollTop.current) > 1)
+        )
+          cancelAnchor()
         // Capture top synchronously; the layout may change before the rAF flush.
         readingTopRef.current = event.currentTarget.scrollTop
         if (previousLayoutRef.current) previousLayoutRef.current.top = readingTopRef.current
@@ -1016,7 +1024,9 @@ export function TranscriptView({
                 <span aria-hidden="true">{b.hidden ? '▸' : '▾'}</span>
                 {b.hidden ? 'View processing details' : 'Hide processing details'}
                 {b.members.some((member) => member.kind === 'tool') && (
-                  <span>· {b.members.filter((member) => member.kind === 'tool').length} tool calls</span>
+                  <span>
+                    · {b.members.filter((member) => member.kind === 'tool').length} tool calls
+                  </span>
                 )}
               </button>
             ) : (

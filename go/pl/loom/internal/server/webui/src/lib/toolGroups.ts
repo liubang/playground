@@ -156,8 +156,12 @@ export function processMembers(
       if (b.sourceRole && b.sourceRole !== 'assistant') {
         // Synthetic user-role nudges are process, but genuine steers and all
         // system/developer context must remain visible.
-        return b.sourceRole === 'user' && b.kind === 'notice' && !b.warn &&
+        return (
+          b.sourceRole === 'user' &&
+          b.kind === 'notice' &&
+          !b.warn &&
           ['goal_continue', 'plan_reconcile'].includes(b.sourcePromptKind || '')
+        )
       }
       // Explicit run ownership is sufficient for successful live tools and
       // same-run lifecycle rows, but never infer an assistant message's identity.
@@ -167,9 +171,12 @@ export function processMembers(
       if (b.kind === 'notice') return !b.warn
       if (!b.sourceMessageId) return false
       if (
-        b.kind === 'assistant' || b.kind === 'stream' ||
-        b.kind === 'image' || b.kind === 'artifact'
-      ) return !finals.has(b.sourceMessageId)
+        b.kind === 'assistant' ||
+        b.kind === 'stream' ||
+        b.kind === 'image' ||
+        b.kind === 'artifact'
+      )
+        return !finals.has(b.sourceMessageId)
       return false
     })
     if (members.length) result.set(runId, members)
@@ -246,13 +253,21 @@ const READ_ONLY_TOOLS = new Set([
 ])
 
 const MUTATION_TOOLS = new Set([
-  'write', 'edit', 'apply_patch', 'multi_edit', 'MultiEdit', 'write_file',
+  'write',
+  'edit',
+  'apply_patch',
+  'multi_edit',
+  'MultiEdit',
+  'write_file',
 ])
 
 export function isReviewTool(tool: ToolModel): boolean {
-  return MUTATION_TOOLS.has(tool.toolName) ||
-    tool.diff != null || !!tool.diffSuppressed ||
+  return (
+    MUTATION_TOOLS.has(tool.toolName) ||
+    tool.diff != null ||
+    !!tool.diffSuppressed ||
     MUTATION_TOOLS.has(tool.diffArgs?.name || '')
+  )
 }
 
 // Share the original completion references with delivery rendering. Command
@@ -260,24 +275,27 @@ export function isReviewTool(tool: ToolModel): boolean {
 export function toolDelivery(tool: Pick<ToolModel, 'toolName' | 'completion'>) {
   const completion = tool.completion
   const artifacts = completion?.artifacts || []
-  const command = tool.toolName === 'run_cmd'
-    ? runCmdResult(completion?.full_text || completion?.preview || '')
-    : null
-  const attachments = command?.attachments.flatMap(({ name, id }) => {
-    const artifact = artifacts.find(
-      (a) => a.id === id && (a.media_type == null || a.media_type === 'text/plain'),
-    )
-    return artifact ? [{ name, artifact }] : []
-  }) || []
+  const command =
+    tool.toolName === 'run_cmd'
+      ? runCmdResult(completion?.full_text || completion?.preview || '')
+      : null
+  const attachments =
+    command?.attachments.flatMap(({ name, id }) => {
+      const artifact = artifacts.find(
+        (a) => a.id === id && (a.media_type == null || a.media_type === 'text/plain'),
+      )
+      return artifact ? [{ name, artifact }] : []
+    }) || []
   const mergedIds = new Set(attachments.map(({ artifact }) => artifact.id))
   const images = completion?.images || []
   const media = images.length ? [] : artifacts.filter((a) => !mergedIds.has(a.id))
   // stdout/stderr are process evidence, not user deliverables. If live command
   // JSON is clipped, keep ambiguous text refs in process until the snapshot can
   // identify them; never hide those refs from the original tool renderer.
-  const deliveryMedia = tool.toolName === 'run_cmd' && !command
-    ? media.filter((a) => a.media_type != null && a.media_type !== 'text/plain')
-    : media
+  const deliveryMedia =
+    tool.toolName === 'run_cmd' && !command
+      ? media.filter((a) => a.media_type != null && a.media_type !== 'text/plain')
+      : media
   return { command, attachments, images, media, deliveryMedia }
 }
 
@@ -328,15 +346,20 @@ export function runCmdResult(text: string): {
       const ref = r[`${name}_artifact`]
       if (ref && typeof ref === 'object' && !Array.isArray(ref)) {
         const a = ref as Record<string, unknown>
-        if (typeof a.id === 'string' && a.id &&
-          (a.media_type == null || a.media_type === 'text/plain')) {
+        if (
+          typeof a.id === 'string' &&
+          a.id &&
+          (a.media_type == null || a.media_type === 'text/plain')
+        ) {
           attachments.push({ name, id: a.id })
         }
       }
     }
     return {
       text: lines.join('\n\n') || '(no stdout/stderr)',
-      truncated: r.truncated === true || r.stdout_preview_truncated === true ||
+      truncated:
+        r.truncated === true ||
+        r.stdout_preview_truncated === true ||
         r.stderr_preview_truncated === true,
       attachments,
     }

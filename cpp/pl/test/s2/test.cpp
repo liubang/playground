@@ -15,8 +15,9 @@
 // Authors: liubang (it.liubang@gmail.com)
 // Created: 2023/10/15 15:42
 
+#include <random>
+
 #include "absl/strings/str_format.h"
-#include "s2/base/commandlineflags.h"
 #include "s2/s1angle.h"
 #include "s2/s2closest_point_query.h"
 #include "s2/s2earth.h"

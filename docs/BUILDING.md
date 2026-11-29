@@ -4,11 +4,11 @@
 
 ## 前置依赖
 
-以下工具需要手动安装，其余依赖（JDK 21、Go SDK 1.26.4、Python 3.13 工具链及所有第三方 C++ 库）由 Bazel 自动下载。
+以下工具需要手动安装，其余依赖（JDK 21、Go SDK 1.27.1、Python 3.13 工具链及所有第三方 C++ 库）由 Bazel 自动下载。
 
 | 依赖                                               | 最低版本             | 说明                                                          |
 | -------------------------------------------------- | -------------------- | ------------------------------------------------------------- |
-| [Bazelisk](https://github.com/bazelbuild/bazelisk) | —                    | Bazel 版本管理器，项目通过 .bazelversion 锁定 Bazel 8.7.0     |
+| [Bazelisk](https://github.com/bazelbuild/bazelisk) | —                    | Bazel 版本管理器，项目通过 .bazelversion 锁定 Bazel 9.3.3     |
 | C++ 编译器                                         | Clang 16+ 或 GCC 13+ | 需支持 C++20；macOS 推荐 Homebrew LLVM，Linux 推荐 GCC-14     |
 | nasm                                               | 2.15+                | 仅 Linux，ISA-L 汇编优化需要                                  |
 | libomp                                             | —                    | OpenMP 支持，macOS 和 Linux 均需要                            |
@@ -113,20 +113,20 @@ bazel run //go/pl/grpc/echo/client          # Go
 | 类别          | 版本               |
 | ------------- | ------------------ |
 | JDK           | 21                 |
-| Go SDK        | 1.26.4             |
+| Go SDK        | 1.27.1             |
 | Python        | 3.13               |
-| protobuf      | 31.1               |
-| gRPC (C++)    | 1.74.1             |
-| gRPC (Java)   | 1.74.0             |
+| protobuf      | 35.1               |
+| gRPC (C++)    | 1.85.4             |
+| gRPC (Java)   | 1.84.0             |
 | gRPC (Go)     | 1.81.1             |
-| Abseil C++    | 20250127.1         |
+| Abseil C++    | 20260817.0         |
 | folly         | 2025.01.13         |
-| brpc          | 1.16.0             |
+| brpc          | 1.18.0             |
 | Boost         | 1.90.0             |
 | FAISS         | 1.14.1             |
 | fmt           | 12.1.0             |
-| zstd / snappy | 1.5.6 / 1.2.1      |
-| GoogleTest    | 1.17               |
+| zstd / snappy | 1.5.7 / 1.2.2      |
+| GoogleTest    | 1.18               |
 | Spark         | 4.0.2 / Scala 2.13 |
 | Trino SPI     | 468                |
 | rules_pkg     | 1.1.0              |

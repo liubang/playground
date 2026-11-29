@@ -16,6 +16,8 @@
 # Created: 2023/08/20 15:58
 
 load("@rules_bison//bison:bison.bzl", "bison")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_flex//flex:flex.bzl", "flex")
 
 flex(

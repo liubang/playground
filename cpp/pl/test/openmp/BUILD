@@ -15,6 +15,7 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/06/20 00:02
 
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load(
     "//cpp:copts/configure_copts.bzl",
     "LINKOPTS",

@@ -166,6 +166,7 @@ curl http://localhost:8000/health
 uv pip compile cpp/pl/minisearch/embedding_server/requirements.in \
     --python-platform aarch64-apple-darwin \
     --python-version 3.13 \
+    --generate-hashes \
     -o cpp/pl/minisearch/embedding_server/requirements_lock.txt
 ```
 

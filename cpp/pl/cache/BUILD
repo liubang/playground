@@ -15,12 +15,7 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2025/06/02 00:46
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("@rules_cc//cc:defs.bzl", "cc_library")
 
 cc_library(
     name = "lru_cache",

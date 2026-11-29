@@ -20,7 +20,6 @@ load(
     "//cpp:copts/configure_copts.bzl",
     "COPTS",
     "LINKOPTS",
-    "TEST_COPTS",
 )
 
 cc_library(

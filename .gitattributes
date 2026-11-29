@@ -1,5 +1,9 @@
 *.flux linguist-language=JavaScript
 
+# Unified diff context lines are encoded as a single space; that is part of the
+# patch format rather than trailing whitespace in source.
+*.patch -whitespace
+
 # ---- bazel run //:format（rules_lint）排除规则 ----
 # flux 是自定义 DSL，上面的 linguist-language 仅供 GitHub 高亮，不能交给 prettier
 *.flux rules-lint-ignored=true

@@ -16,7 +16,7 @@
 # Created: 2026/08/29 22:15
 
 load("@rules_cc//cc:defs.bzl", "cc_test")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS", "TEST_COPTS")
+load("//cpp:copts/configure_copts.bzl", "LINKOPTS", "TEST_COPTS")
 
 package(default_visibility = ["//visibility:public"])
 

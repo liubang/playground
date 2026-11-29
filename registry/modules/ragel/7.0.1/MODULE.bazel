@@ -22,3 +22,4 @@ module(
 
 bazel_dep(name = "platforms", version = "0.0.10")
 bazel_dep(name = "colm", version = "0.14.2")
+bazel_dep(name = "rules_cc", version = "0.2.22")

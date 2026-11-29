@@ -1,0 +1,30 @@
+diff --git a/s2/util/gtl/compact_array.h b/s2/util/gtl/compact_array.h
+--- a/s2/util/gtl/compact_array.h
++++ b/s2/util/gtl/compact_array.h
+@@ -49,7 +49,7 @@
+ #include <type_traits>
+ #include <utility>
+ 
+-#include "absl/base/internal/throw_delegate.h"
++#include "absl/base/throw_delegate.h"
+ #include "absl/base/macros.h"
+ #include "absl/base/optimization.h"
+ #include "absl/log/absl_check.h"
+@@ -249,1 +249,1 @@
+-      absl::base_internal::ThrowStdLengthError("compact_array size exceeded");
++      absl::ThrowStdLengthError("compact_array size exceeded");
+@@ -264,1 +264,1 @@
+-      absl::base_internal::ThrowStdLengthError("compact_array size exceeded");
++      absl::ThrowStdLengthError("compact_array size exceeded");
+@@ -325,1 +325,1 @@
+-      absl::base_internal::ThrowStdOutOfRange("compact_array_base::at");
++      absl::ThrowStdOutOfRange("compact_array_base::at");
+@@ -333,1 +333,1 @@
+-      absl::base_internal::ThrowStdOutOfRange("compact_array_base::at");
++      absl::ThrowStdOutOfRange("compact_array_base::at");
+@@ -481,1 +481,1 @@
+-      absl::base_internal::ThrowStdLengthError("compact_array size exceeded");
++      absl::ThrowStdLengthError("compact_array size exceeded");
+@@ -502,1 +502,1 @@
+-      absl::base_internal::ThrowStdLengthError("compact_array size exceeded");
++      absl::ThrowStdLengthError("compact_array size exceeded");

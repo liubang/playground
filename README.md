@@ -81,8 +81,8 @@
 
 前置依赖：
 
-- 全平台需要 [Bazelisk](https://github.com/bazelbuild/bazelisk)（仓库通过 .bazelversion 锁定 Bazel 8.7.0）和 C++20 编译器（Clang 16+ 或 GCC 13+）。
-- Go SDK 1.26.4、JDK 21、Python 3.13、Swift 6.3 工具链及全部第三方依赖由 Bazel 在首次构建时自动下载。
+- 全平台需要 [Bazelisk](https://github.com/bazelbuild/bazelisk)（仓库通过 .bazelversion 锁定 Bazel 9.3.3）和 C++20 编译器（Clang 16+ 或 GCC 13+）。
+- Go SDK 1.27.1、JDK 21、Python 3.13、Swift 6.3 工具链及全部第三方依赖由 Bazel 在首次构建时自动下载。
 - Docker 仅容器实验环境与 Big Data E2E 需要。
 
 ```bash

@@ -64,7 +64,9 @@ diff --git a/bazel/omp_stub/BUILD.bazel b/bazel/omp_stub/BUILD.bazel
 new file mode 100644
 --- /dev/null
 +++ b/bazel/omp_stub/BUILD.bazel
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,10 @@
++load("@rules_cc//cc:defs.bzl", "cc_library")
++
 +package(default_visibility = ["//visibility:public"])
 +
 +cc_library(

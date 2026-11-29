@@ -9,11 +9,11 @@
     "com.google.guava:guava": 1943808618,
     "com.google.j2objc:j2objc-annotations": 2003271689,
     "io.airlift:slice": -340019896,
-    "io.grpc:grpc-api": -855945463,
-    "io.grpc:grpc-netty": -904974271,
-    "io.grpc:grpc-protobuf": -584819024,
-    "io.grpc:grpc-services": -233606723,
-    "io.grpc:grpc-stub": -251000467,
+    "io.grpc:grpc-api": -726862744,
+    "io.grpc:grpc-netty": -775891552,
+    "io.grpc:grpc-protobuf": -455736305,
+    "io.grpc:grpc-services": -104524004,
+    "io.grpc:grpc-stub": -121917748,
     "io.trino:trino-parser": 191229338,
     "io.trino:trino-spi": 951712069,
     "javax.annotation:javax.annotation-api": 1286517389,
@@ -48,19 +48,19 @@
     "com.github.joshelser:dropwizard-metrics-hadoop-metrics2-reporter": 982947051,
     "com.github.luben:zstd-jni": -1678335765,
     "com.google.android:annotations": 2096496032,
-    "com.google.api.grpc:proto-google-common-protos": 892875154,
+    "com.google.api.grpc:proto-google-common-protos": 2036514617,
     "com.google.code.findbugs:jsr305": 870839855,
-    "com.google.code.gson:gson": 561790397,
-    "com.google.crypto.tink:tink": 91383187,
-    "com.google.errorprone:error_prone_annotations": 213918278,
+    "com.google.code.gson:gson": -1663769307,
+    "com.google.crypto.tink:tink": 1193579375,
+    "com.google.errorprone:error_prone_annotations": 652227016,
     "com.google.flatbuffers:flatbuffers-java": -1798335818,
-    "com.google.googlejavaformat:google-java-format": 280024855,
-    "com.google.guava:failureaccess": -718864417,
-    "com.google.guava:guava": -535050843,
+    "com.google.googlejavaformat:google-java-format": -717004169,
+    "com.google.guava:failureaccess": 1715931538,
+    "com.google.guava:guava": -1710221766,
     "com.google.guava:listenablefuture": 1079558157,
-    "com.google.j2objc:j2objc-annotations": -404209759,
+    "com.google.j2objc:j2objc-annotations": -1008747351,
     "com.google.protobuf:protobuf-java": -1305967916,
-    "com.google.protobuf:protobuf-java-util": 1565810008,
+    "com.google.protobuf:protobuf-java-util": 1872960316,
     "com.ibm.icu:icu4j": 1483821939,
     "com.jayway.jsonpath:json-path": 1948360529,
     "com.ning:compress-lzf": -952408840,
@@ -85,15 +85,15 @@
     "io.dropwizard.metrics:metrics-jmx": -94913012,
     "io.dropwizard.metrics:metrics-json": -1274008026,
     "io.dropwizard.metrics:metrics-jvm": 1248659429,
-    "io.grpc:grpc-api": -328652125,
-    "io.grpc:grpc-context": -585948869,
-    "io.grpc:grpc-core": -1787058847,
-    "io.grpc:grpc-netty": 1171388801,
-    "io.grpc:grpc-protobuf": -1894599945,
-    "io.grpc:grpc-protobuf-lite": 247466275,
-    "io.grpc:grpc-services": 1839191804,
-    "io.grpc:grpc-stub": -1026691819,
-    "io.grpc:grpc-util": -1905837706,
+    "io.grpc:grpc-api": -1776266720,
+    "io.grpc:grpc-context": 1152015490,
+    "io.grpc:grpc-core": -1657720362,
+    "io.grpc:grpc-netty": 1889784962,
+    "io.grpc:grpc-protobuf": -1763701909,
+    "io.grpc:grpc-protobuf-lite": 1975261870,
+    "io.grpc:grpc-services": 1022981360,
+    "io.grpc:grpc-stub": -1095249984,
+    "io.grpc:grpc-util": 646273542,
     "io.jsonwebtoken:jjwt-api": 595052320,
     "io.jsonwebtoken:jjwt-impl": 537548434,
     "io.jsonwebtoken:jjwt-jackson": -331760504,
@@ -101,38 +101,40 @@
     "io.micrometer:micrometer-core": 1980188944,
     "io.micrometer:micrometer-jakarta9": -1789412466,
     "io.micrometer:micrometer-observation": 1170929823,
-    "io.netty:netty-all": 1476765818,
-    "io.netty:netty-buffer": 2052224962,
-    "io.netty:netty-codec": -1046519783,
-    "io.netty:netty-codec-dns": 845548636,
-    "io.netty:netty-codec-http": 744168704,
-    "io.netty:netty-codec-http2": -1659067364,
-    "io.netty:netty-codec-socks": -824489671,
-    "io.netty:netty-common": 1503976401,
-    "io.netty:netty-handler": 1949064097,
-    "io.netty:netty-handler-proxy": -160467012,
-    "io.netty:netty-resolver": 1984679155,
-    "io.netty:netty-resolver-dns": -710354589,
+    "io.netty:netty-all": -906383469,
+    "io.netty:netty-buffer": -2075998888,
+    "io.netty:netty-codec": 254833934,
+    "io.netty:netty-codec-base": 45810061,
+    "io.netty:netty-codec-compression": 1379768791,
+    "io.netty:netty-codec-dns": -369155555,
+    "io.netty:netty-codec-http": 708426355,
+    "io.netty:netty-codec-http2": -724967326,
+    "io.netty:netty-codec-socks": 583830394,
+    "io.netty:netty-common": -1403977125,
+    "io.netty:netty-handler": -256212204,
+    "io.netty:netty-handler-proxy": 1458957356,
+    "io.netty:netty-resolver": 147992329,
+    "io.netty:netty-resolver-dns": 611186387,
     "io.netty:netty-tcnative-boringssl-static:jar:linux-aarch_64": -1316353402,
     "io.netty:netty-tcnative-boringssl-static:jar:linux-x86_64": -635450161,
     "io.netty:netty-tcnative-boringssl-static:jar:osx-aarch_64": -1477959379,
     "io.netty:netty-tcnative-boringssl-static:jar:osx-x86_64": 84702708,
     "io.netty:netty-tcnative-boringssl-static:jar:windows-x86_64": -1048488267,
     "io.netty:netty-tcnative-classes": 1330423880,
-    "io.netty:netty-transport": 1613140460,
-    "io.netty:netty-transport-classes-epoll": -989457053,
-    "io.netty:netty-transport-classes-kqueue": 409338213,
-    "io.netty:netty-transport-native-epoll:jar:linux-aarch_64": 1962473971,
-    "io.netty:netty-transport-native-epoll:jar:linux-riscv64": 1711083722,
-    "io.netty:netty-transport-native-epoll:jar:linux-x86_64": 1281769029,
-    "io.netty:netty-transport-native-kqueue:jar:osx-aarch_64": -565116725,
-    "io.netty:netty-transport-native-kqueue:jar:osx-x86_64": 248480441,
-    "io.netty:netty-transport-native-unix-common": 1982818292,
+    "io.netty:netty-transport": -1075172341,
+    "io.netty:netty-transport-classes-epoll": -610070792,
+    "io.netty:netty-transport-classes-kqueue": -197090506,
+    "io.netty:netty-transport-native-epoll:jar:linux-aarch_64": -958191268,
+    "io.netty:netty-transport-native-epoll:jar:linux-riscv64": -161354395,
+    "io.netty:netty-transport-native-epoll:jar:linux-x86_64": -585207990,
+    "io.netty:netty-transport-native-kqueue:jar:osx-aarch_64": 1143259181,
+    "io.netty:netty-transport-native-kqueue:jar:osx-x86_64": 1326087835,
+    "io.netty:netty-transport-native-unix-common": 81535987,
     "io.opentelemetry:opentelemetry-api": -1187727757,
     "io.opentelemetry:opentelemetry-context": 1719636748,
     "io.perfmark:perfmark-api": -1795841558,
-    "io.trino:trino-grammar": -1065913168,
-    "io.trino:trino-parser": -838286620,
+    "io.trino:trino-grammar": -935235858,
+    "io.trino:trino-parser": -486319024,
     "io.trino:trino-spi": 147898194,
     "jakarta.activation:jakarta.activation-api": 1331945546,
     "jakarta.annotation:jakarta.annotation-api": 196616042,
@@ -161,8 +163,8 @@
     "org.antlr:antlr4-runtime": 460090011,
     "org.apache.arrow:arrow-format": 360057927,
     "org.apache.arrow:arrow-memory-core": 1335011683,
-    "org.apache.arrow:arrow-memory-netty": -198737834,
-    "org.apache.arrow:arrow-memory-netty-buffer-patch": 1543935348,
+    "org.apache.arrow:arrow-memory-netty": 502492614,
+    "org.apache.arrow:arrow-memory-netty-buffer-patch": 1711199747,
     "org.apache.arrow:arrow-vector": 455844020,
     "org.apache.avro:avro": -902428806,
     "org.apache.avro:avro-ipc": -871742713,
@@ -173,9 +175,9 @@
     "org.apache.commons:commons-lang3": 1415496185,
     "org.apache.commons:commons-math3": -1383243934,
     "org.apache.commons:commons-text": 875846394,
-    "org.apache.curator:curator-client": 1071966030,
-    "org.apache.curator:curator-framework": 487803919,
-    "org.apache.curator:curator-recipes": -1304280919,
+    "org.apache.curator:curator-client": -306915472,
+    "org.apache.curator:curator-framework": -363522016,
+    "org.apache.curator:curator-recipes": 1687038259,
     "org.apache.datasketches:datasketches-java": -1577533876,
     "org.apache.datasketches:datasketches-memory": -2095844008,
     "org.apache.derby:derby": -962920972,
@@ -187,7 +189,7 @@
     "org.apache.hive.shims:hive-shims-common": -154966606,
     "org.apache.hive.shims:hive-shims-scheduler": 1876237891,
     "org.apache.hive:hive-common": 1415700192,
-    "org.apache.hive:hive-exec:jar:core": -944957475,
+    "org.apache.hive:hive-exec:jar:core": -2107643071,
     "org.apache.hive:hive-metastore": 530978826,
     "org.apache.hive:hive-serde": -1763506398,
     "org.apache.hive:hive-shims": 2096522164,
@@ -211,17 +213,17 @@
     "org.apache.parquet:parquet-format-structures": 1792001965,
     "org.apache.parquet:parquet-hadoop": 789272491,
     "org.apache.parquet:parquet-jackson": -170290054,
-    "org.apache.spark:spark-catalyst_2.13": -1204784858,
+    "org.apache.spark:spark-catalyst_2.13": -1541500939,
     "org.apache.spark:spark-common-utils_2.13": -1503586646,
-    "org.apache.spark:spark-core_2.13": -1019255169,
-    "org.apache.spark:spark-hive_2.13": 1359983482,
+    "org.apache.spark:spark-core_2.13": 333384830,
+    "org.apache.spark:spark-hive_2.13": 1982272765,
     "org.apache.spark:spark-kvstore_2.13": -2056615928,
     "org.apache.spark:spark-launcher_2.13": -194145121,
-    "org.apache.spark:spark-network-common_2.13": -314185739,
-    "org.apache.spark:spark-network-shuffle_2.13": 1605968326,
+    "org.apache.spark:spark-network-common_2.13": -806773797,
+    "org.apache.spark:spark-network-shuffle_2.13": 42084001,
     "org.apache.spark:spark-sketch_2.13": -566761817,
-    "org.apache.spark:spark-sql-api_2.13": -861497618,
-    "org.apache.spark:spark-sql_2.13": -2061220324,
+    "org.apache.spark:spark-sql-api_2.13": 1634476594,
+    "org.apache.spark:spark-sql_2.13": 1925581634,
     "org.apache.spark:spark-tags_2.13": 1807989381,
     "org.apache.spark:spark-unsafe_2.13": 405626131,
     "org.apache.spark:spark-variant_2.13": -428839907,
@@ -238,12 +240,11 @@
     "org.apiguardian:apiguardian-api": 1279798469,
     "org.assertj:assertj-core": 1161972741,
     "org.awaitility:awaitility": 146142818,
-    "org.checkerframework:checker-qual": -1854291593,
     "org.codehaus.jackson:jackson-core-asl": -821702402,
     "org.codehaus.jackson:jackson-mapper-asl": 90570825,
     "org.codehaus.janino:commons-compiler": 730259697,
     "org.codehaus.janino:janino": 1547688497,
-    "org.codehaus.mojo:animal-sniffer-annotations": -1619058809,
+    "org.codehaus.mojo:animal-sniffer-annotations": 534312981,
     "org.commonmark:commonmark": 1195553091,
     "org.commonmark:commonmark-ext-gfm-tables": -558121472,
     "org.datanucleus:datanucleus-api-jdo": -427690356,
@@ -274,6 +275,7 @@
     "org.json4s:json4s-jackson-core_2.13": -1778401264,
     "org.json4s:json4s-jackson_2.13": -193227409,
     "org.json4s:json4s-scalap_2.13": -650883833,
+    "org.jspecify:jspecify": -109882726,
     "org.junit.jupiter:junit-jupiter": -1906719316,
     "org.junit.jupiter:junit-jupiter-api": 1952991524,
     "org.junit.jupiter:junit-jupiter-engine": -1075862089,
@@ -334,10 +336,10 @@
     "stax:stax-api": -320119624
   },
   "conflict_resolution": {
-    "com.google.code.gson:gson:2.8.9": "com.google.code.gson:gson:2.11.0",
-    "com.google.errorprone:error_prone_annotations:2.5.1": "com.google.errorprone:error_prone_annotations:2.47.0",
-    "com.google.guava:guava:32.0.1-jre": "com.google.guava:guava:33.3.1-jre",
-    "com.google.j2objc:j2objc-annotations:2.8": "com.google.j2objc:j2objc-annotations:3.0.0"
+    "com.google.code.gson:gson:2.8.9": "com.google.code.gson:gson:2.14.0",
+    "com.google.errorprone:error_prone_annotations:2.5.1": "com.google.errorprone:error_prone_annotations:2.50.0",
+    "com.google.guava:guava:32.0.1-jre": "com.google.guava:guava:33.6.0-jre",
+    "com.google.j2objc:j2objc-annotations:2.8": "com.google.j2objc:j2objc-annotations:3.1"
   },
   "artifacts": {
     "ch.qos.logback:logback-classic": {
@@ -450,9 +452,9 @@
     },
     "com.google.api.grpc:proto-google-common-protos": {
       "shasums": {
-        "jar": "0b27938f3d28ccd6884945d7e4f75f4e26a677bbf3cd39bbcb694f130f782aa9"
+        "jar": "beb8107f340dc0bb04bf40d1a61631a21e450c58aad93c160959f0292136d99f"
       },
-      "version": "2.51.0"
+      "version": "2.64.1"
     },
     "com.google.code.findbugs:jsr305": {
       "shasums": {
@@ -462,9 +464,9 @@
     },
     "com.google.code.gson:gson": {
       "shasums": {
-        "jar": "57928d6e5a6edeb2abd3770a8f95ba44dce45f3b23b7a9dc2b309c581552a78b"
+        "jar": "2cbd119bf1961c28788310963dc80ba65f58cdeec1dd139c8bdb1240faa2c36f"
       },
-      "version": "2.11.0"
+      "version": "2.14.0"
     },
     "com.google.crypto.tink:tink": {
       "shasums": {
@@ -474,9 +476,9 @@
     },
     "com.google.errorprone:error_prone_annotations": {
       "shasums": {
-        "jar": "5364bc6f22e72e98195e406a58d3ba1c09ffa11dea0729592cb870dc2de4056d"
+        "jar": "4667724877f1d37a689202da191e23efa7657c62eef93ccdac406eccfe5cdd0a"
       },
-      "version": "2.47.0"
+      "version": "2.50.0"
     },
     "com.google.flatbuffers:flatbuffers-java": {
       "shasums": {
@@ -492,15 +494,15 @@
     },
     "com.google.guava:failureaccess": {
       "shasums": {
-        "jar": "8a8f81cf9b359e3f6dfa691a1e776985c061ef2f223c9b2c80753e1b458e8064"
+        "jar": "cbfc3906b19b8f55dd7cfd6dfe0aa4532e834250d7f080bd8d211a3e246b59cb"
       },
-      "version": "1.0.2"
+      "version": "1.0.3"
     },
     "com.google.guava:guava": {
       "shasums": {
-        "jar": "4bf0e2c5af8e4525c96e8fde17a4f7307f97f8478f11c4c8e35a0e3298ae4e90"
+        "jar": "dc573e1fca4fd5454f4a5fd3d7da2df03002876a4175bafc14a95980dd7713b3"
       },
-      "version": "33.3.1-jre"
+      "version": "33.6.0-jre"
     },
     "com.google.guava:listenablefuture": {
       "shasums": {
@@ -510,9 +512,9 @@
     },
     "com.google.j2objc:j2objc-annotations": {
       "shasums": {
-        "jar": "88241573467ddca44ffd4d74aa04c2bbfd11bf7c17e0c342c94c9de7a70a7c64"
+        "jar": "84d3a150518485f8140ea99b8a985656749629f6433c92b80c75b36aba3b099b"
       },
-      "version": "3.0.0"
+      "version": "3.1"
     },
     "com.google.protobuf:protobuf-java": {
       "shasums": {
@@ -522,9 +524,9 @@
     },
     "com.google.protobuf:protobuf-java-util": {
       "shasums": {
-        "jar": "dacc58b2c3d2fa8d4bddc1acb881e78d6cf7c137dd78bc1d67f6aca732436a8d"
+        "jar": "805da7926a7615f2e26b66634ed352d50364550052163a50c3759d8ac075dc25"
       },
-      "version": "3.25.5"
+      "version": "3.25.9"
     },
     "com.ibm.icu:icu4j": {
       "shasums": {
@@ -672,57 +674,57 @@
     },
     "io.grpc:grpc-api": {
       "shasums": {
-        "jar": "7c2c39b76fd50ea4f58a7f4c12e82640e355fc92ca025be48072be1bcc2b177d"
+        "jar": "a2a57594571a4392751609bf4c63cf838ba7dcdbc8e5fd07983c313cb1565ac8"
       },
-      "version": "1.74.0"
+      "version": "1.84.0"
     },
     "io.grpc:grpc-context": {
       "shasums": {
-        "jar": "fec0773020404a1f9b9610168692c8ed47fb77181c2ba37cc842ba7664bfc6b0"
+        "jar": "e6f6e5db0d704e34d03f013cceb6be326c9ed3916346378ca1587ed41f943080"
       },
-      "version": "1.74.0"
+      "version": "1.84.0"
     },
     "io.grpc:grpc-core": {
       "shasums": {
-        "jar": "5175e6223ee1f0a63cf93049aabe7bd5b675cc739b286fe3b320a88fa90c320e"
+        "jar": "750c08018e22014cb5e6b6ac64fd4d0b2302b7db9cb2b83a1e0914d0561ed71c"
       },
-      "version": "1.74.0"
+      "version": "1.84.0"
     },
     "io.grpc:grpc-netty": {
       "shasums": {
-        "jar": "8ead962173ff44752a1970b6e567225e1e9aeebb5c74af1e33e7786a45c9d620"
+        "jar": "957aeb06c2e97bec68f81ca73350b9182efff11b3354233eb7ac5a0625535c87"
       },
-      "version": "1.74.0"
+      "version": "1.84.0"
     },
     "io.grpc:grpc-protobuf": {
       "shasums": {
-        "jar": "08cc7cf406d027aebf2fcb464fa82f4387c8f3e96e96900257dfa251efcce4f4"
+        "jar": "076ad68d91d59132970dd739ff908d0b8fffea9fb0ccbea9310d933e0a677802"
       },
-      "version": "1.74.0"
+      "version": "1.84.0"
     },
     "io.grpc:grpc-protobuf-lite": {
       "shasums": {
-        "jar": "35182fb1225394856b738a91e414acd247e220dd90e6ca88853d9c0c6f9f4bd6"
+        "jar": "12827fd4ba3d75f7ab5fceb3296c5ac9f473826e6b2aa67684d32879b7fa239b"
       },
-      "version": "1.74.0"
+      "version": "1.84.0"
     },
     "io.grpc:grpc-services": {
       "shasums": {
-        "jar": "6bcbe483db7aa31aaa1621d95bfa7a07e9ed5ba44d2eb0903b63f5b4ad250862"
+        "jar": "2e243780c99e1ba55938f2cbbcfa7feba05597a8f4c5ec51cb35b606557ca214"
       },
-      "version": "1.74.0"
+      "version": "1.84.0"
     },
     "io.grpc:grpc-stub": {
       "shasums": {
-        "jar": "5e5557b7d72a20f12e05b05ad1b4473efb3375daa36e5289a3954c200a67f284"
+        "jar": "5d7c9eac0386fbf6f1c9dc90171034939093c9f72196bd9242acf819c5f10a4a"
       },
-      "version": "1.74.0"
+      "version": "1.84.0"
     },
     "io.grpc:grpc-util": {
       "shasums": {
-        "jar": "296dc07438c43454afc1a7f2736086550feb1fc783f9547337ad2ae721e24350"
+        "jar": "b64b8eedb714ec8c22ddc57361c7f2c0718cd51fa9d44a8cff68b30c117a6c23"
       },
-      "version": "1.74.0"
+      "version": "1.84.0"
     },
     "io.jsonwebtoken:jjwt-api": {
       "shasums": {
@@ -774,15 +776,27 @@
     },
     "io.netty:netty-buffer": {
       "shasums": {
-        "jar": "0eea4e8666a9636a28722661d8ba5fa8564477e75fec6dd2ff3e324e361f8b3c"
+        "jar": "cc36ae9fbd0b03fe755eb4eb4424ca53b59cfd297d7fd47d49e5b1059beded6c"
       },
-      "version": "4.1.118.Final"
+      "version": "4.2.16.Final"
     },
     "io.netty:netty-codec": {
       "shasums": {
         "jar": "4abd215fd1ed7ce86509d169cc9cbede5042176c265a79b3b70602b017226c3f"
       },
       "version": "4.1.118.Final"
+    },
+    "io.netty:netty-codec-base": {
+      "shasums": {
+        "jar": "feb410225938d9970de6b624a0c031d079804fa5cc5e1ec6e9298f16db5998a7"
+      },
+      "version": "4.2.16.Final"
+    },
+    "io.netty:netty-codec-compression": {
+      "shasums": {
+        "jar": "13c8565414dd2115281303ef4ad1f7cc69bd7771d8d12c7d2fb31307dff26d11"
+      },
+      "version": "4.2.16.Final"
     },
     "io.netty:netty-codec-dns": {
       "shasums": {
@@ -792,45 +806,45 @@
     },
     "io.netty:netty-codec-http": {
       "shasums": {
-        "jar": "09822d785e9a794838031ddd5346cf419b30c036a981c2e277a062bea884174b"
+        "jar": "0d16f981de8d0d304a2ab1a81f0a674892089fbaa8a583100aebb4a5b00456ec"
       },
-      "version": "4.1.118.Final"
+      "version": "4.2.16.Final"
     },
     "io.netty:netty-codec-http2": {
       "shasums": {
-        "jar": "68da0b1a34dceb00a6f9f6f788fb2f6b7b9e4adba8c70658ac2bd7eb898b97ae"
+        "jar": "fe1ffc7ed6bfb40f91c4e265fe76e3be7f9049deef0e8cf5a992420e4f02b542"
       },
-      "version": "4.1.118.Final"
+      "version": "4.2.16.Final"
     },
     "io.netty:netty-codec-socks": {
       "shasums": {
-        "jar": "094465e3cfb3aef0fca38ed82b801f53a6c8be7ae1f83ab0c1b2e8ece2586840"
+        "jar": "e5230b4c467755bb570c846c8e3c0ffadcb1b568c1cd9a3a4ee946734baae54d"
       },
-      "version": "4.1.118.Final"
+      "version": "4.2.16.Final"
     },
     "io.netty:netty-common": {
       "shasums": {
-        "jar": "65cce901ecf0f9d6591cc7750772614ab401a84415dc9aec9da4d046f0f9a77c"
+        "jar": "9825ee68a0dc4cd2b53e2f532502401b2211bad9b77e8b04882d9e64487283ff"
       },
-      "version": "4.1.118.Final"
+      "version": "4.2.16.Final"
     },
     "io.netty:netty-handler": {
       "shasums": {
-        "jar": "26e3f8a5e859fd62cf3c13dc6d75e4e18879f000a5d0ad7f58f8679675d23dae"
+        "jar": "a259ca496da05ac1981f95cd856211f894a328056a6129e9cd70dbbd5df401f7"
       },
-      "version": "4.1.118.Final"
+      "version": "4.2.16.Final"
     },
     "io.netty:netty-handler-proxy": {
       "shasums": {
-        "jar": "fef926126f44c668968dd3e2389c2552981d452e6dfc23b1f9bd03db92c21f96"
+        "jar": "c53706ebaffd2fcef17b5f675b81eab4be13a714886cb4b2a7d0b73275cd39fe"
       },
-      "version": "4.1.118.Final"
+      "version": "4.2.16.Final"
     },
     "io.netty:netty-resolver": {
       "shasums": {
-        "jar": "3170c225972c18b6850d28add60db15bb28d83c4e3d5b686ca220e0bd7273c8a"
+        "jar": "c9eca6a99036485cf1d186b4a6a595b0a54c53808319ee03924270eae04c32bb"
       },
-      "version": "4.1.118.Final"
+      "version": "4.2.16.Final"
     },
     "io.netty:netty-resolver-dns": {
       "shasums": {
@@ -856,9 +870,9 @@
     },
     "io.netty:netty-transport": {
       "shasums": {
-        "jar": "ab3751e717daef9c8d91e4d74728a48730bd8530b72e2466b222b2ea3fb07db9"
+        "jar": "cfa3f654caff906653385f4b7ddaa539d795b78f5711a622482b17d2b73484c0"
       },
-      "version": "4.1.118.Final"
+      "version": "4.2.16.Final"
     },
     "io.netty:netty-transport-classes-epoll": {
       "shasums": {
@@ -889,9 +903,9 @@
     },
     "io.netty:netty-transport-native-unix-common": {
       "shasums": {
-        "jar": "69b16793d7b41ea76a762bd2bd144fc4f7c39c156a7a59ebf69baeb560fb10b7"
+        "jar": "41ca8fe192083d17917be7ddcecded4da4fc1db1d1656d03d0bcb14e2f431155"
       },
-      "version": "4.1.118.Final"
+      "version": "4.2.16.Final"
     },
     "io.opentelemetry:opentelemetry-api": {
       "shasums": {
@@ -1553,12 +1567,6 @@
       },
       "version": "4.3.0"
     },
-    "org.checkerframework:checker-qual": {
-      "shasums": {
-        "jar": "443685b1b232803baaf803c15d6f5a425473c6f7b81c5f276dfcf93288e389a5"
-      },
-      "version": "3.48.3"
-    },
     "org.codehaus.jackson:jackson-core-asl": {
       "shasums": {
         "jar": "440a9cb5ca95b215f953d3a20a6b1a10da1f09b529a9ddea5f8a4905ddab4f5a"
@@ -1585,9 +1593,9 @@
     },
     "org.codehaus.mojo:animal-sniffer-annotations": {
       "shasums": {
-        "jar": "c720e6e5bcbe6b2f48ded75a47bccdb763eede79d14330102e0d352e3d89ed92"
+        "jar": "cfd7e51a828fe6b98bc0dbb99e34900c9e9012322cb9ddd57fd8dd0b02da5e27"
       },
-      "version": "1.24"
+      "version": "1.27"
     },
     "org.commonmark:commonmark": {
       "shasums": {
@@ -1768,6 +1776,12 @@
         "jar": "69bdf853f04379970939022247495f30f60a3ef7292d6af77ad7bec4cb83ff4b"
       },
       "version": "4.0.7"
+    },
+    "org.jspecify:jspecify": {
+      "shasums": {
+        "jar": "070d75f261fe4c5b8202508366715f7f2d4660f88c8ef7e6d3575e48c9683b66"
+      },
+      "version": "1.0.1"
     },
     "org.junit.jupiter:junit-jupiter": {
       "shasums": {
@@ -2180,12 +2194,11 @@
       "org.commonmark:commonmark-ext-gfm-tables"
     ],
     "com.google.guava:guava": [
-      "com.google.code.findbugs:jsr305",
       "com.google.errorprone:error_prone_annotations",
       "com.google.guava:failureaccess",
       "com.google.guava:listenablefuture",
       "com.google.j2objc:j2objc-annotations",
-      "org.checkerframework:checker-qual"
+      "org.jspecify:jspecify"
     ],
     "com.google.protobuf:protobuf-java-util": [
       "com.google.code.findbugs:jsr305",
@@ -2345,6 +2358,17 @@
       "io.netty:netty-common",
       "io.netty:netty-transport"
     ],
+    "io.netty:netty-codec-base": [
+      "io.netty:netty-buffer",
+      "io.netty:netty-common",
+      "io.netty:netty-transport"
+    ],
+    "io.netty:netty-codec-compression": [
+      "io.netty:netty-buffer",
+      "io.netty:netty-codec-base",
+      "io.netty:netty-common",
+      "io.netty:netty-transport"
+    ],
     "io.netty:netty-codec-dns": [
       "io.netty:netty-buffer",
       "io.netty:netty-codec",
@@ -2353,14 +2377,15 @@
     ],
     "io.netty:netty-codec-http": [
       "io.netty:netty-buffer",
-      "io.netty:netty-codec",
+      "io.netty:netty-codec-base",
+      "io.netty:netty-codec-compression",
       "io.netty:netty-common",
       "io.netty:netty-handler",
       "io.netty:netty-transport"
     ],
     "io.netty:netty-codec-http2": [
       "io.netty:netty-buffer",
-      "io.netty:netty-codec",
+      "io.netty:netty-codec-base",
       "io.netty:netty-codec-http",
       "io.netty:netty-common",
       "io.netty:netty-handler",
@@ -2368,13 +2393,13 @@
     ],
     "io.netty:netty-codec-socks": [
       "io.netty:netty-buffer",
-      "io.netty:netty-codec",
+      "io.netty:netty-codec-base",
       "io.netty:netty-common",
       "io.netty:netty-transport"
     ],
     "io.netty:netty-handler": [
       "io.netty:netty-buffer",
-      "io.netty:netty-codec",
+      "io.netty:netty-codec-base",
       "io.netty:netty-common",
       "io.netty:netty-resolver",
       "io.netty:netty-transport",
@@ -2382,10 +2407,11 @@
     ],
     "io.netty:netty-handler-proxy": [
       "io.netty:netty-buffer",
-      "io.netty:netty-codec",
+      "io.netty:netty-codec-base",
       "io.netty:netty-codec-http",
       "io.netty:netty-codec-socks",
       "io.netty:netty-common",
+      "io.netty:netty-handler",
       "io.netty:netty-transport"
     ],
     "io.netty:netty-resolver": [
@@ -4463,6 +4489,17 @@
       "io.netty.handler.codec.string",
       "io.netty.handler.codec.xml"
     ],
+    "io.netty:netty-codec-base": [
+      "io.netty.handler.codec",
+      "io.netty.handler.codec.base64",
+      "io.netty.handler.codec.bytes",
+      "io.netty.handler.codec.json",
+      "io.netty.handler.codec.serialization",
+      "io.netty.handler.codec.string"
+    ],
+    "io.netty:netty-codec-compression": [
+      "io.netty.handler.codec.compression"
+    ],
     "io.netty:netty-codec-dns": [
       "io.netty.handler.codec.dns"
     ],
@@ -4509,7 +4546,6 @@
       "io.netty.handler.logging",
       "io.netty.handler.pcap",
       "io.netty.handler.ssl",
-      "io.netty.handler.ssl.ocsp",
       "io.netty.handler.ssl.util",
       "io.netty.handler.stream",
       "io.netty.handler.timeout",
@@ -4922,7 +4958,6 @@
       "org.apache.commons.compress.compressors.xz",
       "org.apache.commons.compress.compressors.z",
       "org.apache.commons.compress.compressors.zstandard",
-      "org.apache.commons.compress.harmony",
       "org.apache.commons.compress.harmony.archive.internal.nls",
       "org.apache.commons.compress.harmony.pack200",
       "org.apache.commons.compress.harmony.unpack200",
@@ -5099,11 +5134,9 @@
       "org.apache.curator.framework.recipes.watch"
     ],
     "org.apache.datasketches:datasketches-java": [
-      "org.apache.datasketches",
       "org.apache.datasketches.common",
       "org.apache.datasketches.cpc",
       "org.apache.datasketches.fdt",
-      "org.apache.datasketches.filters",
       "org.apache.datasketches.filters.bloomfilter",
       "org.apache.datasketches.frequencies",
       "org.apache.datasketches.hash",
@@ -5728,7 +5761,6 @@
       "org.apache.hadoop.shaded.org.apache.commons.compress.compressors.xz",
       "org.apache.hadoop.shaded.org.apache.commons.compress.compressors.z",
       "org.apache.hadoop.shaded.org.apache.commons.compress.compressors.zstandard",
-      "org.apache.hadoop.shaded.org.apache.commons.compress.harmony",
       "org.apache.hadoop.shaded.org.apache.commons.compress.harmony.archive.internal.nls",
       "org.apache.hadoop.shaded.org.apache.commons.compress.harmony.pack200",
       "org.apache.hadoop.shaded.org.apache.commons.compress.harmony.unpack200",
@@ -6677,7 +6709,6 @@
       "shaded.parquet.it.unimi.dsi.fastutil.doubles",
       "shaded.parquet.it.unimi.dsi.fastutil.floats",
       "shaded.parquet.it.unimi.dsi.fastutil.ints",
-      "shaded.parquet.it.unimi.dsi.fastutil.io",
       "shaded.parquet.it.unimi.dsi.fastutil.longs",
       "shaded.parquet.it.unimi.dsi.fastutil.objects",
       "shaded.parquet.it.unimi.dsi.fastutil.shorts",
@@ -6738,7 +6769,6 @@
       "shaded.parquet.it.unimi.dsi.fastutil.doubles",
       "shaded.parquet.it.unimi.dsi.fastutil.floats",
       "shaded.parquet.it.unimi.dsi.fastutil.ints",
-      "shaded.parquet.it.unimi.dsi.fastutil.io",
       "shaded.parquet.it.unimi.dsi.fastutil.longs",
       "shaded.parquet.it.unimi.dsi.fastutil.objects",
       "shaded.parquet.it.unimi.dsi.fastutil.shorts"
@@ -7373,40 +7403,6 @@
       "org.awaitility.reflect.exception",
       "org.awaitility.spi"
     ],
-    "org.checkerframework:checker-qual": [
-      "org.checkerframework.checker.builder.qual",
-      "org.checkerframework.checker.calledmethods.qual",
-      "org.checkerframework.checker.compilermsgs.qual",
-      "org.checkerframework.checker.fenum.qual",
-      "org.checkerframework.checker.formatter.qual",
-      "org.checkerframework.checker.guieffect.qual",
-      "org.checkerframework.checker.i18n.qual",
-      "org.checkerframework.checker.i18nformatter.qual",
-      "org.checkerframework.checker.index.qual",
-      "org.checkerframework.checker.initialization.qual",
-      "org.checkerframework.checker.interning.qual",
-      "org.checkerframework.checker.lock.qual",
-      "org.checkerframework.checker.mustcall.qual",
-      "org.checkerframework.checker.nonempty.qual",
-      "org.checkerframework.checker.nullness.qual",
-      "org.checkerframework.checker.optional.qual",
-      "org.checkerframework.checker.propkey.qual",
-      "org.checkerframework.checker.regex.qual",
-      "org.checkerframework.checker.signature.qual",
-      "org.checkerframework.checker.signedness.qual",
-      "org.checkerframework.checker.sqlquotes.qual",
-      "org.checkerframework.checker.tainting.qual",
-      "org.checkerframework.checker.units.qual",
-      "org.checkerframework.common.aliasing.qual",
-      "org.checkerframework.common.initializedfields.qual",
-      "org.checkerframework.common.reflection.qual",
-      "org.checkerframework.common.returnsreceiver.qual",
-      "org.checkerframework.common.subtyping.qual",
-      "org.checkerframework.common.util.count.report.qual",
-      "org.checkerframework.common.value.qual",
-      "org.checkerframework.dataflow.qual",
-      "org.checkerframework.framework.qual"
-    ],
     "org.codehaus.jackson:jackson-core-asl": [
       "org.codehaus.jackson",
       "org.codehaus.jackson.annotate",
@@ -7874,6 +7870,9 @@
     "org.json4s:json4s-scalap_2.13": [
       "org.json4s.scalap",
       "org.json4s.scalap.scalasig"
+    ],
+    "org.jspecify:jspecify": [
+      "org.jspecify.annotations"
     ],
     "org.junit.jupiter:junit-jupiter-api": [
       "org.junit.jupiter.api",
@@ -8876,7 +8875,6 @@
       "org.springframework.web.server.handler",
       "org.springframework.web.server.i18n",
       "org.springframework.web.server.session",
-      "org.springframework.web.service",
       "org.springframework.web.service.annotation",
       "org.springframework.web.service.invoker",
       "org.springframework.web.util",
@@ -9059,6 +9057,8 @@
       "io.netty:netty-all",
       "io.netty:netty-buffer",
       "io.netty:netty-codec",
+      "io.netty:netty-codec-base",
+      "io.netty:netty-codec-compression",
       "io.netty:netty-codec-dns",
       "io.netty:netty-codec-http",
       "io.netty:netty-codec-http2",
@@ -9193,7 +9193,6 @@
       "org.apiguardian:apiguardian-api",
       "org.assertj:assertj-core",
       "org.awaitility:awaitility",
-      "org.checkerframework:checker-qual",
       "org.codehaus.jackson:jackson-core-asl",
       "org.codehaus.jackson:jackson-mapper-asl",
       "org.codehaus.janino:commons-compiler",
@@ -9229,6 +9228,7 @@
       "org.json4s:json4s-jackson-core_2.13",
       "org.json4s:json4s-jackson_2.13",
       "org.json4s:json4s-scalap_2.13",
+      "org.jspecify:jspecify",
       "org.junit.jupiter:junit-jupiter",
       "org.junit.jupiter:junit-jupiter-api",
       "org.junit.jupiter:junit-jupiter-engine",
@@ -9363,6 +9363,8 @@
       "io.netty:netty-all",
       "io.netty:netty-buffer",
       "io.netty:netty-codec",
+      "io.netty:netty-codec-base",
+      "io.netty:netty-codec-compression",
       "io.netty:netty-codec-dns",
       "io.netty:netty-codec-http",
       "io.netty:netty-codec-http2",
@@ -9497,7 +9499,6 @@
       "org.apiguardian:apiguardian-api",
       "org.assertj:assertj-core",
       "org.awaitility:awaitility",
-      "org.checkerframework:checker-qual",
       "org.codehaus.jackson:jackson-core-asl",
       "org.codehaus.jackson:jackson-mapper-asl",
       "org.codehaus.janino:commons-compiler",
@@ -9533,6 +9534,7 @@
       "org.json4s:json4s-jackson-core_2.13",
       "org.json4s:json4s-jackson_2.13",
       "org.json4s:json4s-scalap_2.13",
+      "org.jspecify:jspecify",
       "org.junit.jupiter:junit-jupiter",
       "org.junit.jupiter:junit-jupiter-api",
       "org.junit.jupiter:junit-jupiter-engine",
@@ -9706,6 +9708,7 @@
     "io.grpc:grpc-util": {
       "io.grpc.LoadBalancerProvider": [
         "io.grpc.util.OutlierDetectionLoadBalancerProvider",
+        "io.grpc.util.RandomSubsettingLoadBalancerProvider",
         "io.grpc.util.SecretRoundRobinLoadBalancerProvider$Provider"
       ]
     },

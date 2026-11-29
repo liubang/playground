@@ -1,6 +1,6 @@
 --- a/BUILD.bazel
 +++ b/BUILD.bazel
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,370 @@
 +# Copyright (c) 2026 The Authors. All rights reserved.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +16,8 @@
 +# limitations under the License.
 +
 +# Authors: liubang (it.liubang@gmail.com)
++
++load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 +
 +package(default_visibility = ["//visibility:public"])
 +

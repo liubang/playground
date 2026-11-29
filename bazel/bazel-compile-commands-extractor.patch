@@ -1,5 +1,25 @@
+diff --git a/BUILD b/BUILD
+--- a/BUILD
++++ b/BUILD
+@@ -1,1 +1,3 @@
++load("@rules_cc//cc:defs.bzl", "cc_binary")
++
+ load(":refresh_compile_commands.bzl", "refresh_compile_commands")
+diff --git a/MODULE.bazel b/MODULE.bazel
+index 23e060f..9ab41d5 100644
+--- a/MODULE.bazel
++++ b/MODULE.bazel
+@@ -1,5 +1,8 @@
+ module(name = "hedron_compile_commands")
+ 
++bazel_dep(name = "rules_cc", version = "0.2.22")
++bazel_dep(name = "rules_python", version = "2.0.3")
++
+ p = use_extension("//:workspace_setup.bzl", "hedron_compile_commands_extension")
+ pt = use_extension("//:workspace_setup_transitive.bzl", "hedron_compile_commands_extension")
+ ptt = use_extension("//:workspace_setup_transitive_transitive.bzl", "hedron_compile_commands_extension")
 diff --git a/refresh.template.py b/refresh.template.py
-index 3b33701..acc5f90 100644
+index 194f365..384fe28 100644
 --- a/refresh.template.py
 +++ b/refresh.template.py
 @@ -615,6 +615,11 @@ def _get_files(compile_action):
@@ -14,3 +34,47 @@ index 3b33701..acc5f90 100644
      # First, we do the obvious thing: Filter args to those that look like source files.
      source_file_candidates = [arg for arg in compile_action.arguments if not arg.startswith('-') and arg.endswith(_get_files.source_extensions)]
      assert source_file_candidates, f"No source files found in compile args: {compile_action.arguments}.\nPlease file an issue with this information!"
+diff --git a/refresh_compile_commands.bzl b/refresh_compile_commands.bzl
+index 0210d42..a6b251b 100644
+--- a/refresh_compile_commands.bzl
++++ b/refresh_compile_commands.bzl
+@@ -56,7 +56,8 @@ refresh_compile_commands(
+ ########################################
+ # Implementation
+ 
+-load("@bazel_tools//tools/cpp:toolchain_utils.bzl", "find_cpp_toolchain")
++load("@rules_cc//cc:find_cc_toolchain.bzl", "find_cc_toolchain", "use_cc_toolchain")
++load("@rules_python//python:defs.bzl", "py_binary")
+ 
+ 
+ def refresh_compile_commands(
+@@ -92,7 +93,7 @@ def refresh_compile_commands(
+     _expand_template(name = script_name, labels_to_flags = targets, exclude_headers = exclude_headers, exclude_external_sources = exclude_external_sources, **kwargs)
+ 
+     # Combine them so the wrapper calls the main script
+-    native.py_binary(
++    py_binary(
+         name = name,
+         main = version_checker_script_name,
+         srcs = [version_checker_script_name, script_name],
+@@ -111,7 +112,7 @@ def _expand_template_impl(ctx):
+         substitutions = {
+             # Note, don't delete whitespace. Correctly doing multiline indenting.
+             "        {target_flag_pairs}": "\n".join(["        {},".format(pair) for pair in ctx.attr.labels_to_flags.items()]),
+-            "        {windows_default_include_paths}": "\n".join(["        %r," % path for path in find_cpp_toolchain(ctx).built_in_include_directories]),  # find_cpp_toolchain is from https://docs.bazel.build/versions/main/integrating-with-rules-cc.html
++            "        {windows_default_include_paths}": "\n".join(["        %r," % path for path in find_cc_toolchain(ctx).built_in_include_directories]),  # find_cc_toolchain is from https://docs.bazel.build/versions/main/integrating-with-rules-cc.html
+             "{exclude_headers}": repr(ctx.attr.exclude_headers),
+             "{exclude_external_sources}": repr(ctx.attr.exclude_external_sources),
+             "{print_args_executable}": repr(ctx.executable._print_args_executable.path),
+@@ -128,9 +129,9 @@ _expand_template = rule(
+         "_print_args_executable": attr.label(executable = True, cfg = "target", default = "//:print_args"),
+         # For Windows INCLUDE. If this were eliminated, for example by the resolution of https://github.com/clangd/clangd/issues/123, we'd be able to just use a macro and skylib's expand_template rule: https://github.com/bazelbuild/bazel-skylib/pull/330
+         # Once https://github.com/bazelbuild/bazel/pull/17108 is widely released, we should be able to eliminate this and get INCLUDE directly. Perhaps for 7.0? Should be released in the sucessor to 6.0
+-        "_cc_toolchain": attr.label(default = "@bazel_tools//tools/cpp:current_cc_toolchain"),
++        "_cc_toolchain": attr.label(default = "@rules_cc//cc:current_cc_toolchain"),
+     },
+-    toolchains = ["@bazel_tools//tools/cpp:toolchain_type"],  # Needed for find_cpp_toolchain with --incompatible_enable_cc_toolchain_resolution
++    toolchains = use_cc_toolchain(),
+     implementation = _expand_template_impl,
+ )
+ 

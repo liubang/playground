@@ -122,8 +122,10 @@ export const ToolBlock = memo(function ToolBlock({
   // diffArgs reference, so the LCS is not recomputed after scrolling away
   const diffText = useMemo(
     () =>
-      presentation === 'delivery' ? undefined :
-        diff ?? (diffArgs ? diffForToolCall(diffArgs.name, diffArgs.args) || undefined : undefined),
+      presentation === 'delivery'
+        ? undefined
+        : (diff ??
+          (diffArgs ? diffForToolCall(diffArgs.name, diffArgs.args) || undefined : undefined)),
     [diff, diffArgs, presentation],
   )
 
@@ -159,16 +161,18 @@ export const ToolBlock = memo(function ToolBlock({
   }
 
   const { command, attachments, images, media, deliveryMedia } = useMemo(
-    () => toolDelivery({ toolName, completion }), [toolName, completion],
+    () => toolDelivery({ toolName, completion }),
+    [toolName, completion],
   )
   const commandPreview =
     command?.text && command.text.length > 600 ? command.text.slice(0, 600) + '\n…' : command?.text
   const [icon, verb] = toolMeta(toolName)
-  const mediaEl = images.length > 0
-    ? images.map((img, i) => <InlineImage key={i} mediaType={img.media_type} data={img.data} />)
-    : (presentation === 'delivery' ? deliveryMedia : media).map((art) => (
-        <ArtifactBlock key={art.id} artifact={art} />
-      ))
+  const mediaEl =
+    images.length > 0
+      ? images.map((img, i) => <InlineImage key={i} mediaType={img.media_type} data={img.data} />)
+      : (presentation === 'delivery' ? deliveryMedia : media).map((art) => (
+          <ArtifactBlock key={art.id} artifact={art} />
+        ))
   if (presentation === 'delivery') {
     return (
       <div className="block tool-delivery">

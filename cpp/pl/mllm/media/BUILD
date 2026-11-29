@@ -15,6 +15,7 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/09/11
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:defs.bzl", "objc_library")
 load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
 

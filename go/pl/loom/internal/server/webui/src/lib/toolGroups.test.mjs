@@ -563,7 +563,9 @@ test('complete process folds lifecycle, rich tools and nonfinal media; warnings 
     owned({ ...block('artifact'), artifact: { id: 'art', size: 1 }, sourceBodyComplete: true }),
     owned(tool('diff', { diff: '+new' }), 'r', 'f'),
     owned(tool('edit', { toolName: 'edit', diffArgs: { name: 'edit', args: {} } })),
-    owned(tool('rich', { completion: { status: 'success', artifacts: [{ id: 'artifact', size: 1 }] } })),
+    owned(
+      tool('rich', { completion: { status: 'success', artifacts: [{ id: 'artifact', size: 1 }] } }),
+    ),
   ]
   const input = [
     ...process,
@@ -574,18 +576,37 @@ test('complete process folds lifecycle, rich tools and nonfinal media; warnings 
   ]
   const before = JSON.stringify(input)
   const items = processProjection(input)
-  assert.deepEqual(items.map((i) => i.id), [
-    'process:r', 'warning', 'denied', 'final', 'image', 'artifact',
-    'delivery:diff', 'delivery:edit', 'delivery:rich', 'turn_summary',
-  ])
+  assert.deepEqual(
+    items.map((i) => i.id),
+    [
+      'process:r',
+      'warning',
+      'denied',
+      'final',
+      'image',
+      'artifact',
+      'delivery:diff',
+      'delivery:edit',
+      'delivery:rich',
+      'turn_summary',
+    ],
+  )
   assert.deepEqual(items[0].members, process)
   assert.ok(!items.some((i) => i.kind === 'block' && i.block.kind === 'tool'))
   for (const item of items.filter((i) => i.kind === 'delivery-tool'))
-    assert.equal(item.tool, input.find((b) => `delivery:${b.id}` === item.id))
+    assert.equal(
+      item.tool,
+      input.find((b) => `delivery:${b.id}` === item.id),
+    )
   assert.equal(JSON.stringify(input), before)
   const expanded = processProjection(input, { expandedRunIds: new Set(['r']) })
-  assert.deepEqual(expanded.filter((i) => i.kind !== 'process-head').map((i) => i.block), input)
-  expanded.filter((i) => i.kind === 'block').forEach((item, i) => assert.equal(item.block, input[i]))
+  assert.deepEqual(
+    expanded.filter((i) => i.kind !== 'process-head').map((i) => i.block),
+    input,
+  )
+  expanded
+    .filter((i) => i.kind === 'block')
+    .forEach((item, i) => assert.equal(item.block, input[i]))
 })
 
 test('unowned process is never guessed; final refs and failures never cross runs', () => {
@@ -1043,50 +1064,91 @@ test('explicit run-owned successful live tool without source message folds only 
   liveTool.sourceMessageId = undefined
   const input = [liveTool, finalBody()]
   assert.equal(processProjection(input)[0].members[0], liveTool)
-  for (const patch of [{ activeRunIds: new Set(['r']) }, { unknownActivity: true },
-    { closures: [closure('r', 'succeeded', ['missing'])] }]) assertRefs(processProjection(input, patch), input)
+  for (const patch of [
+    { activeRunIds: new Set(['r']) },
+    { unknownActivity: true },
+    { closures: [closure('r', 'succeeded', ['missing'])] },
+  ])
+    assertRefs(processProjection(input, patch), input)
 })
 
 test('nonfinal assistant and stream text join process while rich active runs stay reference-identical', () => {
   const input = [
     owned({ ...block('assistant', 'draft'), text: 'draft', sourceBodyComplete: true }),
     owned({ ...block('stream', 'stream-draft'), text: 'sealed stream', sourceBodyComplete: true }),
-    owned(tool('rich-write', { toolName: 'write', diff: '+new', completion: {
-      status: 'success', images: [{ media_type: 'image/png', data: 'i' }],
-      artifacts: [{ id: 'artifact', size: 1 }],
-    } })),
+    owned(
+      tool('rich-write', {
+        toolName: 'write',
+        diff: '+new',
+        completion: {
+          status: 'success',
+          images: [{ media_type: 'image/png', data: 'i' }],
+          artifacts: [{ id: 'artifact', size: 1 }],
+        },
+      }),
+    ),
     finalBody(),
   ]
   const items = processProjection(input)
   assert.deepEqual(items[0].members, input.slice(0, 3))
-  assert.deepEqual(items.map((i) => i.id), ['process:r', 'final', 'delivery:rich-write'])
+  assert.deepEqual(
+    items.map((i) => i.id),
+    ['process:r', 'final', 'delivery:rich-write'],
+  )
   assert.equal(items.at(-1).tool, input[2])
   assertRefs(processProjection(input, { activeRunIds: new Set(['r']) }), input)
-  assertRefs(processProjection(input, { expandedRunIds: new Set(['r']) }).filter((i) => i.kind !== 'process-head'), input)
+  assertRefs(
+    processProjection(input, { expandedRunIds: new Set(['r']) }).filter(
+      (i) => i.kind !== 'process-head',
+    ),
+    input,
+  )
 })
 
-controllerTest('real live tool starts run-owned then folds after canonical final attribution and closure', (controller) => {
-  controller.handleEvent({ kind: 'tool.prepared', run_id: 'r', payload: {
-    call_id: 'live-call', tool_name: 'write', target: 'file',
-  } })
-  controller.handleEvent({ kind: 'tool.completed', run_id: 'r', payload: {
-    call_id: 'live-call', status: 'success',
-  } })
-  assert.equal(controller.store.get().blocks.find((b) => b.kind === 'tool').sourceMessageId, undefined)
-  controller.handleEvent(completedEvent())
-  controller.handleEvent({ kind: 'turn.finished', run_id: 'r', payload: {
-    closure: closure('r', 'succeeded', ['M']),
-  } })
-  const state = controller.store.get()
-  const b = state.blocks.find((b) => b.kind === 'tool')
-  assert.equal(b.runId, 'r')
-  assert.equal(b.sourceMessageId, 'M')
-  const items = projectRenderItems(state.blocks, false, new Set(), {
-    closures: state.closures, activeRunIds: new Set(),
-  })
-  assert.ok(items.find((i) => i.kind === 'process-head').members.includes(b))
-  assert.equal(items.find((i) => i.kind === 'delivery-tool').tool, b)
-})
+controllerTest(
+  'real live tool starts run-owned then folds after canonical final attribution and closure',
+  (controller) => {
+    controller.handleEvent({
+      kind: 'tool.prepared',
+      run_id: 'r',
+      payload: {
+        call_id: 'live-call',
+        tool_name: 'write',
+        target: 'file',
+      },
+    })
+    controller.handleEvent({
+      kind: 'tool.completed',
+      run_id: 'r',
+      payload: {
+        call_id: 'live-call',
+        status: 'success',
+      },
+    })
+    assert.equal(
+      controller.store.get().blocks.find((b) => b.kind === 'tool').sourceMessageId,
+      undefined,
+    )
+    controller.handleEvent(completedEvent())
+    controller.handleEvent({
+      kind: 'turn.finished',
+      run_id: 'r',
+      payload: {
+        closure: closure('r', 'succeeded', ['M']),
+      },
+    })
+    const state = controller.store.get()
+    const b = state.blocks.find((b) => b.kind === 'tool')
+    assert.equal(b.runId, 'r')
+    assert.equal(b.sourceMessageId, 'M')
+    const items = projectRenderItems(state.blocks, false, new Set(), {
+      closures: state.closures,
+      activeRunIds: new Set(),
+    })
+    assert.ok(items.find((i) => i.kind === 'process-head').members.includes(b))
+    assert.equal(items.find((i) => i.kind === 'delivery-tool').tool, b)
+  },
+)
 
 for (const name of ['write', 'edit', 'apply_patch', 'multi_edit', 'MultiEdit', 'write_file']) {
   test(`${name} without diff keeps a delivery-only review unless summary has real changes`, () => {
@@ -1102,7 +1164,10 @@ for (const name of ['write', 'edit', 'apply_patch', 'multi_edit', 'MultiEdit', '
       }
       assert.equal(items.at(-1).block, summary)
     }
-    const rich = { ...write, completion: { status: 'success', images: [{ media_type: 'image/png', data: 'x' }] } }
+    const rich = {
+      ...write,
+      completion: { status: 'success', images: [{ media_type: 'image/png', data: 'x' }] },
+    }
     const summary = owned({ ...block('turn_summary'), changes: [{ path: 'file' }] })
     const items = processProjection([rich, finalBody(), summary])
     assert.equal(items.find((i) => i.kind === 'delivery-tool').review, false)
@@ -1113,8 +1178,13 @@ for (const name of ['write', 'edit', 'apply_patch', 'multi_edit', 'MultiEdit', '
 for (const inline of [true, false]) {
   test(`tool delivery retains original ${inline ? 'inline' : 'artifact'} refs and inline priority`, () => {
     const images = [{ media_type: 'image/png', data: 'image' }]
-    const artifacts = [{ id: 'img', size: 1, media_type: 'image/png' }, { id: 'file', size: 2 }]
-    const b = owned(tool('rich', { completion: { status: 'success', images: inline ? images : [], artifacts } }))
+    const artifacts = [
+      { id: 'img', size: 1, media_type: 'image/png' },
+      { id: 'file', size: 2 },
+    ]
+    const b = owned(
+      tool('rich', { completion: { status: 'success', images: inline ? images : [], artifacts } }),
+    )
     const result = toolDelivery(freezeDeep(b))
     if (inline) {
       assert.equal(result.images, images)
@@ -1131,12 +1201,22 @@ test('stdout/stderr attachments retain exact text refs, complete JSON checks and
   const err = { id: 'err', size: 30 }
   const file = { id: 'file', size: 1, media_type: 'application/pdf' }
   const command = {
-    stdout: 'stdout preview', stderr: 'stderr preview', stdout_preview_truncated: true,
-    stdout_artifact: { id: 'out', media_type: 'text/plain' }, stderr_artifact: { id: 'err' },
+    stdout: 'stdout preview',
+    stderr: 'stderr preview',
+    stdout_preview_truncated: true,
+    stdout_artifact: { id: 'out', media_type: 'text/plain' },
+    stderr_artifact: { id: 'err' },
   }
-  const b = owned(tool('cmd', { toolName: 'run_cmd', completion: {
-    status: 'success', full_text: JSON.stringify(command), artifacts: [out, err, file],
-  } }))
+  const b = owned(
+    tool('cmd', {
+      toolName: 'run_cmd',
+      completion: {
+        status: 'success',
+        full_text: JSON.stringify(command),
+        artifacts: [out, err, file],
+      },
+    }),
+  )
   const before = JSON.stringify(b)
   const delivery = toolDelivery(freezeDeep(b))
   assert.equal(delivery.attachments[0].artifact, out)
@@ -1150,9 +1230,15 @@ test('stdout/stderr attachments retain exact text refs, complete JSON checks and
   assert.equal(runCmdResult('{"stdout":"missing stderr"}'), null)
   const mismatched = toolDelivery({ ...b, completion: { ...b.completion, artifacts: [file] } })
   assert.deepEqual(mismatched.attachments, [])
-  const nonText = toolDelivery({ ...b, completion: { ...b.completion, artifacts: [{ ...out, media_type: 'image/png' }] } })
+  const nonText = toolDelivery({
+    ...b,
+    completion: { ...b.completion, artifacts: [{ ...out, media_type: 'image/png' }] },
+  })
   assert.deepEqual(nonText.attachments, [])
-  const inline = toolDelivery({ ...b, completion: { ...b.completion, images: [{ media_type: 'image/png', data: 'i' }] } })
+  const inline = toolDelivery({
+    ...b,
+    completion: { ...b.completion, images: [{ media_type: 'image/png', data: 'i' }] },
+  })
   assert.equal(inline.attachments[0].artifact, out)
   assert.deepEqual(inline.media, [])
 })
@@ -1160,11 +1246,21 @@ test('stdout/stderr attachments retain exact text refs, complete JSON checks and
 test('weather workflow folds automatic command logs and delivers only the chart', () => {
   const command = (id, stdout) => {
     const artifact = { id: `stdout-${id}`, size: stdout.length, media_type: 'text/plain' }
-    return owned(tool(id, { toolName: 'run_cmd', completion: {
-      status: 'success', artifacts: [artifact], full_text: JSON.stringify({
-        stdout, stderr: '', stdout_artifact: { id: artifact.id }, exit_code: 0,
+    return owned(
+      tool(id, {
+        toolName: 'run_cmd',
+        completion: {
+          status: 'success',
+          artifacts: [artifact],
+          full_text: JSON.stringify({
+            stdout,
+            stderr: '',
+            stdout_artifact: { id: artifact.id },
+            exit_code: 0,
+          }),
+        },
       }),
-    } }))
+    )
   }
   const chart = { id: 'chart', size: 193332, media_type: 'image/png' }
   const steps = [
@@ -1172,12 +1268,20 @@ test('weather workflow folds automatic command logs and delivers only the chart'
     owned(tool('glob', { toolName: 'glob' })),
     command('inspect', '7 2026-10-22 2026-10-28'),
     command('plot', 'Font check passed; chart saved'),
-    owned(tool('present', { toolName: 'present_image', completion: { status: 'success', artifacts: [chart] } })),
+    owned(
+      tool('present', {
+        toolName: 'present_image',
+        completion: { status: 'success', artifacts: [chart] },
+      }),
+    ),
     command('cleanup', 'cleaned'),
   ]
   const input = [block('user'), ...steps, finalBody()]
   const items = processProjection(input)
-  assert.deepEqual(items.map((i) => i.id), ['user', 'process:r', 'final', 'delivery:present'])
+  assert.deepEqual(
+    items.map((i) => i.id),
+    ['user', 'process:r', 'final', 'delivery:present'],
+  )
   assert.deepEqual(items[1].members, steps)
   assert.equal(items.at(-1).tool, steps[4])
   for (const index of [2, 3, 5]) {
@@ -1185,14 +1289,20 @@ test('weather workflow folds automatic command logs and delivers only the chart'
     assert.equal(toolDelivery(steps[index]).attachments.length, 1)
     assert.deepEqual(toolDelivery(steps[index]).deliveryMedia, [])
   }
-  assertRefs(processProjection(input, { expandedRunIds: new Set(['r']) }).filter((i) => i.kind !== 'process-head'), input)
+  assertRefs(
+    processProjection(input, { expandedRunIds: new Set(['r']) }).filter(
+      (i) => i.kind !== 'process-head',
+    ),
+    input,
+  )
   assertRefs(processProjection(input, { activeRunIds: new Set(['r']) }), input)
 })
 
 test('repeated projection classifies immutable command completion only once', () => {
   let reads = 0
   const completion = {
-    status: 'success', artifacts: [{ id: 'out', size: 10, media_type: 'text/plain' }],
+    status: 'success',
+    artifacts: [{ id: 'out', size: 10, media_type: 'text/plain' }],
     get full_text() {
       reads++
       return JSON.stringify({ stdout: 'cleaned', stderr: '', stdout_artifact: { id: 'out' } })
@@ -1201,13 +1311,20 @@ test('repeated projection classifies immutable command completion only once', ()
   const b = owned(tool('cmd', { toolName: 'run_cmd', completion }))
   for (let i = 0; i < 100; i++) {
     const items = projectRenderItems([b, finalBody()], false, new Set(), options())
-    assert.deepEqual(items.map((item) => item.id), ['process:r', 'final'])
+    assert.deepEqual(
+      items.map((item) => item.id),
+      ['process:r', 'final'],
+    )
   }
   assert.equal(reads, 1)
   // A new authoritative completion must be classified independently.
-  const updated = { ...b, completion: { status: 'success', artifacts: [
-    { id: 'report', size: 20, media_type: 'application/pdf' },
-  ] } }
+  const updated = {
+    ...b,
+    completion: {
+      status: 'success',
+      artifacts: [{ id: 'report', size: 20, media_type: 'application/pdf' }],
+    },
+  }
   assert.equal(hasToolDelivery(updated), true)
   assert.equal(hasToolDelivery({ ...b, toolName: 'resource' }), true)
 })
@@ -1217,56 +1334,100 @@ test('clipped command JSON defers ambiguous logs without removing process refs o
   const unknown = { id: 'unknown', size: 12 }
   const chart = { id: 'chart', size: 20, media_type: 'image/png' }
   for (const preview of ['{"stdout":"clipped', '{"stdout":"missing stderr"}', '']) {
-    const b = owned(tool('cmd', { toolName: 'run_cmd', completion: {
-      status: 'success', preview, artifacts: [out, unknown, chart],
-    } }))
+    const b = owned(
+      tool('cmd', {
+        toolName: 'run_cmd',
+        completion: {
+          status: 'success',
+          preview,
+          artifacts: [out, unknown, chart],
+        },
+      }),
+    )
     const delivery = toolDelivery(freezeDeep(b))
     assert.deepEqual(delivery.media, [out, unknown, chart])
     assert.deepEqual(delivery.deliveryMedia, [chart])
     assert.equal(hasToolDelivery(b), true)
     const logs = { ...b, completion: { ...b.completion, artifacts: [out, unknown] } }
     assert.equal(hasToolDelivery(logs), false)
-    assert.deepEqual(processProjection([logs, finalBody()]).map((i) => i.id), ['process:r', 'final'])
+    assert.deepEqual(
+      processProjection([logs, finalBody()]).map((i) => i.id),
+      ['process:r', 'final'],
+    )
   }
 })
 
 test('explicit command file deliverables and final log references remain visible', () => {
   const log = { id: 'out', size: 10, media_type: 'text/plain' }
   const report = { id: 'report', size: 20, media_type: 'text/plain' }
-  const b = owned(tool('cmd', { toolName: 'run_cmd', completion: {
-    status: 'success', artifacts: [log, report], full_text: JSON.stringify({
-      stdout: 'done', stderr: '', stdout_artifact: { id: 'out' },
+  const b = owned(
+    tool('cmd', {
+      toolName: 'run_cmd',
+      completion: {
+        status: 'success',
+        artifacts: [log, report],
+        full_text: JSON.stringify({
+          stdout: 'done',
+          stderr: '',
+          stdout_artifact: { id: 'out' },
+        }),
+      },
     }),
-  } }))
-  const finalLog = owned({ ...block('artifact', 'final-log'), artifact: log, sourceBodyComplete: true }, 'r', 'f')
+  )
+  const finalLog = owned(
+    { ...block('artifact', 'final-log'), artifact: log, sourceBodyComplete: true },
+    'r',
+    'f',
+  )
   assert.deepEqual(toolDelivery(b).deliveryMedia, [report])
-  assert.deepEqual(processProjection([b, finalBody(), finalLog]).map((i) => i.id), [
-    'process:r', 'final', 'final-log', 'delivery:cmd',
-  ])
+  assert.deepEqual(
+    processProjection([b, finalBody(), finalLog]).map((i) => i.id),
+    ['process:r', 'final', 'final-log', 'delivery:cmd'],
+  )
 })
 
 test('multiple final messages/body parts across interleaved runs and steer anchor delivery once at last final', () => {
   const image = owned({ ...block('image', 'early-image'), data: 'i', sourceBodyComplete: true })
   const write = owned(tool('write', { toolName: 'write' }), 'r', 'f')
   const input = [
-    image, finalBody('first'), owned(block('user', 'steer')), write,
-    owned(tool('other-tool'), 'other'), finalBody('other-final', 'other', 'of'),
+    image,
+    finalBody('first'),
+    owned(block('user', 'steer')),
+    write,
+    owned(tool('other-tool'), 'other'),
+    finalBody('other-final', 'other', 'of'),
     finalBody('second', 'r', 'f2'),
     owned({ ...block('image', 'final-image'), data: 'f', sourceBodyComplete: true }, 'r', 'f2'),
     owned({ ...block('reasoning'), text: 'final reasoning' }, 'r', 'f2'),
     owned({ ...block('turn_summary'), changes: [] }),
   ]
-  const opts = { closures: [closure('r', 'succeeded', ['f', 'f2']), closure('other', 'succeeded', ['of'])] }
+  const opts = {
+    closures: [closure('r', 'succeeded', ['f', 'f2']), closure('other', 'succeeded', ['of'])],
+  }
   const items = processProjection(input, opts)
-  assert.deepEqual(items.map((i) => i.id), [
-    'process:r', 'first', 'steer', 'process:other', 'other-final', 'second',
-    'final-image', 'early-image', 'delivery:write', 'turn_summary',
-  ])
+  assert.deepEqual(
+    items.map((i) => i.id),
+    [
+      'process:r',
+      'first',
+      'steer',
+      'process:other',
+      'other-final',
+      'second',
+      'final-image',
+      'early-image',
+      'delivery:write',
+      'turn_summary',
+    ],
+  )
   assert.equal(items.find((i) => i.id === 'early-image').block, image)
   assert.equal(new Set(items.map((i) => i.id)).size, items.length)
   for (const patch of [{ expandedRunIds: new Set(['r', 'other']) }]) {
     const expanded = processProjection(input, { ...opts, ...patch })
-    assertRefs(expanded.filter((i) => i.kind !== 'process-head'), input)
+    assertRefs(
+      expanded.filter((i) => i.kind !== 'process-head'),
+      input,
+    )
     assert.ok(!expanded.some((i) => i.kind === 'delivery-tool'))
   }
   const revealed = processProjection(input, opts, new Set(['early-image']))
@@ -1274,25 +1435,46 @@ test('multiple final messages/body parts across interleaved runs and steer ancho
   assert.ok(!revealed.some((i) => i.kind === 'delivery-tool'))
 })
 
-controllerTest('model_only resources stay private in process and delivery projection', (controller) => {
-  controller.applySnapshot(canonicalSnapshot([
-    { kind: 'tool_call', tool_call: { id: 'private', name: 'view_image', arguments: {} } },
-    { kind: 'tool_result', tool_result: { call_id: 'private', status: 'success', content: [
-      { kind: 'artifact_ref', model_only: true, artifact: { id: 'private-image', size: 10 } },
-      { kind: 'text', text: 'audit' },
-    ] } },
-    { kind: 'artifact_ref', model_only: true, artifact: { id: 'private-body', size: 10 } },
-    { kind: 'text', text: 'Canonical final' },
-  ]))
-  const state = controller.store.get()
-  const b = state.blocks.find((b) => b.kind === 'tool')
-  assert.deepEqual(toolDelivery(b).media, [])
-  const items = projectRenderItems(state.blocks, false, new Set(), {
-    closures: state.closures, activeRunIds: new Set(),
-  })
-  assert.ok(!items.some((i) => i.kind === 'delivery-tool' || (i.kind === 'block' && i.block.kind === 'artifact')))
-  assert.ok(items.find((i) => i.kind === 'process-head').members.includes(b))
-})
+controllerTest(
+  'model_only resources stay private in process and delivery projection',
+  (controller) => {
+    controller.applySnapshot(
+      canonicalSnapshot([
+        { kind: 'tool_call', tool_call: { id: 'private', name: 'view_image', arguments: {} } },
+        {
+          kind: 'tool_result',
+          tool_result: {
+            call_id: 'private',
+            status: 'success',
+            content: [
+              {
+                kind: 'artifact_ref',
+                model_only: true,
+                artifact: { id: 'private-image', size: 10 },
+              },
+              { kind: 'text', text: 'audit' },
+            ],
+          },
+        },
+        { kind: 'artifact_ref', model_only: true, artifact: { id: 'private-body', size: 10 } },
+        { kind: 'text', text: 'Canonical final' },
+      ]),
+    )
+    const state = controller.store.get()
+    const b = state.blocks.find((b) => b.kind === 'tool')
+    assert.deepEqual(toolDelivery(b).media, [])
+    const items = projectRenderItems(state.blocks, false, new Set(), {
+      closures: state.closures,
+      activeRunIds: new Set(),
+    })
+    assert.ok(
+      !items.some(
+        (i) => i.kind === 'delivery-tool' || (i.kind === 'block' && i.block.kind === 'artifact'),
+      ),
+    )
+    assert.ok(items.find((i) => i.kind === 'process-head').members.includes(b))
+  },
+)
 
 test('moved media and delivery tool anchors restore to original references when expanded', () => {
   const input = [
@@ -1302,10 +1484,19 @@ test('moved media and delivery tool anchors restore to original references when 
     block('user', 'tail'),
   ]
   const collapsed = geometry(processProjection(input), [28, 100, 64, 340, 1000])
-  const expanded = geometry(processProjection(input, { expandedRunIds: new Set(['r']) }), [28, 100, 340, 100, 1000])
+  const expanded = geometry(
+    processProjection(input, { expandedRunIds: new Set(['r']) }),
+    [28, 100, 340, 100, 1000],
+  )
   // 10px inside the tool delivery and image rows maps to the actual original rows.
-  assert.equal(readingAnchorTop(collapsed, expanded, collapsed.offsets[2] + 34, 24, 24, 12, 200), expanded.offsets[1] + 34)
-  assert.equal(readingAnchorTop(collapsed, expanded, collapsed.offsets[3] + 34, 24, 24, 12, 200), expanded.offsets[2] + 34)
+  assert.equal(
+    readingAnchorTop(collapsed, expanded, collapsed.offsets[2] + 34, 24, 24, 12, 200),
+    expanded.offsets[1] + 34,
+  )
+  assert.equal(
+    readingAnchorTop(collapsed, expanded, collapsed.offsets[3] + 34, 24, 24, 12, 200),
+    expanded.offsets[2] + 34,
+  )
 })
 
 for (const name of ['apply_patch', 'multi_edit', 'MultiEdit', 'write_file']) {
@@ -1321,8 +1512,12 @@ for (const name of ['apply_patch', 'multi_edit', 'MultiEdit', 'write_file']) {
 }
 
 test('temporary search/reveal projection never mutates inputs or persists run expansion', () => {
-  const input = freezeDeep([owned(tool('review', { toolName: 'apply_patch' })), finalBody(),
-    owned(tool('held'), 'reading'), finalBody('reading-final', 'reading', 'rf')])
+  const input = freezeDeep([
+    owned(tool('review', { toolName: 'apply_patch' })),
+    finalBody(),
+    owned(tool('held'), 'reading'),
+    finalBody('reading-final', 'reading', 'rf'),
+  ])
   const closures = freezeDeep([closure(), closure('reading', 'succeeded', ['rf'])])
   const expandedRunIds = new Set(['reading'])
   const opts = { closures, activeRunIds: new Set(), expandedRunIds }
@@ -1330,9 +1525,15 @@ test('temporary search/reveal projection never mutates inputs or persists run ex
   const before = JSON.stringify(input)
   const searchRuns = revealedProcessRuns(input, matches)
   const temporary = new Set([...expandedRunIds, ...searchRuns])
-  const searching = projectRenderItems(input, false, matches, { ...opts, expandedRunIds: temporary })
+  const searching = projectRenderItems(input, false, matches, {
+    ...opts,
+    expandedRunIds: temporary,
+  })
   assert.equal(searching.find((i) => i.id === 'process:r').hidden, false)
-  assertRefs(searching.filter((i) => i.kind !== 'process-head'), input)
+  assertRefs(
+    searching.filter((i) => i.kind !== 'process-head'),
+    input,
+  )
   assert.deepEqual([...expandedRunIds], ['reading'])
   assert.deepEqual([...matches], ['review'])
   assert.deepEqual([...searchRuns], ['r'])
@@ -1356,239 +1557,396 @@ const controllerProjection = (controller, expandedRunIds = new Set()) => {
     expandedRunIds,
   })
 }
-const processSnapshot = () => canonicalSnapshot([
-  { kind: 'tool_call', tool_call: { id: 'call', name: 'read_file', arguments: {} } },
-  { kind: 'tool_result', tool_result: { call_id: 'call', status: 'success', content: [] } },
-  { kind: 'text', text: 'Canonical final' },
-])
+const processSnapshot = () =>
+  canonicalSnapshot([
+    { kind: 'tool_call', tool_call: { id: 'call', name: 'read_file', arguments: {} } },
+    { kind: 'tool_result', tool_result: { call_id: 'call', status: 'success', content: [] } },
+    { kind: 'text', text: 'Canonical final' },
+  ])
 const finishEvent = (terminal = closure('r', 'succeeded', ['M']), sequence = 11) => ({
-  kind: 'turn.finished', run_id: terminal.run_id, sequence,
+  kind: 'turn.finished',
+  run_id: terminal.run_id,
+  sequence,
   payload: { closure: terminal, changes: [{ path: 'file', created: true }] },
 })
 
-controllerTest('legal snapshot watermark handoff replays identical terminal without lifecycle effects', (controller) => {
-  const snapshot = processSnapshot()
-  snapshot.turn_summaries = [{ run_id: 'r', changes: [{ path: 'file', created: true }] }]
-  controller.applySnapshot(freezeDeep(snapshot))
-  controller.setFollowing(false)
-  const before = { ...controller.store.get() }
-  assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head' && i.hidden))
-  const event = finishEvent()
-  assert.ok(event.sequence > snapshot.event_seq)
-  controller.handleEvent(event)
-  controller.handleEvent(finishEvent(undefined, 12))
-  const after = controller.store.get()
-  assert.equal(after.blocks, before.blocks)
-  assert.equal(after.closures, before.closures)
-  assert.equal(after.following, false)
-  assert.equal(after.followSeq, before.followSeq)
-  assert.deepEqual(after.readingClosureRunIds, [])
-  assert.equal(after.blocks.filter((b) => b.kind === 'turn_summary').length, 1)
-  assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head' && i.hidden))
-})
+controllerTest(
+  'legal snapshot watermark handoff replays identical terminal without lifecycle effects',
+  (controller) => {
+    const snapshot = processSnapshot()
+    snapshot.turn_summaries = [{ run_id: 'r', changes: [{ path: 'file', created: true }] }]
+    controller.applySnapshot(freezeDeep(snapshot))
+    controller.setFollowing(false)
+    const before = { ...controller.store.get() }
+    assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head' && i.hidden))
+    const event = finishEvent()
+    assert.ok(event.sequence > snapshot.event_seq)
+    controller.handleEvent(event)
+    controller.handleEvent(finishEvent(undefined, 12))
+    const after = controller.store.get()
+    assert.equal(after.blocks, before.blocks)
+    assert.equal(after.closures, before.closures)
+    assert.equal(after.following, false)
+    assert.equal(after.followSeq, before.followSeq)
+    assert.deepEqual(after.readingClosureRunIds, [])
+    assert.equal(after.blocks.filter((b) => b.kind === 'turn_summary').length, 1)
+    assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head' && i.hidden))
+  },
+)
 
-controllerTest('live duplicate terminal is idempotent including changes and reading holds', (controller) => {
-  controller.handleEvent({ kind: 'tool.prepared', run_id: 'r', payload: { call_id: 'call', tool_name: 'read_file' } })
-  controller.handleEvent({ kind: 'tool.completed', run_id: 'r', payload: { call_id: 'call', status: 'success' } })
-  controller.handleEvent(completedEvent())
-  controller.handleEvent(finishEvent())
-  const before = { ...controller.store.get() }
-  controller.setFollowing(false)
-  controller.handleEvent(finishEvent(undefined, 12))
-  assert.equal(controller.store.get().blocks, before.blocks)
-  assert.equal(controller.store.get().closures, before.closures)
-  assert.equal(controller.store.get().following, false)
-  assert.deepEqual(controller.store.get().activeRunIds, [])
-  assert.deepEqual(controller.store.get().readingClosureRunIds, [])
-  assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head'))
-})
+controllerTest(
+  'live duplicate terminal is idempotent including changes and reading holds',
+  (controller) => {
+    controller.handleEvent({
+      kind: 'tool.prepared',
+      run_id: 'r',
+      payload: { call_id: 'call', tool_name: 'read_file' },
+    })
+    controller.handleEvent({
+      kind: 'tool.completed',
+      run_id: 'r',
+      payload: { call_id: 'call', status: 'success' },
+    })
+    controller.handleEvent(completedEvent())
+    controller.handleEvent(finishEvent())
+    const before = { ...controller.store.get() }
+    controller.setFollowing(false)
+    controller.handleEvent(finishEvent(undefined, 12))
+    assert.equal(controller.store.get().blocks, before.blocks)
+    assert.equal(controller.store.get().closures, before.closures)
+    assert.equal(controller.store.get().following, false)
+    assert.deepEqual(controller.store.get().activeRunIds, [])
+    assert.deepEqual(controller.store.get().readingClosureRunIds, [])
+    assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head'))
+  },
+)
 
 for (const conflicting of [closure('r', 'failed', ['M']), closure('r', 'succeeded', ['Other'])]) {
   for (const fromSnapshot of [true, false]) {
-    controllerTest(`terminal conflict stays conservative after ${fromSnapshot ? 'snapshot' : 'live'}: ${JSON.stringify(conflicting)}`, (controller) => {
-      if (fromSnapshot) controller.applySnapshot(processSnapshot())
-      else {
-        controller.handleEvent({ kind: 'tool.prepared', run_id: 'r', payload: { call_id: 'call', tool_name: 'read_file' } })
-        controller.handleEvent({ kind: 'tool.completed', run_id: 'r', payload: { call_id: 'call', status: 'success' } })
-        controller.handleEvent(completedEvent())
+    controllerTest(
+      `terminal conflict stays conservative after ${fromSnapshot ? 'snapshot' : 'live'}: ${JSON.stringify(conflicting)}`,
+      (controller) => {
+        if (fromSnapshot) controller.applySnapshot(processSnapshot())
+        else {
+          controller.handleEvent({
+            kind: 'tool.prepared',
+            run_id: 'r',
+            payload: { call_id: 'call', tool_name: 'read_file' },
+          })
+          controller.handleEvent({
+            kind: 'tool.completed',
+            run_id: 'r',
+            payload: { call_id: 'call', status: 'success' },
+          })
+          controller.handleEvent(completedEvent())
+          controller.handleEvent(finishEvent())
+        }
+        const blocks = controller.store.get().blocks
+        controller.handleEvent(finishEvent(conflicting))
         controller.handleEvent(finishEvent())
-      }
-      const blocks = controller.store.get().blocks
-      controller.handleEvent(finishEvent(conflicting))
-      controller.handleEvent(finishEvent())
-      controller.handleEvent(finishEvent(conflicting))
-      assert.equal(controller.store.get().blocks, blocks)
-      assert.deepEqual(controller.store.get().closures, [closure('r', 'succeeded', ['M']), conflicting])
-      assert.ok(controllerProjection(controller).every((i) => i.kind === 'block'))
-      assertRefs(controllerProjection(controller), blocks)
-    })
+        controller.handleEvent(finishEvent(conflicting))
+        assert.equal(controller.store.get().blocks, blocks)
+        assert.deepEqual(controller.store.get().closures, [
+          closure('r', 'succeeded', ['M']),
+          conflicting,
+        ])
+        assert.ok(controllerProjection(controller).every((i) => i.kind === 'block'))
+        assertRefs(controllerProjection(controller), blocks)
+      },
+    )
   }
 }
 
-controllerTest('old terminal replay never consumes a newer draft or clears its active run', (controller) => {
-  controller.applySnapshot(processSnapshot())
-  controller.handleEvent({ kind: 'turn.started', payload: { prompt: 'Next' } })
-  controller.handleEvent({ kind: 'model.text_delta', run_id: 'next', payload: { delta: 'New draft' } })
-  controller.setFollowing(false)
-  const before = { ...controller.store.get() }
-  controller.handleEvent(finishEvent())
-  controller.handleEvent(finishEvent(closure('r', 'failed', ['M'])))
-  assert.equal(controller.store.get().blocks, before.blocks)
-  assert.deepEqual(controller.store.get().activeRunIds, ['next'])
-  assert.equal(controller.store.get().following, false)
-  assert.ok(controller.store.get().blocks.some((b) => b.kind === 'stream' && b.runId === 'next'))
-})
+controllerTest(
+  'old terminal replay never consumes a newer draft or clears its active run',
+  (controller) => {
+    controller.applySnapshot(processSnapshot())
+    controller.handleEvent({ kind: 'turn.started', payload: { prompt: 'Next' } })
+    controller.handleEvent({
+      kind: 'model.text_delta',
+      run_id: 'next',
+      payload: { delta: 'New draft' },
+    })
+    controller.setFollowing(false)
+    const before = { ...controller.store.get() }
+    controller.handleEvent(finishEvent())
+    controller.handleEvent(finishEvent(closure('r', 'failed', ['M'])))
+    assert.equal(controller.store.get().blocks, before.blocks)
+    assert.deepEqual(controller.store.get().activeRunIds, ['next'])
+    assert.equal(controller.store.get().following, false)
+    assert.ok(controller.store.get().blocks.some((b) => b.kind === 'stream' && b.runId === 'next'))
+  },
+)
 
 for (const state of ['running', 'awaiting_approval', 'cancelling', 'booting']) {
-  controllerTest(`authoritative snapshot current run has no assistant yet (${state})`, (controller) => {
-    const snapshot = processSnapshot()
-    snapshot.state = state
-    snapshot.run_id = 'next'
-    snapshot.messages.push({ id: 'U', role: 'user', metadata: { run_id: 'next' }, parts: [{ kind: 'text', text: 'Next prompt' }] })
-    controller.applySnapshot(freezeDeep(snapshot))
-    assert.deepEqual(controller.store.get().activeRunIds, ['next'])
-    assert.equal(controller.store.get().unknownActivity, false)
-    assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head' && i.runId === 'r'))
-    const old = controller.store.get().blocks.find((b) => b.sourceMessageId === 'M' && b.kind === 'assistant')
-    assert.ok(old.actions)
-    controller.handleEvent({ kind: 'model.text_delta', run_id: 'next', payload: { delta: 'Next answer' } })
-    controller.handleEvent({ kind: 'model.response_completed', run_id: 'next', payload: { message_id: 'N', text: 'Next answer' } })
-    controller.handleEvent(finishEvent(closure('next', 'succeeded', ['N'])))
-    assert.deepEqual(controller.store.get().activeRunIds, [])
-    assert.equal(controller.store.get().unknownActivity, false)
-    assert.equal(controller.store.get().blocks.find((b) => b.id === old.id), old)
-    assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head' && i.runId === 'r'))
-  })
+  controllerTest(
+    `authoritative snapshot current run has no assistant yet (${state})`,
+    (controller) => {
+      const snapshot = processSnapshot()
+      snapshot.state = state
+      snapshot.run_id = 'next'
+      snapshot.messages.push({
+        id: 'U',
+        role: 'user',
+        metadata: { run_id: 'next' },
+        parts: [{ kind: 'text', text: 'Next prompt' }],
+      })
+      controller.applySnapshot(freezeDeep(snapshot))
+      assert.deepEqual(controller.store.get().activeRunIds, ['next'])
+      assert.equal(controller.store.get().unknownActivity, false)
+      assert.ok(
+        controllerProjection(controller).some((i) => i.kind === 'process-head' && i.runId === 'r'),
+      )
+      const old = controller.store
+        .get()
+        .blocks.find((b) => b.sourceMessageId === 'M' && b.kind === 'assistant')
+      assert.ok(old.actions)
+      controller.handleEvent({
+        kind: 'model.text_delta',
+        run_id: 'next',
+        payload: { delta: 'Next answer' },
+      })
+      controller.handleEvent({
+        kind: 'model.response_completed',
+        run_id: 'next',
+        payload: { message_id: 'N', text: 'Next answer' },
+      })
+      controller.handleEvent(finishEvent(closure('next', 'succeeded', ['N'])))
+      assert.deepEqual(controller.store.get().activeRunIds, [])
+      assert.equal(controller.store.get().unknownActivity, false)
+      assert.equal(
+        controller.store.get().blocks.find((b) => b.id === old.id),
+        old,
+      )
+      assert.ok(
+        controllerProjection(controller).some((i) => i.kind === 'process-head' && i.runId === 'r'),
+      )
+    },
+  )
 }
 
 for (const laterUser of [false, true]) {
-  controllerTest(`legacy snapshot never identifies a closed assistant as current (later prompt=${laterUser})`, (controller) => {
+  controllerTest(
+    `legacy snapshot never identifies a closed assistant as current (later prompt=${laterUser})`,
+    (controller) => {
+      const snapshot = processSnapshot()
+      snapshot.state = 'running'
+      if (laterUser)
+        snapshot.messages.push({
+          id: 'U',
+          role: 'user',
+          parts: [{ kind: 'text', text: 'Next prompt' }],
+        })
+      controller.applySnapshot(snapshot)
+      assert.deepEqual(controller.store.get().activeRunIds, [])
+      assert.equal(controller.store.get().unknownActivity, true)
+      assert.ok(controllerProjection(controller).every((i) => i.kind === 'block'))
+      controller.handleEvent({
+        kind: 'model.response_completed',
+        run_id: 'next',
+        payload: { message_id: 'N', text: 'Next answer' },
+      })
+      controller.handleEvent(finishEvent(closure('next', 'succeeded', ['N'])))
+      assert.deepEqual(controller.store.get().activeRunIds, [])
+      assert.ok(
+        controllerProjection(controller).some((i) => i.kind === 'process-head' && i.runId === 'r'),
+      )
+    },
+  )
+}
+
+controllerTest(
+  'legacy snapshot uses an unclosed assistant run, but not across an unknown new prompt',
+  (controller) => {
     const snapshot = processSnapshot()
     snapshot.state = 'running'
-    if (laterUser) snapshot.messages.push({ id: 'U', role: 'user', parts: [{ kind: 'text', text: 'Next prompt' }] })
+    snapshot.turn_closures = []
+    controller.applySnapshot(snapshot)
+    assert.deepEqual(controller.store.get().activeRunIds, ['r'])
+    assert.equal(controller.store.get().unknownActivity, false)
+    controller.handleEvent(finishEvent())
+    assert.deepEqual(controller.store.get().activeRunIds, [])
+    snapshot.messages.push({
+      id: 'U',
+      role: 'user',
+      parts: [{ kind: 'text', text: 'Unknown next turn' }],
+    })
     controller.applySnapshot(snapshot)
     assert.deepEqual(controller.store.get().activeRunIds, [])
     assert.equal(controller.store.get().unknownActivity, true)
-    assert.ok(controllerProjection(controller).every((i) => i.kind === 'block'))
-    controller.handleEvent({ kind: 'model.response_completed', run_id: 'next', payload: { message_id: 'N', text: 'Next answer' } })
-    controller.handleEvent(finishEvent(closure('next', 'succeeded', ['N'])))
-    assert.deepEqual(controller.store.get().activeRunIds, [])
-    assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head' && i.runId === 'r'))
-  })
-}
-
-controllerTest('legacy snapshot uses an unclosed assistant run, but not across an unknown new prompt', (controller) => {
-  const snapshot = processSnapshot()
-  snapshot.state = 'running'
-  snapshot.turn_closures = []
-  controller.applySnapshot(snapshot)
-  assert.deepEqual(controller.store.get().activeRunIds, ['r'])
-  assert.equal(controller.store.get().unknownActivity, false)
-  controller.handleEvent(finishEvent())
-  assert.deepEqual(controller.store.get().activeRunIds, [])
-  snapshot.messages.push({ id: 'U', role: 'user', parts: [{ kind: 'text', text: 'Unknown next turn' }] })
-  controller.applySnapshot(snapshot)
-  assert.deepEqual(controller.store.get().activeRunIds, [])
-  assert.equal(controller.store.get().unknownActivity, true)
-})
+  },
+)
 
 for (const kind of ['goal_continue', 'plan_reconcile']) {
-  controllerTest(`internal ${kind} snapshot notice folds, genuine steer stays outside, expansion is lossless`, (controller) => {
+  controllerTest(
+    `internal ${kind} snapshot notice folds, genuine steer stays outside, expansion is lossless`,
+    (controller) => {
+      const snapshot = processSnapshot()
+      const final = snapshot.messages[0]
+      snapshot.messages = [
+        {
+          id: 'P',
+          role: 'assistant',
+          status: 'final',
+          metadata: { run_id: 'r' },
+          parts: [{ kind: 'text', text: 'Intermediate' }],
+        },
+        {
+          id: 'I',
+          role: 'user',
+          metadata: { run_id: 'r', kind },
+          parts: [{ kind: 'text', text: 'Internal continuation' }],
+        },
+        {
+          id: 'S',
+          role: 'user',
+          metadata: { run_id: 'r', prompt_kind: 'steer' },
+          parts: [{ kind: 'text', text: 'Real steer' }],
+        },
+        final,
+      ]
+      controller.applySnapshot(freezeDeep(snapshot))
+      const blocks = controller.store.get().blocks
+      const internal = blocks.find((b) => b.sourceMessageId === 'I')
+      const steer = blocks.find((b) => b.sourceMessageId === 'S')
+      assert.equal(internal.kind, 'notice')
+      assert.equal(internal.sourceRole, 'user')
+      assert.equal(internal.sourcePromptKind, kind)
+      assert.equal(steer.kind, 'user')
+      const collapsed = controllerProjection(controller)
+      assert.ok(collapsed.find((i) => i.kind === 'process-head').members.includes(internal))
+      assert.ok(!collapsed.some((i) => i.id === internal.id))
+      assert.ok(collapsed.some((i) => i.kind === 'block' && i.block === steer))
+      const expanded = controllerProjection(controller, new Set(['r']))
+      assertRefs(
+        expanded.filter((i) => i.kind !== 'process-head'),
+        blocks,
+      )
+      assert.ok(!blocks.some((b) => b.kind === 'turn_summary'))
+      controller.applySnapshot({ ...snapshot, state: 'running', run_id: 'r', turn_closures: [] })
+      assert.ok(controllerProjection(controller).every((i) => i.kind === 'block'))
+    },
+  )
+}
+
+controllerTest(
+  'running snapshot with committed current closure still consumes its first lifecycle terminal',
+  (controller) => {
+    const snapshot = processSnapshot()
+    snapshot.state = 'running'
+    snapshot.run_id = 'r'
+    controller.applySnapshot(snapshot)
+    assert.deepEqual(controller.store.get().activeRunIds, ['r'])
+    controller.handleEvent(finishEvent())
+    assert.deepEqual(controller.store.get().activeRunIds, [])
+    assert.equal(controller.store.get().closures.length, 1)
+    assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head'))
+    const blocks = controller.store.get().blocks
+    controller.handleEvent(finishEvent())
+    assert.equal(controller.store.get().blocks, blocks)
+  },
+)
+
+controllerTest(
+  'failed terminal followed by success remains conflicting, not last-wins',
+  (controller) => {
+    controller.handleEvent(completedEvent())
+    controller.handleEvent(finishEvent(closure('r', 'failed', ['M'])))
+    controller.handleEvent(finishEvent())
+    controller.handleEvent(finishEvent())
+    assert.deepEqual(controller.store.get().closures, [
+      closure('r', 'failed', ['M']),
+      closure('r', 'succeeded', ['M']),
+    ])
+    assert.ok(controllerProjection(controller).every((i) => i.kind === 'block'))
+  },
+)
+
+controllerTest(
+  'legacy unknown current run ignores old closed lifecycle replay until new terminal',
+  (controller) => {
+    const snapshot = processSnapshot()
+    snapshot.state = 'running'
+    controller.applySnapshot(snapshot)
+    controller.handleEvent(finishEvent())
+    assert.equal(controller.store.get().unknownActivity, true)
+    assert.deepEqual(controller.store.get().activeRunIds, [])
+    controller.handleEvent({ kind: 'model.text_delta', run_id: 'next', payload: { delta: 'Next' } })
+    assert.deepEqual(controller.store.get().activeRunIds, ['next'])
+    controller.handleEvent({
+      kind: 'model.response_completed',
+      run_id: 'next',
+      payload: { message_id: 'N', text: 'Next' },
+    })
+    controller.handleEvent(finishEvent(closure('next', 'succeeded', ['N'])))
+    assert.equal(controller.store.get().unknownActivity, false)
+    assert.deepEqual(controller.store.get().activeRunIds, [])
+  },
+)
+
+controllerTest(
+  'internal prompts do not close the same-run file review before the final answer',
+  (controller) => {
     const snapshot = processSnapshot()
     const final = snapshot.messages[0]
     snapshot.messages = [
-      { id: 'P', role: 'assistant', status: 'final', metadata: { run_id: 'r' }, parts: [{ kind: 'text', text: 'Intermediate' }] },
-      { id: 'I', role: 'user', metadata: { run_id: 'r', kind }, parts: [{ kind: 'text', text: 'Internal continuation' }] },
-      { id: 'S', role: 'user', metadata: { run_id: 'r', prompt_kind: 'steer' }, parts: [{ kind: 'text', text: 'Real steer' }] },
+      {
+        id: 'P',
+        role: 'assistant',
+        status: 'final',
+        metadata: { run_id: 'r' },
+        parts: [{ kind: 'text', text: 'Intermediate' }],
+      },
+      {
+        id: 'I',
+        role: 'user',
+        metadata: { run_id: 'r', kind: 'plan_reconcile' },
+        parts: [{ kind: 'text', text: 'Reconcile' }],
+      },
       final,
     ]
-    controller.applySnapshot(freezeDeep(snapshot))
+    snapshot.turn_summaries = [{ run_id: 'r', changes: [{ path: 'file' }] }]
+    controller.applySnapshot(snapshot)
     const blocks = controller.store.get().blocks
-    const internal = blocks.find((b) => b.sourceMessageId === 'I')
-    const steer = blocks.find((b) => b.sourceMessageId === 'S')
-    assert.equal(internal.kind, 'notice')
-    assert.equal(internal.sourceRole, 'user')
-    assert.equal(internal.sourcePromptKind, kind)
-    assert.equal(steer.kind, 'user')
-    const collapsed = controllerProjection(controller)
-    assert.ok(collapsed.find((i) => i.kind === 'process-head').members.includes(internal))
-    assert.ok(!collapsed.some((i) => i.id === internal.id))
-    assert.ok(collapsed.some((i) => i.kind === 'block' && i.block === steer))
-    const expanded = controllerProjection(controller, new Set(['r']))
-    assertRefs(expanded.filter((i) => i.kind !== 'process-head'), blocks)
-    assert.ok(!blocks.some((b) => b.kind === 'turn_summary'))
-    controller.applySnapshot({ ...snapshot, state: 'running', run_id: 'r', turn_closures: [] })
-    assert.ok(controllerProjection(controller).every((i) => i.kind === 'block'))
-  })
-}
+    assert.equal(blocks.at(-1).kind, 'turn_summary')
+    assert.equal(blocks.filter((b) => b.kind === 'turn_summary').length, 1)
+    assert.ok(blocks.find((b) => b.sourceMessageId === 'M' && b.kind === 'assistant').actions)
+    assertRefs(
+      controllerProjection(controller, new Set(['r'])).filter((i) => i.kind !== 'process-head'),
+      blocks,
+    )
+  },
+)
 
-controllerTest('running snapshot with committed current closure still consumes its first lifecycle terminal', (controller) => {
-  const snapshot = processSnapshot()
-  snapshot.state = 'running'
-  snapshot.run_id = 'r'
-  controller.applySnapshot(snapshot)
-  assert.deepEqual(controller.store.get().activeRunIds, ['r'])
-  controller.handleEvent(finishEvent())
-  assert.deepEqual(controller.store.get().activeRunIds, [])
-  assert.equal(controller.store.get().closures.length, 1)
-  assert.ok(controllerProjection(controller).some((i) => i.kind === 'process-head'))
-  const blocks = controller.store.get().blocks
-  controller.handleEvent(finishEvent())
-  assert.equal(controller.store.get().blocks, blocks)
-})
-
-controllerTest('failed terminal followed by success remains conflicting, not last-wins', (controller) => {
-  controller.handleEvent(completedEvent())
-  controller.handleEvent(finishEvent(closure('r', 'failed', ['M'])))
-  controller.handleEvent(finishEvent())
-  controller.handleEvent(finishEvent())
-  assert.deepEqual(controller.store.get().closures, [closure('r', 'failed', ['M']), closure('r', 'succeeded', ['M'])])
-  assert.ok(controllerProjection(controller).every((i) => i.kind === 'block'))
-})
-
-controllerTest('legacy unknown current run ignores old closed lifecycle replay until new terminal', (controller) => {
-  const snapshot = processSnapshot()
-  snapshot.state = 'running'
-  controller.applySnapshot(snapshot)
-  controller.handleEvent(finishEvent())
-  assert.equal(controller.store.get().unknownActivity, true)
-  assert.deepEqual(controller.store.get().activeRunIds, [])
-  controller.handleEvent({ kind: 'model.text_delta', run_id: 'next', payload: { delta: 'Next' } })
-  assert.deepEqual(controller.store.get().activeRunIds, ['next'])
-  controller.handleEvent({ kind: 'model.response_completed', run_id: 'next', payload: { message_id: 'N', text: 'Next' } })
-  controller.handleEvent(finishEvent(closure('next', 'succeeded', ['N'])))
-  assert.equal(controller.store.get().unknownActivity, false)
-  assert.deepEqual(controller.store.get().activeRunIds, [])
-})
-
-controllerTest('internal prompts do not close the same-run file review before the final answer', (controller) => {
-  const snapshot = processSnapshot()
-  const final = snapshot.messages[0]
-  snapshot.messages = [
-    { id: 'P', role: 'assistant', status: 'final', metadata: { run_id: 'r' }, parts: [{ kind: 'text', text: 'Intermediate' }] },
-    { id: 'I', role: 'user', metadata: { run_id: 'r', kind: 'plan_reconcile' }, parts: [{ kind: 'text', text: 'Reconcile' }] },
-    final,
-  ]
-  snapshot.turn_summaries = [{ run_id: 'r', changes: [{ path: 'file' }] }]
-  controller.applySnapshot(snapshot)
-  const blocks = controller.store.get().blocks
-  assert.equal(blocks.at(-1).kind, 'turn_summary')
-  assert.equal(blocks.filter((b) => b.kind === 'turn_summary').length, 1)
-  assert.ok(blocks.find((b) => b.sourceMessageId === 'M' && b.kind === 'assistant').actions)
-  assertRefs(controllerProjection(controller, new Set(['r'])).filter((i) => i.kind !== 'process-head'), blocks)
-})
-
-controllerTest('unknown user kinds and live steer stay user bubbles, never inferred from text', (controller) => {
-  const snapshot = processSnapshot()
-  snapshot.messages.unshift({ id: 'U', role: 'user', metadata: { run_id: 'r', kind: 'unknown' }, parts: [{ kind: 'text', text: 'Internal continuation' }] })
-  controller.applySnapshot(snapshot)
-  assert.ok(controllerProjection(controller).some((i) => i.kind === 'block' && i.block.sourceMessageId === 'U' && i.block.kind === 'user'))
-  controller.clear()
-  controller.handleEvent({ kind: 'steer.injected', run_id: 'r', payload: { text: 'Internal continuation' } })
-  controller.handleEvent(completedEvent())
-  controller.handleEvent(finishEvent())
-  assert.ok(controllerProjection(controller).some((i) => i.kind === 'block' && i.block.kind === 'user'))
-})
+controllerTest(
+  'unknown user kinds and live steer stay user bubbles, never inferred from text',
+  (controller) => {
+    const snapshot = processSnapshot()
+    snapshot.messages.unshift({
+      id: 'U',
+      role: 'user',
+      metadata: { run_id: 'r', kind: 'unknown' },
+      parts: [{ kind: 'text', text: 'Internal continuation' }],
+    })
+    controller.applySnapshot(snapshot)
+    assert.ok(
+      controllerProjection(controller).some(
+        (i) => i.kind === 'block' && i.block.sourceMessageId === 'U' && i.block.kind === 'user',
+      ),
+    )
+    controller.clear()
+    controller.handleEvent({
+      kind: 'steer.injected',
+      run_id: 'r',
+      payload: { text: 'Internal continuation' },
+    })
+    controller.handleEvent(completedEvent())
+    controller.handleEvent(finishEvent())
+    assert.ok(
+      controllerProjection(controller).some((i) => i.kind === 'block' && i.block.kind === 'user'),
+    )
+  },
+)
 
 test('empty layouts and removed reading rows have no restorable anchor', () => {
   const before = geometry(projectRenderItems([block('assistant', 'old')], false), [1000])

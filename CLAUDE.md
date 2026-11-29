@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Build System
 
-This is a Bazel monorepo. Bazel 8.7.0 is locked via `.bazelversion`. Use `bazel` (not `cmake`/`make`/bazelisk directly — `bazel` invokes the version manager).
+This is a Bazel monorepo. Bazel 9.3.3 is locked via `.bazelversion`. Use `bazel` (not `cmake`/`make`/bazelisk directly — `bazel` invokes the version manager).
 
 ```bash
 # Full build and test
@@ -88,7 +88,7 @@ bazel/           Build patches for third-party deps (brpc, braft, faiss)
 | `cpp/meta/` | Template metaprogramming: type lists, expression templates, pattern matching, tuple iteration |
 
 ### Third-party deps
-All deps declared in `MODULE.bazel` via bzlmod. Key deps: Abseil, brpc/braft, protobuf/grpc, folly, FAISS, Boost (modular), zstd/snappy, GoogleTest, fmt, simdjson. Some deps (brpc, braft, faiss) carry patches in `bazel/` for Bazel 8 compatibility.
+All deps declared in `MODULE.bazel` via bzlmod. Key deps: Abseil, brpc/braft, protobuf/grpc, folly, FAISS, Boost (modular), zstd/snappy, GoogleTest, fmt, simdjson. Some deps (brpc, braft, faiss, s2geometry) carry patches in `bazel/` for Bazel 9 compatibility.
 
 ### CI
 GitHub Actions in `.github/workflows/`:
