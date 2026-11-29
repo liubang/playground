@@ -54,23 +54,38 @@ func allowExempt() Decision {
 }
 
 type recordLogger struct {
-	mu   sync.Mutex
-	recs []ConnRecord
+	mu     sync.Mutex
+	recs   []ConnRecord
+	logged chan struct{}
 }
 
 func (l *recordLogger) LogConn(r ConnRecord) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.recs = append(l.recs, r)
+	l.mu.Unlock()
+	select {
+	case l.logged <- struct{}{}:
+	default:
+	}
 }
 
 func (l *recordLogger) last() ConnRecord {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(l.recs) == 0 {
-		return ConnRecord{}
+	timeout := time.NewTimer(time.Second)
+	defer timeout.Stop()
+	for {
+		l.mu.Lock()
+		if len(l.recs) > 0 {
+			rec := l.recs[len(l.recs)-1]
+			l.mu.Unlock()
+			return rec
+		}
+		l.mu.Unlock()
+		select {
+		case <-l.logged:
+		case <-timeout.C:
+			return ConnRecord{}
+		}
 	}
-	return l.recs[len(l.recs)-1]
 }
 
 // startEcho runs a TCP echo server on loopback and returns its port.
@@ -114,7 +129,7 @@ func newTestServer(t *testing.T, opts serverOpts) (*Server, *recordLogger) {
 	if policy == nil {
 		policy = mapPolicy{}
 	}
-	logger := &recordLogger{}
+	logger := &recordLogger{logged: make(chan struct{}, 1)}
 	server, err := NewServer(Config{
 		Policy:                policy,
 		SOCKSPolicy:           opts.socksPolicy,

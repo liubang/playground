@@ -45,6 +45,9 @@ build:release --compilation_mode=opt
 build:release --//cpp:asan=False
 
 # for llvm
+build:llvm --repo_env=CC=/opt/app/llvm/bin/clang
+build:llvm --repo_env=CXX=/opt/app/llvm/bin/clang++
+build:llvm --repo_env=LD=/opt/app/llvm/bin/lld
 build:llvm --action_env=CC=/opt/app/llvm/bin/clang
 build:llvm --action_env=CXX=/opt/app/llvm/bin/clang++
 build:llvm --action_env=LD=/opt/app/llvm/bin/lld
@@ -69,7 +72,10 @@ build:linux --deleted_packages=swift/pl/aurabar,swift/pl/aurabar/ut,swift/pl/aur
 test:linux --deleted_packages=swift/pl/aurabar,swift/pl/aurabar/ut,swift/pl/aurashot,swift/pl/aurashot/ut,swift/pl/loom,swift/pl/loom/ut
 
 # default macos
+build:macos --repo_env=CC=/opt/homebrew/opt/llvm/bin/clang
+build:macos --repo_env=CXX=/opt/homebrew/opt/llvm/bin/clang++
 build:macos --action_env=CC=/opt/homebrew/opt/llvm/bin/clang
+build:macos --action_env=CXX=/opt/homebrew/opt/llvm/bin/clang++
 build:macos --cxxopt=-stdlib=libc++
 build:macos --linkopt=-stdlib=libc++
 build:macos --macos_minimum_os=14.0
