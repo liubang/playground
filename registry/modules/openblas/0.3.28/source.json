@@ -4,6 +4,7 @@
   "integrity": "sha256-8QA0Zq0HTpsMjUIaIEEhEAsHUclvxvzz0UVr0S+KAKE=",
   "patch_strip": 1,
   "patches": {
-    "add-build.patch": "sha256-liTpK7NdbauLc8R2/NOfQz4CEvKGuqKj3zh+YaSNSkI="
+    "add-build.patch": "sha256-VwouVOkOSJQJwXwjZu+PjF2TKIP7XodYCvVDIRhyAUI=",
+    "fma-flags.patch": "sha256-+ANMGJDeBdbkNE68Ho1o1i2KfRL+r5u/ap2RdvA1D2w="
   }
 }

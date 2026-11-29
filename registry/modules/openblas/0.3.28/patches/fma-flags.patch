@@ -1,0 +1,13 @@
+--- a/cmake/system.cmake
++++ b/cmake/system.cmake
+@@ -244,5 +244,5 @@
+-  #  if (DEFINED HAVE_FMA3)
+-  #	if (NOT NO_AVX2)
+-  #  set (KERNEL_DEFINITIONS "${KERNEL_DEFINITIONS} -mfma")
+-  #	endif()
+-  #  endif()
++  if (DEFINED HAVE_FMA3)
++    if (NOT NO_AVX2)
++      set (KERNEL_DEFINITIONS "${KERNEL_DEFINITIONS} -mfma")
++    endif()
++  endif()
