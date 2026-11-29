@@ -1,0 +1,7 @@
+--- a/cmake/prebuild.cmake
++++ b/cmake/prebuild.cmake
+@@ -1449,1 +1449,4 @@
+   ParseGetArchVars(${GETARCH_MAKE_OUT})
++  if ((X86_64 OR X86) AND NOT DEFINED TARGET AND DEFINED CORE)
++    set(TARGET ${CORE})
++  endif()
