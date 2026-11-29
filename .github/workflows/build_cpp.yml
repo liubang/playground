@@ -9,6 +9,7 @@ on:
       - ".bazelrc"
       - "bazel/**"
       - "cpp/**"
+      - "registry/**"
       - ".github/workflows/build_cpp.yml"
   workflow_dispatch:
 concurrency:
