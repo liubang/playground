@@ -86,6 +86,7 @@ jobs:
             --action_env=CC=clang-18 \
             --action_env=CXX=clang++-18 \
             --cxxopt=-stdlib=libstdc++ \
+            --cxxopt=-fsized-deallocation \
             --cxxopt=-Wno-error=unused-but-set-variable \
             --cxxopt=-Wno-error=unused-but-set-parameter \
             --linkopt=-stdlib=libstdc++ \
