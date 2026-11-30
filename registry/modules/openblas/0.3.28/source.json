@@ -4,9 +4,7 @@
   "integrity": "sha256-8QA0Zq0HTpsMjUIaIEEhEAsHUclvxvzz0UVr0S+KAKE=",
   "patch_strip": 1,
   "patches": {
-    "add-build.patch": "sha256-VwouVOkOSJQJwXwjZu+PjF2TKIP7XodYCvVDIRhyAUI=",
-    "fma-flags.patch": "sha256-+ANMGJDeBdbkNE68Ho1o1i2KfRL+r5u/ap2RdvA1D2w=",
-    "kernel-flags.patch": "sha256-GJeX8173ai4MX3Qv1TtIFbEZ5lyyhCK2a+tXZPdeHek=",
-    "native-target.patch": "sha256-ssYFuHZkZGXOGbbwTruKP6kp++hkB0IQNDE4+zLZ6vk="
+    "add-build.patch": "sha256-2UNDis32Og2mkOH1AtOJ5i6cge9BasVQ3ZgERmRvKlo=",
+    "native-target.patch": "sha256-Uq1cLAn4cxKC9WW0D7yGtLPVQQjX8B9hcNaI16A9mG0="
   }
 }

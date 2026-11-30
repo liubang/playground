@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/BUILD.bazel
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,43 @@
 +# Copyright (c) 2024 The Authors. All rights reserved.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -38,8 +38,6 @@
 +        "NO_FORTRAN": "ON",
 +        "C_LAPACK": "ON",
 +        "USE_OPENMP": "OFF",
-+        # Keep host CPU detection from enabling SIMD code without matching flags.
-+        "NO_AVX512": "ON",
 +        "BUILD_TESTING": "OFF",
 +    },
 +    lib_source = ":all_srcs",
