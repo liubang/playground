@@ -1,0 +1,10 @@
+--- a/kernel/CMakeLists.txt
++++ b/kernel/CMakeLists.txt
+@@ -1370,6 +1370,6 @@
+   set(TARGET_CORE ${CORE})
+   set(KDIR "")
+   set(TSUFFIX "")
+-  set(KERNEL_DEFINITIONS "")
++  # Preserve CPU-specific flags computed in cmake/system.cmake.
+   build_core("${TARGET_CORE}" "${KDIR}" "${TSUFFIX}" "${KERNEL_DEFINITIONS}")
+ endif ()
