@@ -1,8 +1,12 @@
 --- a/cmake/system.cmake
 +++ b/cmake/system.cmake
-@@ -169,2 +169,5 @@
+@@ -169,2 +169,9 @@
  include("${PROJECT_SOURCE_DIR}/cmake/prebuild.cmake")
-+if ((X86_64 OR X86) AND NOT TARGET AND DEFINED CORE)
-+  set(TARGET ${CORE})
++if(X86_64 OR X86)
++  if(DEFINED CORE)
++    if(NOT DEFINED TARGET OR "${TARGET}" STREQUAL "")
++      set(TARGET ${CORE})
++    endif()
++  endif()
 +endif()
  if (DEFINED TARGET)

@@ -6,6 +6,6 @@
   "patches": {
     "add-build.patch": "sha256-VwouVOkOSJQJwXwjZu+PjF2TKIP7XodYCvVDIRhyAUI=",
     "fma-flags.patch": "sha256-+ANMGJDeBdbkNE68Ho1o1i2KfRL+r5u/ap2RdvA1D2w=",
-    "native-target.patch": "sha256-XQ4uQuImFMsf7Lexl4z6Gp9rDLEanFdH1Rq5hXqP1ko="
+    "native-target.patch": "sha256-ssYFuHZkZGXOGbbwTruKP6kp++hkB0IQNDE4+zLZ6vk="
   }
 }
