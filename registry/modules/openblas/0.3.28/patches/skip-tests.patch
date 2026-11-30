@@ -1,0 +1,18 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -326,7 +326,7 @@
+ #if (MSVC OR NOT NOFORTRAN)
+-if (NOT NO_CBLAS)
++if (BUILD_TESTING AND NOT NO_CBLAS)
+   if (NOT ONLY_CBLAS)
+   # Broken without fortran on unix
+     add_subdirectory(utest)
+ endif()
+ endif()
+@@ -343,5 +343,5 @@
+-  if(NOT NO_CBLAS)
++  if(BUILD_TESTING AND NOT NO_CBLAS)
+    if (NOT ONLY_CBLAS)
+     add_subdirectory(ctest)
+    endif()
+   endif()
