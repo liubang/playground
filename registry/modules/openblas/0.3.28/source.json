@@ -5,6 +5,6 @@
   "patch_strip": 1,
   "patches": {
     "add-build.patch": "sha256-2UNDis32Og2mkOH1AtOJ5i6cge9BasVQ3ZgERmRvKlo=",
-    "native-target.patch": "sha256-Uq1cLAn4cxKC9WW0D7yGtLPVQQjX8B9hcNaI16A9mG0="
+    "native-target.patch": "sha256-IUcU17C2e85d/ZYivQJqVCn0HKca92hrTzur1TrSywY="
   }
 }
