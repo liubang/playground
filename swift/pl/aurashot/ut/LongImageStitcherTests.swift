@@ -34,7 +34,10 @@ final class LongImageStitcherTests: XCTestCase {
         let stitcher = LongImageStitcher()
         _ = try await stitcher.append(makeViewport(offset: 0, height: 180, period: 8))
         do {
-            _ = try await stitcher.append(makeViewport(offset: 4, height: 180, period: 8))
+            _ = try await stitcher.append(
+                makeViewport(offset: 4, height: 180, period: 8),
+                expectedShift: 8,
+            )
             XCTFail("Periodic content must not be stitched at a guessed offset")
         } catch let error as LongImageStitcher.StitchError {
             XCTAssertEqual(error, .alignmentFailed)
@@ -99,6 +102,91 @@ final class LongImageStitcherTests: XCTestCase {
             XCTAssertEqual(error, .outputLimitExceeded)
         }
     }
+
+    func testStitchesShortFinalOffsetBeforeBottom() async throws {
+        let stitcher = LongImageStitcher()
+        let viewportHeight = 600
+        _ = try await stitcher.append(makeViewport(offset: 0, height: viewportHeight))
+        _ = try await stitcher.append(makeViewport(offset: 400, height: viewportHeight))
+        let result = try await stitcher.append(makeViewport(offset: 570, height: viewportHeight))
+        XCTAssertEqual(result, .appended(newPixelHeight: 170, totalHeight: 1170))
+
+        let output = try await stitcher.finish()
+        assertImageSamplesEqual(output, makeViewport(offset: 0, height: 1170))
+    }
+
+    func testAcceptsStronglyMatchedClampedFinalWheelStep() async throws {
+        let stitcher = LongImageStitcher()
+        let viewportHeight = 600
+        _ = try await stitcher.append(makeViewport(offset: 0, height: viewportHeight))
+        _ = try await stitcher.append(
+            makeViewport(offset: 400, height: viewportHeight),
+            expectedShift: 452,
+        )
+        let result = try await stitcher.append(
+            makeViewport(offset: 448, height: viewportHeight),
+            expectedShift: 452,
+        )
+        XCTAssertEqual(result, .appended(newPixelHeight: 48, totalHeight: 1048))
+        let output = try await stitcher.finish()
+        assertImageSamplesEqual(output, makeViewport(offset: 0, height: 1048))
+    }
+
+    func testStabilityReferenceMasksLargeAnimatedRegion() async throws {
+        let stitcher = LongImageStitcher()
+        _ = try await stitcher.append(makeViewport(offset: 0, height: 600))
+        let reference = makeViewport(offset: 173, height: 600, dynamicMarkerState: 1)
+        let current = makeViewport(offset: 173, height: 600, dynamicMarkerState: 2)
+        do {
+            _ = try await stitcher.append(current)
+            XCTFail("A large changing region must not be aligned by relaxed thresholds")
+        } catch let error as LongImageStitcher.StitchError {
+            XCTAssertEqual(error, .alignmentFailed)
+        }
+
+        let result = try await stitcher.append(current, stabilityReference: reference)
+        XCTAssertEqual(result, .appended(newPixelHeight: 173, totalHeight: 773))
+    }
+
+    func testStationaryDifferenceSeparatesJitterFromMovement() throws {
+        let first = makeViewport(offset: 40, height: 600, renderingJitter: true, renderingSalt: 0)
+        let same = makeViewport(offset: 40, height: 600, renderingJitter: true, renderingSalt: 1)
+        let moved = makeViewport(offset: 80, height: 600, renderingJitter: true, renderingSalt: 1)
+        let stationary = try LongImageStitcher.stationaryDifference(previous: first, current: same)
+        let movement = try LongImageStitcher.stationaryDifference(previous: first, current: moved)
+        XCTAssertLessThanOrEqual(stationary, 0.01)
+        XCTAssertGreaterThan(movement, 0.01)
+    }
+
+    func testResetReleasesFailedCaptureAndAllowsDifferentFrameSize() async throws {
+        let stitcher = LongImageStitcher()
+        _ = try await stitcher.append(makeViewport(offset: 0, height: 180))
+        do {
+            _ = try await stitcher.append(makeViewport(offset: 4, height: 180, period: 8))
+            XCTFail("The ambiguous capture should fail before reset")
+        } catch let error as LongImageStitcher.StitchError {
+            XCTAssertEqual(error, .alignmentFailed)
+        }
+
+        await stitcher.reset()
+        let next = makeViewport(offset: 0, height: 120, width: 100)
+        let result = try await stitcher.append(next)
+        XCTAssertEqual(result, .started(totalHeight: 120))
+        let output = try await stitcher.finish()
+        assertImageSamplesEqual(output, next)
+    }
+
+    func testStitcherCanStartANewCaptureAfterFinish() async throws {
+        let stitcher = LongImageStitcher()
+        _ = try await stitcher.append(makeViewport(offset: 0, height: 180))
+        _ = try await stitcher.finish()
+
+        let next = makeViewport(offset: 0, height: 120)
+        let result = try await stitcher.append(next)
+        XCTAssertEqual(result, .started(totalHeight: 120))
+        let output = try await stitcher.finish()
+        assertImageSamplesEqual(output, next)
+    }
 }
 
 /// Generates a viewport into deterministic, vertically unique content. Every
@@ -112,6 +200,7 @@ private func makeViewport(
     fixedHeaderHeight: Int = 0,
     renderingJitter: Bool = false,
     renderingSalt: Int = 0,
+    dynamicMarkerState: Int = 0,
 ) -> CGImage {
     let space = CGColorSpace(name: CGColorSpace.sRGB)!
     let context = CGContext(
@@ -142,6 +231,16 @@ private func makeViewport(
         let markerX = (key * 17) % max(width - 12, 1)
         context.setFillColor(CGColor(colorSpace: space, components: [1, 1, 1, 1])!)
         context.fill(CGRect(x: markerX, y: quartzY, width: 8, height: 1))
+    }
+    if dynamicMarkerState > 0 {
+        let value: CGFloat = dynamicMarkerState == 1 ? 0.05 : 0.95
+        context.setFillColor(CGColor(
+            colorSpace: space,
+            components: [value, value, value, 1],
+        )!)
+        // A large viewport-fixed animation occupies 400/600 rows. Its two
+        // states differ only between the stability reference and final frame.
+        context.fill(CGRect(x: 0, y: height - 500, width: width, height: 400))
     }
     return context.makeImage()!
 }

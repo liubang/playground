@@ -17,6 +17,26 @@ struct ScrollingCaptureTarget {
     /// windows owned by the debug process. Production selection leaves nil.
     var captureWindowID: CGWindowID?
 
+    init(
+        displayID: CGDirectDisplayID,
+        sourceRect: CGRect,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        scale: CGFloat,
+        scrollPointCG: CGPoint,
+        screenFrameNS: NSRect,
+        captureWindowID: CGWindowID? = nil,
+    ) {
+        self.displayID = displayID
+        self.sourceRect = sourceRect
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.scale = scale
+        self.scrollPointCG = scrollPointCG
+        self.screenFrameNS = screenFrameNS
+        self.captureWindowID = captureWindowID
+    }
+
     init?(display: DisplayContext, selection: CGRect) {
         let crop = display.cropRectPixels(forSelectionPoints: selection)
         guard crop.width >= 2, crop.height >= 2 else { return nil }
@@ -51,6 +71,16 @@ final class ScrollingCaptureController {
         case save
     }
 
+    private struct CaptureOutcome {
+        let action: OutputAction
+        let notice: String?
+    }
+
+    private struct SettledFrame {
+        let image: CGImage
+        let stabilityReference: CGImage?
+    }
+
     private enum CaptureError: LocalizedError {
         case displayNotFound
         case scrollEventCreationFailed
@@ -76,12 +106,15 @@ final class ScrollingCaptureController {
     private var localEscapeMonitor: Any?
     private var requestedOutput: OutputAction?
     private var originalCursorCG: CGPoint?
+    private var injectedCursorCG: CGPoint?
     private var cancellationRequested = false
 
     /// Internal diagnostics used by the isolated DEBUG E2E application.
     /// They are nil in normal capture sessions and add no production I/O.
     var diagnosticFrameHandler: ((CGImage, Int?) -> Void)?
+    var diagnosticAppendHandler: ((LongImageStitcher.AppendResult) -> Void)?
     var diagnosticCompletion: ((Result<CGImage, Error>) -> Void)?
+    var diagnosticLimits: LongImageStitcher.Limits?
 
     var active: Bool {
         isActive
@@ -98,16 +131,17 @@ final class ScrollingCaptureController {
         }
 
         isActive = true
-        stitcher = LongImageStitcher()
+        stitcher = LongImageStitcher(limits: diagnosticLimits ?? .default)
         requestedOutput = nil
         cancellationRequested = false
         originalCursorCG = CoordinateSpace.pointToCG(NSEvent.mouseLocation)
+        injectedCursorCG = target.scrollPointCG
 
         let hud = ScrollingCaptureHUD(screenFrame: target.screenFrameNS)
         hud.onAction = { [weak self] action in
             switch action {
-            case .copy: self?.requestedOutput = .copy
-            case .save: self?.requestedOutput = .save
+            case .copy: self?.requestOutput(.copy)
+            case .save: self?.requestOutput(.save)
             case .cancel: self?.cancel()
             }
         }
@@ -126,14 +160,23 @@ final class ScrollingCaptureController {
         cleanup()
     }
 
+    private func requestOutput(_ action: OutputAction) {
+        guard isActive, requestedOutput == nil else { return }
+        requestedOutput = action
+        hud?.setFinishing()
+    }
+
     private func run(target: ScrollingCaptureTarget) async {
         var outputAction: OutputAction?
         var output: CGImage?
         var failureMessage: String?
+        var completionNotice: String?
 
         do {
-            let action = try await captureLoop(target: target)
-            outputAction = action
+            let outcome = try await captureLoop(target: target)
+            outputAction = outcome.action
+            completionNotice = outcome.notice
+            hud?.setFinishing()
             let raw = try await stitcher.finish()
             output = if Settings.shared.borderShadow {
                 FrameDecorator.apply(to: raw, scale: target.scale) ?? raw
@@ -167,20 +210,27 @@ final class ScrollingCaptureController {
             return
         }
         guard let image, let action else {
-            diagnosticCompletion?(.failure(Self.diagnosticError("滚动截图没有产生输出")))
+            let message = "滚动截图没有产生输出"
+            diagnosticCompletion?(.failure(Self.diagnosticError(message)))
+            OcrHud.show(message, spinner: false)
+            OcrHud.dismiss(after: 4)
             return
         }
         switch action {
         case .copy:
             ClipboardWriter.write(image)
-            OcrHud.toast("长截图已复制（\(image.width) × \(image.height)）")
+            let message = completionNotice ?? "长截图已复制"
+            OcrHud.toast("\(message)（\(image.width) × \(image.height)）")
         case .save:
             FileSaver.save(image)
+            if let completionNotice {
+                OcrHud.toast(completionNotice)
+            }
         }
         diagnosticCompletion?(.success(image))
     }
 
-    private func captureLoop(target: ScrollingCaptureTarget) async throws -> OutputAction {
+    private func captureLoop(target: ScrollingCaptureTarget) async throws -> CaptureOutcome {
         let content = try await SCShareableContent.current
         guard let display = content.displays.first(where: { $0.displayID == target.displayID }) else {
             throw CaptureError.displayNotFound
@@ -206,7 +256,7 @@ final class ScrollingCaptureController {
         // event location on others. Doing both makes nested scrolling areas
         // reliable; the original pointer is restored on every exit path.
         CGWarpMouseCursorPosition(target.scrollPointCG)
-        try await Task.sleep(nanoseconds: 250_000_000)
+        try await Task.sleep(nanoseconds: 200_000_000)
         try Task.checkCancellation()
 
         var result = try await captureAndAppend(filter: filter, configuration: configuration)
@@ -219,19 +269,43 @@ final class ScrollingCaptureController {
         // decoded-byte and height limits in the stitcher normally fire first.
         for _ in 0 ..< 160 {
             if let requestedOutput {
-                return requestedOutput
+                return CaptureOutcome(action: requestedOutput, notice: nil)
             }
             try Task.checkCancellation()
             let scrollDelta = max(20, Int(target.sourceRect.height * 0.42))
             try postScroll(delta: scrollDelta, at: target.scrollPointCG)
-            try await Task.sleep(nanoseconds: 300_000_000)
+            // Do not append a smooth-scrolling intermediate frame. The
+            // bounded settling loop below also handles pages that never
+            // become completely static without waiting forever.
+            try await Task.sleep(nanoseconds: 120_000_000)
             try Task.checkCancellation()
 
-            result = try await captureAndAppend(
-                filter: filter,
-                configuration: configuration,
-                expectedShift: Int((CGFloat(scrollDelta) * target.scale).rounded()),
-            )
+            do {
+                result = try await captureAndAppend(
+                    filter: filter,
+                    configuration: configuration,
+                    expectedShift: Int((CGFloat(scrollDelta) * target.scale).rounded()),
+                )
+                if case .unchanged = result {
+                    // A near-stationary animated pair can hide a small real
+                    // displacement behind its dynamic mask. Confirm a zero
+                    // shift without posting another wheel event first; this
+                    // can recover the displacement, but can never add a new
+                    // scroll-dependent error or overshoot the document.
+                    result = try await captureAndAppend(
+                        filter: filter,
+                        configuration: configuration,
+                    )
+                }
+            } catch LongImageStitcher.StitchError.outputLimitExceeded {
+                // A safety limit should not throw away an otherwise useful
+                // capture. Only an already-growing result may finish early.
+                guard hasAppendedContent else { throw LongImageStitcher.StitchError.outputLimitExceeded }
+                return CaptureOutcome(
+                    action: requestedOutput ?? .copy,
+                    notice: "已达尺寸上限，已保留当前长图",
+                )
+            }
             capturedFrames += 1
             switch result {
             case .started:
@@ -242,21 +316,26 @@ final class ScrollingCaptureController {
                 hud?.update(frameCount: capturedFrames, totalHeight: totalHeight)
             case .unchanged:
                 stationaryFrames += 1
-                if stationaryFrames >= 2 {
-                    if hasAppendedContent || requestedOutput != nil {
-                        return requestedOutput ?? .copy
+                if stationaryFrames >= 3 {
+                    if hasAppendedContent {
+                        return CaptureOutcome(action: requestedOutput ?? .copy, notice: nil)
                     }
                     // The first wheel events can arrive while the restored
-                    // target window is still becoming key. Only a genuinely
-                    // stationary bottom should finish after two frames; an
-                    // empty session gets a few bounded startup retries.
-                    if stationaryFrames >= 5 {
+                    // target window is still becoming key. Give an empty
+                    // session more bounded startup retries than a real bottom.
+                    if stationaryFrames >= 6 {
                         throw CaptureError.noScrollingDetected
                     }
                 }
             }
+            if let requestedOutput {
+                return CaptureOutcome(action: requestedOutput, notice: nil)
+            }
         }
-        return requestedOutput ?? .copy
+        return CaptureOutcome(
+            action: requestedOutput ?? .copy,
+            notice: "已达滚动步数上限，已保留当前长图",
+        )
     }
 
     private func captureAndAppend(
@@ -264,13 +343,74 @@ final class ScrollingCaptureController {
         configuration: SCStreamConfiguration,
         expectedShift: Int? = nil,
     ) async throws -> LongImageStitcher.AppendResult {
+        // Dynamic content and smooth scrolling can make an individual sample
+        // unalignable. Recapture the SAME wheel step instead of aborting the
+        // whole session or issuing another scroll and compounding the error.
+        for attempt in 0 ..< 3 {
+            let settled = try await captureSettledFrame(filter: filter, configuration: configuration)
+            diagnosticFrameHandler?(settled.image, expectedShift)
+            do {
+                let result = try await stitcher.append(
+                    settled.image,
+                    expectedShift: expectedShift,
+                    stabilityReference: settled.stabilityReference,
+                )
+                diagnosticAppendHandler?(result)
+                return result
+            } catch LongImageStitcher.StitchError.alignmentFailed {
+                guard attempt < 2 else { throw LongImageStitcher.StitchError.alignmentFailed }
+                hud?.showAlignmentRetry()
+                try await Task.sleep(nanoseconds: 120_000_000)
+            }
+        }
+        throw LongImageStitcher.StitchError.alignmentFailed
+    }
+
+    private func captureSettledFrame(
+        filter: SCContentFilter,
+        configuration: SCStreamConfiguration,
+    ) async throws -> SettledFrame {
+        var previous = try await captureImage(filter: filter, configuration: configuration)
+        var consecutiveStablePairs = 0
+        for _ in 0 ..< 8 {
+            try await Task.sleep(nanoseconds: 90_000_000)
+            let current = try await captureImage(filter: filter, configuration: configuration)
+            let difference = try LongImageStitcher.stationaryDifference(
+                previous: previous,
+                current: current,
+            )
+            // Stability only decides WHEN to sample; alignment still applies
+            // its stricter confidence checks. Tolerate minor whole-frame
+            // rendering jitter instead of always exhausting the poll bound.
+            if difference <= 0.01 {
+                consecutiveStablePairs += 1
+                // One quiet interval can be a smooth-scrolling sampling gap.
+                // Two consecutive pairs ensure the stability reference and
+                // returned frame represent the same settled viewport, rather
+                // than masking real document movement as an animation.
+                if consecutiveStablePairs >= 2 {
+                    return SettledFrame(image: current, stabilityReference: previous)
+                }
+            } else {
+                consecutiveStablePairs = 0
+            }
+            previous = current
+        }
+        // A large residual difference means the viewport may still be moving;
+        // in that case the two samples cannot provide a reliable dynamic mask.
+        return SettledFrame(image: previous, stabilityReference: nil)
+    }
+
+    private func captureImage(
+        filter: SCContentFilter,
+        configuration: SCStreamConfiguration,
+    ) async throws -> CGImage {
         let image = try await SCScreenshotManager.captureImage(
             contentFilter: filter,
             configuration: configuration,
         )
         try Task.checkCancellation()
-        diagnosticFrameHandler?(image, expectedShift)
-        return try await stitcher.append(image, expectedShift: expectedShift)
+        return image
     }
 
     private func postScroll(delta: Int, at point: CGPoint) throws {
@@ -343,11 +483,26 @@ final class ScrollingCaptureController {
         hud?.close()
         hud = nil
         if let originalCursorCG {
-            CGWarpMouseCursorPosition(originalCursorCG)
+            // Restore only our own warp. If the user deliberately moved the
+            // pointer (for example to press a HUD button), never yank it back.
+            let current = CoordinateSpace.pointToCG(NSEvent.mouseLocation)
+            if let injectedCursorCG,
+               abs(current.x - injectedCursorCG.x) <= 2,
+               abs(current.y - injectedCursorCG.y) <= 2
+            {
+                CGWarpMouseCursorPosition(originalCursorCG)
+            }
             self.originalCursorCG = nil
+            injectedCursorCG = nil
         }
         requestedOutput = nil
         isActive = false
         captureTask = nil
+
+        // Cancellation is synchronous for the UI, while the stitcher is an
+        // actor. Capture this session's actor so a quick restart cannot reset
+        // the new session, and release cancelled/failed captures promptly.
+        let stitcher = stitcher
+        Task { await stitcher.reset() }
     }
 }

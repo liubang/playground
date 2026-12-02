@@ -15,6 +15,8 @@ final class ScrollingCaptureHUD: NSObject {
 
     private let panel: NSPanel
     private let statusLabel = NSTextField(labelWithString: "正在准备滚动截图…")
+    private var actionButtons: [NSButton] = []
+    private var finishing = false
 
     init(screenFrame: NSRect) {
         panel = NSPanel(
@@ -50,6 +52,7 @@ final class ScrollingCaptureHUD: NSObject {
         let copy = Self.button(title: "完成并复制", action: #selector(copyClicked), target: self)
         let save = Self.button(title: "保存", action: #selector(saveClicked), target: self)
         let cancel = Self.button(title: "取消", action: #selector(cancelClicked), target: self)
+        actionButtons = [copy, save]
 
         let stack = NSStackView(views: [spinner, statusLabel, copy, save, cancel])
         stack.orientation = .horizontal
@@ -74,7 +77,25 @@ final class ScrollingCaptureHUD: NSObject {
     }
 
     func update(frameCount: Int, totalHeight: Int) {
-        statusLabel.stringValue = "已捕获 \(frameCount) 帧 · 高 \(totalHeight) px"
+        guard !finishing else { return }
+        setStatus("已捕获 \(frameCount) 帧 · 高 \(totalHeight) px")
+    }
+
+    func showAlignmentRetry() {
+        guard !finishing else { return }
+        setStatus("画面仍在变化，正在重新确认…")
+    }
+
+    func setFinishing() {
+        guard !finishing else { return }
+        finishing = true
+        setStatus("正在完成长图…")
+        actionButtons.forEach { $0.isEnabled = false }
+    }
+
+    private func setStatus(_ text: String) {
+        statusLabel.stringValue = text
+        statusLabel.toolTip = text
     }
 
     func close() {

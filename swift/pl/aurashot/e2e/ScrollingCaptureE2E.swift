@@ -8,14 +8,37 @@
     /// Built only into AuraShotDebug (cc.liubang.aurashot.dbg), never production.
     @MainActor
     final class ScrollingCaptureE2E {
+        private enum Scenario {
+            case capture
+            case finish
+            case cancel
+            case noScroll
+            case animated
+            case sticky
+            case outputLimit
+        }
+
         private static var runner: ScrollingCaptureE2E?
 
         static func startIfRequested() {
             let arguments = CommandLine.arguments
-            guard arguments.contains("--scrolling-e2e") || arguments.contains("--scrolling-web-e2e") else {
-                return
-            }
-            let runner = ScrollingCaptureE2E(useWebFixture: arguments.contains("--scrolling-web-e2e"))
+            let configurations: [(flag: String, useWeb: Bool, scenario: Scenario)] = [
+                ("--scrolling-e2e", false, .capture),
+                ("--scrolling-web-e2e", true, .capture),
+                ("--scrolling-finish-e2e", false, .finish),
+                ("--scrolling-cancel-e2e", false, .cancel),
+                ("--scrolling-static-e2e", false, .noScroll),
+                ("--scrolling-animated-web-e2e", true, .animated),
+                ("--scrolling-sticky-web-e2e", true, .sticky),
+                ("--scrolling-limit-e2e", false, .outputLimit),
+            ]
+            guard let configuration = configurations.first(where: {
+                arguments.contains($0.flag)
+            }) else { return }
+            let runner = ScrollingCaptureE2E(
+                useWebFixture: configuration.useWeb,
+                scenario: configuration.scenario,
+            )
             self.runner = runner
             Task { await runner.run() }
         }
@@ -26,14 +49,24 @@
         private var document: E2EDocumentView?
         private var webView: WKWebView?
         private let useWebFixture: Bool
+        private let scenario: Scenario
         private var frameCount = 0
         private var previousFrame: CGImage?
+        private var currentFrame: CGImage?
         private var viewportHeight = 0
         private var viewportScale: CGFloat = 1
         private var finished = false
+        private var captureStartedAt: Date?
+        private var nativeScrollPositions: [CGFloat] = []
+        private var nativeAlignmentMismatches = 0
+        private var finishControlsDisabled = false
+        private var lastAppendedHeight = 0
+        private var webScrollPositions: [Int: CGFloat] = [:]
+        private var appendEvents: [(frame: Int, result: String, shift: Int)] = []
 
-        init(useWebFixture: Bool) {
+        private init(useWebFixture: Bool, scenario: Scenario) {
             self.useWebFixture = useWebFixture
+            self.scenario = scenario
         }
 
         private func run() async {
@@ -96,6 +129,26 @@
                     let width = 30 + row % 160
                     return "<div class='row'>Row \(String(format: "%03d", row)) · AuraShot web capture · 唯一内容 \(String(format: "%03d", row))<i style='width:\(width)px'></i></div>"
                 }.joined()
+                let fixtureStyle: String
+                let header: String
+                switch scenario {
+                case .animated:
+                    fixtureStyle = """
+                    i { transform-origin: right; animation: pulse 0.35s infinite alternate; }
+                    @keyframes pulse { from { transform: scaleX(0.55); opacity: 0.65; }
+                                       to { transform: scaleX(1); opacity: 1; } }
+                    """
+                    header = ""
+                case .sticky:
+                    fixtureStyle = """
+                    .header { box-sizing: border-box; position: sticky; top: 0; z-index: 2;
+                              height: 44px; padding: 12px 18px; color: white; background: #276749; }
+                    """
+                    header = "<div class='header'>AuraShot sticky header · 固定头部</div>"
+                default:
+                    fixtureStyle = ""
+                    header = ""
+                }
                 webView.loadHTMLString("""
                 <html><head><meta charset="utf-"><style>
                 body { margin: 0; color: #202124; background: white; font: 14px -apple-system; }
@@ -103,7 +156,8 @@
                        border-bottom: 1px solid #ddd; white-space: nowrap; font-family: monospace; }
                 .row:nth-child(even) { background: #f5f5f5; }
                 i { float: right; height: 20px; background: #74b9e8; }
-                </style></head><body>\(rows)</body></html>
+                \(fixtureStyle)
+                </style></head><body>\(header)\(rows)</body></html>
                 """, baseURL: nil)
                 window.contentView = webView
                 self.webView = webView
@@ -114,11 +168,23 @@
                 scrollView.autohidesScrollers = true
                 scrollView.borderType = .noBorder
                 scrollView.drawsBackground = false
-                let document = E2EDocumentView(frame: NSRect(x: 0, y: 0, width: 620, height: 4400))
+                let documentHeight: CGFloat = switch scenario {
+                case .noScroll: scrollView.contentSize.height
+                default: 4400
+                }
+                let document = E2EDocumentView(frame: NSRect(
+                    x: 0,
+                    y: 0,
+                    width: 620,
+                    height: documentHeight,
+                ))
                 scrollView.documentView = document
                 window.contentView = scrollView
                 window.layoutIfNeeded()
-                document.setFrameSize(NSSize(width: scrollView.contentSize.width, height: 4400))
+                document.setFrameSize(NSSize(
+                    width: scrollView.contentSize.width,
+                    height: documentHeight,
+                ))
                 self.document = document
             }
             window.makeKeyAndOrderFront(nil)
@@ -134,24 +200,30 @@
             else {
                 throw Self.error("无法创建 E2E 滚动窗口")
             }
-            let snapshots = try await ScreenCapture.snapshotAllDisplays(excludingWindowNumbers: [])
-            guard let snapshot = snapshots.first(where: { $0.displayID == displayID }) else {
-                throw Self.error("E2E 显示器截图缺失")
-            }
-            let display = DisplayContext(screen: screen, frameNS: screen.frame, snapshot: snapshot)
-            let selectionNS = window.convertToScreen(contentView.frame).offsetBy(
-                dx: -screen.frame.minX,
-                dy: -screen.frame.minY,
+            // The production selection geometry is covered separately. Keep
+            // this integration probe focused on the live scrolling pipeline
+            // instead of adding an unrelated full-display screenshot (and its
+            // multi-display failure modes) before every run.
+            let selectionCG = CoordinateSpace.rectToCG(window.convertToScreen(contentView.frame))
+            let displayBounds = CGDisplayBounds(displayID)
+            let sourceRect = selectionCG.offsetBy(dx: -displayBounds.minX, dy: -displayBounds.minY)
+            let scale = screen.backingScaleFactor
+            let target = ScrollingCaptureTarget(
+                displayID: displayID,
+                sourceRect: sourceRect,
+                pixelWidth: Int((sourceRect.width * scale).rounded()),
+                pixelHeight: Int((sourceRect.height * scale).rounded()),
+                scale: scale,
+                scrollPointCG: CGPoint(x: selectionCG.midX, y: selectionCG.midY),
+                screenFrameNS: screen.frame,
+                captureWindowID: CGWindowID(window.windowNumber),
             )
-            guard var target = ScrollingCaptureTarget(display: display, selection: selectionNS) else {
-                throw Self.error("E2E 选区无效: \(selectionNS)")
-            }
-            target.captureWindowID = CGWindowID(window.windowNumber)
             viewportHeight = target.pixelHeight
             viewportScale = target.scale
 
             controller.diagnosticFrameHandler = { [weak self] image, expectedShift in
                 guard let self else { return }
+                currentFrame = image
                 if let previousFrame,
                    let diagnostic = try? LongImageStitcher.diagnoseAlignment(
                        previous: previousFrame,
@@ -159,6 +231,17 @@
                        expectedShift: expectedShift,
                    )
                 {
+                    if let document,
+                       let previousPosition = nativeScrollPositions.last,
+                       diagnostic.confident
+                    {
+                        let actualShift = Int(
+                            ((document.visibleRect.origin.y - previousPosition) * viewportScale).rounded(),
+                        )
+                        if abs(diagnostic.bestShift - actualShift) > 2 {
+                            nativeAlignmentMismatches += 1
+                        }
+                    }
                     let text = String(
                         format: "shift=%d best=%.8f second=%.8f stationary=%.8f confident=%@",
                         diagnostic.bestShift,
@@ -173,18 +256,106 @@
                         encoding: .utf8,
                     )
                 }
-                save(image, named: String(format: "frame-%02d.png", frameCount))
-                previousFrame = image
+                let frameIndex = frameCount
+                if let webView {
+                    webView.evaluateJavaScript("window.scrollY") { [weak self] value, _ in
+                        guard let self else { return }
+                        webScrollPositions[frameIndex] = CGFloat((value as? NSNumber)?.doubleValue ?? -1)
+                    }
+                }
+                save(image, named: String(format: "frame-%02d.png", frameIndex))
                 frameCount += 1
+            }
+            controller.diagnosticAppendHandler = { [weak self] result in
+                guard let self else { return }
+                previousFrame = currentFrame
+                if let document {
+                    nativeScrollPositions.append(document.visibleRect.origin.y)
+                }
+                switch result {
+                case let .started(totalHeight):
+                    lastAppendedHeight = totalHeight
+                    appendEvents.append((frame: frameCount - 1, result: "\(result)", shift: 0))
+                case let .appended(newPixelHeight, totalHeight):
+                    lastAppendedHeight = totalHeight
+                    appendEvents.append((
+                        frame: frameCount - 1,
+                        result: "\(result)",
+                        shift: newPixelHeight,
+                    ))
+                case .unchanged:
+                    appendEvents.append((frame: frameCount - 1, result: "\(result)", shift: 0))
+                }
             }
             controller.diagnosticCompletion = { [weak self] result in
                 self?.finish(result)
             }
-            controller.start(target: target)
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 45_000_000_000)
-                self?.finish(.failure(Self.error("E2E 在 45 秒内未完成")))
+            if case .outputLimit = scenario {
+                var limits = LongImageStitcher.Limits.default
+                limits.maximumHeight = 2400
+                controller.diagnosticLimits = limits
             }
+            captureStartedAt = Date()
+            controller.start(target: target)
+            driveInteractionIfNeeded()
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 90_000_000_000)
+                self?.finish(.failure(Self.error("E2E 在 90 秒内未完成")))
+            }
+        }
+
+        private func driveInteractionIfNeeded() {
+            let buttonTitle: String
+            switch scenario {
+            case .finish: buttonTitle = "完成并复制"
+            case .cancel: buttonTitle = "取消"
+            default: return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for _ in 0 ..< 200 {
+                    if finished {
+                        return
+                    }
+                    if frameCount >= 4 {
+                        guard clickHUDButton(title: buttonTitle) else {
+                            finish(.failure(Self.error("找不到 HUD 按钮：\(buttonTitle)")))
+                            return
+                        }
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                if !finished {
+                    finish(.failure(Self.error("等待 HUD 交互时机超时")))
+                }
+            }
+        }
+
+        private func clickHUDButton(title: String) -> Bool {
+            for window in NSApp.windows where window is NSPanel {
+                guard let contentView = window.contentView,
+                      let button = Self.findButton(in: contentView, title: title)
+                else { continue }
+                button.performClick(nil)
+                if case .finish = scenario {
+                    finishControlsDisabled = !button.isEnabled
+                }
+                return true
+            }
+            return false
+        }
+
+        private static func findButton(in view: NSView, title: String) -> NSButton? {
+            if let button = view as? NSButton, button.title == title {
+                return button
+            }
+            for child in view.subviews {
+                if let button = findButton(in: child, title: title) {
+                    return button
+                }
+            }
+            return nil
         }
 
         private func save(_ image: CGImage, named name: String) {
@@ -217,34 +388,104 @@
         }
 
         private func writeResult(_ result: Result<CGImage, Error>, scrollY: CGFloat) {
+            var webAlignmentMismatches = 0
+            if useWebFixture {
+                var previousPosition: CGFloat = 0
+                for event in appendEvents where event.frame > 0 {
+                    guard let position = webScrollPositions[event.frame], position >= 0 else {
+                        webAlignmentMismatches += 1
+                        continue
+                    }
+                    let actualShift = Int(((position - previousPosition) * viewportScale).rounded())
+                    if abs(event.shift - actualShift) > 2 {
+                        webAlignmentMismatches += 1
+                    }
+                    previousPosition = position
+                }
+            }
             var status: [String: Any] = [
+                "driverVersion": 3,
+                "scenario": String(describing: scenario),
                 "frames": frameCount,
                 "scrollY": scrollY,
                 "viewportHeight": viewportHeight,
                 "fixture": useWebFixture ? "WKWebView" : "NSScrollView",
+                "nativeAlignmentMismatches": nativeAlignmentMismatches,
             ]
+            if useWebFixture {
+                status["webAlignmentMismatches"] = webAlignmentMismatches
+                status["appendTrace"] = appendEvents.map { event in
+                    let position = webScrollPositions[event.frame] ?? -1
+                    return "frame=\(event.frame) scrollY=\(position) \(event.result)"
+                }
+            }
+            if let captureStartedAt {
+                let elapsed = Date().timeIntervalSince(captureStartedAt)
+                status["seconds"] = (elapsed * 1000).rounded() / 1000
+            }
             switch result {
             case let .success(image):
                 save(image, named: "result.png")
-                let expectedHeight = viewportHeight + Int((scrollY * viewportScale).rounded())
-                let valid = scrollY > 0
+                let documentHeight = viewportHeight + Int((scrollY * viewportScale).rounded())
+                let expectedHeight = if case .outputLimit = scenario {
+                    lastAppendedHeight
+                } else {
+                    documentHeight
+                }
+                var valid = scrollY > 0
                     && frameCount >= 3
+                    && nativeAlignmentMismatches == 0
+                    && webAlignmentMismatches == 0
                     && abs(image.height - expectedHeight) <= 2
+                switch scenario {
+                case .finish:
+                    valid = valid && finishControlsDisabled && scrollY < 3860
+                case .outputLimit:
+                    valid = valid && image.height > viewportHeight
+                        && image.height <= 2400 && scrollY < 3860
+                case .cancel, .noScroll:
+                    valid = false
+                default:
+                    break
+                }
                 status["success"] = valid
                 status["expectedHeight"] = expectedHeight
                 status["width"] = image.width
                 status["height"] = image.height
+                if case .finish = scenario {
+                    status["finishControlsDisabled"] = finishControlsDisabled
+                }
                 if !valid {
-                    status["error"] = "输出尺寸、帧数或实际滚动位置不符合预期"
+                    status["error"] = "输出尺寸、逐帧位移、交互状态或实际滚动位置不符合预期"
                 }
             case let .failure(error):
-                status["success"] = false
-                status["error"] = error.localizedDescription
+                let description = Self.describe(error)
+                let expectedFailure = switch scenario {
+                case .cancel:
+                    error is CancellationError && frameCount >= 3
+                case .noScroll:
+                    description.contains("未检测到页面滚动") && frameCount >= 3
+                default:
+                    false
+                }
+                status["success"] = expectedFailure
+                if expectedFailure {
+                    status["expectedError"] = description
+                } else {
+                    status["error"] = description
+                }
             }
             if let data = try? JSONSerialization.data(withJSONObject: status, options: [.prettyPrinted, .sortedKeys]) {
                 try? data.write(to: directory.appendingPathComponent("status.json"))
             }
             NSApp.terminate(nil)
+        }
+
+        private static func describe(_ error: Error) -> String {
+            if case let ScreenCaptureError.captureFailed(display, underlying) = error {
+                return "显示器 \(display) 快照失败：\(underlying?.localizedDescription ?? "未知错误")"
+            }
+            return "\(type(of: error)): \(error.localizedDescription)"
         }
 
         private static func error(_ message: String) -> NSError {
