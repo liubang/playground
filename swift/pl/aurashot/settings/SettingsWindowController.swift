@@ -48,15 +48,17 @@ final class SettingsWindowController: NSObject {
 
         let settings = Settings.shared
 
-        // Hotkey recorders. A combo equal to the OTHER action's combo
+        // Hotkey recorders. A combo equal to ANY other action's combo
         // would fail Carbon registration (or shadow it), so it's
         // rejected with an inline warning instead of being saved.
         let captureRecorder = HotkeyRecorderView(combo: settings.captureCombo)
         captureRecorder.onChange = { [weak self, weak captureRecorder] combo in
-            if Settings.hotkeysConflict(combo, settings.ocrCombo) {
+            if Settings.hotkeysConflict(combo, settings.ocrCombo)
+                || Settings.hotkeysConflict(combo, settings.scrollingCombo)
+            {
                 NSSound.beep()
                 captureRecorder?.combo = settings.captureCombo
-                self?.showHotkeyConflict("截图快捷键与 OCR 快捷键相同")
+                self?.showHotkeyConflict("截图快捷键与 OCR 或滚动截图快捷键相同")
                 return
             }
             self?.showHotkeyConflict(nil)
@@ -64,14 +66,29 @@ final class SettingsWindowController: NSObject {
         }
         let ocrRecorder = HotkeyRecorderView(combo: settings.ocrCombo)
         ocrRecorder.onChange = { [weak self, weak ocrRecorder] combo in
-            if Settings.hotkeysConflict(combo, settings.captureCombo) {
+            if Settings.hotkeysConflict(combo, settings.captureCombo)
+                || Settings.hotkeysConflict(combo, settings.scrollingCombo)
+            {
                 NSSound.beep()
                 ocrRecorder?.combo = settings.ocrCombo
-                self?.showHotkeyConflict("OCR 快捷键与截图快捷键相同")
+                self?.showHotkeyConflict("OCR 快捷键与截图或滚动截图快捷键相同")
                 return
             }
             self?.showHotkeyConflict(nil)
             settings.ocrCombo = combo
+        }
+        let scrollingRecorder = HotkeyRecorderView(combo: settings.scrollingCombo)
+        scrollingRecorder.onChange = { [weak self, weak scrollingRecorder] combo in
+            if Settings.hotkeysConflict(combo, settings.captureCombo)
+                || Settings.hotkeysConflict(combo, settings.ocrCombo)
+            {
+                NSSound.beep()
+                scrollingRecorder?.combo = settings.scrollingCombo
+                self?.showHotkeyConflict("滚动截图快捷键与截图或 OCR 快捷键相同")
+                return
+            }
+            self?.showHotkeyConflict(nil)
+            settings.scrollingCombo = combo
         }
 
         // Inline hotkey conflict warning. The whole grid ROW is hidden
@@ -210,6 +227,7 @@ final class SettingsWindowController: NSObject {
         addSection("截图", topPadding: 10)
         addRow([label("截图快捷键"), captureRecorder])
         addRow([label("OCR 快捷键"), ocrRecorder])
+        addRow([label("滚动截图快捷键"), scrollingRecorder])
         hotkeyWarningRow = grid.row(at: addRow([NSGridCell.emptyContentView, hotkeyWarning]))
         hotkeyWarningRow?.isHidden = true
         addRow([NSGridCell.emptyContentView, borderShadow])

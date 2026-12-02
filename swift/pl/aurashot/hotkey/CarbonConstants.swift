@@ -6,6 +6,7 @@
 enum Carbon {
     enum KeyCode {
         static let ansiO: UInt32 = 0x1F
+        static let ansiS: UInt32 = 0x01
         static let ansiX: UInt32 = 0x07
         static let escape: UInt16 = 0x35
         static let ansiReturn: UInt16 = 0x24

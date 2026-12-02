@@ -9,6 +9,7 @@ final class ToolStripView: NSView {
         case undo
         case clearAll
         case ocr
+        case scrolling
         case cancel
         case save
         case pin
@@ -43,6 +44,7 @@ final class ToolStripView: NSView {
         .button(symbol: "trash", tip: "清空标注", action: .clearAll),
         .separator,
         .button(symbol: "xmark", tip: "取消 (Esc)", action: .cancel),
+        .button(symbol: "arrow.down.to.line", tip: "滚动截图", action: .scrolling),
         .button(symbol: "text.viewfinder", tip: "识别文字 (OCR)", action: .ocr),
         .button(symbol: "square.and.arrow.down", tip: "保存 (⌘S)", action: .save),
         .button(symbol: "pin", tip: "贴图 (⌘P)", action: .pin),
@@ -84,6 +86,21 @@ final class ToolStripView: NSView {
     @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    /// A dedicated scrolling hotkey turns the primary confirmation button
+    /// into Start instead of leaving a misleading Copy icon in that mode.
+    func setScrollingConfirmation(_ scrolling: Bool) {
+        for (index, item) in items.enumerated() {
+            guard case .button(_, _, .done) = item,
+                  let button = buttons[index] else { continue }
+            let tip = scrolling ? "开始滚动截图 (⏎)" : "复制到剪贴板 (⏎)"
+            button.image = NSImage(
+                systemSymbolName: scrolling ? "arrow.down.to.line" : "doc.on.doc",
+                accessibilityDescription: tip,
+            )?.withSymbolConfiguration(.init(pointSize: 19, weight: .medium))
+            button.toolTip = tip
+        }
     }
 
     private func buildButtons() {

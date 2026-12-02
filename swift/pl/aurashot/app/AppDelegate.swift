@@ -11,30 +11,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var captureAction: (() -> Void)?
     private var ocrAction: (() -> Void)?
+    private var scrollingAction: (() -> Void)?
 
     func applicationDidFinishLaunching(_: Notification) {
         captureAction = { [weak self] in
             Task { @MainActor in
-                self?.sessionController.begin(ocr: false)
+                self?.sessionController.begin(mode: .normal)
             }
         }
         ocrAction = { [weak self] in
             Task { @MainActor in
-                self?.sessionController.begin(ocr: true)
+                self?.sessionController.begin(mode: .ocr)
+            }
+        }
+        scrollingAction = { [weak self] in
+            Task { @MainActor in
+                self?.sessionController.begin(mode: .scrolling)
             }
         }
 
         statusItemController = StatusItemController(
             onCapture: { [weak self] in self?.captureAction?() },
             onOCR: { [weak self] in self?.ocrAction?() },
+            onScrollingCapture: { [weak self] in self?.scrollingAction?() },
             onPinClipboard: { PinWindowController.pinFromClipboard() },
             onSettings: { SettingsWindowController.shared.show() },
             onRetryHotkeys: { [weak self] in self?.applyHotkeys() },
         )
 
-        // ⌘⇧X — region capture; ⌘⇧O — capture + OCR. Both combos come
-        // from Settings and are re-registered live on edits. The hotkey
-        // recorder suspends registrations while it listens; resume
+        // ⌘⇧X — region capture; ⌘⇧O — capture + OCR; ⌘⇧S — scrolling
+        // capture. All combos come from Settings and are re-registered live.
+        // The hotkey recorder suspends registrations while it listens; resume
         // re-applies whatever Settings holds at that point.
         hotKeyManager.onResumeNeeded = { [weak self] in
             Task { @MainActor in self?.applyHotkeys() }
@@ -43,10 +50,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Settings.shared.onHotkeysChanged = { [weak self] in
             self?.applyHotkeys()
         }
+        #if AURASHOT_E2E
+            ScrollingCaptureE2E.startIfRequested()
+        #endif
     }
 
     private func applyHotkeys() {
-        guard let captureAction, let ocrAction else { return }
+        guard let captureAction, let ocrAction, let scrollingAction else { return }
         hotKeyManager.unregisterAll()
         let settings = Settings.shared
         let registeredCapture = hotKeyManager.register(
@@ -59,13 +69,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             carbonModifiers: settings.ocrCombo.carbonModifiers,
             action: ocrAction,
         )
-        if !registeredCapture || !registeredOCR {
-            NSLog("AuraShot: hotkey registration failed (capture: \(registeredCapture), ocr: \(registeredOCR)) — occupied by another app?")
+        let registeredScrolling = hotKeyManager.register(
+            keyCode: settings.scrollingCombo.keyCode,
+            carbonModifiers: settings.scrollingCombo.carbonModifiers,
+            action: scrollingAction,
+        )
+        let allRegistered = registeredCapture && registeredOCR && registeredScrolling
+        if !allRegistered {
+            NSLog("AuraShot: hotkey registration failed (capture: \(registeredCapture), ocr: \(registeredOCR), scrolling: \(registeredScrolling)) — occupied by another app?")
         }
         // Design §6.4: surface conflicts in the menu bar, not just the
         // console — a failed registration is otherwise indistinguishable
         // from "the app is dead" to the user.
-        statusItemController?.setHotkeyWarningVisible(!registeredCapture || !registeredOCR)
+        statusItemController?.setHotkeyWarningVisible(!allRegistered)
         statusItemController?.refreshShortcutTitles()
     }
 }

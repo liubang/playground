@@ -14,8 +14,12 @@ enum OcrHud {
 
     static func show(_ text: String, spinner: Bool) {
         dismiss()
+        let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let measuredWidth = (text as NSString).size(withAttributes: [.font: font]).width
+        let panelWidth = min(max(240, measuredWidth + 72), 560)
+        let wraps = measuredWidth > panelWidth - 72
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 240, height: 64),
+            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: wraps ? 82 : 64),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false,
@@ -33,9 +37,13 @@ enum OcrHud {
 
         let label = NSTextField(labelWithString: text)
         label.textColor = .white
-        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.font = font
         label.alignment = .center
-        label.lineBreakMode = .byTruncatingMiddle
+        // Errors are more useful in full than as an ellipsis. Wrap long
+        // diagnostics to two lines instead of truncating their recovery hint.
+        label.lineBreakMode = .byCharWrapping
+        label.maximumNumberOfLines = 2
+        label.preferredMaxLayoutWidth = panelWidth - (spinner ? 82 : 44)
 
         let stack = NSStackView()
         stack.orientation = .horizontal
@@ -55,7 +63,7 @@ enum OcrHud {
         NSLayoutConstraint.activate([
             stack.centerXAnchor.constraint(equalTo: background.centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: background.centerYAnchor),
-            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
+            stack.widthAnchor.constraint(equalToConstant: panelWidth - 28),
         ])
         panel.contentView = background
 

@@ -20,7 +20,7 @@ set -euo pipefail
 ZIP="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 # Runfiles path of the entitlements file, passed as arg 2 (see BUILD).
 ENTITLEMENTS="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
-APP_NAME="AuraShot"
+APP_NAME="${AURASHOT_APP_NAME:-AuraShot}"
 DEST="${AURASHOT_INSTALL_DIR:-/Applications}"
 CN="${AURASHOT_CERT_CN:-AuraShot Dev (liubang)}"
 IDENTITY="${AURASHOT_SIGN_IDENTITY:-}"

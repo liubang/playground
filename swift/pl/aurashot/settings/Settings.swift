@@ -17,6 +17,11 @@ struct KeyCombo: Codable, Equatable {
         carbonModifiers: Carbon.Modifier.cmd | Carbon.Modifier.shift,
         display: "⌘⇧O",
     )
+    static let defaultScrolling = KeyCombo(
+        keyCode: Carbon.KeyCode.ansiS,
+        carbonModifiers: Carbon.Modifier.cmd | Carbon.Modifier.shift,
+        display: "⌘⇧S",
+    )
 
     /// Builds the display string (⌃⌥⇧⌘ + key) from a recorded event.
     static func displayString(carbonModifiers: UInt32, keyCharacter: String) -> String {
@@ -67,6 +72,7 @@ final class Settings {
     private enum Key {
         static let captureCombo = "hotkey.capture"
         static let ocrCombo = "hotkey.ocr"
+        static let scrollingCombo = "hotkey.scrolling"
         static let saveDirectoryPath = "save.directoryPath"
         static let autoSave = "save.autoSave"
         static let borderShadow = "output.borderShadow"
@@ -94,6 +100,11 @@ final class Settings {
     var ocrCombo: KeyCombo {
         get { combo(forKey: Key.ocrCombo) ?? .defaultOCR }
         set { setCombo(newValue, forKey: Key.ocrCombo) }
+    }
+
+    var scrollingCombo: KeyCombo {
+        get { combo(forKey: Key.scrollingCombo) ?? .defaultScrolling }
+        set { setCombo(newValue, forKey: Key.scrollingCombo) }
     }
 
     private func combo(forKey key: String) -> KeyCombo? {

@@ -80,6 +80,7 @@ final class SelectionView: NSView {
     var onConfirm: (() -> Void)? // copy + close
     var onSave: (() -> Void)?
     var onOcr: (() -> Void)?
+    var onScrolling: (() -> Void)?
     var onPin: (() -> Void)?
     var onCancel: (() -> Void)?
 
@@ -152,7 +153,8 @@ final class SelectionView: NSView {
 
     /// Switches from frozen to live: installs the captured background,
     /// the suction table and the cross-display canvas.
-    func arm(canvas: Canvas, display: DisplayContext) {
+    func arm(canvas: Canvas, display: DisplayContext, scrollingConfirmation: Bool = false) {
+        toolbar.setScrollingConfirmation(scrollingConfirmation)
         self.canvas = canvas
         self.display = display
         snapshotImage = NSImage(cgImage: display.snapshot.image, size: display.frameNS.size)
@@ -266,6 +268,10 @@ final class SelectionView: NSView {
         case .pin:
             if let selection, selection.width >= 3, selection.height >= 3 {
                 onPin?()
+            }
+        case .scrolling:
+            if let selection, selection.width >= 3, selection.height >= 3 {
+                onScrolling?()
             }
         case .cancel:
             onCancel?()

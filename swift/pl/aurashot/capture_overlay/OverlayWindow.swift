@@ -16,6 +16,7 @@ final class OverlayWindow: NSPanel {
     private var onConfirm: (() -> Void)?
     private var onSaveKey: (() -> Void)?
     private var onOcr: (() -> Void)?
+    private var onScrolling: (() -> Void)?
     private var onPin: (() -> Void)?
 
     init(screen: NSScreen, onCancel: @escaping () -> Void) {
@@ -60,7 +61,9 @@ final class OverlayWindow: NSPanel {
         onConfirm: @escaping () -> Void,
         onSave: @escaping () -> Void,
         onOcr: @escaping () -> Void,
+        onScrolling: @escaping () -> Void,
         onPin: @escaping () -> Void,
+        scrollingConfirmation: Bool,
     ) {
         // Snapshot is frozen — live interaction begins, so the panel
         // must become hit-testable again (see init's ignoresMouseEvents
@@ -69,14 +72,20 @@ final class OverlayWindow: NSPanel {
         ignoresMouseEvents = false
         self.onConfirm = onConfirm
         self.onOcr = onOcr
+        self.onScrolling = onScrolling
         self.onPin = onPin
         onSaveKey = onSave
         selectionView.onConfirm = onConfirm
         selectionView.onSave = onSave
         selectionView.onOcr = onOcr
+        selectionView.onScrolling = onScrolling
         selectionView.onPin = onPin
         selectionView.onCancel = onCancel
-        selectionView.arm(canvas: canvas, display: display)
+        selectionView.arm(
+            canvas: canvas,
+            display: display,
+            scrollingConfirmation: scrollingConfirmation,
+        )
     }
 
     override var canBecomeKey: Bool {

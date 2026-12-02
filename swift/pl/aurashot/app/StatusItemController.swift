@@ -8,23 +8,27 @@ final class StatusItemController: NSObject {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let onCapture: () -> Void
     private let onOCR: () -> Void
+    private let onScrollingCapture: () -> Void
     private let onPinClipboard: () -> Void
     private let onSettings: () -> Void
     private let onRetryHotkeys: () -> Void
 
     private var captureItem: NSMenuItem?
     private var ocrItem: NSMenuItem?
+    private var scrollingItem: NSMenuItem?
     private var hotkeyWarningItem: NSMenuItem?
 
     init(
         onCapture: @escaping () -> Void,
         onOCR: @escaping () -> Void,
+        onScrollingCapture: @escaping () -> Void,
         onPinClipboard: @escaping () -> Void,
         onSettings: @escaping () -> Void,
         onRetryHotkeys: @escaping () -> Void,
     ) {
         self.onCapture = onCapture
         self.onOCR = onOCR
+        self.onScrollingCapture = onScrollingCapture
         self.onPinClipboard = onPinClipboard
         self.onSettings = onSettings
         self.onRetryHotkeys = onRetryHotkeys
@@ -63,6 +67,14 @@ final class StatusItemController: NSObject {
         capture.target = self
         menu.addItem(capture)
         captureItem = capture
+        let scrolling = NSMenuItem(
+            title: "",
+            action: #selector(scrollingClicked),
+            keyEquivalent: "",
+        )
+        scrolling.target = self
+        menu.addItem(scrolling)
+        scrollingItem = scrolling
         let ocr = NSMenuItem(title: "", action: #selector(ocrClicked), keyEquivalent: "")
         ocr.target = self
         menu.addItem(ocr)
@@ -91,6 +103,7 @@ final class StatusItemController: NSObject {
     /// can rebind them, and hardcoded titles would lie after that.
     func refreshShortcutTitles() {
         captureItem?.title = "截图（\(Settings.shared.captureCombo.display)）"
+        scrollingItem?.title = "滚动截图（\(Settings.shared.scrollingCombo.display)）"
         ocrItem?.title = "截图并识别文字（\(Settings.shared.ocrCombo.display)）"
     }
 
@@ -109,6 +122,10 @@ final class StatusItemController: NSObject {
 
     @objc private func ocrClicked() {
         onOCR()
+    }
+
+    @objc private func scrollingClicked() {
+        onScrollingCapture()
     }
 
     @objc private func pinClicked() {

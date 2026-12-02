@@ -1,5 +1,14 @@
 import AppKit
 
+/// What Return / double-click / the final toolbar button should do after
+/// the selection is complete. A scrolling hotkey therefore enters the
+/// same selection UI but never requires a second, hidden mode switch.
+enum CaptureSessionMode {
+    case normal
+    case ocr
+    case scrolling
+}
+
 /// Owns one capture session's lifecycle (design doc §5):
 /// permission gate → instant frozen overlays → SCScreenshotManager
 /// snapshot (excluding our overlays) → live selection → confirm →
@@ -16,10 +25,10 @@ final class CaptureSessionController {
     private var displays: [DisplayContext] = []
     private var previousApp: NSRunningApplication?
     private(set) var isActive = false
-    /// OCR sessions (⌘⇧O / menu) make the confirm action mean
-    /// "recognize text" instead of "copy image".
-    private var ocrSession = false
+    /// Determines the primary confirmation action for this session.
+    private var mode: CaptureSessionMode = .normal
     private let ocrEngine = MllmOcrEngine()
+    private let scrollingCapture = ScrollingCaptureController()
     /// Global ESC monitor, installed only for the frozen phase: activation
     /// is deferred to arm() so .transient popovers (e.g. AuraBar's) survive
     /// into the snapshot — but that leaves our nonactivating overlays
@@ -35,19 +44,19 @@ final class CaptureSessionController {
     private var globalMouseMonitor: Any?
 
     /// Starts a capture session. No-op while one is already up.
-    func begin(ocr: Bool = false) {
-        guard !isActive else { return }
+    func begin(mode: CaptureSessionMode = .normal) {
+        guard !isActive, !scrollingCapture.active else { return }
         guard CapturePermissions.hasAccess() else {
             CapturePermissions.showGuidance()
             return
         }
         isActive = true
-        ocrSession = ocr
+        self.mode = mode
         // Cold-start hiding: an OCR session's first recognition pays a
         // tens-of-seconds model load. Start it NOW so the user's
         // selection drag runs in parallel with the boot; recognize()
         // joins the in-flight boot rather than booting twice.
-        if ocr {
+        if mode == .ocr {
             ocrEngine.prewarm()
         }
 
@@ -134,14 +143,18 @@ final class CaptureSessionController {
         installGlobalMouseMonitor()
 
         let canvas = Canvas(displays: displays, windowCandidates: candidates)
-        let confirmAction: OutputAction = ocrSession ? .ocr : .copy
+        let confirmAction: OutputAction = mode == .ocr ? .ocr : .copy
         for (index, window) in windows.enumerated() {
             let display = displays[index]
             window.arm(
                 canvas: canvas,
                 display: display,
                 onConfirm: { [weak self] in
-                    self?.finish(in: display, action: confirmAction)
+                    if self?.mode == .scrolling {
+                        self?.startScrolling(in: display)
+                    } else {
+                        self?.finish(in: display, action: confirmAction)
+                    }
                 },
                 onSave: { [weak self] in
                     self?.finish(in: display, action: .save)
@@ -149,11 +162,30 @@ final class CaptureSessionController {
                 onOcr: { [weak self] in
                     self?.finish(in: display, action: .ocr)
                 },
+                onScrolling: { [weak self] in
+                    self?.startScrolling(in: display)
+                },
                 onPin: { [weak self] in
                     self?.finish(in: display, action: .pin)
                 },
+                scrollingConfirmation: mode == .scrolling,
             )
         }
+    }
+
+    // MARK: - Scrolling capture
+
+    /// Hands the selected live viewport to the scrolling session. The frozen
+    /// overlays must leave before the first real frame is captured; teardown
+    /// also restores the target app's keyboard focus for wheel delivery.
+    private func startScrolling(in display: DisplayContext) {
+        guard let index = displays.firstIndex(where: { $0.frameNS == display.frameNS }),
+              index < windows.count,
+              let selection = windows[index].selectionView.currentSelection,
+              let target = ScrollingCaptureTarget(display: display, selection: selection)
+        else { return }
+        teardown()
+        scrollingCapture.start(target: target)
     }
 
     // MARK: - Output

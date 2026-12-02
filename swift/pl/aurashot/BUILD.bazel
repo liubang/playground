@@ -88,6 +88,59 @@ macos_application(
     deps = [":aurashot_lib"],
 )
 
+# Isolated LaunchServices-owned integration build. Its distinct bundle ID
+# makes menu-bar/TCC experiments harmless to the production identity.
+swift_library(
+    name = "aurashot_debug_lib",
+    srcs = glob([
+        "annotate/*.swift",
+        "app/*.swift",
+        "capture/*.swift",
+        "capture_overlay/*.swift",
+        "e2e/*.swift",
+        "hotkey/*.swift",
+        "ocr/*.swift",
+        "output/*.swift",
+        "settings/*.swift",
+    ]),
+    copts = ["-DAURASHOT_E2E"],
+    # Keep the debug module output distinct from aurashot_lib when both
+    # targets are built together (their sources and package are identical).
+    module_name = "AuraShotDebug",
+    target_compatible_with = ["@platforms//os:macos"],
+)
+
+macos_application(
+    name = "AuraShotDebug",
+    bundle_id = "cc.liubang.aurashot.dbg",
+    bundle_name = "AuraShotDebug",
+    entitlements = "resources/AuraShot.entitlements",
+    infoplists = ["resources/Info.plist"],
+    minimum_os_version = "14.0",
+    resources = [
+        "resources/AppIcon.icns",
+        ":mllm_server_bundled",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [":aurashot_debug_lib"],
+)
+
+sh_binary(
+    name = "install_debug",
+    srcs = ["install.sh"],
+    args = [
+        "$(location :AuraShotDebug)",
+        "$(location resources/AuraShot.entitlements)",
+    ],
+    data = [
+        "resources/AuraShot.entitlements",
+        ":AuraShotDebug",
+        ":make-signing-cert",
+    ],
+    env = {"AURASHOT_APP_NAME": "AuraShotDebug"},
+    target_compatible_with = ["@platforms//os:macos"],
+)
+
 # bazel run //swift/pl/aurashot:install — unzip, re-sign with a stable
 # local identity (so TCC screen-recording grants survive rebuilds) and
 # install to /Applications.
