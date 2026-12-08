@@ -1,0 +1,9 @@
+{
+  "url": "https://github.com/duckdb/duckdb/archive/refs/tags/v2.0.1.tar.gz",
+  "strip_prefix": "duckdb-2.0.1",
+  "integrity": "sha256-Herp1JF70GnEbCXG3b5Rou8GzHwS5qEBMq9PoPuDShQ=",
+  "patch_strip": 1,
+  "patches": {
+    "add-build.patch": "sha256-8wclxJPDqQ+vc7KyGGvF2XM2fQDkiOk7OPpuPu224eM="
+  }
+}
