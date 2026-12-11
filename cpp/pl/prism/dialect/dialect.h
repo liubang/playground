@@ -27,7 +27,7 @@ struct Dialect {
     std::string_view name;
     char identifier_quote; // '"' standard, '`' Spark
     bool ilike;            // native ILIKE; otherwise LOWER(x) LIKE LOWER(y)
-    bool try_cast;         // native TRY_CAST; otherwise falls back to CAST
+    bool try_cast;         // native TRY_CAST; unsupported dialects must report an error
 };
 
 const Dialect& trino();

@@ -24,6 +24,27 @@ namespace pl::prism::syntax {
 
 Query* Parser::parse_query() {
     const SourceLocation loc = loc_of(cur());
+    std::vector<QueryExtension*> extensions;
+    // Trino's rootQueryWithSession and rootQuery productions are nested:
+    //   WITH SESSION ... (WITH FUNCTION ...)? query
+    // Keeping the blocks separate avoids accepting SESSION after FUNCTION or
+    // mixing both extension kinds in one comma-separated list.
+    if (at(TokenType::kKwWith) && iequals(peek(1).text(source_), "session")) {
+        advance(); // WITH
+        advance(); // SESSION
+        do {
+            const SourceLocation property_loc = loc_of(cur());
+            AstList<NamePart> name = parse_qualified_name();
+            expect(TokenType::kEq, "'=' in WITH SESSION property");
+            extensions.push_back(make<SessionProperty>(property_loc, name, parse_expr()));
+        } while (match(TokenType::kComma));
+    }
+    if (at(TokenType::kKwWith) && iequals(peek(1).text(source_), "function")) {
+        advance(); // WITH
+        do {
+            extensions.push_back(parse_inline_function());
+        } while (match(TokenType::kComma));
+    }
     With* with = nullptr;
     if (at(TokenType::kKwWith)) {
         with = parse_with();
@@ -70,8 +91,88 @@ Query* Parser::parse_query() {
             fail(cur(), "expected ONLY or WITH TIES in FETCH clause");
         }
     }
-    return make<Query>(
+    auto* query = make<Query>(
         loc, with, body, make_list(order_by), offset, limit, fetch_first, fetch_with_ties);
+    query->extensions = make_list(extensions);
+    return query;
+}
+
+InlineFunction* Parser::parse_inline_function() {
+    const SourceLocation loc = loc_of(cur());
+    advance(); // FUNCTION
+    auto* function = make<InlineFunction>(loc, parse_qualified_name());
+    expect(TokenType::kLParen, "'(' after inline function name");
+    std::vector<InlineFunctionParameter> parameters;
+    if (!at(TokenType::kRParen)) {
+        do {
+            InlineFunctionParameter parameter;
+            const bool multiword_type =
+                at_soft("double") && iequals(peek(1).text(source_), "precision");
+            const bool next_name = is_name_token(peek(1).type);
+            if (at_name() && next_name && !multiword_type) {
+                parameter.name = parse_name_part();
+                parameter.has_name = true;
+            }
+            parameter.type = parse_type();
+            parameters.push_back(parameter);
+        } while (match(TokenType::kComma));
+    }
+    function->parameters = make_list(parameters);
+    expect(TokenType::kRParen, "')' after inline function parameters");
+    if (!match_soft("returns")) {
+        fail(cur(), "expected RETURNS in inline function");
+    }
+    function->return_type = parse_type();
+
+    std::vector<InlineFunctionProperty> properties;
+    while (!at_soft("return")) {
+        if (match_soft("language")) {
+            function->language = parse_name_part();
+            function->has_language = true;
+        } else if (at_soft("deterministic") || at(TokenType::kKwNot)) {
+            const bool negated = match(TokenType::kKwNot);
+            if (!match_soft("deterministic")) {
+                fail(cur(), "expected DETERMINISTIC");
+            }
+            function->deterministic = negated ? 0 : 1;
+        } else if (match_soft("returns")) {
+            if (!match(TokenType::kKwNull) || !match(TokenType::kKwOn) ||
+                !match(TokenType::kKwNull) || !match_soft("input")) {
+                fail(cur(), "expected RETURNS NULL ON NULL INPUT");
+            }
+            function->null_input = NullInputBehavior::kReturnsNull;
+        } else if (match_soft("called")) {
+            if (!match(TokenType::kKwOn) || !match(TokenType::kKwNull) || !match_soft("input")) {
+                fail(cur(), "expected CALLED ON NULL INPUT");
+            }
+            function->null_input = NullInputBehavior::kCalled;
+        } else if (match_soft("security")) {
+            if (match_soft("definer")) {
+                function->security = FunctionSecurity::kDefiner;
+            } else if (match_soft("invoker")) {
+                function->security = FunctionSecurity::kInvoker;
+            } else {
+                fail(cur(), "expected DEFINER or INVOKER");
+            }
+        } else if (match_soft("comment")) {
+            function->comment = expect(TokenType::kString, "function comment string").text(source_);
+            function->has_comment = true;
+        } else if (match(TokenType::kKwWith)) {
+            expect(TokenType::kLParen, "'(' after inline function WITH");
+            do {
+                AstList<NamePart> name = parse_qualified_name();
+                expect(TokenType::kEq, "'=' in inline function property");
+                properties.push_back(InlineFunctionProperty{name, parse_expr()});
+            } while (match(TokenType::kComma));
+            expect(TokenType::kRParen, "')' after inline function properties");
+        } else {
+            fail(cur(), "expected routine characteristic or RETURN in inline function");
+        }
+    }
+    function->properties = make_list(properties);
+    advance(); // RETURN
+    function->return_expression = parse_expr();
+    return function;
 }
 
 With* Parser::parse_with() {
@@ -354,7 +455,8 @@ SelectItem* Parser::parse_select_item() {
     if (match(TokenType::kKwAs)) {
         alias = parse_name_part();
         has_alias = true;
-    } else if (at_name()) {
+    } else if (at_name() && !at_soft("offset") && !at_soft("fetch") && !at_soft("limit") &&
+               !at_soft("window")) {
         alias = parse_name_part();
         has_alias = true;
     }
@@ -400,7 +502,7 @@ Expression* Parser::parse_group_by_item() {
                                   single_name("GROUPING SETS"),
                                   false,
                                   false,
-                                  make_list(sets),
+                                  make_positional_arguments(sets),
                                   nullptr,
                                   AstList<SortItem*>{},
                                   nullptr,
@@ -423,7 +525,7 @@ Expression* Parser::parse_group_by_item() {
                                   single_name(token.text(source_)),
                                   false,
                                   false,
-                                  make_list(args),
+                                  make_positional_arguments(args),
                                   nullptr,
                                   AstList<SortItem*>{},
                                   nullptr,
@@ -433,29 +535,33 @@ Expression* Parser::parse_group_by_item() {
     return parse_expr();
 }
 
+SortItem* Parser::parse_sort_item() {
+    const SourceLocation loc = loc_of(cur());
+    Expression* key = parse_expr();
+    Ordering ordering = Ordering::kUnspecified;
+    if (match_soft("asc")) {
+        ordering = Ordering::kAsc;
+    } else if (match_soft("desc")) {
+        ordering = Ordering::kDesc;
+    }
+    NullOrdering null_ordering = NullOrdering::kUnspecified;
+    if (at_soft("nulls")) {
+        advance();
+        if (match_soft("first")) {
+            null_ordering = NullOrdering::kFirst;
+        } else if (match_soft("last")) {
+            null_ordering = NullOrdering::kLast;
+        } else {
+            fail(cur(), "expected FIRST or LAST after NULLS");
+        }
+    }
+    return make<SortItem>(loc, key, ordering, null_ordering);
+}
+
 std::vector<SortItem*> Parser::parse_sort_list() {
     std::vector<SortItem*> items;
     do {
-        const SourceLocation loc = loc_of(cur());
-        Expression* key = parse_expr();
-        Ordering ordering = Ordering::kUnspecified;
-        if (match_soft("asc")) {
-            ordering = Ordering::kAsc;
-        } else if (match_soft("desc")) {
-            ordering = Ordering::kDesc;
-        }
-        NullOrdering null_ordering = NullOrdering::kUnspecified;
-        if (at_soft("nulls")) {
-            advance();
-            if (match_soft("first")) {
-                null_ordering = NullOrdering::kFirst;
-            } else if (match_soft("last")) {
-                null_ordering = NullOrdering::kLast;
-            } else {
-                fail(cur(), "expected FIRST or LAST after NULLS");
-            }
-        }
-        items.push_back(make<SortItem>(loc, key, ordering, null_ordering));
+        items.push_back(parse_sort_item());
     } while (match(TokenType::kComma));
     return items;
 }

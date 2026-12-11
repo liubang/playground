@@ -1,0 +1,355 @@
+# Multi-statement analytics pipeline: deduplication, dependent CTEs, nested
+# subqueries, conditional aggregation, cumulative windows and a final rollup.
+WITH raw_events AS (
+    SELECT
+        event_id,
+        account_id,
+        session_id,
+        event_name,
+        event_time,
+        properties,
+        amount,
+        ROW_NUMBER() OVER (
+            PARTITION BY event_id
+            ORDER BY ingestion_time DESC
+        ) AS dedup_rank
+    FROM analytics.event_stream
+    WHERE event_date BETWEEN DATE '2026-11-01' AND DATE '2026-11-30'
+      AND account_id IS NOT NULL
+),
+events AS (
+    SELECT
+        event_id,
+        account_id,
+        session_id,
+        event_time,
+        amount,
+        CASE
+            WHEN event_name LIKE 'web_%' THEN 'web'
+            WHEN event_name LIKE 'app_%' THEN 'app'
+            ELSE 'other'
+        END AS channel
+    FROM raw_events
+    WHERE dedup_rank = 1
+),
+account_first AS (
+    SELECT account_id, MIN(DATE_TRUNC('hour', event_time)) AS first_hour
+    FROM events
+    GROUP BY account_id
+),
+hourly AS (
+    SELECT
+        DATE_TRUNC('hour', e.event_time) AS event_hour,
+        COUNT(DISTINCT e.account_id) AS active_accounts,
+        COUNT(DISTINCT CASE WHEN e.channel = 'web' THEN e.session_id END) AS web_sessions,
+        APPROX_PERCENTILE(e.amount, 0.95) AS p95_amount
+    FROM events AS e
+    LEFT JOIN account_first AS f
+        ON f.account_id = e.account_id
+       AND f.first_hour = DATE_TRUNC('hour', e.event_time)
+    WHERE e.event_name IN ('web_open', 'app_open', 'purchase')
+      AND EXISTS (
+          SELECT 1
+          FROM analytics.accounts AS a
+          WHERE a.account_id = e.account_id
+            AND a.status <> 'disabled'
+      )
+    GROUP BY 1
+),
+cumulative AS (
+    SELECT
+        event_hour,
+        active_accounts,
+        web_sessions,
+        p95_amount,
+        SUM(active_accounts) OVER (
+            PARTITION BY DATE_TRUNC('day', event_hour)
+            ORDER BY event_hour
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS cumulative_accounts
+    FROM hourly
+),
+labeled AS (
+    SELECT event_hour, 'all' AS audience, active_accounts, web_sessions,
+           p95_amount, cumulative_accounts
+    FROM cumulative
+    UNION ALL
+    SELECT event_hour, 'web_only' AS audience, active_accounts, web_sessions,
+           p95_amount, cumulative_accounts
+    FROM cumulative
+    WHERE web_sessions > 0
+)
+SELECT
+    event_day,
+    audience,
+    MAX(event_hour) AS latest_hour,
+    SUM(active_accounts) AS active_accounts,
+    MAX(CASE WHEN is_latest THEN rolling_accounts END) AS latest_rolling_accounts
+FROM (
+    SELECT
+        CAST(l.event_hour AS DATE) AS event_day,
+        l.audience,
+        l.event_hour,
+        l.active_accounts,
+        COALESCE(l.p95_amount, 0.0) AS p95_amount,
+        SUM(l.active_accounts) OVER (
+            PARTITION BY l.audience
+            ORDER BY l.event_hour
+            ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+        ) AS rolling_accounts,
+        latest.latest_hour = l.event_hour AS is_latest
+    FROM labeled AS l
+    LEFT JOIN (
+        SELECT audience, MAX(event_hour) AS latest_hour
+        FROM labeled
+        GROUP BY audience
+    ) AS latest ON latest.audience = l.audience
+    WHERE l.event_hour >= (SELECT MIN(event_hour) FROM hourly)
+) AS report
+GROUP BY event_day, audience
+ORDER BY event_day DESC, audience
+LIMIT 500
+---
+
+# Recursive traversal feeding a polymorphic table function, followed by a
+# quantified scalar comparison and a window over the table-function result.
+WITH RECURSIVE walk(id, parent_id, depth, path) AS (
+    SELECT id, parent_id, 0, ARRAY[CAST(id AS VARCHAR)]
+    FROM catalog.tree
+    WHERE parent_id IS NULL
+    UNION ALL
+    SELECT c.id, c.parent_id, w.depth + 1, w.path || CAST(c.id AS VARCHAR)
+    FROM catalog.tree AS c
+    JOIN walk AS w ON c.parent_id = w.id
+    WHERE w.depth < 8
+),
+scored AS (
+    SELECT *
+    FROM TABLE(analysis.expand(
+        input => TABLE(
+            SELECT id, depth FROM walk WHERE depth BETWEEN 1 AND 6
+        ) AS w(id, depth)
+        PARTITION BY (depth)
+        PRUNE WHEN EMPTY
+        ORDER BY (id DESC NULLS LAST),
+        config => DESCRIPTOR(mode VARCHAR, threshold DOUBLE),
+        seed => 7
+    )) WITH ORDINALITY AS expanded(id, depth, score, ord)
+)
+SELECT
+    w.path,
+    e.*,
+    ROW_NUMBER() OVER (
+        PARTITION BY e.depth
+        ORDER BY e.score DESC, e.ord
+    ) AS score_rank
+FROM walk AS w
+JOIN scored AS e ON w.id = e.id
+WHERE e.score > ALL (
+    SELECT baseline_score
+    FROM analysis.baselines
+    WHERE baseline_depth = e.depth
+)
+ORDER BY w.depth, score_rank
+FETCH FIRST 100 ROWS WITH TIES
+---
+
+# Pattern recognition followed by a correlated lateral projection, nested
+# JSON_TABLE columns and an ordinality-preserving UNNEST.
+SELECT
+    m.account_id,
+    m.first_time,
+    m.last_time,
+    m.total,
+    j.ord AS item_ord,
+    j.item_id,
+    j.child_name,
+    u.item_id AS expanded_item_id,
+    u.item_ord AS expanded_ord
+FROM telemetry.events AS e
+MATCH_RECOGNIZE (
+    PARTITION BY account_id
+    ORDER BY event_time
+    MEASURES
+        FIRST(A.event_time) AS first_time,
+        LAST(B.event_time) AS last_time,
+        FINAL SUM(B.amount) AS total
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A B+ C?)
+    SUBSET AB = (A, B)
+    DEFINE
+        A AS amount > 0,
+        B AS amount >= PREV(amount),
+        C AS account_id IS NOT NULL
+) AS m
+CROSS JOIN LATERAL (
+    SELECT m.account_id, m.payload, m.total, m.first_time, m.last_time
+) AS selected
+CROSS JOIN JSON_TABLE(
+    selected.payload,
+    'lax $.items[*]' AS item
+    COLUMNS (
+        ord FOR ORDINALITY,
+        item_id BIGINT PATH '$.id' DEFAULT 0 ON EMPTY ERROR ON ERROR,
+        fallback_id BIGINT PATH '$.fallback_id' NULL ON EMPTY,
+        NESTED PATH '$.labels[*]' AS label COLUMNS (
+            child_name VARCHAR PATH '$.name' NULL ON EMPTY
+        )
+    )
+    PLAN (item OUTER label)
+    ERROR ON ERROR
+) AS j
+CROSS JOIN UNNEST(ARRAY[j.item_id, j.fallback_id]) WITH ORDINALITY
+    AS u(item_id, item_ord)
+WHERE m.total > 0
+  AND j.item_id IS NOT NULL
+ORDER BY m.account_id, j.ord, u.item_ord
+---
+
+# Mixed grouping sets, distinct aggregates, FILTER, LISTAGG, named windows,
+# correlated HAVING and the complete OFFSET/FETCH suffix.
+WITH order_lines AS (
+    SELECT
+        o.order_id,
+        o.customer_id,
+        o.status,
+        o.region,
+        l.product_id,
+        l.net_amount AS net,
+        CASE
+            WHEN l.net_amount >= 1000 THEN 'large'
+            WHEN l.net_amount >= 100 THEN 'medium'
+            ELSE 'small'
+        END AS bucket
+    FROM sales.orders AS o
+    JOIN sales.line_items AS l ON l.order_id = o.order_id
+    WHERE o.ship_date >= DATE '2026-01-01' - INTERVAL '90' DAY
+)
+SELECT
+    region,
+    bucket,
+    product_id,
+    GROUPING(region, bucket, product_id) AS grouping_mask,
+    COUNT(DISTINCT order_id) AS order_count,
+    SUM(net) FILTER (WHERE status = 'settled') AS settled_net,
+    LISTAGG(DISTINCT status, '|' ON OVERFLOW TRUNCATE '...' WITH COUNT)
+        WITHIN GROUP (ORDER BY status) AS statuses,
+    SUM(net) OVER w AS sliding_net,
+    AVG(net) OVER w2 AS reverse_average
+FROM order_lines
+WHERE customer_id IN (
+    SELECT customer_id
+    FROM sales.customers
+    WHERE region IS NOT NULL
+)
+GROUP BY GROUPING SETS (
+    (region, bucket, product_id),
+    (region, product_id),
+    (region),
+    ()
+)
+HAVING SUM(net) > 0
+    OR EXISTS (
+        SELECT 1
+        FROM sales.audit_log AS audit
+        WHERE audit.customer_id = order_lines.customer_id
+          AND audit.action = 'override'
+    )
+WINDOW
+    w AS (
+        PARTITION BY region
+        ORDER BY bucket
+        ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING
+    ),
+    w2 AS (w ORDER BY bucket DESC)
+ORDER BY region ASC NULLS FIRST, bucket DESC NULLS LAST
+OFFSET 1 ROW
+FETCH NEXT 20 ROWS ONLY
+---
+
+# Nested set operations exercise both explicit parentheses and INTERSECT's
+# higher precedence, with CORRESPONDING BY and a final anti-subquery.
+WITH expected AS (
+    SELECT account_id, amount FROM reconciliation.expected WHERE batch_id = 42
+),
+actual AS (
+    SELECT account_id, amount FROM reconciliation.actual WHERE batch_id = 42
+),
+audited AS (
+    SELECT account_id, amount FROM reconciliation.audited WHERE batch_id = 42
+),
+suppressed AS (
+    SELECT account_id, amount FROM reconciliation.suppressed
+)
+(
+    SELECT account_id, amount FROM expected
+    UNION ALL CORRESPONDING BY (account_id, amount)
+    SELECT account_id, amount FROM actual
+)
+INTERSECT DISTINCT
+(
+    SELECT account_id, amount FROM audited
+    EXCEPT
+    SELECT account_id, amount FROM suppressed
+)
+UNION ALL
+SELECT account_id, amount
+FROM actual AS a
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM suppressed AS s
+    WHERE s.account_id = a.account_id
+      AND s.amount = a.amount
+)
+ORDER BY account_id DESC NULLS LAST, amount
+OFFSET 2 ROWS
+FETCH NEXT 10 ROWS WITH TIES
+---
+
+# Query preludes combined with named CTEs, searched CASE, typed literals and
+# single-/multi-argument lambdas nested inside higher-order function calls.
+WITH SESSION query_max_memory = '4GB', analysis.locale = 'en_US'
+WITH FUNCTION clamp_amount(
+    x DECIMAL(12, 2),
+    lo DECIMAL(12, 2),
+    hi DECIMAL(12, 2)
+) RETURNS DECIMAL(12, 2)
+    DETERMINISTIC
+    RETURNS NULL ON NULL INPUT
+    SECURITY INVOKER
+    COMMENT 'Bounds a monetary amount'
+    RETURN CASE
+        WHEN x < lo THEN lo
+        WHEN x > hi THEN hi
+        ELSE x
+    END,
+FUNCTION bucket_label(score DOUBLE) RETURNS VARCHAR
+    LANGUAGE SQL
+    CALLED ON NULL INPUT
+    RETURN CASE
+        WHEN score >= 100 THEN 'gold'
+        WHEN score >= 10 THEN 'silver'
+        ELSE 'standard'
+    END
+WITH cleaned AS (
+    SELECT
+        order_id,
+        TRANSFORM(
+            items,
+            item -> clamp_amount(item.price, DECIMAL '0.00', DECIMAL '1000.00')
+        ) AS prices,
+        FILTER(items, item -> item.active) AS active_items
+    FROM sales.orders
+)
+SELECT
+    BUCKET_LABEL(REDUCE(prices, DOUBLE '0', (acc, x) -> acc + x, value -> value)) AS bucket,
+    COUNT(*) AS item_groups,
+    ARRAY_AGG(order_id ORDER BY order_id) AS order_ids,
+    SUM(CARDINALITY(active_items)) AS active_count
+FROM cleaned
+WHERE CARDINALITY(FILTER(prices, price -> price > 10)) > 0
+GROUP BY 1
+HAVING SUM(CARDINALITY(active_items)) > 0
+ORDER BY bucket
+LIMIT 20

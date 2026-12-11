@@ -292,6 +292,19 @@ struct Workload {
     std::string sql;
 };
 
+uint64_t count_tokens(std::string_view source) {
+    syn::Lexer lexer(source);
+    uint64_t count = 0;
+    for (;;) {
+        const syn::Token token = lexer.next_token();
+        if (token.type == syn::TokenType::kEof) {
+            break;
+        }
+        ++count;
+    }
+    return count;
+}
+
 bool validate(const Workload& w) {
     syn::Parser parser(w.sql);
     const syn::ParseResult parsed = parser.parse_statement();
@@ -356,18 +369,8 @@ int main(int argc, char** argv) {
     for (const Workload& w : workloads) {
         const double bytes = static_cast<double>(w.sql.size());
 
-        ankerl::nanobench::Bench().unit("B").batch(bytes).run("lex/" + w.name, [&] {
-            syn::Lexer lexer(w.sql);
-            uint64_t count = 0;
-            for (;;) {
-                const syn::Token token = lexer.next_token();
-                if (token.type == syn::TokenType::kEof) {
-                    break;
-                }
-                ++count;
-            }
-            ankerl::nanobench::doNotOptimizeAway(count);
-        });
+        ankerl::nanobench::Bench().unit("B").batch(bytes).run(
+            "lex/" + w.name, [&] { ankerl::nanobench::doNotOptimizeAway(count_tokens(w.sql)); });
 
         ankerl::nanobench::Bench().unit("B").batch(bytes).run("parse/" + w.name, [&] {
             syn::Parser parser(w.sql);

@@ -15,10 +15,12 @@
 // Authors: liubang (it.liubang@gmail.com)
 // Created: 2026/09/14 13:44
 
+#include <stdexcept>
 #include <string>
 
 #include "cpp/pl/prism/dialect/dialect.h"
 #include "cpp/pl/prism/printer/sql_printer.h"
+#include "cpp/pl/prism/syntax/ast_dump.h"
 #include "cpp/pl/prism/syntax/parser.h"
 #include "gtest/gtest.h"
 
@@ -39,6 +41,28 @@ std::string print_stmt(std::string_view sql, const dialect::Dialect& d = dialect
     const syntax::ParseResult result = parser.parse_statement();
     EXPECT_TRUE(result.ok()) << sql;
     return print(result.root, d);
+}
+
+void expect_statement_round_trip(std::string_view sql) {
+    syntax::Parser first_parser(sql);
+    const syntax::ParseResult first = first_parser.parse_statement();
+    ASSERT_TRUE(first.ok()) << sql;
+    const std::string printed = print(first.root);
+    syntax::Parser second_parser(printed);
+    const syntax::ParseResult second = second_parser.parse_statement();
+    ASSERT_TRUE(second.ok()) << printed;
+    EXPECT_EQ(syntax::dump(first.root), syntax::dump(second.root)) << printed;
+}
+
+void expect_expression_round_trip(std::string_view sql) {
+    syntax::Parser first_parser(sql);
+    const syntax::ParseResult first = first_parser.parse_expression();
+    ASSERT_TRUE(first.ok()) << sql;
+    const std::string printed = print(first.root);
+    syntax::Parser second_parser(printed);
+    const syntax::ParseResult second = second_parser.parse_expression();
+    ASSERT_TRUE(second.ok()) << printed;
+    EXPECT_EQ(syntax::dump(first.root), syntax::dump(second.root)) << printed;
 }
 
 TEST(SqlPrinter, MinimalParens) {
@@ -82,6 +106,41 @@ TEST(SqlPrinter, BetweenSymmetry) {
     EXPECT_EQ("a BETWEEN 1 AND 2", print_expr("a BETWEEN ASYMMETRIC 1 AND 2"));
     EXPECT_EQ("a BETWEEN SYMMETRIC 2 AND 1", print_expr("a BETWEEN SYMMETRIC 2 AND 1"));
     EXPECT_EQ("a NOT BETWEEN 1 AND 2", print_expr("a NOT BETWEEN 1 AND 2"));
+}
+
+TEST(SqlPrinter, NamedAndMethodCalls) {
+    EXPECT_EQ("substr(string => 'hello', \"from\" => 2)",
+              print_expr("substr(string => 'hello', \"from\" => 2)"));
+    EXPECT_EQ("bigint::parse(value => '42')", print_expr("bigint::parse(value => '42')"));
+    EXPECT_EQ("('hello').length()", print_expr("('hello').length()"));
+    EXPECT_EQ("(upper('a')).length()", print_expr("upper('a').length()"));
+    EXPECT_EQ("(x).contains(element => 1)", print_expr("(x).contains(element => 1)"));
+    EXPECT_EQ("(SELECT 1).length()", print_expr("(SELECT 1).length()"));
+    EXPECT_EQ("(SELECT 1).a().b()", print_expr("(SELECT 1).a().b()"));
+    EXPECT_EQ("(SELECT 1)[1].m()", print_expr("(SELECT 1)[1].m()"));
+    EXPECT_EQ("(SELECT 1).x.m()", print_expr("(SELECT 1).x.m()"));
+    for (std::string_view sql : {"f(1, 2, x => 3)",
+                                 "substr(string => 'hello', \"from\" => 2)",
+                                 "cat.sch.t::method()",
+                                 "t::from()",
+                                 "bigint::parse(value => '42')",
+                                 "('hello').length()",
+                                 "upper('a').length()",
+                                 "(x).contains(element => 1)",
+                                 "(1).select()",
+                                 "(SELECT 1).length()",
+                                 "(SELECT 1).a().b()",
+                                 "(SELECT 1)[1].m()",
+                                 "(SELECT 1).x.m()",
+                                 "unique(x)",
+                                 "UNIQUE((SELECT 1))",
+                                 "unique((SELECT 1), 2)",
+                                 "unique((SELECT 1) + 1)",
+                                 "() -> x",
+                                 "UNIQUE (SELECT a, b FROM t)",
+                                 "NOT UNIQUE (SELECT a FROM t)"}) {
+        expect_expression_round_trip(sql);
+    }
 }
 
 TEST(SqlPrinter, WindowFunctions) {
@@ -141,6 +200,49 @@ TEST(SqlPrinter, RelationParens) {
               print_stmt("SELECT * FROM UNNEST(a) WITH ORDINALITY u(x, ord)"));
 }
 
+TEST(SqlPrinter, NearestRoundTrip) {
+    const std::string sql = "SELECT * FROM trades CROSS JOIN NEAREST (FROM quotes "
+                            "WHERE quotes.symbol = trades.symbol MATCH quotes.ts <= trades.ts)";
+    EXPECT_EQ(sql, print_stmt(sql));
+    expect_statement_round_trip(sql);
+    expect_statement_round_trip(
+        "SELECT * FROM NEAREST (FROM quotes MATCH quotes.ts <= trades.ts) n");
+    expect_statement_round_trip("SELECT * FROM NEAREST (FROM quotes WHERE true "
+                                "MATCH UNIQUE (SELECT a FROM t))");
+    expect_statement_round_trip("SELECT * FROM NEAREST (FROM quotes "
+                                "WHERE ROW(quotes.symbol) MATCH (SELECT symbol FROM quotes) "
+                                "MATCH true)");
+    expect_statement_round_trip("SELECT * FROM NEAREST (FROM (quotes match) MATCH true)");
+    expect_statement_round_trip("SELECT * FROM NEAREST (FROM q match MATCH + true)");
+}
+
+TEST(SqlPrinter, TableFunctionArgumentRoundTrip) {
+    const std::string sql = "SELECT * FROM TABLE(f(input => TABLE(t) PARTITION BY (x, y) "
+                            "PRUNE WHEN EMPTY ORDER BY (x, y)))";
+    EXPECT_EQ("SELECT * FROM TABLE(f(input => TABLE(t) PARTITION BY (x, y) "
+              "PRUNE WHEN EMPTY ORDER BY (x, y)))",
+              print_stmt(sql));
+    expect_statement_round_trip(sql);
+    expect_statement_round_trip(
+        "SELECT * FROM TABLE(f(input => TABLE(t) PARTITION BY () ORDER BY x))");
+}
+
+TEST(SqlPrinter, CompoundRelationRoundTrip) {
+    const std::string match_recognize = "SELECT * FROM (a JOIN b ON a.id = b.id) "
+                                        "MATCH_RECOGNIZE (PATTERN (A) DEFINE A AS true)";
+    EXPECT_EQ("SELECT * FROM (a INNER JOIN b ON a.id = b.id) "
+              "MATCH_RECOGNIZE (PATTERN (A) DEFINE A AS TRUE)",
+              print_stmt(match_recognize));
+    expect_statement_round_trip(match_recognize);
+    expect_statement_round_trip("SELECT * FROM (a JOIN b ON a.id = b.id) TABLESAMPLE SYSTEM (10)");
+}
+
+TEST(SqlPrinter, MultipleSessionPropertiesSharePrefix) {
+    EXPECT_EQ("WITH SESSION a = 1, b = 2 SELECT 1",
+              print_stmt("WITH SESSION a = 1, b = 2 SELECT 1"));
+    expect_statement_round_trip("WITH SESSION a = 1, b = 2 SELECT 1");
+}
+
 TEST(SqlPrinter, SetOperationParens) {
     EXPECT_EQ("(SELECT 1 UNION SELECT 2) INTERSECT SELECT 3",
               print_stmt("(SELECT 1 UNION SELECT 2) INTERSECT SELECT 3"));
@@ -190,10 +292,26 @@ TEST(SqlPrinter, SparkIlikeRewrite) {
     EXPECT_EQ("SELECT a ILIKE 'x%' FROM t", print_stmt("SELECT a ILIKE 'x%' FROM t"));
 }
 
-TEST(SqlPrinter, SparkTryCastFallback) {
-    EXPECT_EQ("SELECT CAST(x AS DECIMAL(10, 2)) FROM t",
+TEST(SqlPrinter, SparkTryCastPreservesSemantics) {
+    EXPECT_EQ("SELECT TRY_CAST(x AS DECIMAL(10, 2)) FROM t",
               print_stmt("SELECT TRY_CAST(x AS DECIMAL(10,2)) FROM t", dialect::spark()));
     EXPECT_EQ("SELECT TRY_CAST(x AS INT) FROM t", print_stmt("SELECT TRY_CAST(x AS INT) FROM t"));
+    const dialect::Dialect without_try_cast{
+        .name = "without-try-cast", .identifier_quote = '"', .ilike = true, .try_cast = false};
+    EXPECT_THROW(print_expr("TRY_CAST(x AS INTEGER)", without_try_cast), std::invalid_argument);
+}
+
+TEST(SqlPrinter, Trino476ScalarAndTemporalForms) {
+    EXPECT_EQ("CURRENT_TIMESTAMP(6)", print_expr("current_timestamp(6)"));
+    EXPECT_EQ("CURRENT_ROLE", print_expr("current_role"));
+    EXPECT_EQ("EXTRACT(DAY_OF_MONTH FROM x)", print_expr("extract(day_of_month from x)"));
+    EXPECT_EQ("NORMALIZE(x)", print_expr("normalize(x)"));
+    EXPECT_EQ("NORMALIZE(x, NFKC)", print_expr("normalize(x, nfkc)"));
+    EXPECT_EQ("DOUBLE PRECISION 'abc'", print_expr("double precision 'abc'"));
+    EXPECT_EQ("lead(x, 1) IGNORE NULLS OVER ()", print_expr("lead(x, 1) ignore nulls over ()"));
+    EXPECT_EQ("RUNNING last(x, 1)", print_expr("running last(x, 1)"));
+    EXPECT_EQ("SELECT * FROM t FOR VERSION AS OF 'v1'",
+              print_stmt("select * from t for version as of 'v1'"));
 }
 
 } // namespace

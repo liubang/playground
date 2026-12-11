@@ -93,6 +93,11 @@ Relation* Parser::parse_relation_primary() {
             relation = parse_relation();
             expect(TokenType::kRParen, "')' after parenthesized relation");
         }
+    } else if (at(TokenType::kKwTable) && peek(1).type == TokenType::kLParen) {
+        advance();
+        relation = parse_table_function(loc);
+    } else if (at(TokenType::kKwJsonTable)) {
+        relation = parse_json_table(loc);
     } else if (at(TokenType::kKwUnnest)) {
         advance();
         expect(TokenType::kLParen, "'(' after UNNEST");
@@ -110,6 +115,8 @@ Relation* Parser::parse_relation_primary() {
             with_ordinality = true;
         }
         relation = make<Unnest>(loc, make_list(expressions), with_ordinality);
+    } else if (at_soft("nearest") && peek(1).type == TokenType::kLParen) {
+        relation = parse_nearest(loc);
     } else if (at_soft("lateral")) {
         advance();
         expect(TokenType::kLParen, "'(' after LATERAL");
@@ -118,23 +125,132 @@ Relation* Parser::parse_relation_primary() {
         relation = make<Lateral>(loc, query);
     } else {
         relation = make<Table>(loc, parse_qualified_name());
-        if (at_soft("tablesample")) {
-            advance();
-            SampleType sample_type = SampleType::kBernoulli;
-            if (match_soft("bernoulli")) {
-                sample_type = SampleType::kBernoulli;
-            } else if (match_soft("system")) {
-                sample_type = SampleType::kSystem;
+        if (match(TokenType::kKwFor)) {
+            QueryRangeType range_type = QueryRangeType::kTimestamp;
+            if (match_soft("timestamp")) {
+                range_type = QueryRangeType::kTimestamp;
+            } else if (match_soft("version")) {
+                range_type = QueryRangeType::kVersion;
             } else {
-                fail(cur(), "expected BERNOULLI or SYSTEM after TABLESAMPLE");
+                fail(cur(), "expected TIMESTAMP or VERSION after FOR");
             }
-            expect(TokenType::kLParen, "'(' after TABLESAMPLE type");
-            Expression* percentage = parse_expr();
-            expect(TokenType::kRParen, "')' after TABLESAMPLE percentage");
-            relation = make<TableSample>(loc, relation, sample_type, percentage);
+            expect(TokenType::kKwAs, "AS in temporal table clause");
+            if (!match_soft("of")) {
+                fail(cur(), "expected OF after AS");
+            }
+            auto* table = relation->as<Table>();
+            table->query_period = make<QueryPeriod>(loc, range_type, parse_expr());
         }
     }
-    return maybe_alias(relation);
+    relation = maybe_alias(relation);
+    if (at_soft("match_recognize")) {
+        relation = parse_match_recognize(loc, relation);
+        relation = maybe_alias(relation);
+    }
+    if (at_soft("tablesample")) {
+        advance();
+        SampleType sample_type = SampleType::kBernoulli;
+        if (match_soft("bernoulli")) {
+            sample_type = SampleType::kBernoulli;
+        } else if (match_soft("system")) {
+            sample_type = SampleType::kSystem;
+        } else {
+            fail(cur(), "expected BERNOULLI or SYSTEM after TABLESAMPLE");
+        }
+        expect(TokenType::kLParen, "'(' after TABLESAMPLE type");
+        Expression* percentage = parse_expr();
+        expect(TokenType::kRParen, "')' after TABLESAMPLE percentage");
+        relation = make<TableSample>(loc, relation, sample_type, percentage);
+        relation = maybe_alias(relation);
+    }
+    return relation;
+}
+
+Relation* Parser::parse_nearest(SourceLocation loc) {
+    advance(); // NEAREST
+    expect(TokenType::kLParen, "'(' after NEAREST");
+    expect(TokenType::kKwFrom, "FROM after NEAREST");
+
+    const uint32_t input_start = pos_;
+    const size_t initial_error_count = errors_.size();
+    uint32_t end = static_cast<uint32_t>(tokens_.size() - 1);
+    uint32_t depth = 0;
+    std::vector<uint32_t> match_candidates;
+    for (uint32_t i = pos_; i < tokens_.size(); ++i) {
+        const Token& token = tokens_[i];
+        if (token.type == TokenType::kLParen) {
+            ++depth;
+            continue;
+        }
+        if (token.type == TokenType::kRParen) {
+            if (depth == 0) {
+                end = i;
+                break;
+            }
+            --depth;
+            continue;
+        }
+        const bool soft_match =
+            (token.type == TokenType::kIdentifier || is_non_reserved_keyword(token.type)) &&
+            iequals(token.text(source_), "match");
+        if (depth == 0 && soft_match) {
+            match_candidates.push_back(i);
+        }
+    }
+
+    if (match_candidates.empty()) {
+        parse_relation();
+        if (match(TokenType::kKwWhere)) {
+            parse_expr();
+        }
+        fail(cur(), "expected MATCH in NEAREST");
+    }
+
+    // MATCH is a soft keyword shared by aliases, row-match predicates and the
+    // NEAREST delimiter. First parse greedily so a relation alias named MATCH
+    // wins over an earlier possible delimiter. If that leaves no delimiter,
+    // backtrack over candidates at this parenthesis level and suppress only
+    // the candidate token in maybe_alias/parse_predicate_tail.
+    for (size_t attempt = 0; attempt <= match_candidates.size(); ++attempt) {
+        const bool greedy = attempt == 0;
+        const uint32_t candidate =
+            greedy ? std::numeric_limits<uint32_t>::max() : match_candidates[attempt - 1];
+        pos_ = input_start;
+        errors_.resize(initial_error_count);
+        const uint32_t previous_delimiter = nearest_match_delimiter_;
+        nearest_match_delimiter_ = greedy ? previous_delimiter : candidate;
+        try {
+            Relation* input = parse_relation();
+            Expression* where = nullptr;
+            if (match(TokenType::kKwWhere)) {
+                where = parse_expr();
+            }
+            const bool at_delimiter =
+                greedy ? at_soft("match") &&
+                             std::find(match_candidates.begin(), match_candidates.end(), pos_) !=
+                                 match_candidates.end()
+                       : pos_ == candidate;
+            if (!at_delimiter) {
+                nearest_match_delimiter_ = previous_delimiter;
+                continue;
+            }
+            advance(); // MATCH delimiter
+            Expression* match_expression = parse_expr();
+            if (pos_ != end) {
+                nearest_match_delimiter_ = previous_delimiter;
+                continue;
+            }
+            expect(TokenType::kRParen, "')' after NEAREST");
+            nearest_match_delimiter_ = previous_delimiter;
+            return make<Nearest>(loc, input, where, match_expression);
+        } catch (const ParseAbort&) {
+            nearest_match_delimiter_ = previous_delimiter;
+        }
+    }
+
+    pos_ = end;
+    errors_.resize(initial_error_count);
+    fail(cur(), "expected valid relation, WHERE expression and MATCH expression in NEAREST");
 }
 
 Relation* Parser::maybe_alias(Relation* relation) {
@@ -143,7 +259,11 @@ Relation* Parser::maybe_alias(Relation* relation) {
     if (match(TokenType::kKwAs)) {
         alias = parse_name_part();
         has_alias = true;
-    } else if (at_name() && !at_soft("offset") && !at_soft("fetch") && !at_soft("window")) {
+    } else if (at_name() && !at_soft("offset") && !at_soft("fetch") && !at_soft("limit") &&
+               !at_soft("window") && !at_soft("partition") && !at_soft("order") &&
+               !at_soft("prune") && !at_soft("keep") && !at_soft("plan") && !at_soft("error") &&
+               !at_soft("match_recognize") && !at_soft("tablesample") &&
+               pos_ != nearest_match_delimiter_) {
         alias = parse_name_part();
         has_alias = true;
     }

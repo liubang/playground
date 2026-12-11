@@ -18,6 +18,7 @@
 #include "cpp/pl/prism/printer/sql_printer.h"
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -35,24 +36,48 @@ using syntax::BetweenPredicate;
 using syntax::BetweenSymmetry;
 using syntax::BooleanTestPredicate;
 using syntax::BooleanTestType;
+using syntax::CallArgument;
 using syntax::Cast;
 using syntax::ComparisonExpression;
 using syntax::ComparisonOp;
+using syntax::CurrentDateTime;
+using syntax::CurrentDateTimeKind;
 using syntax::DereferenceExpression;
+using syntax::EmptyMatchBehavior;
 using syntax::Explain;
 using syntax::Expression;
+using syntax::ExtractExpression;
 using syntax::FrameBound;
 using syntax::FrameBoundType;
 using syntax::FrameType;
 using syntax::FunctionCall;
+using syntax::FunctionSecurity;
 using syntax::GroupingOperation;
 using syntax::Identifier;
+using syntax::InlineFunction;
+using syntax::InlineFunctionParameter;
+using syntax::InlineFunctionProperty;
 using syntax::InListExpression;
 using syntax::InPredicate;
 using syntax::IntervalLiteral;
 using syntax::IsNullPredicate;
 using syntax::Join;
 using syntax::JoinType;
+using syntax::JsonExistsBehavior;
+using syntax::JsonExpression;
+using syntax::JsonFormat;
+using syntax::JsonFunctionKind;
+using syntax::JsonMember;
+using syntax::JsonPathInvocation;
+using syntax::JsonPathParameter;
+using syntax::JsonQueryBehavior;
+using syntax::JsonQuotesBehavior;
+using syntax::JsonTable;
+using syntax::JsonTableColumn;
+using syntax::JsonTableColumnKind;
+using syntax::JsonValueBehavior;
+using syntax::JsonValueExpression;
+using syntax::JsonWrapperBehavior;
 using syntax::LambdaExpression;
 using syntax::Lateral;
 using syntax::LikePredicate;
@@ -60,34 +85,55 @@ using syntax::ListaggExpression;
 using syntax::LogicalBinaryExpression;
 using syntax::LogicalOp;
 using syntax::MatchPredicate;
+using syntax::MatchRecognize;
 using syntax::MatchType;
+using syntax::MeasureDefinition;
+using syntax::MeasureExpression;
+using syntax::MethodCall;
 using syntax::NamePart;
+using syntax::Nearest;
 using syntax::Node;
 using syntax::NodeKind;
+using syntax::NormalForm;
+using syntax::NormalizeExpression;
 using syntax::NotExpression;
+using syntax::NullInputBehavior;
 using syntax::NullOrdering;
+using syntax::NullTreatment;
 using syntax::NumberLiteral;
 using syntax::Ordering;
 using syntax::OverflowBehavior;
 using syntax::OverflowCount;
 using syntax::OverlayExpression;
+using syntax::PatternSkip;
 using syntax::PositionExpression;
+using syntax::ProcessingMode;
 using syntax::QuantifiedComparisonExpression;
 using syntax::Quantifier;
 using syntax::Query;
+using syntax::QueryExtension;
+using syntax::QueryRangeType;
 using syntax::QuerySpecification;
 using syntax::Row;
+using syntax::RowsPerMatch;
 using syntax::SampleType;
 using syntax::SearchedCaseExpression;
+using syntax::SessionProperty;
 using syntax::SetOp;
 using syntax::SetOperation;
 using syntax::SimpleCaseExpression;
+using syntax::SkipTo;
 using syntax::SortItem;
+using syntax::StaticMethodCall;
 using syntax::StringLiteral;
 using syntax::SubqueryExpression;
 using syntax::SubscriptExpression;
+using syntax::SubsetDefinition;
 using syntax::SubstringExpression;
 using syntax::Table;
+using syntax::TableFunction;
+using syntax::TableFunctionArgument;
+using syntax::TableFunctionArgumentKind;
 using syntax::TableSample;
 using syntax::TableSubquery;
 using syntax::TimeZoneSpec;
@@ -95,8 +141,10 @@ using syntax::TrimExpression;
 using syntax::TrimSpec;
 using syntax::TypedLiteral;
 using syntax::TypeName;
+using syntax::UniquePredicate;
 using syntax::Unnest;
 using syntax::Values;
+using syntax::VariableDefinition;
 using syntax::WhenClause;
 using syntax::Window;
 using syntax::WindowDefinition;
@@ -143,6 +191,14 @@ const char* comparison_op_symbol(ComparisonOp op) {
     return "?";
 }
 
+bool is_chained_postfix_receiver(const Expression* e) {
+    if (e->kind == NodeKind::kDereference) {
+        return is_chained_postfix_receiver(e->as<DereferenceExpression>()->base);
+    }
+    return e->kind == NodeKind::kSubqueryExpression || e->kind == NodeKind::kMethodCall ||
+           e->kind == NodeKind::kSubscript;
+}
+
 uint8_t precedence(const Expression* e) {
     switch (e->kind) {
         case NodeKind::kLambda:
@@ -161,6 +217,7 @@ uint8_t precedence(const Expression* e) {
         case NodeKind::kBooleanTest:
         case NodeKind::kQuantifiedComparison:
         case NodeKind::kMatchPredicate:
+        case NodeKind::kUnique:
             return kPrecPredicate;
         case NodeKind::kArithmeticBinary:
             switch (e->as<ArithmeticBinaryExpression>()->op) {
@@ -179,6 +236,7 @@ uint8_t precedence(const Expression* e) {
             return kPrecUnary;
         case NodeKind::kSubscript:
         case NodeKind::kDereference:
+        case NodeKind::kMethodCall:
         case NodeKind::kAtTimeZone:
             return kPrecPostfix;
         default:
@@ -198,6 +256,11 @@ public:
 private:
     void append(std::string_view s) { out_.append(s); }
     void space() { out_.push_back(' '); }
+    void sep() {
+        if (!out_.empty() && out_.back() != ' ' && out_.back() != '(') {
+            space();
+        }
+    }
 
     void expr(const Expression* e, uint8_t min_prec) {
         const bool parens = precedence(e) < min_prec;
@@ -307,6 +370,14 @@ private:
         }
     }
 
+    void expression_list(const AstList<Expression*>& items) {
+        for (uint32_t i = 0; i < items.size; ++i) {
+            if (i > 0)
+                append(", ");
+            expr(items[i], 0);
+        }
+    }
+
     void sort_list(const AstList<SortItem*>& items) {
         for (uint32_t i = 0; i < items.size; ++i) {
             if (i > 0) {
@@ -362,6 +433,111 @@ private:
     }
 
     // The body of a window specification, without the enclosing parens.
+    void pattern_skip(const PatternSkip& skip) {
+        if (skip.skip_to == SkipTo::kNone)
+            return;
+        append("AFTER MATCH SKIP ");
+        switch (skip.skip_to) {
+            case SkipTo::kNextRow:
+                append("TO NEXT ROW");
+                break;
+            case SkipTo::kPastLastRow:
+                append("PAST LAST ROW");
+                break;
+            case SkipTo::kFirst:
+                append("TO FIRST ");
+                name_part(skip.variable);
+                break;
+            case SkipTo::kLast:
+                append("TO LAST ");
+                name_part(skip.variable);
+                break;
+            case SkipTo::kVariable:
+                append("TO ");
+                name_part(skip.variable);
+                break;
+            case SkipTo::kNone:
+                break;
+        }
+    }
+
+    template <typename T>
+    void pattern_clauses(const T* n, const WindowFrame* pattern_frame = nullptr) {
+        if (!n->measures.empty()) {
+            sep();
+            append("MEASURES ");
+            for (uint32_t i = 0; i < n->measures.size; ++i) {
+                if (i > 0)
+                    append(", ");
+                expr(n->measures[i]->expression, 0);
+                append(" AS ");
+                name_part(n->measures[i]->name);
+            }
+        }
+        if (n->rows_per_match != RowsPerMatch::kUnspecified) {
+            sep();
+            if (n->rows_per_match == RowsPerMatch::kOne) {
+                append("ONE ROW PER MATCH");
+            } else {
+                append("ALL ROWS PER MATCH");
+                switch (n->empty_match_behavior) {
+                    case EmptyMatchBehavior::kShow:
+                        append(" SHOW EMPTY MATCHES");
+                        break;
+                    case EmptyMatchBehavior::kOmit:
+                        append(" OMIT EMPTY MATCHES");
+                        break;
+                    case EmptyMatchBehavior::kWithUnmatched:
+                        append(" WITH UNMATCHED ROWS");
+                        break;
+                    case EmptyMatchBehavior::kUnspecified:
+                        break;
+                }
+            }
+        }
+        if (pattern_frame != nullptr) {
+            sep();
+            frame(pattern_frame);
+        }
+        if (n->after_match.skip_to != SkipTo::kNone) {
+            sep();
+            pattern_skip(n->after_match);
+        }
+        if (n->seek) {
+            sep();
+            append("SEEK");
+        }
+        if (n->has_pattern) {
+            sep();
+            append("PATTERN (");
+            append(n->pattern);
+            out_.push_back(')');
+        }
+        if (!n->subsets.empty()) {
+            sep();
+            append("SUBSET ");
+            for (uint32_t i = 0; i < n->subsets.size; ++i) {
+                if (i > 0)
+                    append(", ");
+                name_part(n->subsets[i]->name);
+                append(" = (");
+                name_list(n->subsets[i]->variables);
+                out_.push_back(')');
+            }
+        }
+        if (!n->variables.empty()) {
+            sep();
+            append("DEFINE ");
+            for (uint32_t i = 0; i < n->variables.size; ++i) {
+                if (i > 0)
+                    append(", ");
+                name_part(n->variables[i]->name);
+                append(" AS ");
+                expr(n->variables[i]->expression, 0);
+            }
+        }
+    }
+
     void window_contents(const Window* w) {
         bool first = true;
         const auto sep = [&]() {
@@ -389,15 +565,235 @@ private:
             append("ORDER BY ");
             sort_list(w->order_by);
         }
-        if (w->frame != nullptr) {
-            sep();
-            frame(w->frame);
-        }
+        pattern_clauses(w, w->frame);
     }
 
     // Expressions.
 
+    void json_representation(JsonFormat format) {
+        append("FORMAT JSON");
+        switch (format) {
+            case JsonFormat::kJson:
+                break;
+            case JsonFormat::kUtf8:
+                append(" ENCODING UTF8");
+                break;
+            case JsonFormat::kUtf16:
+                append(" ENCODING UTF16");
+                break;
+            case JsonFormat::kUtf32:
+                append(" ENCODING UTF32");
+                break;
+        }
+    }
+
+    void json_value(const JsonValueExpression* value) {
+        expr(value->value, 0);
+        if (value->explicit_format) {
+            space();
+            json_representation(value->format);
+        }
+    }
+
+    void json_path(const JsonPathInvocation* path) {
+        json_value(path->input);
+        append(", ");
+        append(path->path);
+        if (path->has_path_name) {
+            append(" AS ");
+            name_part(path->path_name);
+        }
+        if (!path->parameters.empty()) {
+            append(" PASSING ");
+            for (uint32_t i = 0; i < path->parameters.size; ++i) {
+                if (i > 0)
+                    append(", ");
+                const JsonPathParameter* parameter = path->parameters[i];
+                json_value(parameter->value);
+                append(" AS ");
+                name_part(parameter->name);
+            }
+        }
+    }
+
+    void json_value_behavior(JsonValueBehavior behavior, const Expression* default_value) {
+        switch (behavior) {
+            case JsonValueBehavior::kNull:
+                append("NULL");
+                break;
+            case JsonValueBehavior::kError:
+                append("ERROR");
+                break;
+            case JsonValueBehavior::kDefault:
+                append("DEFAULT ");
+                expr(default_value, 0);
+                break;
+        }
+    }
+
+    void json_query_behavior(JsonQueryBehavior behavior) {
+        switch (behavior) {
+            case JsonQueryBehavior::kNull:
+                append("NULL");
+                break;
+            case JsonQueryBehavior::kError:
+                append("ERROR");
+                break;
+            case JsonQueryBehavior::kEmptyArray:
+                append("EMPTY ARRAY");
+                break;
+            case JsonQueryBehavior::kEmptyObject:
+                append("EMPTY OBJECT");
+                break;
+        }
+    }
+
+    void json_expression(const JsonExpression* n) {
+        switch (n->function_kind) {
+            case JsonFunctionKind::kConstructor:
+                append("JSON(");
+                break;
+            case JsonFunctionKind::kExists:
+                append("JSON_EXISTS(");
+                break;
+            case JsonFunctionKind::kValue:
+                append("JSON_VALUE(");
+                break;
+            case JsonFunctionKind::kQuery:
+                append("JSON_QUERY(");
+                break;
+            case JsonFunctionKind::kObject:
+                append("JSON_OBJECT(");
+                break;
+            case JsonFunctionKind::kArray:
+                append("JSON_ARRAY(");
+                break;
+        }
+        if (n->function_kind == JsonFunctionKind::kConstructor) {
+            json_value(n->input);
+            out_.push_back(')');
+            return;
+        }
+        if (n->invocation != nullptr) {
+            json_path(n->invocation);
+        }
+        if (n->function_kind == JsonFunctionKind::kObject ||
+            n->function_kind == JsonFunctionKind::kArray) {
+            for (uint32_t i = 0; i < n->members.size; ++i) {
+                if (i > 0)
+                    append(", ");
+                const JsonMember* member = n->members[i];
+                if (member->key != nullptr) {
+                    append("KEY ");
+                    expr(member->key, 0);
+                    append(" VALUE ");
+                }
+                json_value(member->value);
+            }
+        }
+        if (n->returning != nullptr && n->function_kind != JsonFunctionKind::kObject &&
+            n->function_kind != JsonFunctionKind::kArray) {
+            append(" RETURNING ");
+            type(n->returning);
+            if (n->has_output_format) {
+                space();
+                json_representation(n->output_format);
+            }
+        }
+        switch (n->function_kind) {
+            case JsonFunctionKind::kExists:
+                switch (n->exists_error) {
+                    case JsonExistsBehavior::kFalse:
+                        append(" FALSE ON ERROR");
+                        break;
+                    case JsonExistsBehavior::kTrue:
+                        append(" TRUE ON ERROR");
+                        break;
+                    case JsonExistsBehavior::kUnknown:
+                        append(" UNKNOWN ON ERROR");
+                        break;
+                    case JsonExistsBehavior::kError:
+                        append(" ERROR ON ERROR");
+                        break;
+                }
+                break;
+            case JsonFunctionKind::kValue:
+                space();
+                json_value_behavior(n->empty_value_behavior, n->empty_default);
+                append(" ON EMPTY ");
+                json_value_behavior(n->error_value_behavior, n->error_default);
+                append(" ON ERROR");
+                break;
+            case JsonFunctionKind::kQuery:
+                if (n->explicit_wrapper) {
+                    switch (n->wrapper) {
+                        case JsonWrapperBehavior::kWithout:
+                            append(" WITHOUT ARRAY WRAPPER");
+                            break;
+                        case JsonWrapperBehavior::kConditional:
+                            append(" WITH CONDITIONAL ARRAY WRAPPER");
+                            break;
+                        case JsonWrapperBehavior::kUnconditional:
+                            append(" WITH UNCONDITIONAL ARRAY WRAPPER");
+                            break;
+                    }
+                }
+                if (n->has_quotes) {
+                    append(n->quotes == JsonQuotesBehavior::kKeep
+                               ? " KEEP QUOTES ON SCALAR STRING"
+                               : " OMIT QUOTES ON SCALAR STRING");
+                }
+                space();
+                json_query_behavior(n->empty_query_behavior);
+                append(" ON EMPTY ");
+                json_query_behavior(n->error_query_behavior);
+                append(" ON ERROR");
+                break;
+            case JsonFunctionKind::kObject:
+            case JsonFunctionKind::kArray:
+                if (n->explicit_null_clause) {
+                    append(n->null_on_null ? " NULL ON NULL" : " ABSENT ON NULL");
+                }
+                if (n->function_kind == JsonFunctionKind::kObject && n->explicit_unique_clause) {
+                    append(n->unique_keys ? " WITH UNIQUE KEYS" : " WITHOUT UNIQUE KEYS");
+                }
+                break;
+            case JsonFunctionKind::kConstructor:
+                break;
+        }
+        if (n->returning != nullptr && (n->function_kind == JsonFunctionKind::kObject ||
+                                        n->function_kind == JsonFunctionKind::kArray)) {
+            append(" RETURNING ");
+            type(n->returning);
+            if (n->has_output_format) {
+                space();
+                json_representation(n->output_format);
+            }
+        }
+        out_.push_back(')');
+    }
+
+    void call_argument(const CallArgument* argument) {
+        if (argument->has_name) {
+            name_part(argument->name);
+            append(" => ");
+        }
+        expr(argument->value, 0);
+    }
+
+    void call_arguments(const AstList<CallArgument*>& arguments) {
+        for (uint32_t i = 0; i < arguments.size; ++i) {
+            if (i > 0) {
+                append(", ");
+            }
+            call_argument(arguments[i]);
+        }
+    }
+
     void function_call(const FunctionCall* n) {
+        if (n->processing_mode != ProcessingMode::kNone) {
+            append(n->processing_mode == ProcessingMode::kRunning ? "RUNNING " : "FINAL ");
+        }
         name_parts(n->name);
         out_.push_back('(');
         if (n->wildcard) {
@@ -406,12 +802,7 @@ private:
             if (n->distinct) {
                 append("DISTINCT ");
             }
-            for (uint32_t i = 0; i < n->args.size; ++i) {
-                if (i > 0) {
-                    append(", ");
-                }
-                expr(n->args[i], 0);
-            }
+            call_arguments(n->args);
             if (!n->order_by.empty()) {
                 if (!n->args.empty() || n->distinct) {
                     space();
@@ -425,6 +816,10 @@ private:
             append(" FILTER (WHERE ");
             expr(n->filter, 0);
             out_.push_back(')');
+        }
+        if (n->null_treatment != NullTreatment::kNone) {
+            append(n->null_treatment == NullTreatment::kIgnore ? " IGNORE NULLS"
+                                                               : " RESPECT NULLS");
         }
         if (n->window != nullptr) {
             append(" OVER (");
@@ -466,6 +861,19 @@ private:
         append(") WITHIN GROUP (ORDER BY ");
         sort_list(n->order_by);
         out_.push_back(')');
+        if (n->filter != nullptr) {
+            append(" FILTER (WHERE ");
+            expr(n->filter, 0);
+            out_.push_back(')');
+        }
+        if (n->window != nullptr) {
+            append(" OVER (");
+            window_contents(n->window);
+            out_.push_back(')');
+        } else if (n->has_window_ref) {
+            append(" OVER ");
+            name_part(n->window_ref);
+        }
     }
 
     void like(const LikePredicate* n) {
@@ -591,6 +999,100 @@ private:
                 append(n->value);
                 break;
             }
+            case NodeKind::kCurrentDateTime: {
+                const auto* n = e->as<CurrentDateTime>();
+                switch (n->date_time_kind) {
+                    case CurrentDateTimeKind::kCurrentDate:
+                        append("CURRENT_DATE");
+                        break;
+                    case CurrentDateTimeKind::kCurrentTime:
+                        append("CURRENT_TIME");
+                        break;
+                    case CurrentDateTimeKind::kCurrentTimestamp:
+                        append("CURRENT_TIMESTAMP");
+                        break;
+                    case CurrentDateTimeKind::kLocalTime:
+                        append("LOCALTIME");
+                        break;
+                    case CurrentDateTimeKind::kLocalTimestamp:
+                        append("LOCALTIMESTAMP");
+                        break;
+                    case CurrentDateTimeKind::kCurrentUser:
+                        append("CURRENT_USER");
+                        break;
+                    case CurrentDateTimeKind::kCurrentRole:
+                        append("CURRENT_ROLE");
+                        break;
+                    case CurrentDateTimeKind::kCurrentCatalog:
+                        append("CURRENT_CATALOG");
+                        break;
+                    case CurrentDateTimeKind::kCurrentSchema:
+                        append("CURRENT_SCHEMA");
+                        break;
+                    case CurrentDateTimeKind::kCurrentPath:
+                        append("CURRENT_PATH");
+                        break;
+                }
+                if (n->has_precision) {
+                    out_.push_back('(');
+                    append(std::to_string(n->precision));
+                    out_.push_back(')');
+                }
+                break;
+            }
+            case NodeKind::kExtract: {
+                const auto* n = e->as<ExtractExpression>();
+                static constexpr std::string_view names[] = {"YEAR",
+                                                             "QUARTER",
+                                                             "MONTH",
+                                                             "WEEK",
+                                                             "DAY",
+                                                             "DAY_OF_MONTH",
+                                                             "DAY_OF_WEEK",
+                                                             "DOW",
+                                                             "DAY_OF_YEAR",
+                                                             "DOY",
+                                                             "YEAR_OF_WEEK",
+                                                             "YOW",
+                                                             "HOUR",
+                                                             "MINUTE",
+                                                             "SECOND",
+                                                             "TIMEZONE_MINUTE",
+                                                             "TIMEZONE_HOUR"};
+                append("EXTRACT(");
+                append(names[static_cast<uint8_t>(n->field)]);
+                append(" FROM ");
+                expr(n->value, 0);
+                out_.push_back(')');
+                break;
+            }
+            case NodeKind::kNormalize: {
+                const auto* n = e->as<NormalizeExpression>();
+                append("NORMALIZE(");
+                expr(n->value, 0);
+                if (n->explicit_form) {
+                    append(", ");
+                    switch (n->form) {
+                        case NormalForm::kNfc:
+                            append("NFC");
+                            break;
+                        case NormalForm::kNfd:
+                            append("NFD");
+                            break;
+                        case NormalForm::kNfkc:
+                            append("NFKC");
+                            break;
+                        case NormalForm::kNfkd:
+                            append("NFKD");
+                            break;
+                    }
+                }
+                out_.push_back(')');
+                break;
+            }
+            case NodeKind::kJson:
+                json_expression(e->as<JsonExpression>());
+                break;
             case NodeKind::kArithmeticBinary: {
                 const auto* n = e->as<ArithmeticBinaryExpression>();
                 const uint8_t prec = precedence(e);
@@ -715,6 +1217,12 @@ private:
                 out_.push_back(')');
                 break;
             }
+            case NodeKind::kUnique: {
+                append("UNIQUE (");
+                query(e->as<UniquePredicate>()->query);
+                out_.push_back(')');
+                break;
+            }
             case NodeKind::kSimpleCase: {
                 const auto* n = e->as<SimpleCaseExpression>();
                 append("CASE ");
@@ -740,7 +1248,12 @@ private:
             }
             case NodeKind::kCast: {
                 const auto* n = e->as<Cast>();
-                append((n->try_cast && dialect_.try_cast) ? "TRY_CAST(" : "CAST(");
+                if (n->try_cast && !dialect_.try_cast) {
+                    throw std::invalid_argument(std::string("dialect ") +
+                                                std::string(dialect_.name) +
+                                                " does not support TRY_CAST");
+                }
+                append(n->try_cast ? "TRY_CAST(" : "CAST(");
                 expr(n->expression, 0);
                 append(" AS ");
                 type(n->type);
@@ -750,6 +1263,43 @@ private:
             case NodeKind::kFunctionCall:
                 function_call(e->as<FunctionCall>());
                 break;
+            case NodeKind::kMethodCall: {
+                const auto* n = e->as<MethodCall>();
+                const bool postfix_receiver = is_chained_postfix_receiver(n->receiver);
+                if (!postfix_receiver) {
+                    out_.push_back('(');
+                }
+                expr(n->receiver, 0);
+                append(postfix_receiver ? "." : ").");
+                name_part(n->method);
+                out_.push_back('(');
+                call_arguments(n->args);
+                out_.push_back(')');
+                break;
+            }
+            case NodeKind::kStaticMethodCall: {
+                const auto* n = e->as<StaticMethodCall>();
+                name_parts(n->type_name);
+                append("::");
+                name_part(n->method);
+                out_.push_back('(');
+                call_arguments(n->args);
+                out_.push_back(')');
+                break;
+            }
+            case NodeKind::kMeasure: {
+                const auto* n = e->as<MeasureExpression>();
+                name_part(n->name);
+                if (n->window != nullptr) {
+                    append(" OVER (");
+                    window_contents(n->window);
+                    out_.push_back(')');
+                } else {
+                    append(" OVER ");
+                    name_part(n->window_ref);
+                }
+                break;
+            }
             case NodeKind::kSubscript: {
                 const auto* n = e->as<SubscriptExpression>();
                 expr(n->base, kPrecPostfix);
@@ -978,22 +1528,182 @@ private:
 
     // Relations.
 
+    void json_table_column(const JsonTableColumn* n) {
+        if (n->column_kind == JsonTableColumnKind::kNested) {
+            append("NESTED PATH ");
+            append(n->path);
+            if (n->has_path_name) {
+                append(" AS ");
+                name_part(n->path_name);
+            }
+            append(" COLUMNS (");
+            for (uint32_t i = 0; i < n->columns.size; ++i) {
+                if (i > 0)
+                    append(", ");
+                json_table_column(n->columns[i]);
+            }
+            out_.push_back(')');
+            return;
+        }
+        name_part(n->name);
+        if (n->column_kind == JsonTableColumnKind::kOrdinality) {
+            append(" FOR ORDINALITY");
+            return;
+        }
+        space();
+        type(n->type);
+        if (n->explicit_format) {
+            space();
+            json_representation(n->format);
+        }
+        if (n->column_kind == JsonTableColumnKind::kExists)
+            append(" EXISTS");
+        if (n->has_path) {
+            append(" PATH ");
+            append(n->path);
+        }
+        if (n->column_kind == JsonTableColumnKind::kExists) {
+            if (n->has_exists_error) {
+                switch (n->exists_error) {
+                    case JsonExistsBehavior::kTrue:
+                        append(" TRUE ON ERROR");
+                        break;
+                    case JsonExistsBehavior::kFalse:
+                        append(" FALSE ON ERROR");
+                        break;
+                    case JsonExistsBehavior::kUnknown:
+                        append(" UNKNOWN ON ERROR");
+                        break;
+                    case JsonExistsBehavior::kError:
+                        append(" ERROR ON ERROR");
+                        break;
+                }
+            }
+            return;
+        }
+        if (n->has_wrapper) {
+            switch (n->wrapper) {
+                case JsonWrapperBehavior::kWithout:
+                    append(" WITHOUT ARRAY WRAPPER");
+                    break;
+                case JsonWrapperBehavior::kConditional:
+                    append(" CONDITIONAL ARRAY WRAPPER");
+                    break;
+                case JsonWrapperBehavior::kUnconditional:
+                    append(" UNCONDITIONAL ARRAY WRAPPER");
+                    break;
+            }
+        }
+        if (n->has_quotes) {
+            append(n->quotes == JsonQuotesBehavior::kKeep ? " KEEP QUOTES" : " OMIT QUOTES");
+            if (n->quotes_on_scalar_text)
+                append(" ON SCALAR TEXT_STRING");
+        }
+        if (n->empty_query_behavior == JsonQueryBehavior::kEmptyArray ||
+            n->empty_query_behavior == JsonQueryBehavior::kEmptyObject) {
+            space();
+            json_query_behavior(n->empty_query_behavior);
+            append(" ON EMPTY");
+        } else if (n->empty_behavior != JsonValueBehavior::kNull || n->empty_default != nullptr) {
+            space();
+            json_value_behavior(n->empty_behavior, n->empty_default);
+            append(" ON EMPTY");
+        }
+        if (n->error_query_behavior == JsonQueryBehavior::kEmptyArray ||
+            n->error_query_behavior == JsonQueryBehavior::kEmptyObject) {
+            space();
+            json_query_behavior(n->error_query_behavior);
+            append(" ON ERROR");
+        } else if (n->error_behavior != JsonValueBehavior::kNull || n->error_default != nullptr) {
+            space();
+            json_value_behavior(n->error_behavior, n->error_default);
+            append(" ON ERROR");
+        }
+    }
+
+    void table_function_argument(const TableFunctionArgument* n) {
+        if (n->has_name) {
+            name_part(n->name);
+            append(" => ");
+        }
+        if (n->argument_kind == TableFunctionArgumentKind::kDescriptor) {
+            append("DESCRIPTOR(");
+            for (uint32_t i = 0; i < n->descriptor_names.size; ++i) {
+                if (i > 0)
+                    append(", ");
+                name_part(n->descriptor_names[i]);
+                if (n->descriptor_types[i] != nullptr) {
+                    space();
+                    type(n->descriptor_types[i]);
+                }
+            }
+            out_.push_back(')');
+            return;
+        }
+        if (n->argument_kind == TableFunctionArgumentKind::kScalar) {
+            expr(n->expression, 0);
+            return;
+        }
+        append("TABLE(");
+        if (n->table->kind == NodeKind::kTableSubquery) {
+            query(n->table->as<TableSubquery>()->query);
+        } else {
+            relation(n->table);
+        }
+        out_.push_back(')');
+        if (n->has_alias) {
+            append(" AS ");
+            name_part(n->alias);
+            if (!n->column_aliases.empty()) {
+                append(" (");
+                name_list(n->column_aliases);
+                out_.push_back(')');
+            }
+        }
+        if (n->has_partition_by) {
+            append(" PARTITION BY (");
+            expression_list(n->partition_by);
+            out_.push_back(')');
+        }
+        if (n->has_empty_option) {
+            append(n->prune_when_empty ? " PRUNE WHEN EMPTY" : " KEEP WHEN EMPTY");
+        }
+        if (!n->order_by.empty()) {
+            append(" ORDER BY (");
+            sort_list(n->order_by);
+            out_.push_back(')');
+        }
+    }
+
+    // Prints a relation in a position where the grammar requires a primary.
+    // A join is the only relation node whose own rendering needs wrapping.
+    void relation_primary(const Node* r) {
+        const bool parens = r->kind == NodeKind::kJoin;
+        if (parens) {
+            out_.push_back('(');
+        }
+        relation(r);
+        if (parens) {
+            out_.push_back(')');
+        }
+    }
+
     void relation(const Node* r) {
         switch (r->kind) {
-            case NodeKind::kTable:
-                name_parts(r->as<Table>()->name);
+            case NodeKind::kTable: {
+                const auto* n = r->as<Table>();
+                name_parts(n->name);
+                if (n->query_period != nullptr) {
+                    append(n->query_period->range_type == QueryRangeType::kTimestamp
+                               ? " FOR TIMESTAMP AS OF "
+                               : " FOR VERSION AS OF ");
+                    expr(n->query_period->end, 0);
+                }
                 break;
+            }
             case NodeKind::kAliasedRelation: {
                 const auto* n = r->as<AliasedRelation>();
-                // A join must be parenthesized before it can be aliased.
-                const bool parens = n->relation->kind == NodeKind::kJoin;
-                if (parens) {
-                    out_.push_back('(');
-                }
-                relation(n->relation);
-                if (parens) {
-                    out_.push_back(')');
-                }
+                relation_primary(n->relation);
                 append(" AS ");
                 name_part(n->alias);
                 if (!n->column_aliases.empty()) {
@@ -1026,14 +1736,7 @@ private:
                         append(" CROSS JOIN ");
                         break;
                 }
-                // Joins chain to the left; a right-side join needs parens.
-                if (n->right->kind == NodeKind::kJoin) {
-                    out_.push_back('(');
-                    relation(n->right);
-                    out_.push_back(')');
-                } else {
-                    relation(n->right);
-                }
+                relation_primary(n->right);
                 if (n->on != nullptr) {
                     append(" ON ");
                     expr(n->on, 0);
@@ -1050,6 +1753,19 @@ private:
                 out_.push_back(')');
                 break;
             }
+            case NodeKind::kNearest: {
+                const auto* n = r->as<Nearest>();
+                append("NEAREST (FROM ");
+                relation(n->relation);
+                if (n->where != nullptr) {
+                    append(" WHERE ");
+                    expr(n->where, 0);
+                }
+                append(" MATCH ");
+                expr(n->match, 0);
+                out_.push_back(')');
+                break;
+            }
             case NodeKind::kTableSubquery: {
                 out_.push_back('(');
                 query(r->as<TableSubquery>()->query);
@@ -1058,7 +1774,7 @@ private:
             }
             case NodeKind::kTableSample: {
                 const auto* n = r->as<TableSample>();
-                relation(n->relation);
+                relation_primary(n->relation);
                 append(n->sample_type == SampleType::kBernoulli ? " TABLESAMPLE BERNOULLI ("
                                                                 : " TABLESAMPLE SYSTEM (");
                 expr(n->percentage, 0);
@@ -1078,6 +1794,88 @@ private:
                 if (n->with_ordinality) {
                     append(" WITH ORDINALITY");
                 }
+                break;
+            }
+            case NodeKind::kMatchRecognize: {
+                const auto* n = r->as<MatchRecognize>();
+                relation_primary(n->input);
+                append(" MATCH_RECOGNIZE (");
+                bool has_contents = false;
+                if (!n->partition_by.empty()) {
+                    append("PARTITION BY ");
+                    expression_list(n->partition_by);
+                    has_contents = true;
+                }
+                if (!n->order_by.empty()) {
+                    if (has_contents)
+                        space();
+                    append("ORDER BY ");
+                    sort_list(n->order_by);
+                    has_contents = true;
+                }
+                pattern_clauses(n);
+                out_.push_back(')');
+                break;
+            }
+            case NodeKind::kTableFunction: {
+                const auto* n = r->as<TableFunction>();
+                append("TABLE(");
+                name_parts(n->name);
+                out_.push_back('(');
+                for (uint32_t i = 0; i < n->arguments.size; ++i) {
+                    if (i > 0)
+                        append(", ");
+                    table_function_argument(n->arguments[i]);
+                }
+                if (!n->copartitions.empty()) {
+                    append(" COPARTITION ");
+                    for (uint32_t i = 0; i < n->copartitions.size; ++i) {
+                        if (i > 0)
+                            append(", ");
+                        out_.push_back('(');
+                        for (uint32_t j = 0; j < n->copartitions[i].size; ++j) {
+                            if (j > 0)
+                                append(", ");
+                            name_parts(n->copartitions[i][j].parts);
+                        }
+                        out_.push_back(')');
+                    }
+                }
+                append("))");
+                if (n->with_ordinality)
+                    append(" WITH ORDINALITY");
+                break;
+            }
+            case NodeKind::kJsonTable: {
+                const auto* n = r->as<JsonTable>();
+                append("JSON_TABLE(");
+                json_path(n->invocation);
+                append(", COLUMNS (");
+                for (uint32_t i = 0; i < n->columns.size; ++i) {
+                    if (i > 0)
+                        append(", ");
+                    json_table_column(n->columns[i]);
+                }
+                out_.push_back(')');
+                if (n->has_plan) {
+                    if (n->plan_default) {
+                        append(" PLAN DEFAULT");
+                        if (!n->plan.empty()) {
+                            append(" (");
+                            append(n->plan);
+                            out_.push_back(')');
+                        }
+                    } else {
+                        append(" PLAN (");
+                        append(n->plan);
+                        out_.push_back(')');
+                    }
+                }
+                if (n->error_on_error)
+                    append(" ERROR ON ERROR");
+                if (n->empty_on_error)
+                    append(" EMPTY ON ERROR");
+                out_.push_back(')');
                 break;
             }
             case NodeKind::kValues: {
@@ -1151,7 +1949,93 @@ private:
         }
     }
 
+    void query_extension(const QueryExtension* extension) {
+        if (extension->kind == NodeKind::kSessionProperty) {
+            const auto* property = extension->as<SessionProperty>();
+            name_parts(property->name);
+            append(" = ");
+            expr(property->value, 0);
+            return;
+        }
+        const auto* function = extension->as<InlineFunction>();
+        append("FUNCTION ");
+        name_parts(function->name);
+        out_.push_back('(');
+        for (uint32_t i = 0; i < function->parameters.size; ++i) {
+            if (i > 0)
+                append(", ");
+            const InlineFunctionParameter& parameter = function->parameters[i];
+            if (parameter.has_name) {
+                name_part(parameter.name);
+                space();
+            }
+            type(parameter.type);
+        }
+        append(") RETURNS ");
+        type(function->return_type);
+        if (function->has_language) {
+            append(" LANGUAGE ");
+            name_part(function->language);
+        }
+        if (function->deterministic >= 0) {
+            append(function->deterministic == 0 ? " NOT DETERMINISTIC" : " DETERMINISTIC");
+        }
+        if (function->null_input == NullInputBehavior::kReturnsNull) {
+            append(" RETURNS NULL ON NULL INPUT");
+        } else if (function->null_input == NullInputBehavior::kCalled) {
+            append(" CALLED ON NULL INPUT");
+        }
+        if (function->security == FunctionSecurity::kDefiner) {
+            append(" SECURITY DEFINER");
+        } else if (function->security == FunctionSecurity::kInvoker) {
+            append(" SECURITY INVOKER");
+        }
+        if (function->has_comment) {
+            append(" COMMENT ");
+            append(function->comment);
+        }
+        if (!function->properties.empty()) {
+            append(" WITH (");
+            for (uint32_t i = 0; i < function->properties.size; ++i) {
+                if (i > 0)
+                    append(", ");
+                const InlineFunctionProperty& property = function->properties[i];
+                name_parts(property.name);
+                append(" = ");
+                expr(property.value, 0);
+            }
+            out_.push_back(')');
+        }
+        append(" RETURN ");
+        expr(function->return_expression, 0);
+    }
+
     void query(const Query* n) {
+        if (!n->extensions.empty()) {
+            bool printed_group = false;
+            for (const NodeKind kind : {NodeKind::kSessionProperty, NodeKind::kInlineFunction}) {
+                bool first = true;
+                for (QueryExtension* extension : n->extensions) {
+                    if (extension->kind != kind)
+                        continue;
+                    if (first) {
+                        if (printed_group)
+                            space();
+                        append("WITH ");
+                        if (kind == NodeKind::kSessionProperty) {
+                            append("SESSION ");
+                        }
+                    } else {
+                        append(", ");
+                    }
+                    query_extension(extension);
+                    first = false;
+                    printed_group = true;
+                }
+            }
+            if (printed_group)
+                space();
+        }
         if (n->with != nullptr) {
             with(n->with);
             space();
@@ -1292,9 +2176,13 @@ private:
             case NodeKind::kAliasedRelation:
             case NodeKind::kJoin:
             case NodeKind::kLateral:
+            case NodeKind::kNearest:
             case NodeKind::kTableSubquery:
             case NodeKind::kTableSample:
             case NodeKind::kUnnest:
+            case NodeKind::kMatchRecognize:
+            case NodeKind::kTableFunction:
+            case NodeKind::kJsonTable:
                 relation(node);
                 break;
             case NodeKind::kValues: {

@@ -113,7 +113,8 @@ const Token& Parser::expect(TokenType type, const char* what) {
 }
 
 bool Parser::at_soft(std::string_view word) const {
-    return cur().type == TokenType::kIdentifier && iequals(cur_text(), word);
+    return (cur().type == TokenType::kIdentifier || is_non_reserved_keyword(cur().type)) &&
+           iequals(cur_text(), word);
 }
 
 bool Parser::match_soft(std::string_view word) {
@@ -125,7 +126,7 @@ bool Parser::match_soft(std::string_view word) {
 }
 
 bool Parser::at_name() const {
-    return at(TokenType::kIdentifier) || at(TokenType::kQuotedIdentifier);
+    return is_name_token(cur().type);
 }
 
 std::string_view Parser::cur_text() const {
@@ -137,13 +138,19 @@ SourceLocation Parser::loc_of(const Token& token) const {
 }
 
 bool Parser::is_query_start(uint32_t n) const {
-    uint32_t idx = pos_ + n;
-    while (tokens_[idx].type == TokenType::kLParen) {
+    size_t idx = static_cast<size_t>(pos_) + n;
+    while (idx < tokens_.size() && tokens_[idx].type == TokenType::kLParen) {
         ++idx;
     }
+    if (idx >= tokens_.size()) {
+        return false;
+    }
     const TokenType type = tokens_[idx].type;
+    const bool table_query =
+        type == TokenType::kKwTable &&
+        (idx + 1 >= tokens_.size() || tokens_[idx + 1].type != TokenType::kLParen);
     return type == TokenType::kKwSelect || type == TokenType::kKwWith ||
-           type == TokenType::kKwValues;
+           type == TokenType::kKwValues || table_query;
 }
 
 void Parser::fail(const Token& token, std::string message) {
@@ -160,19 +167,38 @@ AstList<NamePart> Parser::single_name(std::string_view text) {
     return out;
 }
 
+AstList<CallArgument*> Parser::make_positional_arguments(
+    const std::vector<Expression*>& expressions) {
+    std::vector<CallArgument*> arguments;
+    arguments.reserve(expressions.size());
+    for (Expression* expression : expressions) {
+        arguments.push_back(
+            make<CallArgument>(expression->location, NamePart{}, false, expression));
+    }
+    return make_list(arguments);
+}
+
 // Names.
 
 NamePart Parser::parse_name_part() {
     const Token& token = cur();
-    if (token.type == TokenType::kIdentifier) {
+    if (at_name()) {
         advance();
-        return NamePart{token.text(source_), false};
-    }
-    if (token.type == TokenType::kQuotedIdentifier) {
-        advance();
-        return NamePart{token.text(source_), true};
+        return NamePart{token.text(source_), token.type == TokenType::kQuotedIdentifier};
     }
     fail(token, "expected identifier");
+}
+
+NamePart Parser::parse_method_name() {
+    const Token& token = cur();
+    // Trino permits every keyword, not only non-reserved identifiers, in the
+    // method-name position of receiver.method(...) and type::method(...).
+    const bool keyword = token.type >= TokenType::kKwAlter && token.type <= TokenType::kKwWith;
+    if (at_name() || keyword) {
+        advance();
+        return NamePart{token.text(source_), token.type == TokenType::kQuotedIdentifier};
+    }
+    fail(token, "expected method name");
 }
 
 AstList<NamePart> Parser::parse_qualified_name() {

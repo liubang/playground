@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -125,9 +126,11 @@ private:
         return out;
     }
     AstList<NamePart> single_name(std::string_view text);
+    AstList<CallArgument*> make_positional_arguments(const std::vector<Expression*>& expressions);
 
     // Names (parser.cpp).
     NamePart parse_name_part();
+    NamePart parse_method_name();
     AstList<NamePart> parse_qualified_name();
 
     // Expression precedence chain (parser_expression.cpp).
@@ -160,22 +163,47 @@ private:
     Expression* parse_substring_special(SourceLocation loc, std::string_view word);
     Expression* parse_position_special(SourceLocation loc);
     Expression* parse_overlay_special(SourceLocation loc);
+    Expression* parse_current_date_time(SourceLocation loc);
+    Expression* parse_extract(SourceLocation loc);
+    Expression* parse_normalize(SourceLocation loc);
     TypeName* parse_type();
     std::string_view parse_interval_unit();
     // Parses the UESCAPE 'c' suffix of a unicode string literal; validates
     // that the escape is exactly one allowed character and returns it.
     char parse_uescape_char();
 
+    // SQL/JSON expressions (parser_json.cpp).
+    Expression* parse_json(SourceLocation loc, JsonFunctionKind kind);
+    Expression* parse_json_constructor(SourceLocation loc);
+    JsonValueExpression* parse_json_value_expression();
+    JsonPathInvocation* parse_json_path_invocation();
+    JsonFormat parse_json_representation();
+    JsonValueBehavior parse_json_value_behavior(Expression*& default_value);
+    JsonQueryBehavior parse_json_query_behavior();
+    std::string_view capture_canonical_tokens(uint32_t end);
+
     // Function calls and window specifications (parser_function.cpp).
-    Expression* parse_function_call(SourceLocation loc, AstList<NamePart> name);
+    Expression* parse_function_call(SourceLocation loc,
+                                    AstList<NamePart> name,
+                                    ProcessingMode processing_mode = ProcessingMode::kNone);
     Expression* parse_listagg(SourceLocation loc);
+    CallArgument* parse_call_argument();
+    AstList<CallArgument*> parse_call_argument_list();
     Expression* finish_function_call(SourceLocation loc,
                                      AstList<NamePart> name,
                                      bool distinct,
                                      bool wildcard,
-                                     std::vector<Expression*> args,
-                                     std::vector<SortItem*> order_by);
+                                     AstList<CallArgument*> args,
+                                     std::vector<SortItem*> order_by,
+                                     ProcessingMode processing_mode = ProcessingMode::kNone);
     Window* parse_window();
+    void parse_pattern_recognition(Window* window, bool window_mode = true);
+    void parse_row_pattern();
+    void parse_row_pattern_concatenation();
+    void parse_row_pattern_primary();
+    void parse_row_pattern_quantifier();
+    [[nodiscard]] bool at_row_pattern_primary() const;
+    Relation* parse_match_recognize(SourceLocation loc, Relation* input);
     WindowFrame* parse_frame();
     FrameBound parse_frame_bound();
 
@@ -183,6 +211,7 @@ private:
     Query* parse_query();
     Node* parse_explain();
     With* parse_with();
+    InlineFunction* parse_inline_function();
     Node* parse_set_operation();
     Node* parse_intersect();
     Node* parse_query_term();
@@ -191,12 +220,21 @@ private:
     SelectItem* parse_select_item();
     Expression* parse_group_by_item();
     void parse_corresponding(bool& corresponding, std::vector<NamePart>& corresponding_by);
+    SortItem* parse_sort_item();
     std::vector<SortItem*> parse_sort_list();
 
     // Relations (parser_relation.cpp).
     Relation* parse_relation();
     Relation* parse_relation_primary();
+    Relation* parse_nearest(SourceLocation loc);
     Relation* maybe_alias(Relation* relation);
+    Relation* parse_table_function(SourceLocation loc);
+    Relation* parse_json_table(SourceLocation loc);
+    TableFunctionArgument* parse_table_function_argument();
+    JsonTableColumn* parse_json_table_column();
+    void parse_json_table_specific_plan();
+    void parse_json_table_default_plan();
+    bool parse_json_table_plan_primary();
 
     struct ParseAbort {};
 
@@ -205,6 +243,11 @@ private:
     uint32_t pos_ = 0;
     Arena arena_;
     std::vector<ParseError> errors_;
+    // Exact token position of the MATCH delimiter for the NEAREST parse
+    // attempt in progress. Unlike a boolean scope, this cannot leak into
+    // nested relations or subqueries and still permits MATCH predicates and
+    // aliases elsewhere in the same statement.
+    uint32_t nearest_match_delimiter_ = std::numeric_limits<uint32_t>::max();
 };
 
 } // namespace pl::prism::syntax

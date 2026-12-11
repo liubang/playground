@@ -81,3 +81,24 @@ SELECT SUM(x) FILTER (WHERE x > 4)
 SELECT array_agg(x ORDER BY t.y) FROM t
 SELECT * FROM T WINDOW someWindow AS (PARTITION BY a), otherWindow AS (someWindow ORDER BY b)
 SELECT A.*
+SELECT * FROM t FOR TIMESTAMP AS OF TIMESTAMP '2021-03-01 00:00:01'
+SELECT * FROM t FOR VERSION AS OF 'version1'
+SELECT * FROM TABLE(system.sequence(start => 1, stop => 10)) WITH ORDINALITY
+SELECT * FROM TABLE(f(input => TABLE(orders) PARTITION BY custkey ORDER BY orderdate PRUNE WHEN EMPTY, cols => DESCRIPTOR(a INTEGER, b VARCHAR)))
+SELECT * FROM JSON_TABLE(doc, 'lax $.items' AS root, COLUMNS (ord FOR ORDINALITY, id INTEGER PATH '$.id' DEFAULT 0 ON EMPTY ERROR ON ERROR, present BOOLEAN EXISTS PATH '$.id' FALSE ON ERROR, NESTED PATH '$.children' AS child COLUMNS (name VARCHAR PATH '$.name')) PLAN (root OUTER child) ERROR ON ERROR)
+SELECT * FROM TABLE(some_ptf(input => 1))
+SELECT * FROM TABLE(some_ptf( arg1 => TABLE(orders) AS ord(a, b, c) PARTITION BY a PRUNE WHEN EMPTY ORDER BY b ASC NULLS LAST, arg2 => CAST(NULL AS DESCRIPTOR), arg3 => DESCRIPTOR(x integer, y varchar), arg4 => 5, 'not-named argument' COPARTITION (ord, nation)))
+SELECT * FROM TABLE(some_ptf(input => TABLE(orders)))
+SELECT * FROM TABLE(some_ptf(input => TABLE(orders) AS ord))
+SELECT * FROM TABLE(some_ptf(input => TABLE(orders) AS ord(a, b, c)))
+SELECT * FROM TABLE(some_ptf( input => TABLE(SELECT * FROM orders copartition(a, b, c))))
+SELECT * FROM TABLE(some_ptf( input => TABLE(orders) "COPARTITION"(a, b, c)))
+SELECT * FROM TABLE(some_ptf( input => TABLE(orders) AS copartition(a, b, c)))
+SELECT * FROM TABLE(some_ptf( input1 => TABLE(customers) PARTITION BY nationkey, input3 => TABLE(lineitem), input2 => TABLE(nation) PARTITION BY nationkey COPARTITION(customers, nation)))
+WITH SESSION key = 'value', catalog.key2 = DECIMAL '10.0' SELECT 1
+WITH SESSION key = 'value' WITH FUNCTION foo() RETURNS bigint RETURN 42 SELECT 1
+SELECT * FROM JSON_TABLE(col, 'lax $' COLUMNS(ordinal_number FOR ORDINALITY, customer_name varchar PATH 'lax $.cust_no' DEFAULT 'anonymous' ON EMPTY null ON ERROR, customer_countries varchar FORMAT JSON PATH 'lax.cust_ctr[*]' WITH WRAPPER KEEP QUOTES null ON EMPTY ERROR ON ERROR,customer_regions varchar FORMAT JSON ENCODING UTF16 PATH 'lax.cust_reg[*]' EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR) EMPTY ON ERROR)
+SELECT * FROM JSON_TABLE(col, 'lax $' AS customer COLUMNS( NESTED PATH 'lax $.cust_status[*]' AS status COLUMNS( status varchar PATH 'lax $.type', fresh boolean PATH 'lax &.new'), NESTED PATH 'lax &.cust_comm[*]' AS comment COLUMNS( comment varchar PATH 'lax $.text')) PLAN (customer OUTER (status CROSS comment)) ERROR ON ERROR)
+SELECT * FROM trades CROSS JOIN NEAREST ( FROM quotes WHERE quotes.symbol = trades.symbol MATCH quotes.ts <= trades.ts )
+SELECT * FROM trades, NEAREST ( FROM quotes WHERE quotes.symbol = trades.symbol MATCH quotes.ts <= trades.ts )
+SELECT * FROM trades LEFT JOIN NEAREST ( FROM quotes WHERE quotes.symbol = trades.symbol MATCH quotes.ts <= trades.ts ) ON TRUE

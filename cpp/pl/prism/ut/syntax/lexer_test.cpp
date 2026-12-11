@@ -15,6 +15,9 @@
 // Authors: liubang (it.liubang@gmail.com)
 // Created: 2026/09/13 13:24
 
+#include <cstdint>
+#include <random>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -154,9 +157,10 @@ TEST(LexerTest, Numbers) {
 }
 
 TEST(LexerTest, NumbersWithSeparatorsAndBases) {
-    auto result = lex("1_000 123_456.789_0123 1_000e1_0 0x123_abc_def 0XAB 0o17 0O7_7 0b101 0B1_0");
+    auto result = lex("1_000 123_456.789_0123 123_456._789_0123 1_000e1_0 0x123_abc_def 0XAB 0o17 "
+                      "0O7_7 0b101 0B1_0");
     EXPECT_TRUE(result.errors.empty());
-    std::vector<TokenType> expected(9, TokenType::kNumber);
+    std::vector<TokenType> expected(10, TokenType::kNumber);
     expected.push_back(TokenType::kEof);
     EXPECT_EQ(expected, types(result));
 }
@@ -237,10 +241,29 @@ TEST(LexerTest, UnexpectedCharacter) {
     EXPECT_EQ(TokenType::kIllegal, result.tokens[0].type);
 }
 
-TEST(LexerTest, SinglePipeIsIllegal) {
-    auto result = lex("a | b");
-    ASSERT_EQ(1, result.errors.size());
-    EXPECT_EQ(TokenType::kIllegal, result.tokens[1].type);
+TEST(LexerTest, RowPatternPunctuation) {
+    auto result = lex("^ (A | B){2,4}? $ {- C -}");
+    EXPECT_TRUE(result.errors.empty());
+    EXPECT_EQ(std::vector<TokenType>({TokenType::kCaret,
+                                      TokenType::kLParen,
+                                      TokenType::kIdentifier,
+                                      TokenType::kPipe,
+                                      TokenType::kIdentifier,
+                                      TokenType::kRParen,
+                                      TokenType::kLBrace,
+                                      TokenType::kNumber,
+                                      TokenType::kComma,
+                                      TokenType::kNumber,
+                                      TokenType::kRBrace,
+                                      TokenType::kQuestion,
+                                      TokenType::kDollar,
+                                      TokenType::kLBrace,
+                                      TokenType::kMinus,
+                                      TokenType::kIdentifier,
+                                      TokenType::kMinus,
+                                      TokenType::kRBrace,
+                                      TokenType::kEof}),
+              types(result));
 }
 
 TEST(LexerTest, LineAndColumnTracking) {
@@ -253,6 +276,66 @@ TEST(LexerTest, LineAndColumnTracking) {
     const Token& from = result.tokens[2];
     EXPECT_EQ(3, from.line);
     EXPECT_EQ(1, from.column);
+}
+
+TEST(LexerTest, TrailingQuotePairsFollowGreedyEscapeSemantics) {
+    struct Case {
+        std::string_view source;
+        TokenType type;
+        bool closed;
+    };
+    static constexpr Case kCases[] = {
+        {"'abc''", TokenType::kString, false},
+        {"'abc'''", TokenType::kString, true},
+        {"\"abc\"\"", TokenType::kQuotedIdentifier, false},
+        {"\"abc\"\"\"", TokenType::kQuotedIdentifier, true},
+    };
+
+    for (const auto& test : kCases) {
+        SCOPED_TRACE(test.source);
+        const auto result = lex(test.source);
+        ASSERT_EQ(test.closed ? 0 : 1, result.errors.size());
+        ASSERT_EQ(2, result.tokens.size());
+        EXPECT_EQ(test.closed ? test.type : TokenType::kIllegal, result.tokens[0].type);
+        EXPECT_EQ(test.source.size(), result.tokens[0].length);
+        EXPECT_EQ(test.source, result.tokens[0].text(test.source));
+        EXPECT_EQ(TokenType::kEof, result.tokens[1].type);
+    }
+}
+
+TEST(LexerTest, DeterministicRandomInputsStayWithinSourceBounds) {
+    static constexpr std::string_view kAlphabet = "abcSLCT09_'\"&xXuU+-*/|!=<>:;,.()[]? \n\t$";
+    std::mt19937 rng(20261211);
+    std::uniform_int_distribution<uint32_t> length(0, 48);
+    std::uniform_int_distribution<size_t> character(0, kAlphabet.size() - 1);
+
+    for (uint32_t trial = 0; trial < 2000; ++trial) {
+        std::string source;
+        const uint32_t size = length(rng);
+        source.reserve(size);
+        for (uint32_t i = 0; i < size; ++i) {
+            source.push_back(kAlphabet[character(rng)]);
+        }
+
+        SCOPED_TRACE(source);
+        const auto result = lex(source);
+        ASSERT_LE(result.tokens.size(), source.size() + 1);
+        uint32_t previous_end = 0;
+        for (const Token& token : result.tokens) {
+            ASSERT_LE(token.offset, source.size());
+            ASSERT_LE(token.length, source.size() - token.offset);
+            EXPECT_GE(token.offset, previous_end);
+            EXPECT_GT(token.line, 0);
+            EXPECT_GT(token.column, 0);
+            if (token.type == TokenType::kEof) {
+                EXPECT_EQ(source.size(), token.offset);
+                EXPECT_EQ(0, token.length);
+            } else {
+                EXPECT_GT(token.length, 0);
+            }
+            previous_end = token.offset + token.length;
+        }
+    }
 }
 
 TEST(LexerTest, AllReservedKeywords) {

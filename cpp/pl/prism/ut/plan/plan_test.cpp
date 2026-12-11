@@ -70,6 +70,13 @@ TEST(AstToPlan, JoinTree) {
               plan_of("SELECT * FROM t, UNNEST(arr) AS u"));
 }
 
+TEST(AstToPlan, NearestRelation) {
+    EXPECT_EQ("(project * (nearest (scan quotes) (where (= quotes.symbol trades.symbol)) "
+              "(match (<= quotes.ts trades.ts))))",
+              plan_of("SELECT * FROM NEAREST (FROM quotes WHERE quotes.symbol = trades.symbol "
+                      "MATCH quotes.ts <= trades.ts)"));
+}
+
 TEST(AstToPlan, TableScanAlias) {
     EXPECT_EQ("(project * (scan t AS u))", plan_of("SELECT * FROM t AS u"));
     EXPECT_EQ("(project * (scan t AS u (x y)))", plan_of("SELECT * FROM t u(x, y)"));
@@ -102,6 +109,43 @@ TEST(AstToPlan, WindowExtraction) {
               plan_of("SELECT rank() OVER (ORDER BY x) + 1 FROM t"));
 }
 
+TEST(AstToPlan, GlobalAggregationWithoutGroupBy) {
+    EXPECT_EQ("(project (col (call count *)) (col (call sum x)) (agg (keys) (scan t)))",
+              plan_of("SELECT count(*), sum(x) FROM t"));
+    // Aggregates nested inside scalar and JSON expressions must still place an
+    // Aggregation node even when there is no explicit GROUP BY.
+    EXPECT_EQ("(project (col (call coalesce (call sum x) 0)) (agg (keys) (scan t)))",
+              plan_of("SELECT coalesce(sum(x), 0) FROM t"));
+    const std::string json = plan_of("SELECT JSON_OBJECT(KEY 'total' VALUE sum(x)) FROM t");
+    EXPECT_NE(json.find("(agg (keys) (scan t))"), std::string::npos) << json;
+    EXPECT_EQ("(project (col (call sum x)) (filter (> (call count *) 0) (agg (keys) (scan t))))",
+              plan_of("SELECT sum(x) FROM t HAVING count(*) > 0"));
+}
+
+TEST(AstToPlan, OperationsInsideCallArgumentsAreCollected) {
+    EXPECT_EQ("(project (col (call f (arg x (call sum y)))) (agg (keys) (scan t)))",
+              plan_of("SELECT f(x => sum(y)) FROM t"));
+    const std::string method = plan_of("SELECT (x).contains(element => rank() OVER ()) FROM t");
+    EXPECT_NE(method.find("(window (fns (call rank (over))) (scan t))"), std::string::npos)
+        << method;
+    const std::string static_method = plan_of("SELECT bigint::parse(value => sum(x)) FROM t");
+    EXPECT_NE(static_method.find("(agg (keys) (scan t))"), std::string::npos) << static_method;
+}
+
+TEST(AstToPlan, SpecialWindowExpressionsAreCollected) {
+    const std::string json =
+        plan_of("SELECT coalesce(JSON_OBJECT(KEY 'position' VALUE rank() OVER ()), '{}') FROM t");
+    EXPECT_NE(json.find("(window (fns (call rank (over))) (scan t))"), std::string::npos) << json;
+
+    const std::string listagg =
+        plan_of("SELECT coalesce(LISTAGG(x) WITHIN GROUP (ORDER BY x) OVER (), '') FROM t");
+    EXPECT_NE(listagg.find("(window (fns (listagg x"), std::string::npos) << listagg;
+
+    const std::string measure = plan_of("SELECT last_z OVER (MEASURES z AS last_z ROWS CURRENT ROW "
+                                        "PATTERN (A) DEFINE a AS true) FROM t");
+    EXPECT_NE(measure.find("(window (fns (measure-ref last_z (over"), std::string::npos) << measure;
+}
+
 TEST(AstToPlan, NoFromClause) {
     EXPECT_EQ("(project (col 1) _)", plan_of("SELECT 1"));
     EXPECT_EQ("(project (col 1) (filter true _))", plan_of("SELECT 1 WHERE true"));
@@ -130,6 +174,10 @@ TEST(AstToPlan, LimitForms) {
 }
 
 TEST(AstToPlan, UnsupportedConstructs) {
+    EXPECT_EQ("WITH SESSION/FUNCTION is not supported by the plan transform yet",
+              plan_error("WITH SESSION key = 'value' SELECT 1"));
+    EXPECT_EQ("WITH SESSION/FUNCTION is not supported by the plan transform yet",
+              plan_error("WITH FUNCTION f() RETURNS bigint RETURN 42 SELECT f()"));
     EXPECT_EQ("WITH is not supported by the plan transform yet",
               plan_error("WITH t AS (SELECT 1) SELECT * FROM t"));
     EXPECT_EQ("LATERAL is not supported by the plan transform yet",

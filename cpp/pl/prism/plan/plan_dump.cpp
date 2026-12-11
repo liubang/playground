@@ -103,6 +103,20 @@ private:
                 out_.push_back(')');
                 break;
             }
+            case PlanKind::kNearest: {
+                const auto* n = node->as<Nearest>();
+                append("(nearest");
+                source(n->source);
+                if (n->where != nullptr) {
+                    append(" (where ");
+                    expr(n->where);
+                    out_.push_back(')');
+                }
+                append(" (match ");
+                expr(n->match);
+                append("))");
+                break;
+            }
             case PlanKind::kProject: {
                 const auto* n = node->as<Project>();
                 append("(project");

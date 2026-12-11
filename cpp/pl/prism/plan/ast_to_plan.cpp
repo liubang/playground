@@ -18,11 +18,92 @@
 #include "cpp/pl/prism/plan/ast_to_plan.h"
 
 #include <algorithm>
+#include <array>
 #include <utility>
 
 namespace pl::prism::plan {
 
 namespace syn = syntax;
+
+namespace {
+
+bool ascii_iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        const char ac = a[i] >= 'A' && a[i] <= 'Z' ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+        const char bc = b[i] >= 'A' && b[i] <= 'Z' ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+        if (ac != bc) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_aggregate_call(const syn::FunctionCall* call) {
+    if (call->distinct || call->filter != nullptr || !call->order_by.empty()) {
+        return true;
+    }
+    if (call->name.size != 1 || call->name[0].quoted) {
+        return false;
+    }
+    // Without a catalog, plain UDAFs cannot be distinguished from scalar
+    // functions. Recognize Trino's built-in aggregates and the syntactic
+    // aggregate decorations above; all other calls remain scalar.
+    static constexpr auto names = std::to_array<std::string_view>({"any_value",
+                                                                   "approx_distinct",
+                                                                   "approx_most_frequent",
+                                                                   "approx_percentile",
+                                                                   "approx_set",
+                                                                   "arbitrary",
+                                                                   "array_agg",
+                                                                   "avg",
+                                                                   "bitwise_and_agg",
+                                                                   "bitwise_or_agg",
+                                                                   "bool_and",
+                                                                   "bool_or",
+                                                                   "checksum",
+                                                                   "corr",
+                                                                   "count",
+                                                                   "count_if",
+                                                                   "covar_pop",
+                                                                   "covar_samp",
+                                                                   "entropy",
+                                                                   "every",
+                                                                   "geometric_mean",
+                                                                   "histogram",
+                                                                   "kurtosis",
+                                                                   "map_agg",
+                                                                   "map_union",
+                                                                   "max",
+                                                                   "max_by",
+                                                                   "merge",
+                                                                   "min",
+                                                                   "min_by",
+                                                                   "multimap_agg",
+                                                                   "numeric_histogram",
+                                                                   "qdigest_agg",
+                                                                   "reduce_agg",
+                                                                   "regr_intercept",
+                                                                   "regr_slope",
+                                                                   "set_agg",
+                                                                   "set_union",
+                                                                   "skewness",
+                                                                   "stddev",
+                                                                   "stddev_pop",
+                                                                   "stddev_samp",
+                                                                   "sum",
+                                                                   "tdigest_agg",
+                                                                   "var_pop",
+                                                                   "var_samp",
+                                                                   "variance"});
+    return std::any_of(names.begin(), names.end(), [&](std::string_view name) {
+        return ascii_iequals(call->name[0].text, name);
+    });
+}
+
+} // namespace
 
 void AstToPlan::fail(syn::SourceLocation loc, std::string message) {
     errors_.push_back(PlanError{loc, std::move(message)});
@@ -44,6 +125,11 @@ PlanResult AstToPlan::translate(const syn::Node* query) {
 }
 
 PlanNode* AstToPlan::translate_query(const syn::Query* query) {
+    if (!query->extensions.empty()) {
+        fail(query->extensions[0]->location,
+             "WITH SESSION/FUNCTION is not supported by the plan transform yet");
+        return nullptr;
+    }
     if (query->with != nullptr) {
         fail(query->with->location, "WITH is not supported by the plan transform yet");
         return nullptr;
@@ -111,20 +197,28 @@ PlanNode* AstToPlan::translate_query_specification(const syn::QuerySpecification
     if (spec->where != nullptr) {
         source = make<Filter>(spec->where->location, spec->where, source);
     }
-    if (!spec->group_by.empty()) {
+    // Collect aggregate and window operations before placing Aggregation and
+    // HAVING so that global aggregates also work without an explicit GROUP BY.
+    std::vector<syn::Expression*> window_functions;
+    bool has_aggregation = false;
+    for (const syn::SelectItem* item : spec->select_items) {
+        if (item->kind == syn::NodeKind::kSingleColumn) {
+            collect_operations(
+                item->as<syn::SingleColumn>()->expression, window_functions, has_aggregation);
+        }
+    }
+    if (spec->having != nullptr) {
+        std::vector<syn::Expression*> ignored_windows;
+        collect_operations(spec->having, ignored_windows, has_aggregation);
+    }
+    if (!spec->group_by.empty() || has_aggregation) {
         source = make<Aggregation>(spec->location, spec->group_by, spec->group_by_distinct, source);
     }
     if (spec->having != nullptr) {
         source = make<Filter>(spec->having->location, spec->having, source);
     }
-    // Windowed functions of the select list. The calls also stay inside the
-    // projections; a real engine would replace them with symbols.
-    std::vector<syn::Expression*> window_functions;
-    for (const syn::SelectItem* item : spec->select_items) {
-        if (item->kind == syn::NodeKind::kSingleColumn) {
-            collect_windowed(item->as<syn::SingleColumn>()->expression, window_functions);
-        }
-    }
+    // Windowed functions of the select list also stay inside the projections;
+    // a real engine would replace them with symbols.
     if (!window_functions.empty() || !spec->window_definitions.empty()) {
         source = make<Window>(
             spec->location, make_list(window_functions), spec->window_definitions, source);
@@ -170,6 +264,10 @@ PlanNode* AstToPlan::translate_relation(const syn::Relation* relation) {
     switch (relation->kind) {
         case syn::NodeKind::kTable: {
             const auto* n = relation->as<syn::Table>();
+            if (n->query_period != nullptr) {
+                fail(n->location, "temporal tables are not supported by the plan transform yet");
+                return nullptr;
+            }
             return make<TableScan>(
                 n->location, n->name, syn::NamePart{}, false, syn::AstList<syn::NamePart>{});
         }
@@ -210,6 +308,14 @@ PlanNode* AstToPlan::translate_relation(const syn::Relation* relation) {
             const auto* n = relation->as<syn::Unnest>();
             return make<Unnest>(n->location, n->expressions, n->with_ordinality);
         }
+        case syn::NodeKind::kNearest: {
+            const auto* n = relation->as<syn::Nearest>();
+            PlanNode* input = translate_relation(n->relation);
+            if (input == nullptr) {
+                return nullptr;
+            }
+            return make<Nearest>(n->location, input, n->where, n->match);
+        }
         case syn::NodeKind::kLateral:
             fail(relation->location, "LATERAL is not supported by the plan transform yet");
             return nullptr;
@@ -225,52 +331,62 @@ PlanNode* AstToPlan::translate_relation(const syn::Relation* relation) {
 // Recursively collects FunctionCall nodes that carry an OVER clause.
 // Subqueries are not descended into: their windowed calls belong to the
 // subquery's own plan.
-void AstToPlan::collect_windowed(syn::Expression* expr, std::vector<syn::Expression*>& out) {
-    const auto each = [&out](syn::AstList<syn::Expression*> items) {
+void AstToPlan::collect_operations(syn::Expression* expr,
+                                   std::vector<syn::Expression*>& out,
+                                   bool& has_aggregation) {
+    const auto visit = [&](syn::Expression* child) {
+        collect_operations(child, out, has_aggregation);
+    };
+    const auto each = [&visit](syn::AstList<syn::Expression*> items) {
         for (syn::Expression* item : items) {
-            collect_windowed(item, out);
+            visit(item);
         }
     };
-    const auto each_sort_key = [&out](syn::AstList<syn::SortItem*> items) {
+    const auto each_sort_key = [&visit](syn::AstList<syn::SortItem*> items) {
         for (syn::SortItem* item : items) {
-            collect_windowed(item->sort_key, out);
+            visit(item->sort_key);
+        }
+    };
+    const auto each_argument = [&visit](syn::AstList<syn::CallArgument*> arguments) {
+        for (syn::CallArgument* argument : arguments) {
+            visit(argument->value);
         }
     };
     switch (expr->kind) {
         case syn::NodeKind::kDereference:
-            collect_windowed(expr->as<syn::DereferenceExpression>()->base, out);
+            visit(expr->as<syn::DereferenceExpression>()->base);
             break;
         case syn::NodeKind::kArithmeticBinary: {
             const auto* n = expr->as<syn::ArithmeticBinaryExpression>();
-            collect_windowed(n->left, out);
-            collect_windowed(n->right, out);
+            visit(n->left);
+            visit(n->right);
             break;
         }
         case syn::NodeKind::kArithmeticUnary:
-            collect_windowed(expr->as<syn::ArithmeticUnaryExpression>()->value, out);
+            visit(expr->as<syn::ArithmeticUnaryExpression>()->value);
             break;
         case syn::NodeKind::kComparison: {
             const auto* n = expr->as<syn::ComparisonExpression>();
             if (n->left != nullptr) {
-                collect_windowed(n->left, out);
+                visit(n->left);
             }
-            collect_windowed(n->right, out);
+            visit(n->right);
             break;
         }
         case syn::NodeKind::kIsNull: {
             const auto* n = expr->as<syn::IsNullPredicate>();
             if (n->value != nullptr) {
-                collect_windowed(n->value, out);
+                visit(n->value);
             }
             break;
         }
         case syn::NodeKind::kBetween: {
             const auto* n = expr->as<syn::BetweenPredicate>();
             if (n->value != nullptr) {
-                collect_windowed(n->value, out);
+                visit(n->value);
             }
-            collect_windowed(n->min, out);
-            collect_windowed(n->max, out);
+            visit(n->min);
+            visit(n->max);
             break;
         }
         case syn::NodeKind::kInList:
@@ -279,79 +395,124 @@ void AstToPlan::collect_windowed(syn::Expression* expr, std::vector<syn::Express
         case syn::NodeKind::kInPredicate: {
             const auto* n = expr->as<syn::InPredicate>();
             if (n->value != nullptr) {
-                collect_windowed(n->value, out);
+                visit(n->value);
             }
             if (n->value_list->kind == syn::NodeKind::kInList) {
-                collect_windowed(n->value_list, out);
+                visit(n->value_list);
             }
             break;
         }
         case syn::NodeKind::kLike: {
             const auto* n = expr->as<syn::LikePredicate>();
             if (n->value != nullptr) {
-                collect_windowed(n->value, out);
+                visit(n->value);
             }
-            collect_windowed(n->pattern, out);
+            visit(n->pattern);
             if (n->escape != nullptr) {
-                collect_windowed(n->escape, out);
+                visit(n->escape);
             }
             break;
         }
         case syn::NodeKind::kLogicalBinary: {
             const auto* n = expr->as<syn::LogicalBinaryExpression>();
-            collect_windowed(n->left, out);
-            collect_windowed(n->right, out);
+            visit(n->left);
+            visit(n->right);
             break;
         }
         case syn::NodeKind::kNot:
-            collect_windowed(expr->as<syn::NotExpression>()->value, out);
+            visit(expr->as<syn::NotExpression>()->value);
             break;
         case syn::NodeKind::kSimpleCase: {
             const auto* n = expr->as<syn::SimpleCaseExpression>();
-            collect_windowed(n->operand, out);
+            visit(n->operand);
             for (const syn::WhenClause* w : n->when_clauses) {
-                collect_windowed(w->when, out);
-                collect_windowed(w->result, out);
+                visit(w->when);
+                visit(w->result);
             }
             if (n->else_result != nullptr) {
-                collect_windowed(n->else_result, out);
+                visit(n->else_result);
             }
             break;
         }
         case syn::NodeKind::kSearchedCase: {
             const auto* n = expr->as<syn::SearchedCaseExpression>();
             for (const syn::WhenClause* w : n->when_clauses) {
-                collect_windowed(w->when, out);
-                collect_windowed(w->result, out);
+                visit(w->when);
+                visit(w->result);
             }
             if (n->else_result != nullptr) {
-                collect_windowed(n->else_result, out);
+                visit(n->else_result);
             }
             break;
         }
         case syn::NodeKind::kCast:
-            collect_windowed(expr->as<syn::Cast>()->expression, out);
+            visit(expr->as<syn::Cast>()->expression);
             break;
+        case syn::NodeKind::kExtract:
+            visit(expr->as<syn::ExtractExpression>()->value);
+            break;
+        case syn::NodeKind::kNormalize:
+            visit(expr->as<syn::NormalizeExpression>()->value);
+            break;
+        case syn::NodeKind::kJson: {
+            const auto* n = expr->as<syn::JsonExpression>();
+            const auto visit_json_value = [&visit](const syn::JsonValueExpression* value) {
+                if (value != nullptr) {
+                    visit(value->value);
+                }
+            };
+            if (n->invocation != nullptr) {
+                visit_json_value(n->invocation->input);
+                for (const syn::JsonPathParameter* parameter : n->invocation->parameters) {
+                    visit_json_value(parameter->value);
+                }
+            }
+            visit_json_value(n->input);
+            for (const syn::JsonMember* member : n->members) {
+                if (member->key != nullptr) {
+                    visit(member->key);
+                }
+                visit_json_value(member->value);
+            }
+            if (n->empty_default != nullptr) {
+                visit(n->empty_default);
+            }
+            if (n->error_default != nullptr) {
+                visit(n->error_default);
+            }
+            break;
+        }
         case syn::NodeKind::kFunctionCall: {
             const auto* n = expr->as<syn::FunctionCall>();
             if (n->window != nullptr || n->has_window_ref) {
                 out.push_back(expr);
+            } else if (is_aggregate_call(n)) {
+                has_aggregation = true;
             }
-            each(n->args);
+            each_argument(n->args);
             if (n->filter != nullptr) {
-                collect_windowed(n->filter, out);
+                visit(n->filter);
             }
             each_sort_key(n->order_by);
             break;
         }
+        case syn::NodeKind::kMethodCall: {
+            const auto* n = expr->as<syn::MethodCall>();
+            visit(n->receiver);
+            each_argument(n->args);
+            break;
+        }
+        case syn::NodeKind::kStaticMethodCall:
+            each_argument(expr->as<syn::StaticMethodCall>()->args);
+            break;
         case syn::NodeKind::kSubscript: {
             const auto* n = expr->as<syn::SubscriptExpression>();
-            collect_windowed(n->base, out);
-            collect_windowed(n->index, out);
+            visit(n->base);
+            visit(n->index);
             break;
         }
         case syn::NodeKind::kLambda:
-            collect_windowed(expr->as<syn::LambdaExpression>()->body, out);
+            visit(expr->as<syn::LambdaExpression>()->body);
             break;
         case syn::NodeKind::kRow:
             each(expr->as<syn::Row>()->items);
@@ -361,63 +522,63 @@ void AstToPlan::collect_windowed(syn::Expression* expr, std::vector<syn::Express
             break;
         case syn::NodeKind::kTrim: {
             const auto* n = expr->as<syn::TrimExpression>();
-            collect_windowed(n->source, out);
+            visit(n->source);
             if (n->chars != nullptr) {
-                collect_windowed(n->chars, out);
+                visit(n->chars);
             }
             break;
         }
         case syn::NodeKind::kSubstring: {
             const auto* n = expr->as<syn::SubstringExpression>();
-            collect_windowed(n->value, out);
-            collect_windowed(n->start, out);
+            visit(n->value);
+            visit(n->start);
             if (n->length != nullptr) {
-                collect_windowed(n->length, out);
+                visit(n->length);
             }
             break;
         }
         case syn::NodeKind::kPosition: {
             const auto* n = expr->as<syn::PositionExpression>();
-            collect_windowed(n->needle, out);
-            collect_windowed(n->haystack, out);
+            visit(n->needle);
+            visit(n->haystack);
             break;
         }
         case syn::NodeKind::kOverlay: {
             const auto* n = expr->as<syn::OverlayExpression>();
-            collect_windowed(n->value, out);
-            collect_windowed(n->replacement, out);
-            collect_windowed(n->start, out);
+            visit(n->value);
+            visit(n->replacement);
+            visit(n->start);
             if (n->length != nullptr) {
-                collect_windowed(n->length, out);
+                visit(n->length);
             }
             break;
         }
         case syn::NodeKind::kAtTimeZone: {
             const auto* n = expr->as<syn::AtTimeZone>();
-            collect_windowed(n->value, out);
+            visit(n->value);
             if (n->zone != nullptr) {
-                collect_windowed(n->zone, out);
+                visit(n->zone);
             }
             break;
         }
         case syn::NodeKind::kBooleanTest: {
             const auto* n = expr->as<syn::BooleanTestPredicate>();
             if (n->value != nullptr) {
-                collect_windowed(n->value, out);
+                visit(n->value);
             }
             break;
         }
         case syn::NodeKind::kQuantifiedComparison: {
             const auto* n = expr->as<syn::QuantifiedComparisonExpression>();
             if (n->value != nullptr) {
-                collect_windowed(n->value, out);
+                visit(n->value);
             }
             break;
         }
         case syn::NodeKind::kMatchPredicate: {
             const auto* n = expr->as<syn::MatchPredicate>();
             if (n->value != nullptr) {
-                collect_windowed(n->value, out);
+                visit(n->value);
             }
             break;
         }
@@ -426,11 +587,26 @@ void AstToPlan::collect_windowed(syn::Expression* expr, std::vector<syn::Express
             break;
         case syn::NodeKind::kListagg: {
             const auto* n = expr->as<syn::ListaggExpression>();
-            collect_windowed(n->value, out);
+            if (n->window != nullptr || n->has_window_ref) {
+                out.push_back(expr);
+            } else {
+                has_aggregation = true;
+            }
+            visit(n->value);
             if (n->separator != nullptr) {
-                collect_windowed(n->separator, out);
+                visit(n->separator);
+            }
+            if (n->filter != nullptr) {
+                visit(n->filter);
             }
             each_sort_key(n->order_by);
+            break;
+        }
+        case syn::NodeKind::kMeasure: {
+            const auto* n = expr->as<syn::MeasureExpression>();
+            if (n->window != nullptr || n->has_window_ref) {
+                out.push_back(expr);
+            }
             break;
         }
         // Leaves, and subqueries which form their own scope.

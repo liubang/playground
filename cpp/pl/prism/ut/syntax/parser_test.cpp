@@ -54,6 +54,11 @@ bool has_error(std::string_view sql) {
     return !parser.parse_statement().ok();
 }
 
+bool has_expression_error(std::string_view sql) {
+    Parser parser(sql);
+    return !parser.parse_expression().ok();
+}
+
 TEST(ParserTest, SelectLiteral) {
     EXPECT_EQ("(query (spec (select (col 1))))", dump_statement("SELECT 1"));
 }
@@ -139,6 +144,23 @@ TEST(ParserTest, FunctionCalls) {
     EXPECT_EQ("(call now)", dump_expression("now()"));
 }
 
+TEST(ParserTest, NamedAndMethodCalls) {
+    EXPECT_EQ("(call f 1 2 (arg x 3))", dump_expression("f(1, 2, x => 3)"));
+    EXPECT_EQ("(call substr (arg string 'hello') (arg \"from\" 2))",
+              dump_expression("substr(string => 'hello', \"from\" => 2)"));
+    EXPECT_EQ("(static-method bigint parse '42')", dump_expression("bigint::parse('42')"));
+    EXPECT_EQ("(static-method cat.sch.t method)", dump_expression("cat.sch.t::method()"));
+    EXPECT_EQ("(static-method bigint parse (arg value '42'))",
+              dump_expression("bigint::parse(value => '42')"));
+    EXPECT_EQ("(static-method t values)", dump_expression("t::values()"));
+    EXPECT_EQ("(static-method t from)", dump_expression("t::from()"));
+    EXPECT_EQ("(method 'hello' length)", dump_expression("('hello').length()"));
+    EXPECT_EQ("(method (call upper 'a') length)", dump_expression("upper('a').length()"));
+    EXPECT_EQ("(method x contains (arg element 1))", dump_expression("(x).contains(element => 1)"));
+    EXPECT_EQ("(method 1 select)", dump_expression("(1).select()"));
+    EXPECT_EQ("(call \"if\" (arg cond true) 1 2)", dump_expression("\"if\"(cond => true, 1, 2)"));
+}
+
 TEST(ParserTest, WindowFunction) {
     EXPECT_EQ("(call sum x (over (part k) (order (item v desc nulls last)) "
               "(frame ROWS (start (preceding 1)) (end (current row)))))",
@@ -160,10 +182,27 @@ TEST(ParserTest, SubscriptAndDereference) {
 }
 
 TEST(ParserTest, Lambda) {
+    EXPECT_EQ("(lambda () x)", dump_expression("() -> x"));
     EXPECT_EQ("(lambda (x) (+ x 1))", dump_expression("x -> x + 1"));
     EXPECT_EQ("(lambda (a b) (+ a b))", dump_expression("(a, b) -> a + b"));
     EXPECT_EQ("(call map_filter m (lambda (k v) (> v 0)))",
               dump_expression("map_filter(m, (k, v) -> v > 0)"));
+}
+
+TEST(ParserTest, UniquePredicate) {
+    EXPECT_EQ("(unique (query (spec (select (col a)) (from (table t)))))",
+              dump_expression("UNIQUE (SELECT a FROM t)"));
+    EXPECT_EQ("(not (unique (query (spec (select (col a)) (from (table t))))))",
+              dump_expression("NOT UNIQUE (SELECT a FROM t)"));
+    EXPECT_NE(std::string::npos,
+              dump_expression("UNIQUE ((SELECT a FROM t))").find("(call UNIQUE (subquery"));
+    EXPECT_NE(std::string::npos,
+              dump_expression("unique((SELECT 1), 2)").find("(call unique (subquery"));
+    EXPECT_NE(std::string::npos,
+              dump_expression("unique((SELECT 1) + 1)").find("(call unique (+ (subquery"));
+    EXPECT_EQ("(call unique)", dump_expression("unique()"));
+    EXPECT_EQ("(call unique x)", dump_expression("unique(x)"));
+    EXPECT_EQ("(call UNIQUE 1)", dump_expression("UNIQUE(1)"));
 }
 
 TEST(ParserTest, RowAndArray) {
@@ -204,6 +243,44 @@ TEST(ParserTest, Joins) {
               dump_statement("SELECT * FROM a NATURAL JOIN b"));
     EXPECT_EQ("(query (spec (select *) (from (join FULL (table a) (table b) (on true)))))",
               dump_statement("SELECT * FROM a FULL OUTER JOIN b ON true"));
+}
+
+TEST(ParserTest, NearestRelation) {
+    EXPECT_EQ("(query (spec (select *) (from (join CROSS (table trades) "
+              "(nearest (table quotes) (where (= quotes.symbol trades.symbol)) "
+              "(match (<= quotes.ts trades.ts)))))))",
+              dump_statement("SELECT * FROM trades CROSS JOIN NEAREST (FROM quotes "
+                             "WHERE quotes.symbol = trades.symbol MATCH quotes.ts <= trades.ts)"));
+    EXPECT_NE(std::string::npos,
+              dump_statement("SELECT * FROM NEAREST (FROM quotes MATCH quotes.ts <= trades.ts) n")
+                  .find("(alias (nearest (table quotes) (match (<= quotes.ts trades.ts))) n)"));
+    EXPECT_NE(std::string::npos,
+              dump_statement("SELECT * FROM NEAREST (FROM quotes WHERE true "
+                             "MATCH UNIQUE (SELECT a FROM t))")
+                  .find("(nearest (table quotes) (where true) (match (unique"));
+    EXPECT_NE(
+        std::string::npos,
+        dump_statement("SELECT * FROM NEAREST (FROM quotes "
+                       "WHERE ROW(quotes.symbol) MATCH (SELECT symbol FROM quotes) MATCH true)")
+            .find("(where (match (row quotes.symbol)"));
+    EXPECT_NE(std::string::npos,
+              dump_statement("SELECT * FROM NEAREST (FROM (quotes match) MATCH true)")
+                  .find("(nearest (alias (table quotes) match) (match true))"));
+    EXPECT_NE(std::string::npos,
+              dump_statement("SELECT * FROM NEAREST "
+                             "(FROM (SELECT * FROM quotes match) MATCH true)")
+                  .find("(from (alias (table quotes) match))"));
+    EXPECT_NE(std::string::npos,
+              dump_statement("SELECT * FROM NEAREST "
+                             "(FROM a JOIN b match ON a.id = b.id MATCH true)")
+                  .find("(join INNER (table a) (alias (table b) match)"));
+    EXPECT_NE(std::string::npos,
+              dump_statement("SELECT * FROM NEAREST (FROM quotes "
+                             "WHERE EXISTS (SELECT 1 FROM quotes match) MATCH true)")
+                  .find("(where (exists"));
+    EXPECT_NE(std::string::npos,
+              dump_statement("SELECT * FROM NEAREST (FROM q match MATCH + true)")
+                  .find("(nearest (alias (table q) match) (match (pos true)))"));
 }
 
 TEST(ParserTest, TableSubquery) {
@@ -578,6 +655,248 @@ TEST(ParserTest, RowDereferenceStar) {
         Parser parser("SELECT 1 + A.*");
         EXPECT_FALSE(parser.parse_statement().ok());
     }
+}
+
+TEST(ParserTest, Trino476ScalarExpressions) {
+    EXPECT_EQ("(current CURRENT_TIMESTAMP 6)", dump_expression("CURRENT_TIMESTAMP(6)"));
+    EXPECT_EQ("(current LOCALTIME)", dump_expression("LOCALTIME"));
+    EXPECT_EQ("(current CURRENT_USER)", dump_expression("CURRENT_USER"));
+    EXPECT_EQ("(current CURRENT_ROLE)", dump_expression("CURRENT_ROLE"));
+    EXPECT_EQ("(extract DAY_OF_MONTH x)", dump_expression("EXTRACT(DAY_OF_MONTH FROM x)"));
+    EXPECT_EQ("(normalize 'abc' NFC)", dump_expression("NORMALIZE('abc')"));
+    EXPECT_EQ("(normalize 'abc' NFKD explicit)", dump_expression("NORMALIZE('abc', NFKD)"));
+    EXPECT_EQ("DOUBLE PRECISION 'abc'", dump_expression("DOUBLE PRECISION 'abc'"));
+    EXPECT_EQ("(call lead x 1 ignore-nulls (over))",
+              dump_expression("lead(x, 1) IGNORE NULLS OVER ()"));
+    EXPECT_EQ("(call LAST running x 1)", dump_expression("RUNNING LAST(x, 1)"));
+    EXPECT_TRUE(has_expression_error("CURRENT_DATE(3)"));
+    EXPECT_TRUE(has_expression_error("EXTRACT(not_a_field FROM x)"));
+    EXPECT_TRUE(has_expression_error("lead(x) IGNORE NULLS"));
+}
+
+TEST(ParserTest, ContextualKeywordsCanBeIdentifiers) {
+    EXPECT_EQ("(query (spec (select (col array)) (from (table t))))",
+              dump_statement("SELECT array FROM t"));
+    const std::string dumped = dump_statement(
+        "SELECT analyze, array, at, current, execute, explain, interval, limit, to FROM t");
+    EXPECT_NE(std::string::npos, dumped.find("(col analyze)"));
+    EXPECT_NE(std::string::npos, dumped.find("(col limit)"));
+    EXPECT_EQ("(array 1 2)", dump_expression("ARRAY[1, 2]"));
+    EXPECT_EQ("(interval '1' DAY(2) TO SECOND(3))",
+              dump_expression("INTERVAL '1' DAY(2) TO SECOND(3)"));
+    EXPECT_TRUE(has_expression_error("INTERVAL '1' FOO"));
+    EXPECT_TRUE(has_expression_error("INTERVAL '1' DAY(1.5)"));
+}
+
+TEST(ParserTest, PredicateAndTableQueryGrammar) {
+    EXPECT_TRUE(has_expression_error("a = b = c"));
+    EXPECT_EQ("(subquery (query (table t)))", dump_expression("(TABLE t)"));
+    EXPECT_EQ("(in x (subquery (query (table t))))", dump_expression("x IN (TABLE t)"));
+    EXPECT_EQ("(query (spec (select (col 1))) (offset 1))", dump_statement("SELECT 1 OFFSET 1"));
+}
+
+TEST(ParserTest, TemporalTable) {
+    EXPECT_EQ("(query (spec (select *) (from (table t (asof TIMESTAMP TIMESTAMP '2021-03-01')))))",
+              dump_statement("SELECT * FROM t FOR TIMESTAMP AS OF TIMESTAMP '2021-03-01'"));
+    EXPECT_EQ("(query (spec (select *) (from (table t (asof VERSION 'v1')))))",
+              dump_statement("SELECT * FROM t FOR VERSION AS OF 'v1'"));
+}
+
+TEST(ParserTest, TableFunctionInvocation) {
+    EXPECT_EQ("(query (spec (select *) (from (ptf-ord system.sequence (ptfarg start 1) (ptfarg "
+              "stop 10)))))",
+              dump_statement(
+                  "SELECT * FROM TABLE(system.sequence(start => 1, stop => 10)) WITH ORDINALITY"));
+    EXPECT_TRUE(has_error("SELECT * FROM TABLE(f(x => TABLE(t) PARTITION BY x)"));
+}
+
+TEST(ParserTest, TableFunctionTableAndDescriptorArguments) {
+    EXPECT_TRUE(
+        dump_statement(
+            "SELECT * FROM TABLE(f(input => TABLE(orders) PARTITION BY custkey "
+            "ORDER BY orderdate PRUNE WHEN EMPTY, cols => DESCRIPTOR(a INTEGER, b VARCHAR)))")
+            .starts_with(
+                "(query (spec (select *) (from (ptf f (ptfarg input (input (table orders))"));
+}
+
+TEST(ParserTest, JsonTable) {
+    const std::string sql =
+        "SELECT * FROM JSON_TABLE(doc, 'lax $.items' AS root PASSING 1 AS flag, "
+        "COLUMNS (ord FOR ORDINALITY, id INTEGER PATH '$.id' DEFAULT 0 ON EMPTY ERROR ON ERROR, "
+        "present BOOLEAN EXISTS PATH '$.id' FALSE ON ERROR, "
+        "NESTED PATH '$.children' AS child COLUMNS (name VARCHAR PATH '$.name')) "
+        "PLAN (root OUTER child) ERROR ON ERROR)";
+    const std::string dumped = dump_statement(sql);
+    EXPECT_NE(std::string::npos, dumped.find("(jtable (jpath (jvalue doc) 'lax $.items' AS root"));
+    EXPECT_NE(std::string::npos, dumped.find("(jordinality ord "));
+    EXPECT_NE(std::string::npos, dumped.find("(jnested '$.children' AS child"));
+}
+
+TEST(ParserTest, MatchRecognizeRelation) {
+    const std::string dumped = dump_statement(
+        "SELECT * FROM orders MATCH_RECOGNIZE (PARTITION BY custkey ORDER BY orderdate "
+        "MEASURES RUNNING LAST(A.totalprice) AS last_price, MATCH_NUMBER() AS match_no "
+        "ALL ROWS PER MATCH WITH UNMATCHED ROWS AFTER MATCH SKIP TO LAST B "
+        "PATTERN (^ A+ B{2,4}? $) SUBSET U = (A, B) "
+        "DEFINE A AS totalprice > 0, B AS CLASSIFIER(U) = 'B') AS matched");
+    EXPECT_NE(std::string::npos, dumped.find("(matchrec (table orders)"));
+    EXPECT_NE(std::string::npos, dumped.find("(skip last B)"));
+    EXPECT_NE(std::string::npos, dumped.find("(pattern ^ A + B { 2 , 4 } ? $)"));
+    EXPECT_NE(std::string::npos, dumped.find("(subset U A B)"));
+}
+
+TEST(ParserTest, MatchRecognizeClauseVariants) {
+    EXPECT_NE(
+        std::string::npos,
+        dump_statement("SELECT * FROM orders o MATCH_RECOGNIZE (ONE ROW PER MATCH "
+                       "AFTER MATCH SKIP PAST LAST ROW INITIAL PATTERN (() | PERMUTE(A, B)) "
+                       "DEFINE A AS true) m TABLESAMPLE SYSTEM (10)")
+            .find("(sample SYSTEM (alias (matchrec (alias (table orders) o) one-row "
+                  "(skip past-last) (pattern ( ) | PERMUTE ( A , B )) (define A true)) m) 10)"));
+    EXPECT_NE(std::string::npos,
+              dump_statement("SELECT * FROM orders MATCH_RECOGNIZE ("
+                             "ALL ROWS PER MATCH OMIT EMPTY MATCHES AFTER MATCH SKIP TO A "
+                             "PATTERN (A*) DEFINE A AS false)")
+                  .find("all-rows omit (skip to A) (pattern A *)"));
+    EXPECT_TRUE(has_error("SELECT * FROM orders MATCH_RECOGNIZE (PATTERN (A))"));
+    EXPECT_TRUE(has_error("SELECT * FROM orders MATCH_RECOGNIZE (PATTERN (A) DEFINE A AS true"));
+    EXPECT_TRUE(has_error("SELECT * FROM orders MATCH_RECOGNIZE (PATTERN (123) DEFINE A AS true)"));
+    EXPECT_TRUE(
+        has_error("SELECT * FROM orders MATCH_RECOGNIZE (PATTERN (A{1.2}) DEFINE A AS true)"));
+    EXPECT_NE(std::string::npos,
+              dump_statement("SELECT * FROM orders MATCH_RECOGNIZE ("
+                             "PATTERN ({- A -} | PERMUTE(B, C){2,3}?) DEFINE A AS true)")
+                  .find("(pattern { - A - } | PERMUTE ( B , C ) { 2 , 3 } ?)"));
+}
+
+TEST(ParserTest, PatternRecognitionWindow) {
+    const std::string dumped = dump_expression(
+        "rank() OVER (PARTITION BY x ORDER BY y MEASURES MATCH_NUMBER() AS match_no "
+        "ROWS BETWEEN CURRENT ROW AND 5 FOLLOWING AFTER MATCH SKIP TO NEXT ROW SEEK "
+        "PATTERN (A B C) SUBSET U = (A, B) DEFINE B AS false, C AS CLASSIFIER(U) = 'B')");
+    EXPECT_NE(std::string::npos, dumped.find("(frame ROWS"));
+    EXPECT_NE(std::string::npos, dumped.find("(skip next)"));
+    EXPECT_NE(std::string::npos, dumped.find("(seek-pattern A B C)"));
+    EXPECT_NE(std::string::npos,
+              dump_expression("LAST(z) OVER (MEASURES z AS last_z ROWS CURRENT ROW "
+                              "PATTERN (A) DEFINE a AS true)")
+                  .find("(frame ROWS (start (current row))) (measure z last_z) "
+                        "(pattern A) (define a true)"));
+}
+
+TEST(ParserTest, TableFunctionCopartitionAndArgumentAliases) {
+    const std::string dumped = dump_statement(
+        "SELECT * FROM TABLE(some_ptf("
+        "input1 => TABLE(customers) AS c(id, name) PARTITION BY (nationkey, region), "
+        "input2 => TABLE(nation) KEEP WHEN EMPTY ORDER BY (nationkey DESC), "
+        "input3 => TABLE(SELECT * FROM lineitem) AS l "
+        "COPARTITION (c, nation), (catalog.s.l, l))) WITH ORDINALITY");
+    EXPECT_NE(std::string::npos, dumped.find("(copartition c nation)"));
+    EXPECT_NE(std::string::npos, dumped.find("(copartition catalog.s.l l)"));
+    EXPECT_NE(std::string::npos, dumped.find("as c id name"));
+    EXPECT_NE(std::string::npos, dumped.find("(tsub (query"));
+    EXPECT_TRUE(has_error("SELECT * FROM TABLE(f(input => TABLE(t) COPARTITION(t))"));
+    EXPECT_TRUE(has_error("SELECT * FROM TABLE(f(input => TABLE(t) COPARTITION(t, u)))"));
+    EXPECT_TRUE(has_error("SELECT * FROM TABLE(f(a => TABLE(t) PARTITION BY x, b => TABLE(u) "
+                          "COPARTITION(t, u)))"));
+
+    const std::string official =
+        dump_statement("SELECT * FROM TABLE(some_ptf("
+                       "arg1 => TABLE(orders) AS ord(a, b, c) PARTITION BY a PRUNE WHEN EMPTY "
+                       "ORDER BY b ASC NULLS LAST, arg2 => CAST(NULL AS DESCRIPTOR), "
+                       "arg3 => DESCRIPTOR(x integer, y varchar), arg4 => 5, "
+                       "'not-named argument' COPARTITION (ord, nation)))");
+    EXPECT_NE(std::string::npos, official.find("(ptfarg arg2"));
+    EXPECT_NE(std::string::npos, official.find("(ptfarg arg3"));
+    EXPECT_NE(std::string::npos, official.find("(ptfarg arg4"));
+    EXPECT_NE(std::string::npos, official.find("(copartition ord nation)"));
+}
+
+TEST(ParserTest, JsonTableOfficialPlansAndBehaviors) {
+    const std::string dumped = dump_statement(
+        "SELECT * FROM JSON_TABLE(doc, 'lax $' AS root COLUMNS ("
+        "payload VARCHAR FORMAT JSON PATH '$.payload' WITH WRAPPER "
+        "KEEP QUOTES ON SCALAR TEXT_STRING EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR) "
+        "PLAN DEFAULT (OUTER, CROSS) EMPTY ON ERROR)");
+    EXPECT_NE(std::string::npos, dumped.find("(plan-default OUTER , CROSS)"));
+    EXPECT_NE(std::string::npos, dumped.find("scalar-text"));
+    EXPECT_NE(std::string::npos, dumped.find(" empty)"));
+    EXPECT_NE(std::string::npos,
+              dump_statement("SELECT * FROM JSON_TABLE(doc, 'lax $' COLUMNS (x INTEGER) "
+                             "PLAN (root OUTER (a CROSS b)) ERROR ON ERROR)")
+                  .find("(plan root OUTER ( a CROSS b )) error"));
+    EXPECT_TRUE(has_error("SELECT * FROM JSON_TABLE(doc, '$' COLUMNS(x INTEGER) PLAN (123))"));
+    EXPECT_TRUE(has_error(
+        "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS(x INTEGER) PLAN (a UNION b CROSS c))"));
+    EXPECT_TRUE(has_error(
+        "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS(x INTEGER) PLAN DEFAULT (OUTER, OUTER))"));
+}
+
+TEST(ParserTest, JsonTableDumpPreservesWrapperAndQuotes) {
+    const std::string with_wrapper = dump_statement(
+        "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS(x VARCHAR FORMAT JSON WITH WRAPPER "
+        "KEEP QUOTES ON SCALAR TEXT_STRING))");
+    const std::string without_wrapper =
+        dump_statement("SELECT * FROM JSON_TABLE(doc, '$' COLUMNS(x VARCHAR FORMAT JSON "
+                       "WITHOUT ARRAY WRAPPER OMIT QUOTES ON SCALAR TEXT_STRING))");
+    EXPECT_NE(with_wrapper, without_wrapper);
+    EXPECT_NE(std::string::npos, with_wrapper.find("wrapper-UNCONDITIONAL keep-quotes"));
+    EXPECT_NE(std::string::npos, without_wrapper.find("wrapper-WITHOUT omit-quotes"));
+}
+
+TEST(ParserTest, PatternRecognitionWindowRequiresFrame) {
+    EXPECT_TRUE(has_error("SELECT rank() OVER (PATTERN (A) DEFINE A AS true)"));
+    EXPECT_TRUE(has_error("SELECT rank() OVER (ONE ROW PER MATCH PATTERN (A) DEFINE A AS true)"));
+    EXPECT_NE(
+        std::string::npos,
+        dump_expression("rank() OVER (ROWS CURRENT ROW DEFINE A AS true)").find("(define A true)"));
+}
+
+TEST(ParserTest, CallAndNearestSyntaxErrors) {
+    EXPECT_TRUE(has_expression_error("varchar(5)::parse('42')"));
+    EXPECT_TRUE(has_expression_error("f(x =>)"));
+    EXPECT_TRUE(has_expression_error("bigint::parse("));
+    for (const char* sql : {"if(cond => true, 1, 2)",
+                            "coalesce(a => 1, 2)",
+                            "nullif(a => 1, b => 2)",
+                            "try(a => 1)",
+                            "format(fmt => '%s', 1)"}) {
+        EXPECT_TRUE(has_expression_error(sql)) << sql;
+    }
+    EXPECT_TRUE(has_error("SELECT * FROM NEAREST (FROM quotes WHERE true)"));
+    EXPECT_TRUE(has_error("SELECT * FROM NEAREST (quotes MATCH true)"));
+}
+
+TEST(ParserTest, WithSessionAndFunctionPreludes) {
+    const std::string dumped =
+        dump_statement("WITH SESSION key = 'value', catalog.key2 = DECIMAL '10.0' "
+                       "WITH FUNCTION abc(x INTEGER, BIGINT) RETURNS BIGINT "
+                       "LANGUAGE SQL NOT DETERMINISTIC CALLED ON NULL INPUT SECURITY INVOKER "
+                       "COMMENT 'adds one' WITH (owner = 'analytics') RETURN x + 1 "
+                       "SELECT abc(1, 2)");
+    EXPECT_NE(std::string::npos, dumped.find("(session key 'value')"));
+    EXPECT_NE(std::string::npos, dumped.find("(session catalog.key2 DECIMAL '10.0')"));
+    EXPECT_NE(std::string::npos, dumped.find("(function abc (params (x INTEGER) (BIGINT))"));
+    EXPECT_NE(std::string::npos, dumped.find("non-deterministic called invoker 'adds one'"));
+    EXPECT_NE(std::string::npos, dumped.find("(property owner 'analytics')"));
+    EXPECT_NE(std::string::npos, dumped.find("(return (+ x 1))"));
+}
+
+TEST(ParserTest, WithPreludeCanPrecedeNamedQueries) {
+    EXPECT_NE(
+        std::string::npos,
+        dump_statement("WITH SESSION key = 'value' WITH FUNCTION f() RETURNS INTEGER RETURN 42 "
+                       "WITH t(x) AS (VALUES 1) SELECT f() FROM t")
+            .find("(with (wq t"));
+    EXPECT_TRUE(has_error("WITH WITH SESSION query_max_memory = '1GB' SELECT 1"));
+    EXPECT_TRUE(has_error("WITH SESSION a = 1, WITH SESSION b = 2 SELECT 1"));
+    EXPECT_TRUE(has_error("WITH SESSION a = 1, SESSION b = 2 SELECT 1"));
+    EXPECT_TRUE(has_error(
+        "WITH FUNCTION abc() RETURNS int RETURN 42, SESSION query_max_memory = '1GB' SELECT 1"));
+    EXPECT_TRUE(
+        has_error("WITH SESSION query_max_memory = '1GB', FUNCTION abc() RETURNS int RETURN 42, "
+                  "SESSION query_max_total_memory = '1GB' SELECT 1"));
+    EXPECT_TRUE(has_error("WITH FUNCTION f() RETURNS INTEGER SELECT 1"));
 }
 
 } // namespace

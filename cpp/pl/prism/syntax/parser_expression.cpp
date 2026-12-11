@@ -58,13 +58,12 @@ Expression* Parser::parse_not() {
 
 Expression* Parser::parse_predicate() {
     Expression* left = parse_concat();
-    for (;;) {
-        Expression* next = parse_predicate_tail(left);
-        if (next == nullptr) {
-            return left;
-        }
-        left = next;
+    // Trino's predicate is a single suffix on a value expression, not an
+    // associative chain. Parentheses are required for (a = b) IS NULL, etc.
+    if (Expression* next = parse_predicate_tail(left)) {
+        return next;
     }
+    return left;
 }
 
 Expression* Parser::parse_predicate_tail(Expression* left) {
@@ -202,7 +201,7 @@ Expression* Parser::parse_predicate_tail(Expression* left) {
         return make<LikePredicate>(loc, left, pattern, escape, ci, negated);
     }
     // Row match predicate: value MATCH [UNIQUE] [SIMPLE | PARTIAL | FULL] (q).
-    if (!negated && at_soft("match")) {
+    if (!negated && pos_ != nearest_match_delimiter_ && at_soft("match")) {
         const Token& next = peek(1);
         const std::string_view text =
             next.type == TokenType::kIdentifier ? next.text(source_) : std::string_view{};
@@ -300,8 +299,13 @@ Expression* Parser::parse_postfix() {
         }
         if (match(TokenType::kDot)) {
             const SourceLocation loc = loc_of(cur());
-            const NamePart field = parse_name_part();
-            expr = make<DereferenceExpression>(loc, expr, field.text, field.quoted);
+            const NamePart field =
+                peek(1).type == TokenType::kLParen ? parse_method_name() : parse_name_part();
+            if (at(TokenType::kLParen)) {
+                expr = make<MethodCall>(expr->location, expr, field, parse_call_argument_list());
+            } else {
+                expr = make<DereferenceExpression>(loc, expr, field.text, field.quoted);
+            }
             continue;
         }
         if (at(TokenType::kKwAt)) {
@@ -364,9 +368,16 @@ Expression* Parser::parse_primary() {
             return make<ExistsPredicate>(loc, query);
         }
         case TokenType::kKwInterval:
+            if (peek(1).type != TokenType::kString && peek(1).type != TokenType::kPlus &&
+                peek(1).type != TokenType::kMinus) {
+                return parse_named_primary(loc);
+            }
             advance();
             return parse_interval(loc);
         case TokenType::kKwArray: {
+            if (peek(1).type != TokenType::kLBracket) {
+                return parse_named_primary(loc);
+            }
             advance();
             expect(TokenType::kLBracket, "'[' after ARRAY");
             std::vector<Expression*> items;
@@ -397,10 +408,52 @@ Expression* Parser::parse_primary() {
             expect(TokenType::kRParen, "')' after GROUPING arguments");
             return make<GroupingOperation>(loc, make_list(args));
         }
-        case TokenType::kIdentifier:
+        case TokenType::kKwCurrentDate:
+        case TokenType::kKwCurrentTime:
+        case TokenType::kKwCurrentTimestamp:
+        case TokenType::kKwLocaltime:
+        case TokenType::kKwLocaltimestamp:
+        case TokenType::kKwCurrentUser:
+        case TokenType::kKwCurrentRole:
+        case TokenType::kKwCurrentCatalog:
+        case TokenType::kKwCurrentSchema:
+        case TokenType::kKwCurrentPath:
+            return parse_current_date_time(loc);
+        case TokenType::kKwExtract:
+            return parse_extract(loc);
+        case TokenType::kKwNormalize:
+            return parse_normalize(loc);
+        case TokenType::kKwJsonExists:
+            return parse_json(loc, JsonFunctionKind::kExists);
+        case TokenType::kKwJsonValue:
+            return parse_json(loc, JsonFunctionKind::kValue);
+        case TokenType::kKwJsonQuery:
+            return parse_json(loc, JsonFunctionKind::kQuery);
+        case TokenType::kKwJsonObject:
+            return parse_json(loc, JsonFunctionKind::kObject);
+        case TokenType::kKwJsonArray:
+            return parse_json(loc, JsonFunctionKind::kArray);
+        case TokenType::kIdentifier: {
+            const TokenType query_start = peek(2).type;
+            const bool direct_query =
+                query_start == TokenType::kKwSelect || query_start == TokenType::kKwWith ||
+                query_start == TokenType::kKwValues ||
+                (query_start == TokenType::kKwTable && peek(3).type != TokenType::kLParen);
+            if (at_soft("unique") && peek(1).type == TokenType::kLParen && direct_query) {
+                advance();
+                expect(TokenType::kLParen, "'(' after UNIQUE");
+                Query* query = parse_query();
+                expect(TokenType::kRParen, "')' after UNIQUE subquery");
+                return make<UniquePredicate>(loc, query);
+            }
+            return parse_named_primary(loc);
+        }
         case TokenType::kQuotedIdentifier:
             return parse_named_primary(loc);
         default:
+            if (at_name()) {
+                return parse_named_primary(loc);
+            }
             fail(token, "expected expression");
     }
 }
@@ -408,9 +461,11 @@ Expression* Parser::parse_primary() {
 bool Parser::looks_like_lambda() const {
     // At '(': checks for '(' name (',' name)* ')' '->'.
     uint32_t idx = pos_ + 1;
+    if (tokens_[idx].type == TokenType::kRParen) {
+        return tokens_[idx + 1].type == TokenType::kArrow;
+    }
     const auto is_name = [&](uint32_t i) {
-        return tokens_[i].type == TokenType::kIdentifier ||
-               tokens_[i].type == TokenType::kQuotedIdentifier;
+        return is_name_token(tokens_[i].type);
     };
     if (!is_name(idx)) {
         return false;
@@ -429,9 +484,11 @@ Expression* Parser::parse_paren(SourceLocation loc) {
     if (looks_like_lambda()) {
         advance(); // '('
         std::vector<NamePart> params;
-        params.push_back(parse_name_part());
-        while (match(TokenType::kComma)) {
+        if (!at(TokenType::kRParen)) {
             params.push_back(parse_name_part());
+            while (match(TokenType::kComma)) {
+                params.push_back(parse_name_part());
+            }
         }
         expect(TokenType::kRParen, "')' after lambda parameters");
         expect(TokenType::kArrow, "'->' after lambda parameters");
@@ -460,18 +517,49 @@ Expression* Parser::parse_paren(SourceLocation loc) {
 
 Expression* Parser::parse_named_primary(SourceLocation loc) {
     // single-parameter lambda: x -> body
-    if (at(TokenType::kIdentifier) && peek(1).type == TokenType::kArrow) {
+    if (at_name() && peek(1).type == TokenType::kArrow) {
         const NamePart param = parse_name_part();
         advance(); // '->'
-        return make<LambdaExpression>(loc, single_name(param.text), parse_expr());
+        return make<LambdaExpression>(loc, make_list(std::vector<NamePart>{param}), parse_expr());
+    }
+
+    if (at(TokenType::kIdentifier) && (at_soft("running") || at_soft("final")) &&
+        is_name_token(peek(1).type)) {
+        const uint32_t saved = pos_;
+        const ProcessingMode mode =
+            at_soft("running") ? ProcessingMode::kRunning : ProcessingMode::kFinal;
+        advance();
+        const AstList<NamePart> name = parse_qualified_name();
+        if (at(TokenType::kLParen)) {
+            return parse_function_call(loc, name, mode);
+        }
+        pos_ = saved;
     }
 
     if (at(TokenType::kIdentifier)) {
         const std::string_view word = cur_text();
+        if (iequals(word, "json") && peek(1).type == TokenType::kLParen) {
+            const uint32_t saved = pos_;
+            const size_t error_count = errors_.size();
+            try {
+                return parse_json_constructor(loc);
+            } catch (const ParseAbort&) {
+                pos_ = saved;
+                errors_.resize(error_count);
+            }
+        }
         // TRY_CAST(x AS t)
         if (iequals(word, "try_cast") && peek(1).type == TokenType::kLParen) {
             advance();
             return parse_cast(loc, true);
+        }
+        // DOUBLE PRECISION 'x' is the two-word typed-literal spelling.
+        if (iequals(word, "double") && peek(1).type == TokenType::kIdentifier &&
+            iequals(peek(1).text(source_), "precision") && peek(2).type == TokenType::kString) {
+            advance();
+            advance();
+            const Token& value_token = advance();
+            return make<TypedLiteral>(loc, "DOUBLE PRECISION", value_token.text(source_));
         }
         // Any type name directly followed by a string literal is a typed
         // literal in Trino: DATE 'x', TIMESTAMP 'x', DECIMAL '1.0'.
@@ -514,8 +602,22 @@ Expression* Parser::parse_named_primary(SourceLocation loc) {
     }
 
     const AstList<NamePart> parts = parse_qualified_name();
+    if (match(TokenType::kDoubleColon)) {
+        const NamePart method = parse_method_name();
+        return make<StaticMethodCall>(loc, parts, method, parse_call_argument_list());
+    }
     if (at(TokenType::kLParen)) {
         return parse_function_call(loc, parts);
+    }
+    if (parts.size == 1 && match_soft("over")) {
+        auto* measure = make<MeasureExpression>(loc, parts[0]);
+        if (at(TokenType::kLParen)) {
+            measure->window = parse_window();
+        } else {
+            measure->window_ref = parse_name_part();
+            measure->has_window_ref = true;
+        }
+        return measure;
     }
     Expression* expr = make<Identifier>(loc, parts[0].text, parts[0].quoted);
     for (uint32_t i = 1; i < parts.size; ++i) {

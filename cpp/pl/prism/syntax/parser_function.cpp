@@ -75,21 +75,61 @@ Expression* Parser::parse_listagg(SourceLocation loc) {
     expect(TokenType::kKwBy, "BY after ORDER");
     std::vector<SortItem*> order_by = parse_sort_list();
     expect(TokenType::kRParen, "')' after WITHIN GROUP");
-    return make<ListaggExpression>(loc,
-                                   distinct,
-                                   value,
-                                   separator,
-                                   overflow,
-                                   overflow_filler,
-                                   overflow_count,
-                                   make_list(order_by));
+    auto* result = make<ListaggExpression>(loc,
+                                           distinct,
+                                           value,
+                                           separator,
+                                           overflow,
+                                           overflow_filler,
+                                           overflow_count,
+                                           make_list(order_by));
+    if (match_soft("filter")) {
+        expect(TokenType::kLParen, "'(' after FILTER");
+        expect(TokenType::kKwWhere, "WHERE in FILTER");
+        result->filter = parse_expr();
+        expect(TokenType::kRParen, "')' after FILTER");
+    }
+    if (match_soft("over")) {
+        if (at(TokenType::kLParen)) {
+            result->window = parse_window();
+        } else {
+            result->window_ref = parse_name_part();
+            result->has_window_ref = true;
+        }
+    }
+    return result;
 }
 
-Expression* Parser::parse_function_call(SourceLocation loc, AstList<NamePart> name) {
+CallArgument* Parser::parse_call_argument() {
+    const SourceLocation loc = loc_of(cur());
+    if (at_name() && peek(1).type == TokenType::kFatArrow) {
+        const NamePart name = parse_name_part();
+        advance(); // =>
+        return make<CallArgument>(loc, name, true, parse_expr());
+    }
+    return make<CallArgument>(loc, NamePart{}, false, parse_expr());
+}
+
+AstList<CallArgument*> Parser::parse_call_argument_list() {
+    expect(TokenType::kLParen, "'(' after method name");
+    std::vector<CallArgument*> args;
+    if (!at(TokenType::kRParen)) {
+        args.push_back(parse_call_argument());
+        while (match(TokenType::kComma)) {
+            args.push_back(parse_call_argument());
+        }
+    }
+    expect(TokenType::kRParen, "')' after method arguments");
+    return make_list(args);
+}
+
+Expression* Parser::parse_function_call(SourceLocation loc,
+                                        AstList<NamePart> name,
+                                        ProcessingMode processing_mode) {
     expect(TokenType::kLParen, "'(' after function name");
     bool distinct = false;
     bool wildcard = false;
-    std::vector<Expression*> args;
+    std::vector<CallArgument*> args;
     std::vector<SortItem*> order_by;
     if (match(TokenType::kStar)) {
         wildcard = true;
@@ -98,9 +138,9 @@ Expression* Parser::parse_function_call(SourceLocation loc, AstList<NamePart> na
         // no arguments
     } else {
         distinct = match(TokenType::kKwDistinct);
-        args.push_back(parse_expr());
+        args.push_back(parse_call_argument());
         while (match(TokenType::kComma)) {
-            args.push_back(parse_expr());
+            args.push_back(parse_call_argument());
         }
         // Aggregate-internal ORDER BY, e.g. array_agg(x ORDER BY y).
         if (match(TokenType::kKwOrder)) {
@@ -110,15 +150,31 @@ Expression* Parser::parse_function_call(SourceLocation loc, AstList<NamePart> na
         expect(TokenType::kRParen, "')' after function arguments");
     }
     return finish_function_call(
-        loc, name, distinct, wildcard, std::move(args), std::move(order_by));
+        loc, name, distinct, wildcard, make_list(args), std::move(order_by), processing_mode);
 }
 
 Expression* Parser::finish_function_call(SourceLocation loc,
                                          AstList<NamePart> name,
                                          bool distinct,
                                          bool wildcard,
-                                         std::vector<Expression*> args,
-                                         std::vector<SortItem*> order_by) {
+                                         AstList<CallArgument*> args,
+                                         std::vector<SortItem*> order_by,
+                                         ProcessingMode processing_mode) {
+    const bool rejects_named_arguments =
+        name.size == 1 && !name[0].quoted &&
+        (iequals(name[0].text, "if") || iequals(name[0].text, "coalesce") ||
+         iequals(name[0].text, "nullif") || iequals(name[0].text, "try") ||
+         iequals(name[0].text, "format"));
+    if (rejects_named_arguments) {
+        for (const CallArgument* argument : args) {
+            if (argument->has_name) {
+                std::string message = "named arguments are not supported for ";
+                message += name[0].text;
+                fail(cur(), std::move(message));
+            }
+        }
+    }
+
     // FILTER (WHERE ...) on aggregates.
     Expression* filter = nullptr;
     if (at_soft("filter")) {
@@ -127,6 +183,22 @@ Expression* Parser::finish_function_call(SourceLocation loc,
         expect(TokenType::kKwWhere, "WHERE in FILTER");
         filter = parse_expr();
         expect(TokenType::kRParen, "')' after FILTER");
+    }
+
+    // IGNORE/RESPECT NULLS is only legal together with an OVER clause.
+    NullTreatment null_treatment = NullTreatment::kNone;
+    if (match_soft("ignore")) {
+        null_treatment = NullTreatment::kIgnore;
+    } else if (match_soft("respect")) {
+        null_treatment = NullTreatment::kRespect;
+    }
+    if (null_treatment != NullTreatment::kNone) {
+        if (!match_soft("nulls")) {
+            fail(cur(), "expected NULLS after IGNORE or RESPECT");
+        }
+        if (!at_soft("over")) {
+            fail(cur(), "IGNORE/RESPECT NULLS must be followed by OVER");
+        }
     }
 
     // OVER (...) or OVER window_name.
@@ -144,16 +216,19 @@ Expression* Parser::finish_function_call(SourceLocation loc,
             fail(cur(), "expected window specification or window name after OVER");
         }
     }
-    return make<FunctionCall>(loc,
-                              name,
-                              distinct,
-                              wildcard,
-                              make_list(args),
-                              filter,
-                              make_list(order_by),
-                              window,
-                              window_ref,
-                              has_window_ref);
+    auto* call = make<FunctionCall>(loc,
+                                    name,
+                                    distinct,
+                                    wildcard,
+                                    args,
+                                    filter,
+                                    make_list(order_by),
+                                    window,
+                                    window_ref,
+                                    has_window_ref);
+    call->processing_mode = processing_mode;
+    call->null_treatment = null_treatment;
+    return call;
 }
 
 Window* Parser::parse_window() {
@@ -164,7 +239,8 @@ Window* Parser::parse_window() {
     NamePart existing_window{};
     bool has_existing_window = false;
     if (at_name() && !at_soft("partition") && !at_soft("rows") && !at_soft("range") &&
-        !at_soft("groups")) {
+        !at_soft("groups") && !at_soft("measures") && !at_soft("one") && !at_soft("all") &&
+        !at_soft("after") && !at_soft("pattern")) {
         existing_window = parse_name_part();
         has_existing_window = true;
     }
@@ -181,17 +257,17 @@ Window* Parser::parse_window() {
         expect(TokenType::kKwBy, "BY after ORDER");
         order_by = parse_sort_list();
     }
-    WindowFrame* frame = nullptr;
-    if (at_soft("rows") || at_soft("range") || at_soft("groups")) {
-        frame = parse_frame();
+    Window* window = make<Window>(loc,
+                                  existing_window,
+                                  has_existing_window,
+                                  make_list(partition_by),
+                                  make_list(order_by),
+                                  nullptr);
+    if (at_soft("measures") || at_soft("rows") || at_soft("range") || at_soft("groups")) {
+        parse_pattern_recognition(window);
     }
     expect(TokenType::kRParen, "')' after window specification");
-    return make<Window>(loc,
-                        existing_window,
-                        has_existing_window,
-                        make_list(partition_by),
-                        make_list(order_by),
-                        frame);
+    return window;
 }
 
 WindowFrame* Parser::parse_frame() {

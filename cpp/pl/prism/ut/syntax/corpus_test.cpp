@@ -18,6 +18,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -30,9 +31,7 @@
 namespace pl::prism::syntax {
 namespace {
 
-// Reads a golden corpus file from the test runfiles. Lines starting with '#'
-// are comments; blank lines are skipped.
-std::vector<std::string> read_corpus(const char* basename) {
+std::string read_corpus_file(const char* basename) {
     std::string error;
     std::unique_ptr<bazel::tools::cpp::runfiles::Runfiles> runfiles(
         bazel::tools::cpp::runfiles::Runfiles::CreateForTest(&error));
@@ -44,6 +43,15 @@ std::vector<std::string> read_corpus(const char* basename) {
         runfiles->Rlocation(std::string("playground/cpp/pl/prism/testdata/") + basename);
     std::ifstream in(path);
     EXPECT_TRUE(in.good()) << "cannot open corpus file: " << path;
+    std::ostringstream contents;
+    contents << in.rdbuf();
+    return contents.str();
+}
+
+// Reads a golden corpus file from the test runfiles. Lines starting with '#'
+// are comments; blank lines are skipped.
+std::vector<std::string> read_corpus(const char* basename) {
+    std::istringstream in(read_corpus_file(basename));
     std::vector<std::string> lines;
     std::string line;
     while (std::getline(in, line)) {
@@ -52,6 +60,33 @@ std::vector<std::string> read_corpus(const char* basename) {
         }
     }
     return lines;
+}
+
+// Complex statements retain their original line breaks. A line containing only
+// "---" separates entries, so SQL can be reviewed without C++ string escaping.
+std::vector<std::string> read_complex_corpus(const char* basename) {
+    std::istringstream in(read_corpus_file(basename));
+    std::vector<std::string> statements;
+    std::string current;
+    std::string line;
+    const auto flush = [&statements, &current] {
+        if (!current.empty()) {
+            statements.push_back(current);
+            current.clear();
+        }
+    };
+    while (std::getline(in, line)) {
+        if (line == "---") {
+            flush();
+        } else if (!line.empty() && line[0] == '#') {
+            continue;
+        } else if (!line.empty() || !current.empty()) {
+            current += line;
+            current += '\n';
+        }
+    }
+    flush();
+    return statements;
 }
 
 std::string collect_failures(const std::vector<std::string>& lines,
@@ -149,6 +184,49 @@ TEST(GoldenCorpus, StatementRoundTrip) {
     const std::string failures =
         collect_roundtrip_failures(lines, [](Parser& p) { return p.parse_statement(); });
     EXPECT_TRUE(failures.empty()) << failures;
+}
+
+TEST(ComplexCorpus, StatementsParse) {
+    const std::vector<std::string> statements = read_complex_corpus("complex_statements.txt");
+    ASSERT_EQ(6, statements.size());
+    const std::string failures =
+        collect_failures(statements, [](Parser& p) { return p.parse_statement(); });
+    EXPECT_TRUE(failures.empty()) << failures;
+}
+
+TEST(ComplexCorpus, StatementRoundTrip) {
+    const std::vector<std::string> statements = read_complex_corpus("complex_statements.txt");
+    ASSERT_EQ(6, statements.size());
+    const std::string failures =
+        collect_roundtrip_failures(statements, [](Parser& p) { return p.parse_statement(); });
+    EXPECT_TRUE(failures.empty()) << failures;
+}
+
+TEST(ComplexCorpus, ExercisesIntendedAstFeatures) {
+    const std::vector<std::string> statements = read_complex_corpus("complex_statements.txt");
+    ASSERT_EQ(6, statements.size());
+    const std::vector<std::vector<std::string>> expected_fragments = {
+        {"(wq raw_events", "(union all", "(tsub (query", "(frame ROWS"},
+        {"(wq walk", "(ptf-ord analysis.expand", "(ptfarg config", "(qcmp > all"},
+        {"(matchrec", "(lateral", "(jtable", "(unnest"},
+        {"(listagg distinct", "(wdef w", "(wdef w2", "(grouping region bucket product_id"},
+        {"(intersect", "(except", "(union all corresponding"},
+        {"(session query_max_memory",
+         "(function clamp_amount",
+         "(lambda (item)",
+         "(lambda (acc x)"},
+    };
+    for (size_t i = 0; i < statements.size(); ++i) {
+        Parser parser(statements[i]);
+        const ParseResult result = parser.parse_statement();
+        ASSERT_TRUE(result.ok()) << "complex statement " << i + 1;
+        const std::string dumped = dump(result.root);
+        for (const std::string& fragment : expected_fragments[i]) {
+            EXPECT_NE(std::string::npos, dumped.find(fragment))
+                << "complex statement " << i + 1 << " missing " << fragment << "\n"
+                << dumped;
+        }
+    }
 }
 
 TEST(GoldenCorpus, ExpressionRoundTrip) {

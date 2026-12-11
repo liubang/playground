@@ -79,9 +79,11 @@ private:
     PlanNode* translate_from(const syntax::AstList<syntax::Relation*>& from);
     PlanNode* translate_relation(const syntax::Relation* relation);
 
-    // Collects the windowed function calls of a select-item expression,
-    // without descending into subqueries (they have their own scope).
-    static void collect_windowed(syntax::Expression* expr, std::vector<syntax::Expression*>& out);
+    // Collects windowed expressions and detects aggregates in the current
+    // expression scope, without descending into subqueries.
+    static void collect_operations(syntax::Expression* expr,
+                                   std::vector<syntax::Expression*>& out,
+                                   bool& has_aggregation);
 
     Arena arena_;
     std::vector<PlanError> errors_;

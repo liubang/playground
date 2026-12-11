@@ -16,6 +16,7 @@
 # Created: 2026/09/13 13:24
 
 load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//bazel:ragel.bzl", "ragel")
 load(
     "//cpp:copts/configure_copts.bzl",
     "COPTS",
@@ -25,27 +26,52 @@ load(
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "token",
+    hdrs = ["token.h"],
+)
+
+cc_library(
+    name = "keywords",
+    srcs = ["keywords.cpp"],
+    hdrs = ["keywords.h"],
+    copts = COPTS,
+    linkopts = LINKOPTS,
+    deps = [":token"],
+)
+
+ragel(
+    name = "lexer_generated",
+    src = "ragel_lexer.rl",
+    out = "lexer_generated.cpp",
+    ragel_options = ["-G2"],
+)
+
+cc_library(
     name = "syntax",
     srcs = [
         "ast_dump.cpp",
-        "lexer.cpp",
         "parser.cpp",
         "parser_expression.cpp",
         "parser_function.cpp",
+        "parser_json.cpp",
+        "parser_match_recognize.cpp",
         "parser_query.cpp",
         "parser_relation.cpp",
         "parser_special_form.cpp",
+        "parser_table_function.cpp",
+        ":lexer_generated",
     ],
     hdrs = [
         "ast.h",
         "ast_dump.h",
         "lexer.h",
         "parser.h",
-        "token.h",
     ],
     copts = COPTS,
     linkopts = LINKOPTS,
     deps = [
+        ":keywords",
+        ":token",
         "//cpp/pl/arena",
     ],
 )

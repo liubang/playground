@@ -87,6 +87,10 @@ const char* token_type_name(syn::TokenType type) {
             return "(";
         case syn::TokenType::kRParen:
             return ")";
+        case syn::TokenType::kLBrace:
+            return "{";
+        case syn::TokenType::kRBrace:
+            return "}";
         case syn::TokenType::kLBracket:
             return "[";
         case syn::TokenType::kRBracket:
@@ -123,6 +127,8 @@ const char* token_type_name(syn::TokenType type) {
             return "<=";
         case syn::TokenType::kGte:
             return ">=";
+        case syn::TokenType::kPipe:
+            return "|";
         case syn::TokenType::kConcat:
             return "||";
         case syn::TokenType::kArrow:

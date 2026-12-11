@@ -31,7 +31,7 @@ namespace pl::prism::plan {
 // Scope decisions of the current vertical slice:
 // - Aggregate calls are NOT symbol-extracted; they remain inside Project
 //   projections. Aggregation carries the grouping keys only.
-// - Windowed function calls are shallow-collected from the select list into
+// - Windowed expressions are shallow-collected from the select list into
 //   the Window node and ALSO remain inside the projections above it.
 // - Aliases of non-table relations are scoping information and are dropped;
 //   only TableScan records its alias.
@@ -39,6 +39,7 @@ enum class PlanKind : uint16_t {
     kTableScan,
     kValues,
     kUnnest,
+    kNearest,
     kProject,
     kFilter,
     kAggregation,
@@ -96,6 +97,17 @@ struct Unnest final : PlanNode {
         : PlanNode(kKind, loc), expressions(e), with_ordinality(ord) {}
 };
 
+// NEAREST (FROM relation [WHERE predicate] MATCH predicate).
+struct Nearest final : PlanNode {
+    static constexpr PlanKind kKind = PlanKind::kNearest;
+    PlanNode* source;
+    syntax::Expression* where;
+    syntax::Expression* match;
+
+    Nearest(syntax::SourceLocation loc, PlanNode* s, syntax::Expression* w, syntax::Expression* m)
+        : PlanNode(kKind, loc), source(s), where(w), match(m) {}
+};
+
 // One entry of a Project's output list.
 struct Projection {
     syntax::Expression* expression = nullptr; // nullptr for star forms
@@ -142,9 +154,9 @@ struct Aggregation final : PlanNode {
         : PlanNode(kKind, loc), grouping_keys(k), distinct(d), source(s) {}
 };
 
-// Windowed aggregates of the select list. functions are the syntax::
-// FunctionCall nodes carrying an OVER clause (the window specification rides
-// on them); definitions are the named windows of the WINDOW clause that
+// Windowed expressions of the select list. functions are syntax expressions
+// carrying an OVER clause (FunctionCall, LISTAGG or measure); the window
+// specification rides on them. definitions are the named windows of the
 // OVER name references resolve to.
 struct Window final : PlanNode {
     static constexpr PlanKind kKind = PlanKind::kWindow;

@@ -25,15 +25,8 @@
 
 namespace pl::prism::syntax {
 
-struct LexError {
-    uint32_t offset;
-    uint32_t line;
-    uint32_t column;
-    std::string message;
-};
-
-// Hand-written table-driven lexer for Trino SQL. Zero-copy: tokens reference
-// the source text, so the source must outlive the lexer and its tokens.
+// Ragel-based lexer for Trino SQL. Zero-copy: tokens reference the source
+// text, so the source must outlive the lexer and its tokens.
 class Lexer {
 public:
     explicit Lexer(std::string_view source) : source_(source) {}
@@ -47,29 +40,12 @@ public:
     [[nodiscard]] std::string_view source() const { return source_; }
 
 private:
-    [[nodiscard]] bool eof() const { return pos_ >= source_.size(); }
-    [[nodiscard]] char peek(uint32_t lookahead = 0) const;
-    char advance();
-
-    [[nodiscard]] Token make_token(TokenType type,
-                                   uint32_t start,
-                                   uint32_t line,
-                                   uint32_t column) const;
     void report(uint32_t offset, uint32_t line, uint32_t column, std::string message);
-
-    void skip_trivia();
-    Token lex_identifier_or_keyword();
-    Token lex_number();
-    // Scans a quoted literal starting at the current position. prefix_length is
-    // the number of characters before the opening quote (0 for 'str', 1 for
-    // X'01', 2 for U&'str').
-    Token lex_string(TokenType type, uint32_t prefix_length);
-    Token lex_quoted_identifier();
 
     std::string_view source_;
     uint32_t pos_ = 0;
     uint32_t line_ = 1;
-    uint32_t column_ = 1;
+    uint32_t line_start_offset_ = 0;
     std::vector<LexError> errors_;
 };
 

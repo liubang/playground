@@ -47,6 +47,10 @@ struct NamePart {
     bool quoted = false;
 };
 
+struct QualifiedName {
+    AstList<NamePart> parts;
+};
+
 enum class NodeKind : uint16_t {
     // Expressions
     kIdentifier,
@@ -57,6 +61,14 @@ enum class NodeKind : uint16_t {
     kNullLiteral,
     kIntervalLiteral,
     kTypedLiteral,
+    kCurrentDateTime,
+    kExtract,
+    kNormalize,
+    kJson,
+    kJsonValueExpression,
+    kJsonPathInvocation,
+    kJsonPathParameter,
+    kJsonMember,
     kArithmeticBinary,
     kArithmeticUnary,
     kComparison,
@@ -68,11 +80,15 @@ enum class NodeKind : uint16_t {
     kLogicalBinary,
     kNot,
     kExists,
+    kUnique,
     kSimpleCase,
     kSearchedCase,
     kWhenClause,
     kCast,
     kFunctionCall,
+    kCallArgument,
+    kMethodCall,
+    kStaticMethodCall,
     kWindow,
     kWindowFrame,
     kSubscript,
@@ -91,6 +107,7 @@ enum class NodeKind : uint16_t {
     kQuantifiedComparison,
     kGroupingOperation,
     kListagg,
+    kMeasure,
     kMatchPredicate,
     kGroupingAuto,
     // Select items
@@ -101,16 +118,28 @@ enum class NodeKind : uint16_t {
     kAliasedRelation,
     kJoin,
     kLateral,
+    kNearest,
     kTableSubquery,
     kTableSample,
     kUnnest,
     kValues,
+    kQueryPeriod,
+    kTableFunction,
+    kTableFunctionArgument,
+    kJsonTable,
+    kJsonTableColumn,
+    kMatchRecognize,
+    kMeasureDefinition,
+    kSubsetDefinition,
+    kVariableDefinition,
     // Query nodes
     kQuery,
     kQuerySpecification,
     kSetOperation,
     kWith,
     kWithQuery,
+    kSessionProperty,
+    kInlineFunction,
     kSortItem,
     kWindowDefinition,
     // Statements
@@ -170,6 +199,60 @@ enum class BetweenSymmetry : uint8_t { kAsymmetric, kSymmetric };
 
 enum class MatchType : uint8_t { kUnspecified, kSimple, kPartial, kFull };
 
+enum class CurrentDateTimeKind : uint8_t {
+    kCurrentDate,
+    kCurrentTime,
+    kCurrentTimestamp,
+    kLocalTime,
+    kLocalTimestamp,
+    kCurrentUser,
+    kCurrentRole,
+    kCurrentCatalog,
+
+    kCurrentSchema,
+    kCurrentPath,
+};
+
+enum class ExtractField : uint8_t {
+    kYear,
+    kQuarter,
+    kMonth,
+    kWeek,
+    kDay,
+    kDayOfMonth,
+    kDayOfWeek,
+    kDow,
+    kDayOfYear,
+    kDoy,
+    kYearOfWeek,
+    kYow,
+    kHour,
+    kMinute,
+    kSecond,
+    kTimezoneMinute,
+    kTimezoneHour,
+};
+
+enum class NormalForm : uint8_t { kNfc, kNfd, kNfkc, kNfkd };
+enum class NullTreatment : uint8_t { kNone, kIgnore, kRespect };
+enum class ProcessingMode : uint8_t { kNone, kRunning, kFinal };
+enum class QueryRangeType : uint8_t { kTimestamp, kVersion };
+enum class NullInputBehavior : uint8_t { kUnspecified, kReturnsNull, kCalled };
+enum class FunctionSecurity : uint8_t { kUnspecified, kDefiner, kInvoker };
+
+enum class JsonFunctionKind : uint8_t { kConstructor, kExists, kValue, kQuery, kObject, kArray };
+enum class JsonFormat : uint8_t { kJson, kUtf8, kUtf16, kUtf32 };
+enum class JsonExistsBehavior : uint8_t { kFalse, kTrue, kUnknown, kError };
+enum class JsonValueBehavior : uint8_t { kNull, kError, kDefault };
+enum class JsonQueryBehavior : uint8_t { kNull, kError, kEmptyArray, kEmptyObject };
+enum class JsonWrapperBehavior : uint8_t { kWithout, kConditional, kUnconditional };
+enum class JsonQuotesBehavior : uint8_t { kKeep, kOmit };
+enum class TableFunctionArgumentKind : uint8_t { kScalar, kTable, kDescriptor };
+enum class JsonTableColumnKind : uint8_t { kRegular, kExists, kOrdinality, kNested };
+enum class RowsPerMatch : uint8_t { kUnspecified, kOne, kAll };
+enum class EmptyMatchBehavior : uint8_t { kUnspecified, kShow, kOmit, kWithUnmatched };
+enum class SkipTo : uint8_t { kNone, kNextRow, kPastLastRow, kFirst, kLast, kVariable };
+
 enum class OverflowBehavior : uint8_t { kUnspecified, kError, kTruncate };
 
 enum class OverflowCount : uint8_t { kUnspecified, kWith, kWithout };
@@ -181,6 +264,9 @@ struct WindowFrame;
 struct TypeName;
 struct WhenClause;
 struct With;
+struct QueryPeriod;
+struct TableFunctionArgument;
+struct JsonTableColumn;
 
 // All nodes are arena-allocated and trivially destructible: they only hold
 // pointers, string_views and AstLists. The arena frees them in bulk.
@@ -276,6 +362,103 @@ struct TypedLiteral final : Expression {
 
     TypedLiteral(SourceLocation loc, std::string_view t, std::string_view v)
         : Expression(kKind, loc), type_name(t), value(v) {}
+};
+
+struct CurrentDateTime final : Expression {
+    static constexpr NodeKind kKind = NodeKind::kCurrentDateTime;
+    CurrentDateTimeKind date_time_kind;
+    bool has_precision;
+    uint32_t precision;
+
+    CurrentDateTime(SourceLocation loc, CurrentDateTimeKind k, bool hp = false, uint32_t p = 0)
+        : Expression(kKind, loc), date_time_kind(k), has_precision(hp), precision(p) {}
+};
+
+struct ExtractExpression final : Expression {
+    static constexpr NodeKind kKind = NodeKind::kExtract;
+    ExtractField field;
+    Expression* value;
+
+    ExtractExpression(SourceLocation loc, ExtractField f, Expression* v)
+        : Expression(kKind, loc), field(f), value(v) {}
+};
+
+struct NormalizeExpression final : Expression {
+    static constexpr NodeKind kKind = NodeKind::kNormalize;
+    Expression* value;
+    NormalForm form;
+    bool explicit_form;
+
+    NormalizeExpression(SourceLocation loc, Expression* v, NormalForm f, bool ef)
+        : Expression(kKind, loc), value(v), form(f), explicit_form(ef) {}
+};
+
+struct JsonValueExpression final : Node {
+    static constexpr NodeKind kKind = NodeKind::kJsonValueExpression;
+    Expression* value;
+    JsonFormat format = JsonFormat::kJson;
+    bool explicit_format = false;
+
+    JsonValueExpression(SourceLocation loc, Expression* v) : Node(kKind, loc), value(v) {}
+};
+
+struct JsonPathParameter final : Node {
+    static constexpr NodeKind kKind = NodeKind::kJsonPathParameter;
+    JsonValueExpression* value;
+    NamePart name;
+
+    JsonPathParameter(SourceLocation loc, JsonValueExpression* v, NamePart n)
+        : Node(kKind, loc), value(v), name(n) {}
+};
+
+struct JsonPathInvocation final : Node {
+    static constexpr NodeKind kKind = NodeKind::kJsonPathInvocation;
+    JsonValueExpression* input;
+    std::string_view path; // raw string token text
+    NamePart path_name;
+    bool has_path_name = false;
+    AstList<JsonPathParameter*> parameters;
+
+    JsonPathInvocation(SourceLocation loc, JsonValueExpression* i, std::string_view p)
+        : Node(kKind, loc), input(i), path(p) {}
+};
+
+struct JsonMember final : Node {
+    static constexpr NodeKind kKind = NodeKind::kJsonMember;
+    Expression* key; // nullptr for JSON_ARRAY elements
+    JsonValueExpression* value;
+
+    JsonMember(SourceLocation loc, Expression* k, JsonValueExpression* v)
+        : Node(kKind, loc), key(k), value(v) {}
+};
+
+struct JsonExpression final : Expression {
+    static constexpr NodeKind kKind = NodeKind::kJson;
+    JsonFunctionKind function_kind;
+    JsonPathInvocation* invocation = nullptr;
+    JsonValueExpression* input = nullptr;
+    AstList<JsonMember*> members;
+    TypeName* returning = nullptr;
+    JsonFormat output_format = JsonFormat::kJson;
+    bool has_output_format = false;
+    JsonExistsBehavior exists_error = JsonExistsBehavior::kFalse;
+    JsonValueBehavior empty_value_behavior = JsonValueBehavior::kNull;
+    JsonValueBehavior error_value_behavior = JsonValueBehavior::kNull;
+    Expression* empty_default = nullptr;
+    Expression* error_default = nullptr;
+    JsonQueryBehavior empty_query_behavior = JsonQueryBehavior::kNull;
+    JsonQueryBehavior error_query_behavior = JsonQueryBehavior::kNull;
+    JsonWrapperBehavior wrapper = JsonWrapperBehavior::kWithout;
+    bool explicit_wrapper = false;
+    JsonQuotesBehavior quotes = JsonQuotesBehavior::kKeep;
+    bool has_quotes = false;
+    bool null_on_null = true;
+    bool explicit_null_clause = false;
+    bool unique_keys = false;
+    bool explicit_unique_clause = false;
+
+    JsonExpression(SourceLocation loc, JsonFunctionKind k)
+        : Expression(kKind, loc), function_kind(k) {}
 };
 
 struct ArithmeticBinaryExpression final : Expression {
@@ -397,6 +580,14 @@ struct ExistsPredicate final : Expression {
     ExistsPredicate(SourceLocation loc, Query* q) : Expression(kKind, loc), query(q) {}
 };
 
+// UNIQUE (query). NOT UNIQUE is represented as Not(Unique), as in Trino.
+struct UniquePredicate final : Expression {
+    static constexpr NodeKind kKind = NodeKind::kUnique;
+    Query* query;
+
+    UniquePredicate(SourceLocation loc, Query* q) : Expression(kKind, loc), query(q) {}
+};
+
 struct WhenClause final : Node {
     static constexpr NodeKind kKind = NodeKind::kWhenClause;
     Expression* when;
@@ -456,23 +647,36 @@ struct Cast final : Expression {
         : Expression(kKind, loc), expression(e), type(t), try_cast(try_) {}
 };
 
+// One positional or named call argument: value or name => value.
+struct CallArgument final : Node {
+    static constexpr NodeKind kKind = NodeKind::kCallArgument;
+    NamePart name;
+    bool has_name;
+    Expression* value;
+
+    CallArgument(SourceLocation loc, NamePart n, bool h, Expression* v)
+        : Node(kKind, loc), name(n), has_name(h), value(v) {}
+};
+
 struct FunctionCall final : Expression {
     static constexpr NodeKind kKind = NodeKind::kFunctionCall;
     AstList<NamePart> name;
     bool distinct;
     bool wildcard; // f(*)
-    AstList<Expression*> args;
+    AstList<CallArgument*> args;
     Expression* filter;          // FILTER (WHERE ...), nullptr when absent
     AstList<SortItem*> order_by; // aggregate-internal ORDER BY, e.g. array_agg(x ORDER BY y)
     Window* window;              // OVER (...), nullptr when absent
     NamePart window_ref;         // OVER window_name
     bool has_window_ref;
+    ProcessingMode processing_mode = ProcessingMode::kNone;
+    NullTreatment null_treatment = NullTreatment::kNone;
 
     FunctionCall(SourceLocation loc,
                  AstList<NamePart> n,
                  bool d,
                  bool w,
-                 AstList<Expression*> a,
+                 AstList<CallArgument*> a,
                  Expression* f,
                  AstList<SortItem*> o,
                  Window* win,
@@ -488,6 +692,28 @@ struct FunctionCall final : Expression {
           window(win),
           window_ref(wr),
           has_window_ref(hwr) {}
+};
+
+// receiver.method(argument, ...)
+struct MethodCall final : Expression {
+    static constexpr NodeKind kKind = NodeKind::kMethodCall;
+    Expression* receiver;
+    NamePart method;
+    AstList<CallArgument*> args;
+
+    MethodCall(SourceLocation loc, Expression* r, NamePart m, AstList<CallArgument*> a)
+        : Expression(kKind, loc), receiver(r), method(m), args(a) {}
+};
+
+// type_name::method(argument, ...)
+struct StaticMethodCall final : Expression {
+    static constexpr NodeKind kKind = NodeKind::kStaticMethodCall;
+    AstList<NamePart> type_name;
+    NamePart method;
+    AstList<CallArgument*> args;
+
+    StaticMethodCall(SourceLocation loc, AstList<NamePart> t, NamePart m, AstList<CallArgument*> a)
+        : Expression(kKind, loc), type_name(t), method(m), args(a) {}
 };
 
 struct FrameBound {
@@ -506,6 +732,39 @@ struct WindowFrame final : Node {
         : Node(kKind, loc), frame_type(t), start(s), end(e), has_end(he) {}
 };
 
+struct MeasureDefinition final : Node {
+    static constexpr NodeKind kKind = NodeKind::kMeasureDefinition;
+    Expression* expression;
+    NamePart name;
+    ProcessingMode processing_mode = ProcessingMode::kNone;
+
+    MeasureDefinition(SourceLocation loc, Expression* e, NamePart n)
+        : Node(kKind, loc), expression(e), name(n) {}
+};
+
+struct SubsetDefinition final : Node {
+    static constexpr NodeKind kKind = NodeKind::kSubsetDefinition;
+    NamePart name;
+    AstList<NamePart> variables;
+
+    SubsetDefinition(SourceLocation loc, NamePart n, AstList<NamePart> v)
+        : Node(kKind, loc), name(n), variables(v) {}
+};
+
+struct VariableDefinition final : Node {
+    static constexpr NodeKind kKind = NodeKind::kVariableDefinition;
+    NamePart name;
+    Expression* expression;
+
+    VariableDefinition(SourceLocation loc, NamePart n, Expression* e)
+        : Node(kKind, loc), name(n), expression(e) {}
+};
+
+struct PatternSkip {
+    SkipTo skip_to = SkipTo::kNone;
+    NamePart variable;
+};
+
 struct Window final : Node {
     static constexpr NodeKind kKind = NodeKind::kWindow;
     NamePart existing_window; // named window referenced by a derived specification
@@ -513,6 +772,15 @@ struct Window final : Node {
     AstList<Expression*> partition_by;
     AstList<SortItem*> order_by;
     WindowFrame* frame; // nullptr when absent
+    AstList<MeasureDefinition*> measures;
+    RowsPerMatch rows_per_match = RowsPerMatch::kUnspecified;
+    EmptyMatchBehavior empty_match_behavior = EmptyMatchBehavior::kUnspecified;
+    PatternSkip after_match;
+    std::string_view pattern;
+    bool has_pattern = false;
+    bool seek = false;
+    AstList<SubsetDefinition*> subsets;
+    AstList<VariableDefinition*> variables;
 
     Window(SourceLocation loc,
            NamePart ew,
@@ -687,6 +955,16 @@ struct GroupingAuto final : Expression {
 
 // LISTAGG([DISTINCT] value [, separator [ON OVERFLOW overflow]])
 //     WITHIN GROUP (ORDER BY ...)
+struct MeasureExpression final : Expression {
+    static constexpr NodeKind kKind = NodeKind::kMeasure;
+    NamePart name;
+    Window* window = nullptr;
+    NamePart window_ref;
+    bool has_window_ref = false;
+
+    explicit MeasureExpression(SourceLocation loc, NamePart n) : Expression(kKind, loc), name(n) {}
+};
+
 struct ListaggExpression final : Expression {
     static constexpr NodeKind kKind = NodeKind::kListagg;
     bool distinct;
@@ -696,6 +974,10 @@ struct ListaggExpression final : Expression {
     std::string_view overflow_filler; // raw string text, empty when absent
     OverflowCount overflow_count;
     AstList<SortItem*> order_by;
+    Expression* filter = nullptr;
+    Window* window = nullptr;
+    NamePart window_ref;
+    bool has_window_ref = false;
 
     ListaggExpression(SourceLocation loc,
                       bool d,
@@ -754,8 +1036,19 @@ protected:
 struct Table final : Relation {
     static constexpr NodeKind kKind = NodeKind::kTable;
     AstList<NamePart> name;
+    QueryPeriod* query_period; // nullptr when absent
 
-    Table(SourceLocation loc, AstList<NamePart> n) : Relation(kKind, loc), name(n) {}
+    Table(SourceLocation loc, AstList<NamePart> n, QueryPeriod* qp = nullptr)
+        : Relation(kKind, loc), name(n), query_period(qp) {}
+};
+
+struct QueryPeriod final : Node {
+    static constexpr NodeKind kKind = NodeKind::kQueryPeriod;
+    QueryRangeType range_type;
+    Expression* end;
+
+    QueryPeriod(SourceLocation loc, QueryRangeType t, Expression* e)
+        : Node(kKind, loc), range_type(t), end(e) {}
 };
 
 // relation [AS] alias [(col1, col2, ...)]
@@ -802,6 +1095,17 @@ struct Lateral final : Relation {
     Lateral(SourceLocation loc, Query* q) : Relation(kKind, loc), query(q) {}
 };
 
+// NEAREST (FROM relation [WHERE predicate] MATCH predicate)
+struct Nearest final : Relation {
+    static constexpr NodeKind kKind = NodeKind::kNearest;
+    Relation* relation;
+    Expression* where; // nullptr when absent
+    Expression* match;
+
+    Nearest(SourceLocation loc, Relation* r, Expression* w, Expression* m)
+        : Relation(kKind, loc), relation(r), where(w), match(m) {}
+};
+
 struct TableSubquery final : Relation {
     static constexpr NodeKind kKind = NodeKind::kTableSubquery;
     Query* query;
@@ -838,6 +1142,105 @@ struct Values final : Relation {
     Values(SourceLocation loc, AstList<Expression*> r) : Relation(kKind, loc), rows(r) {}
 };
 
+// TABLE(name(arg => value, input => TABLE(t) PARTITION BY ...))
+struct TableFunctionArgument final : Node {
+    static constexpr NodeKind kKind = NodeKind::kTableFunctionArgument;
+    NamePart name;
+    bool has_name = false;
+    TableFunctionArgumentKind argument_kind = TableFunctionArgumentKind::kScalar;
+    Expression* expression = nullptr;
+    Relation* table = nullptr;
+    AstList<Expression*> partition_by;
+    bool has_partition_by = false;
+    AstList<SortItem*> order_by;
+    bool prune_when_empty = false;
+    bool has_empty_option = false;
+    NamePart alias;
+    bool has_alias = false;
+    AstList<NamePart> column_aliases;
+    AstList<NamePart> descriptor_names;
+    AstList<TypeName*> descriptor_types;
+
+    explicit TableFunctionArgument(SourceLocation loc) : Node(kKind, loc) {}
+};
+
+struct TableFunction final : Relation {
+    static constexpr NodeKind kKind = NodeKind::kTableFunction;
+    AstList<NamePart> name;
+    AstList<TableFunctionArgument*> arguments;
+    AstList<AstList<QualifiedName>> copartitions;
+    bool with_ordinality;
+
+    TableFunction(SourceLocation loc,
+                  AstList<NamePart> n,
+                  AstList<TableFunctionArgument*> a,
+                  bool ord)
+        : Relation(kKind, loc), name(n), arguments(a), with_ordinality(ord) {}
+};
+
+// One JSON_TABLE output column. Nested columns carry their children in columns.
+struct JsonTableColumn final : Node {
+    static constexpr NodeKind kKind = NodeKind::kJsonTableColumn;
+    JsonTableColumnKind column_kind;
+    NamePart name;
+    TypeName* type = nullptr;
+    bool exists = false;
+    bool has_path = false;
+    std::string_view path;
+    bool has_path_name = false;
+    NamePart path_name;
+    AstList<JsonTableColumn*> columns;
+    JsonFormat format = JsonFormat::kJson;
+    bool explicit_format = false;
+    JsonValueBehavior empty_behavior = JsonValueBehavior::kNull;
+    JsonValueBehavior error_behavior = JsonValueBehavior::kNull;
+    Expression* empty_default = nullptr;
+    Expression* error_default = nullptr;
+    JsonQueryBehavior empty_query_behavior = JsonQueryBehavior::kNull;
+    JsonQueryBehavior error_query_behavior = JsonQueryBehavior::kNull;
+    JsonWrapperBehavior wrapper = JsonWrapperBehavior::kWithout;
+    JsonQuotesBehavior quotes = JsonQuotesBehavior::kKeep;
+    bool has_wrapper = false;
+    bool has_quotes = false;
+    bool quotes_on_scalar_text = false;
+    JsonExistsBehavior exists_error = JsonExistsBehavior::kTrue;
+    bool has_exists_error = false;
+
+    JsonTableColumn(SourceLocation loc, JsonTableColumnKind k) : Node(kKind, loc), column_kind(k) {}
+};
+
+struct JsonTable final : Relation {
+    static constexpr NodeKind kKind = NodeKind::kJsonTable;
+    JsonPathInvocation* invocation;
+    AstList<JsonTableColumn*> columns;
+    std::string_view plan; // canonical token text inside PLAN(...), empty when absent
+    bool has_plan = false;
+    bool plan_default = false;
+    bool error_on_error = false;
+    bool empty_on_error = false;
+
+    JsonTable(SourceLocation loc, JsonPathInvocation* i, AstList<JsonTableColumn*> c)
+        : Relation(kKind, loc), invocation(i), columns(c) {}
+};
+
+struct MatchRecognize final : Relation {
+    static constexpr NodeKind kKind = NodeKind::kMatchRecognize;
+    Relation* input;
+    AstList<Expression*> partition_by;
+    AstList<SortItem*> order_by;
+    AstList<MeasureDefinition*> measures;
+    RowsPerMatch rows_per_match = RowsPerMatch::kUnspecified;
+    EmptyMatchBehavior empty_match_behavior = EmptyMatchBehavior::kUnspecified;
+    PatternSkip after_match;
+    std::string_view pattern;
+    bool has_pattern = false;
+    bool seek = false;
+    AstList<SubsetDefinition*> subsets;
+    AstList<VariableDefinition*> variables;
+
+    MatchRecognize(SourceLocation loc, Relation* i) : Relation(kKind, loc), input(i) {}
+};
+
 // Query nodes and statements.
 
 struct SortItem final : Node {
@@ -868,6 +1271,49 @@ struct WithQuery final : Node {
 
     WithQuery(SourceLocation loc, NamePart n, AstList<NamePart> ca, Query* q)
         : Node(kKind, loc), name(n), column_aliases(ca), query(q) {}
+};
+
+struct QueryExtension : Node {
+protected:
+    QueryExtension(NodeKind k, SourceLocation loc) : Node(k, loc) {}
+};
+
+struct SessionProperty final : QueryExtension {
+    static constexpr NodeKind kKind = NodeKind::kSessionProperty;
+    AstList<NamePart> name;
+    Expression* value;
+
+    SessionProperty(SourceLocation loc, AstList<NamePart> n, Expression* v)
+        : QueryExtension(kKind, loc), name(n), value(v) {}
+};
+
+struct InlineFunctionParameter {
+    NamePart name;
+    bool has_name = false;
+    TypeName* type = nullptr;
+};
+
+struct InlineFunctionProperty {
+    AstList<NamePart> name;
+    Expression* value = nullptr;
+};
+
+struct InlineFunction final : QueryExtension {
+    static constexpr NodeKind kKind = NodeKind::kInlineFunction;
+    AstList<NamePart> name;
+    AstList<InlineFunctionParameter> parameters;
+    TypeName* return_type = nullptr;
+    NamePart language;
+    bool has_language = false;
+    int8_t deterministic = -1; // -1 unspecified, 0 NOT DETERMINISTIC, 1 DETERMINISTIC
+    NullInputBehavior null_input = NullInputBehavior::kUnspecified;
+    FunctionSecurity security = FunctionSecurity::kUnspecified;
+    std::string_view comment;
+    bool has_comment = false;
+    AstList<InlineFunctionProperty> properties;
+    Expression* return_expression = nullptr;
+
+    InlineFunction(SourceLocation loc, AstList<NamePart> n) : QueryExtension(kKind, loc), name(n) {}
 };
 
 struct With final : Node {
@@ -932,7 +1378,8 @@ struct SetOperation final : Node {
 
 struct Query final : Node {
     static constexpr NodeKind kKind = NodeKind::kQuery;
-    With* with; // nullptr when absent
+    AstList<QueryExtension*> extensions; // WITH SESSION / WITH FUNCTION prelude
+    With* with;                          // nullptr when absent
     Node* body; // QuerySpecification / SetOperation / Values / Query / Table
     AstList<SortItem*> order_by;
     Expression* offset;      // nullptr when absent

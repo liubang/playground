@@ -19,6 +19,11 @@
 // SUBSTRING/POSITION/OVERLAY in their FROM/IN/PLACING variants, CASE, CAST,
 // INTERVAL, and type names (shared with future DDL column definitions).
 
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <string>
 #include <utility>
 
 #include "cpp/pl/prism/syntax/parser.h"
@@ -78,7 +83,13 @@ Expression* Parser::parse_substring_special(SourceLocation loc, std::string_view
         args.push_back(parse_expr());
     }
     expect(TokenType::kRParen, "')' after SUBSTRING");
-    return finish_function_call(loc, single_name(word), false, false, std::move(args), {});
+    return finish_function_call(loc,
+                                single_name(word),
+                                false,
+                                false,
+                                make_positional_arguments(args),
+                                {},
+                                ProcessingMode::kNone);
 }
 
 Expression* Parser::parse_position_special(SourceLocation loc) {
@@ -158,6 +169,130 @@ Expression* Parser::parse_cast(SourceLocation loc, bool try_cast) {
     return make<Cast>(loc, expr, type, try_cast);
 }
 
+Expression* Parser::parse_current_date_time(SourceLocation loc) {
+    CurrentDateTimeKind kind = CurrentDateTimeKind::kCurrentDate;
+    bool allows_precision = false;
+    switch (advance().type) {
+        case TokenType::kKwCurrentDate:
+            kind = CurrentDateTimeKind::kCurrentDate;
+            break;
+        case TokenType::kKwCurrentTime:
+            kind = CurrentDateTimeKind::kCurrentTime;
+            allows_precision = true;
+            break;
+        case TokenType::kKwCurrentTimestamp:
+            kind = CurrentDateTimeKind::kCurrentTimestamp;
+            allows_precision = true;
+            break;
+        case TokenType::kKwLocaltime:
+            kind = CurrentDateTimeKind::kLocalTime;
+            allows_precision = true;
+            break;
+        case TokenType::kKwLocaltimestamp:
+            kind = CurrentDateTimeKind::kLocalTimestamp;
+            allows_precision = true;
+            break;
+        case TokenType::kKwCurrentUser:
+            kind = CurrentDateTimeKind::kCurrentUser;
+            break;
+        case TokenType::kKwCurrentRole:
+            kind = CurrentDateTimeKind::kCurrentRole;
+            break;
+        case TokenType::kKwCurrentCatalog:
+            kind = CurrentDateTimeKind::kCurrentCatalog;
+            break;
+        case TokenType::kKwCurrentSchema:
+            kind = CurrentDateTimeKind::kCurrentSchema;
+            break;
+        case TokenType::kKwCurrentPath:
+            kind = CurrentDateTimeKind::kCurrentPath;
+            break;
+        default:
+            fail(cur(), "expected current date/time expression");
+    }
+    bool has_precision = false;
+    uint32_t precision = 0;
+    if (match(TokenType::kLParen)) {
+        if (!allows_precision) {
+            fail(cur(), "precision is not allowed for this current date/time expression");
+        }
+        if (!at(TokenType::kNumber)) {
+            fail(cur(), "expected integer precision");
+        }
+        const Token& token = advance();
+        const std::string_view text = token.text(source_);
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), precision);
+        if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) {
+            fail(token, "invalid date/time precision");
+        }
+        has_precision = true;
+        expect(TokenType::kRParen, "')' after date/time precision");
+    }
+    return make<CurrentDateTime>(loc, kind, has_precision, precision);
+}
+
+Expression* Parser::parse_extract(SourceLocation loc) {
+    advance(); // EXTRACT
+    expect(TokenType::kLParen, "'(' after EXTRACT");
+    const NamePart part = parse_name_part();
+    std::string field_name(part.text);
+    std::transform(field_name.begin(), field_name.end(), field_name.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c));
+    });
+    static constexpr std::array<std::pair<std::string_view, ExtractField>, 17> fields{{
+        {"YEAR", ExtractField::kYear},
+        {"QUARTER", ExtractField::kQuarter},
+        {"MONTH", ExtractField::kMonth},
+        {"WEEK", ExtractField::kWeek},
+        {"DAY", ExtractField::kDay},
+        {"DAY_OF_MONTH", ExtractField::kDayOfMonth},
+        {"DAY_OF_WEEK", ExtractField::kDayOfWeek},
+        {"DOW", ExtractField::kDow},
+        {"DAY_OF_YEAR", ExtractField::kDayOfYear},
+        {"DOY", ExtractField::kDoy},
+        {"YEAR_OF_WEEK", ExtractField::kYearOfWeek},
+        {"YOW", ExtractField::kYow},
+        {"HOUR", ExtractField::kHour},
+        {"MINUTE", ExtractField::kMinute},
+        {"SECOND", ExtractField::kSecond},
+        {"TIMEZONE_MINUTE", ExtractField::kTimezoneMinute},
+        {"TIMEZONE_HOUR", ExtractField::kTimezoneHour},
+    }};
+    const auto it = std::find_if(
+        fields.begin(), fields.end(), [&](const auto& field) { return field.first == field_name; });
+    if (it == fields.end()) {
+        fail(cur(), "invalid EXTRACT field");
+    }
+    expect(TokenType::kKwFrom, "FROM in EXTRACT");
+    Expression* value = parse_expr();
+    expect(TokenType::kRParen, "')' after EXTRACT");
+    return make<ExtractExpression>(loc, it->second, value);
+}
+
+Expression* Parser::parse_normalize(SourceLocation loc) {
+    advance(); // NORMALIZE
+    expect(TokenType::kLParen, "'(' after NORMALIZE");
+    Expression* value = parse_expr();
+    NormalForm form = NormalForm::kNfc;
+    bool explicit_form = false;
+    if (match(TokenType::kComma)) {
+        explicit_form = true;
+        if (match_soft("nfc")) {
+            form = NormalForm::kNfc;
+        } else if (match_soft("nfd")) {
+            form = NormalForm::kNfd;
+        } else if (match_soft("nfkc")) {
+            form = NormalForm::kNfkc;
+        } else if (match_soft("nfkd")) {
+            form = NormalForm::kNfkd;
+        } else {
+            fail(cur(), "expected NFC, NFD, NFKC or NFKD");
+        }
+    }
+    expect(TokenType::kRParen, "')' after NORMALIZE");
+    return make<NormalizeExpression>(loc, value, form, explicit_form);
+}
+
 TypeName* Parser::parse_type() {
     const Token& start = cur();
     const SourceLocation loc = loc_of(start);
@@ -232,22 +367,33 @@ TypeName* Parser::parse_type() {
 std::string_view Parser::parse_interval_unit() {
     const Token& start = cur();
     parse_name_part();
+    static constexpr std::array<std::string_view, 6> units{
+        "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+    const bool valid_unit = std::any_of(units.begin(), units.end(), [&](std::string_view unit) {
+        return iequals(start.text(source_), unit);
+    });
+    if (!valid_unit) {
+        fail(start, "invalid INTERVAL field; expected YEAR, MONTH, DAY, HOUR, MINUTE or SECOND");
+    }
     // Field precision: YEAR(1), DAY(1) TO SECOND(2), SECOND(1, 2).
     if (!at(TokenType::kLParen)) {
         return start.text(source_);
     }
     advance();
-    const Token& precision = cur();
-    if (precision.type != TokenType::kNumber) {
-        fail(precision, "expected field precision in INTERVAL");
-    }
-    advance();
-    if (match(TokenType::kComma)) {
-        const Token& scale = cur();
-        if (scale.type != TokenType::kNumber) {
-            fail(scale, "expected fractional seconds precision in INTERVAL");
+    const auto consume_precision = [&] {
+        const Token& token = cur();
+        uint32_t value = 0;
+        const std::string_view text = token.text(source_);
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (token.type != TokenType::kNumber || result.ec != std::errc{} ||
+            result.ptr != text.data() + text.size()) {
+            fail(token, "expected unsigned integer INTERVAL field precision");
         }
         advance();
+    };
+    consume_precision();
+    if (match(TokenType::kComma)) {
+        consume_precision();
     }
     const Token& end = expect(TokenType::kRParen, "')' after INTERVAL field precision");
     return source_.substr(start.offset, end.offset + end.length - start.offset);

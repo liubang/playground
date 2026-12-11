@@ -18,9 +18,17 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace pl::prism::syntax {
+
+struct LexError {
+    uint32_t offset;
+    uint32_t line;
+    uint32_t column;
+    std::string message;
+};
 
 enum class TokenType : uint16_t {
     kEof = 0,
@@ -39,6 +47,8 @@ enum class TokenType : uint16_t {
     kRParen,
     kLBracket,
     kRBracket,
+    kLBrace,
+    kRBrace,
     kComma,
     kSemicolon,
     kDot,
@@ -56,12 +66,16 @@ enum class TokenType : uint16_t {
     kLte,
     kGte,
     kConcat,
+    kPipe,
     kArrow,
     kFatArrow,
     kQuestion,
+    kCaret,
+    kDollar,
 
-    // Reserved keywords (Trino 476). Non-reserved keywords are emitted as
-    // kIdentifier and disambiguated by the parser. ALL is deliberately
+    // Keyword tokens of Trino 476. Contextual keywords retain their token
+    // type for parser convenience, but are also accepted as names through
+    // is_non_reserved_keyword()/is_name_token(). ALL is deliberately
     // non-reserved in Trino (SELECT ALL, SOME, ANY FROM t is legal).
     kKwAlter,
     kKwAnalyze,
@@ -152,6 +166,28 @@ enum class TokenType : uint16_t {
     kKwWhere,
     kKwWith,
 };
+
+[[nodiscard]] constexpr bool is_non_reserved_keyword(TokenType type) {
+    switch (type) {
+        case TokenType::kKwAnalyze:
+        case TokenType::kKwArray:
+        case TokenType::kKwAt:
+        case TokenType::kKwCurrent:
+        case TokenType::kKwExecute:
+        case TokenType::kKwExplain:
+        case TokenType::kKwInterval:
+        case TokenType::kKwLimit:
+        case TokenType::kKwTo:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] constexpr bool is_name_token(TokenType type) {
+    return type == TokenType::kIdentifier || type == TokenType::kQuotedIdentifier ||
+           is_non_reserved_keyword(type);
+}
 
 // A zero-copy token: it only references [offset, offset + length) of the
 // source text. The source must outlive any token produced from it.

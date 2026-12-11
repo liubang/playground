@@ -21,7 +21,7 @@ namespace pl::prism::dialect {
 
 namespace {
 const Dialect kTrino{.name = "trino", .identifier_quote = '"', .ilike = true, .try_cast = true};
-const Dialect kSpark{.name = "spark", .identifier_quote = '`', .ilike = false, .try_cast = false};
+const Dialect kSpark{.name = "spark", .identifier_quote = '`', .ilike = false, .try_cast = true};
 } // namespace
 
 const Dialect& trino() {
