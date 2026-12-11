@@ -30,4 +30,9 @@ namespace pl::prism::printer {
 // whole golden corpus.
 std::string print(const syntax::Node* node, const dialect::Dialect& dialect = dialect::trino());
 
+// Prints one possibly quoted name fragment using the dialect's identifier
+// quoting rules. Useful for names stored separately from an AST node.
+std::string print_name(const syntax::NamePart& name,
+                       const dialect::Dialect& dialect = dialect::trino());
+
 } // namespace pl::prism::printer

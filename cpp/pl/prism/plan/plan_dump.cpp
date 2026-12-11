@@ -17,6 +17,9 @@
 
 #include "cpp/pl/prism/plan/plan_dump.h"
 
+#include <vector>
+
+#include "cpp/pl/prism/printer/sql_printer.h"
 #include "cpp/pl/prism/syntax/ast_dump.h"
 
 namespace pl::prism::plan {
@@ -287,10 +290,322 @@ private:
     std::string out_;
 };
 
+struct DisplayNode {
+    std::string label;
+    std::vector<DisplayNode> children;
+};
+
+class TreeDumper {
+public:
+    explicit TreeDumper(PlanTreeDumpOptions options) : options_(options) {}
+
+    std::string run(const PlanNode* node) {
+        render(build(node), "", true, true);
+        return std::move(out_);
+    }
+
+private:
+    std::string name_parts(const syntax::AstList<syntax::NamePart>& parts) const {
+        std::string result;
+        for (uint32_t i = 0; i < parts.size; ++i) {
+            if (i > 0) {
+                result.push_back('.');
+            }
+            result.append(printer::print_name(parts[i], options_.dialect));
+        }
+        return result;
+    }
+
+    std::string name_list(const syntax::AstList<syntax::NamePart>& parts) const {
+        std::string result = "(";
+        for (uint32_t i = 0; i < parts.size; ++i) {
+            if (i > 0) {
+                result.append(", ");
+            }
+            result.append(printer::print_name(parts[i], options_.dialect));
+        }
+        result.push_back(')');
+        return result;
+    }
+
+    std::string node_label(const PlanNode* node, std::string label) const {
+        if (options_.show_locations) {
+            label.append(" [");
+            label.append(std::to_string(node->location.line));
+            label.push_back(':');
+            label.append(std::to_string(node->location.column));
+            label.push_back(']');
+        }
+        return label;
+    }
+
+    DisplayNode expression(std::string label, const syntax::Node* node) const {
+        DisplayNode result;
+        if (node == nullptr) {
+            result.label = std::move(label) + ": _";
+            return result;
+        }
+        if (options_.expressions == PlanExpressionFormat::kSql) {
+            result.label = std::move(label) + ": " + printer::print(node, options_.dialect);
+        } else {
+            result.label = std::move(label) + ":\n" +
+                           syntax::dump_tree(node, {.show_locations = options_.show_locations});
+        }
+        return result;
+    }
+
+    static DisplayNode text(std::string label) {
+        DisplayNode result;
+        result.label = std::move(label);
+        return result;
+    }
+
+    void source(DisplayNode& parent, const PlanNode* node) const {
+        if (node == nullptr) {
+            parent.children.push_back(text("source: _"));
+        } else {
+            DisplayNode child = build(node);
+            child.label = "source: " + child.label;
+            parent.children.push_back(std::move(child));
+        }
+    }
+
+    static const char* join_name(syntax::JoinType type) {
+        switch (type) {
+            case syntax::JoinType::kInner:
+                return "INNER";
+            case syntax::JoinType::kLeft:
+                return "LEFT";
+            case syntax::JoinType::kRight:
+                return "RIGHT";
+            case syntax::JoinType::kFull:
+                return "FULL";
+            case syntax::JoinType::kCross:
+                return "CROSS";
+        }
+        return "?";
+    }
+
+    DisplayNode build(const PlanNode* node) const {
+        DisplayNode result;
+        switch (node->kind) {
+            case PlanKind::kTableScan: {
+                const auto* n = node->as<TableScan>();
+                std::string label = "TableScan(" + name_parts(n->name);
+                if (n->has_alias) {
+                    label.append(" AS ");
+                    label.append(printer::print_name(n->alias, options_.dialect));
+                    if (!n->column_aliases.empty()) {
+                        label.push_back(' ');
+                        label.append(name_list(n->column_aliases));
+                    }
+                }
+                label.push_back(')');
+                result.label = node_label(node, std::move(label));
+                break;
+            }
+            case PlanKind::kValues: {
+                const auto* n = node->as<Values>();
+                result.label = node_label(node, "Values");
+                for (uint32_t i = 0; i < n->rows.size; ++i) {
+                    result.children.push_back(
+                        expression("row[" + std::to_string(i) + "]", n->rows[i]));
+                }
+                break;
+            }
+            case PlanKind::kUnnest: {
+                const auto* n = node->as<Unnest>();
+                result.label =
+                    node_label(node, n->with_ordinality ? "Unnest [with ordinality]" : "Unnest");
+                for (uint32_t i = 0; i < n->expressions.size; ++i) {
+                    result.children.push_back(
+                        expression("expression[" + std::to_string(i) + "]", n->expressions[i]));
+                }
+                break;
+            }
+            case PlanKind::kNearest: {
+                const auto* n = node->as<Nearest>();
+                result.label = node_label(node, "Nearest");
+                if (n->where != nullptr) {
+                    result.children.push_back(expression("where", n->where));
+                }
+                result.children.push_back(expression("match", n->match));
+                source(result, n->source);
+                break;
+            }
+            case PlanKind::kProject: {
+                const auto* n = node->as<Project>();
+                result.label = node_label(node, n->distinct ? "Project [distinct]" : "Project");
+                for (const Projection& p : n->projections) {
+                    if (p.star) {
+                        result.children.push_back(
+                            text("output: " +
+                                 (p.star_prefix.empty() ? "*" : name_parts(p.star_prefix) + ".*")));
+                        continue;
+                    }
+                    if (options_.expressions == PlanExpressionFormat::kSql && p.has_alias) {
+                        DisplayNode output = expression("output", p.expression);
+                        output.label.append(" AS ");
+                        output.label.append(printer::print_name(p.alias, options_.dialect));
+                        result.children.push_back(std::move(output));
+                    } else {
+                        const std::string label =
+                            p.has_alias ? "output (alias " + std::string(p.alias.text) + ")"
+                                        : "output";
+                        result.children.push_back(expression(label, p.expression));
+                    }
+                }
+                source(result, n->source);
+                break;
+            }
+            case PlanKind::kFilter: {
+                const auto* n = node->as<Filter>();
+                result.label = node_label(node, "Filter");
+                result.children.push_back(expression("predicate", n->predicate));
+                source(result, n->source);
+                break;
+            }
+            case PlanKind::kAggregation: {
+                const auto* n = node->as<Aggregation>();
+                result.label =
+                    node_label(node, n->distinct ? "Aggregation [distinct]" : "Aggregation");
+                if (n->grouping_keys.empty()) {
+                    result.children.push_back(text("keys: []"));
+                }
+                for (uint32_t i = 0; i < n->grouping_keys.size; ++i) {
+                    result.children.push_back(
+                        expression("key[" + std::to_string(i) + "]", n->grouping_keys[i]));
+                }
+                source(result, n->source);
+                break;
+            }
+            case PlanKind::kWindow: {
+                const auto* n = node->as<Window>();
+                result.label = node_label(node, "Window");
+                for (uint32_t i = 0; i < n->functions.size; ++i) {
+                    result.children.push_back(
+                        expression("function[" + std::to_string(i) + "]", n->functions[i]));
+                }
+                for (uint32_t i = 0; i < n->definitions.size; ++i) {
+                    result.children.push_back(
+                        expression("definition[" + std::to_string(i) + "]", n->definitions[i]));
+                }
+                source(result, n->source);
+                break;
+            }
+            case PlanKind::kSort: {
+                const auto* n = node->as<Sort>();
+                result.label = node_label(node, "Sort");
+                for (uint32_t i = 0; i < n->items.size; ++i) {
+                    result.children.push_back(
+                        expression("item[" + std::to_string(i) + "]", n->items[i]));
+                }
+                source(result, n->source);
+                break;
+            }
+            case PlanKind::kLimit: {
+                const auto* n = node->as<Limit>();
+                result.label = node_label(node, n->with_ties ? "Limit [with ties]" : "Limit");
+                if (n->count != nullptr) {
+                    result.children.push_back(expression("count", n->count));
+                }
+                if (n->offset != nullptr) {
+                    result.children.push_back(expression("offset", n->offset));
+                }
+                source(result, n->source);
+                break;
+            }
+            case PlanKind::kJoin: {
+                const auto* n = node->as<Join>();
+                std::string label = "Join(";
+                if (n->natural) {
+                    label.append("NATURAL ");
+                }
+                label.append(join_name(n->join_type));
+                label.push_back(')');
+                result.label = node_label(node, std::move(label));
+                DisplayNode left = build(n->left);
+                left.label = "left: " + left.label;
+                result.children.push_back(std::move(left));
+                DisplayNode right = build(n->right);
+                right.label = "right: " + right.label;
+                result.children.push_back(std::move(right));
+                if (n->on != nullptr) {
+                    result.children.push_back(expression("on", n->on));
+                }
+                if (!n->using_columns.empty()) {
+                    result.children.push_back(text("using: " + name_list(n->using_columns)));
+                }
+                break;
+            }
+            case PlanKind::kSetOperation: {
+                const auto* n = node->as<SetOperation>();
+                std::string label;
+                switch (n->op) {
+                    case syntax::SetOp::kUnion:
+                        label = "Union";
+                        break;
+                    case syntax::SetOp::kIntersect:
+                        label = "Intersect";
+                        break;
+                    case syntax::SetOp::kExcept:
+                        label = "Except";
+                        break;
+                }
+                if (n->all) {
+                    label.append(" [all]");
+                }
+                result.label = node_label(node, std::move(label));
+                DisplayNode left = build(n->left);
+                left.label = "left: " + left.label;
+                result.children.push_back(std::move(left));
+                DisplayNode right = build(n->right);
+                right.label = "right: " + right.label;
+                result.children.push_back(std::move(right));
+                break;
+            }
+        }
+        return result;
+    }
+
+    void render(const DisplayNode& node, const std::string& prefix, bool last, bool root = false) {
+        const std::string child_prefix = prefix + (root ? "" : (last ? "   " : "│  "));
+        out_.append(prefix);
+        if (!root) {
+            out_.append(last ? "└─ " : "├─ ");
+        }
+        size_t line_start = 0;
+        while (true) {
+            const size_t line_end = node.label.find('\n', line_start);
+            if (line_start != 0) {
+                out_.push_back('\n');
+                out_.append(child_prefix);
+            }
+            out_.append(node.label, line_start, line_end - line_start);
+            if (line_end == std::string::npos) {
+                break;
+            }
+            line_start = line_end + 1;
+        }
+        for (size_t i = 0; i < node.children.size(); ++i) {
+            out_.push_back('\n');
+            render(node.children[i], child_prefix, i + 1 == node.children.size());
+        }
+    }
+
+    PlanTreeDumpOptions options_;
+    std::string out_;
+};
+
 } // namespace
 
 std::string dump(const PlanNode* node) {
     Dumper dumper;
+    return dumper.run(node);
+}
+
+std::string dump_tree(const PlanNode* node, const PlanTreeDumpOptions& options) {
+    TreeDumper dumper(options);
     return dumper.run(node);
 }
 

@@ -110,6 +110,35 @@ std::string collect_failures(const std::vector<std::string>& lines,
            detail;
 }
 
+std::string collect_tree_failures(const std::vector<std::string>& lines,
+                                  const std::function<ParseResult(Parser&)>& parse) {
+    std::string detail;
+    size_t failed = 0;
+    for (const std::string& sql : lines) {
+        Parser parser(sql);
+        ParseResult result = parse(parser);
+        if (!result.ok()) {
+            ++failed;
+            if (failed <= 10) {
+                detail += "  " + sql + "\n    -> parse failed\n";
+            }
+            continue;
+        }
+        if (dump_tree(result.root).empty() ||
+            dump_tree(result.root, {.show_locations = true}).empty()) {
+            ++failed;
+            if (failed <= 10) {
+                detail += "  " + sql + "\n    -> empty tree dump\n";
+            }
+        }
+    }
+    if (failed == 0) {
+        return {};
+    }
+    return std::to_string(failed) + " of " + std::to_string(lines.size()) +
+           " entries failed tree dump:\n" + detail;
+}
+
 TEST(GoldenCorpus, StatementsParse) {
     const std::vector<std::string> lines = read_corpus("golden_statements.txt");
     ASSERT_FALSE(lines.empty());
@@ -118,11 +147,27 @@ TEST(GoldenCorpus, StatementsParse) {
     EXPECT_TRUE(failures.empty()) << failures;
 }
 
+TEST(GoldenCorpus, StatementTreeDumps) {
+    const std::vector<std::string> lines = read_corpus("golden_statements.txt");
+    ASSERT_FALSE(lines.empty());
+    const std::string failures =
+        collect_tree_failures(lines, [](Parser& p) { return p.parse_statement(); });
+    EXPECT_TRUE(failures.empty()) << failures;
+}
+
 TEST(GoldenCorpus, ExpressionsParse) {
     const std::vector<std::string> lines = read_corpus("golden_expressions.txt");
     ASSERT_FALSE(lines.empty());
     const std::string failures =
         collect_failures(lines, [](Parser& p) { return p.parse_expression(); });
+    EXPECT_TRUE(failures.empty()) << failures;
+}
+
+TEST(GoldenCorpus, ExpressionTreeDumps) {
+    const std::vector<std::string> lines = read_corpus("golden_expressions.txt");
+    ASSERT_FALSE(lines.empty());
+    const std::string failures =
+        collect_tree_failures(lines, [](Parser& p) { return p.parse_expression(); });
     EXPECT_TRUE(failures.empty()) << failures;
 }
 
@@ -191,6 +236,14 @@ TEST(ComplexCorpus, StatementsParse) {
     ASSERT_EQ(6, statements.size());
     const std::string failures =
         collect_failures(statements, [](Parser& p) { return p.parse_statement(); });
+    EXPECT_TRUE(failures.empty()) << failures;
+}
+
+TEST(ComplexCorpus, StatementTreeDumps) {
+    const std::vector<std::string> statements = read_complex_corpus("complex_statements.txt");
+    ASSERT_EQ(6, statements.size());
+    const std::string failures =
+        collect_tree_failures(statements, [](Parser& p) { return p.parse_statement(); });
     EXPECT_TRUE(failures.empty()) << failures;
 }
 

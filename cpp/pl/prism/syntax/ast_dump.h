@@ -28,4 +28,12 @@ namespace pl::prism::syntax {
 // Intended for tests and debugging; not a SQL formatter.
 std::string dump(const Node* node);
 
+struct AstTreeDumpOptions {
+    bool show_locations = false;
+};
+
+// Human-oriented tree form. It preserves the field labels of the compact form
+// and can annotate AST nodes with their starting line and column.
+std::string dump_tree(const Node* node, const AstTreeDumpOptions& options = {});
+
 } // namespace pl::prism::syntax

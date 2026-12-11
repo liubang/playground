@@ -38,6 +38,16 @@ std::string plan_of(std::string_view sql) {
     return dump(result.root);
 }
 
+std::string plan_tree_of(std::string_view sql, const PlanTreeDumpOptions& options = {}) {
+    syntax::Parser parser(sql);
+    const syntax::ParseResult parsed = parser.parse_statement();
+    EXPECT_TRUE(parsed.ok()) << sql;
+    AstToPlan planner;
+    const PlanResult result = planner.translate(parsed.root);
+    EXPECT_TRUE(result.ok()) << sql;
+    return dump_tree(result.root, options);
+}
+
 // Translates and returns the first plan error; the translation must fail.
 std::string plan_error(std::string_view sql) {
     syntax::Parser parser(sql);
@@ -194,6 +204,61 @@ TEST(AstToPlan, UnsupportedConstructs) {
 
 TEST(AstToPlan, RejectsNonQuery) {
     EXPECT_EQ("plan transform expects a Query node", plan_error("EXPLAIN SELECT 1"));
+}
+
+TEST(PlanTreeDumpTest, SqlExpressions) {
+    EXPECT_EQ(R"(Project
+├─ output: a
+├─ output: b + 1 AS c
+└─ source: Filter
+   ├─ predicate: a > 0
+   └─ source: TableScan(t))",
+              plan_tree_of("SELECT a, b + 1 AS c FROM t WHERE a > 0"));
+}
+
+TEST(PlanTreeDumpTest, AstExpressions) {
+    EXPECT_EQ(R"(Project
+├─ output (alias c):
+│  +
+│  ├─ a
+│  └─ 1
+└─ source: Filter
+   ├─ predicate:
+   │  >
+   │  ├─ a
+   │  └─ 0
+   └─ source: TableScan(t))",
+              plan_tree_of("SELECT a + 1 AS c FROM t WHERE a > 0",
+                           {.expressions = PlanExpressionFormat::kAst}));
+}
+
+TEST(PlanTreeDumpTest, AstTypedLiteralExpression) {
+    EXPECT_EQ(
+        R"(Project
+├─ output:
+│  DATE '2024-01-01'
+└─ source: _)",
+        plan_tree_of("SELECT DATE '2024-01-01'", {.expressions = PlanExpressionFormat::kAst}));
+}
+
+TEST(PlanTreeDumpTest, Locations) {
+    const std::string tree = plan_tree_of("SELECT a FROM t", {.show_locations = true});
+    EXPECT_NE(std::string::npos, tree.find("Project [1:1]")) << tree;
+    EXPECT_NE(std::string::npos, tree.find("source: TableScan(t) [1:15]")) << tree;
+}
+
+TEST(PlanTreeDumpTest, SqlExpressionsUseDialect) {
+    const std::string tree =
+        plan_tree_of("SELECT a ILIKE 'x' FROM t", {.dialect = dialect::spark()});
+    EXPECT_NE(std::string::npos, tree.find("output: LOWER(a) LIKE LOWER('x')")) << tree;
+}
+
+TEST(PlanTreeDumpTest, SqlIdentifiersUseDialect) {
+    EXPECT_EQ(R"(Project
+├─ output: `a b` AS `x y`
+└─ source: TableScan(`t t` AS `u u`))",
+              plan_tree_of("SELECT \"a b\" AS \"x y\" FROM \"t t\" AS \"u u\"",
+                           {.dialect = dialect::spark()}));
 }
 
 } // namespace

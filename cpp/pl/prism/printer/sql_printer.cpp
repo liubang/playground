@@ -253,6 +253,11 @@ public:
         return std::move(out_);
     }
 
+    std::string run_name(const NamePart& name) {
+        name_part(name);
+        return std::move(out_);
+    }
+
 private:
     void append(std::string_view s) { out_.append(s); }
     void space() { out_.push_back(' '); }
@@ -2317,6 +2322,11 @@ private:
 std::string print(const syntax::Node* node, const dialect::Dialect& dialect) {
     Printer printer(dialect);
     return printer.run(node);
+}
+
+std::string print_name(const syntax::NamePart& name, const dialect::Dialect& dialect) {
+    Printer printer(dialect);
+    return printer.run_name(name);
 }
 
 } // namespace pl::prism::printer

@@ -39,6 +39,8 @@ cc_library(
     linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/arena",
+        "//cpp/pl/prism/dialect",
+        "//cpp/pl/prism/printer",
         "//cpp/pl/prism/syntax",
     ],
 )

@@ -23,14 +23,15 @@
 //   prism plan    [sql...]                       print the logical plan s-expression
 //   prism tokens  [sql...]                       print the lexer token stream
 //
-// SQL is taken from the remaining arguments (joined with spaces) or, when
-// absent, from standard input. D is trino (default) or spark.
+// SQL is taken from --sql-file, the remaining arguments (joined with spaces),
+// or standard input. D is trino (default) or spark.
 //
 // Exit codes: 0 success, 1 usage error, 2 parse/plan failure.
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,15 +55,17 @@ const char* usage_text = R"(prism — command line frontend for the Prism SQL pa
 
 Usage:
   prism parse   [--expr] [sql...]                parse and report errors
-  prism ast     [--expr] [sql...]                print the AST s-expression
+  prism ast     [--expr] [--format F] [--locations] [sql...]
   prism print   [--expr] [--dialect D] [sql...]  print canonical/rewritten SQL
-  prism plan    [sql...]                         print the logical plan s-expression
+  prism plan    [--format F] [--locations] [--expressions E] [sql...]
   prism tokens  [sql...]                         print the lexer token stream
 
-SQL is read from the remaining arguments (joined with spaces) or, when
-absent, from standard input. D is trino (default) or spark.
+SQL is read from --sql-file PATH, the remaining arguments (joined with
+spaces), or standard input when neither is provided. Use --sql-file=- for
+explicit standard input. D is trino (default) or spark. F is sexpr (default)
+or tree. E is sql (default) or ast and applies to Plan trees.
 
-Exit codes: 0 success, 1 usage error, 2 parse/plan failure.
+Exit codes: 0 success, 1 usage error, 2 input/parse/plan failure.
 )";
 
 const char* token_type_name(syn::TokenType type) {
@@ -135,6 +138,10 @@ const char* token_type_name(syn::TokenType type) {
             return "->";
         case syn::TokenType::kFatArrow:
             return "=>";
+        case syn::TokenType::kCaret:
+            return "^";
+        case syn::TokenType::kDollar:
+            return "$";
         case syn::TokenType::kQuestion:
             return "?";
         case syn::TokenType::kKwAlter:
@@ -317,16 +324,45 @@ const char* token_type_name(syn::TokenType type) {
     return "?";
 }
 
+enum class DumpFormat {
+    kSExpr,
+    kTree,
+};
+
 struct Options {
     bool expr = false;
     const pl::prism::dialect::Dialect* dialect = &pl::prism::dialect::trino();
+    DumpFormat format = DumpFormat::kSExpr;
+    pl::prism::plan::PlanExpressionFormat expressions = pl::prism::plan::PlanExpressionFormat::kSql;
+    bool locations = false;
     std::string sql;
 };
 
-std::string read_stdin() {
-    std::ostringstream buffer;
-    buffer << std::cin.rdbuf();
-    return buffer.str();
+bool read_stream(std::istream& input, std::string& contents) {
+    contents.clear();
+    char buffer[8192];
+    while (input) {
+        input.read(buffer, sizeof(buffer));
+        contents.append(buffer, static_cast<size_t>(input.gcount()));
+    }
+    return !input.bad() && input.eof();
+}
+
+bool read_stdin(std::string& sql) {
+    return read_stream(std::cin, sql);
+}
+
+bool read_sql_file(std::string_view path, std::string& sql) {
+    const std::string path_string(path);
+    std::error_code error;
+    if (std::filesystem::is_directory(path_string, error)) {
+        return false;
+    }
+    std::ifstream input{path_string, std::ios::binary};
+    if (!input) {
+        return false;
+    }
+    return read_stream(input, sql);
 }
 
 void report_parse_errors(const syn::ParseResult& result) {
@@ -355,7 +391,11 @@ int cmd_ast(const Options& opts) {
         report_parse_errors(result);
         return kExitFailure;
     }
-    std::cout << syn::dump(result.root) << '\n';
+    if (opts.format == DumpFormat::kTree) {
+        std::cout << syn::dump_tree(result.root, {.show_locations = opts.locations}) << '\n';
+    } else {
+        std::cout << syn::dump(result.root) << '\n';
+    }
     return 0;
 }
 
@@ -387,7 +427,16 @@ int cmd_plan(const Options& opts) {
         }
         return kExitFailure;
     }
-    std::cout << pl::prism::plan::dump(plan.root) << '\n';
+    if (opts.format == DumpFormat::kTree) {
+        const pl::prism::plan::PlanTreeDumpOptions options{
+            .expressions = opts.expressions,
+            .show_locations = opts.locations,
+            .dialect = *opts.dialect,
+        };
+        std::cout << pl::prism::plan::dump_tree(plan.root, options) << '\n';
+    } else {
+        std::cout << pl::prism::plan::dump(plan.root) << '\n';
+    }
     return 0;
 }
 
@@ -422,13 +471,25 @@ int main(int argc, char* argv[]) {
         std::cout << usage_text;
         return 0;
     }
+    if (command != "parse" && command != "ast" && command != "print" && command != "plan" &&
+        command != "tokens") {
+        std::cerr << "unknown command: " << command << "\n\n" << usage_text;
+        return kExitUsage;
+    }
 
     Options opts;
+    bool expr_set = false;
+    bool dialect_set = false;
+    bool format_set = false;
+    bool expressions_set = false;
+    bool sql_file_set = false;
+    std::string_view sql_file;
     std::vector<std::string_view> sql_parts;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "-e" || arg == "--expr") {
             opts.expr = true;
+            expr_set = true;
         } else if (arg == "-d" || arg == "--dialect") {
             if (++i >= argc) {
                 std::cerr << "missing value for " << arg << "\n\n" << usage_text;
@@ -441,6 +502,7 @@ int main(int argc, char* argv[]) {
                 std::cerr << "unknown dialect: " << name << "\n\n" << usage_text;
                 return kExitUsage;
             }
+            dialect_set = true;
         } else if (arg.rfind("--dialect=", 0) == 0) {
             const std::string_view name = arg.substr(10);
             if (name == "spark") {
@@ -449,6 +511,68 @@ int main(int argc, char* argv[]) {
                 std::cerr << "unknown dialect: " << name << "\n\n" << usage_text;
                 return kExitUsage;
             }
+            dialect_set = true;
+        } else if (arg == "--format" || arg.rfind("--format=", 0) == 0) {
+            std::string_view value;
+            if (arg == "--format") {
+                if (++i >= argc) {
+                    std::cerr << "missing value for " << arg << "\n\n" << usage_text;
+                    return kExitUsage;
+                }
+                value = argv[i];
+            } else {
+                value = arg.substr(9);
+            }
+            if (value == "sexpr") {
+                opts.format = DumpFormat::kSExpr;
+            } else if (value == "tree") {
+                opts.format = DumpFormat::kTree;
+            } else {
+                std::cerr << "unknown format: " << value << " (expected sexpr or tree)\n";
+                return kExitUsage;
+            }
+            format_set = true;
+        } else if (arg == "--expressions" || arg.rfind("--expressions=", 0) == 0) {
+            std::string_view value;
+            if (arg == "--expressions") {
+                if (++i >= argc) {
+                    std::cerr << "missing value for " << arg << "\n\n" << usage_text;
+                    return kExitUsage;
+                }
+                value = argv[i];
+            } else {
+                value = arg.substr(14);
+            }
+            if (value == "sql") {
+                opts.expressions = pl::prism::plan::PlanExpressionFormat::kSql;
+            } else if (value == "ast") {
+                opts.expressions = pl::prism::plan::PlanExpressionFormat::kAst;
+            } else {
+                std::cerr << "unknown expression format: " << value << " (expected sql or ast)\n";
+                return kExitUsage;
+            }
+            expressions_set = true;
+        } else if (arg == "--sql-file" || arg.rfind("--sql-file=", 0) == 0) {
+            if (sql_file_set) {
+                std::cerr << "--sql-file may only be specified once\n";
+                return kExitUsage;
+            }
+            if (arg == "--sql-file") {
+                if (++i >= argc) {
+                    std::cerr << "missing value for " << arg << "\n\n" << usage_text;
+                    return kExitUsage;
+                }
+                sql_file = argv[i];
+            } else {
+                sql_file = arg.substr(11);
+            }
+            if (sql_file.empty()) {
+                std::cerr << "missing value for --sql-file\n";
+                return kExitUsage;
+            }
+            sql_file_set = true;
+        } else if (arg == "--locations") {
+            opts.locations = true;
         } else if (!arg.empty() && arg[0] == '-' && arg != "-") {
             std::cerr << "unknown option: " << arg << "\n\n" << usage_text;
             return kExitUsage;
@@ -456,8 +580,46 @@ int main(int argc, char* argv[]) {
             sql_parts.push_back(arg);
         }
     }
-    if (sql_parts.empty()) {
-        opts.sql = read_stdin();
+    if (expr_set && command != "parse" && command != "ast" && command != "print") {
+        std::cerr << "--expr requires the parse, ast, or print command\n";
+        return kExitUsage;
+    }
+    if (dialect_set && command != "print" &&
+        (command != "plan" || opts.format != DumpFormat::kTree)) {
+        std::cerr << "--dialect requires the print command or plan --format=tree\n";
+        return kExitUsage;
+    }
+    if (format_set && command != "ast" && command != "plan") {
+        std::cerr << "--format requires the ast or plan command\n";
+        return kExitUsage;
+    }
+    if (opts.locations && opts.format != DumpFormat::kTree) {
+        std::cerr << "--locations requires --format=tree\n";
+        return kExitUsage;
+    }
+    if (expressions_set && (command != "plan" || opts.format != DumpFormat::kTree)) {
+        std::cerr << "--expressions requires the plan command and --format=tree\n";
+        return kExitUsage;
+    }
+    if (sql_file_set && !sql_parts.empty()) {
+        std::cerr << "--sql-file cannot be combined with command-line SQL\n";
+        return kExitUsage;
+    }
+    if (sql_file_set) {
+        if (sql_file == "-") {
+            if (!read_stdin(opts.sql)) {
+                std::cerr << "cannot read standard input\n";
+                return kExitFailure;
+            }
+        } else if (!read_sql_file(sql_file, opts.sql)) {
+            std::cerr << "cannot read SQL file: " << sql_file << '\n';
+            return kExitFailure;
+        }
+    } else if (sql_parts.empty()) {
+        if (!read_stdin(opts.sql)) {
+            std::cerr << "cannot read standard input\n";
+            return kExitFailure;
+        }
     } else {
         for (size_t i = 0; i < sql_parts.size(); ++i) {
             if (i > 0) {
@@ -482,6 +644,5 @@ int main(int argc, char* argv[]) {
     if (command == "tokens") {
         return cmd_tokens(opts);
     }
-    std::cerr << "unknown command: " << command << "\n\n" << usage_text;
     return kExitUsage;
 }

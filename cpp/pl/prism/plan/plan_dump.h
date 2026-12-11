@@ -19,6 +19,7 @@
 
 #include <string>
 
+#include "cpp/pl/prism/dialect/dialect.h"
 #include "cpp/pl/prism/plan/plan.h"
 
 namespace pl::prism::plan {
@@ -28,5 +29,20 @@ namespace pl::prism::plan {
 //     -> (project (col a) (filter (> a 0) (scan t)))
 // Embedded expressions use syntax::dump. Intended for tests and debugging.
 std::string dump(const PlanNode* node);
+
+enum class PlanExpressionFormat {
+    kSql,
+    kAst,
+};
+
+struct PlanTreeDumpOptions {
+    PlanExpressionFormat expressions = PlanExpressionFormat::kSql;
+    bool show_locations = false;
+    dialect::Dialect dialect = dialect::trino();
+};
+
+// Human-oriented operator tree. Expressions can be rendered as SQL or expanded
+// into their AST form without changing the stable compact dump above.
+std::string dump_tree(const PlanNode* node, const PlanTreeDumpOptions& options = {});
 
 } // namespace pl::prism::plan

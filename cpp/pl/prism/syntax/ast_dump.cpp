@@ -17,6 +17,9 @@
 
 #include "cpp/pl/prism/syntax/ast_dump.h"
 
+#include <memory>
+#include <vector>
+
 namespace pl::prism::syntax {
 
 namespace {
@@ -99,22 +102,64 @@ const char* frame_type_name(FrameType type) {
     return "?";
 }
 
+struct DumpEvent {
+    enum class Type {
+        kBegin,
+        kEnd,
+        kText,
+        kAtom,
+    };
+
+    Type type;
+    const Node* node = nullptr;
+    std::string text;
+};
+
 class Dumper {
 public:
+    explicit Dumper(bool structured = false) : structured_(structured) {}
+
     std::string run(const Node* node) {
         visit(node);
         return std::move(out_);
     }
 
+    const std::vector<DumpEvent>& run_tree(const Node* node) {
+        visit(node);
+        return events_;
+    }
+
 private:
-    void append(std::string_view s) { out_.append(s); }
-    void space() { out_.push_back(' '); }
+    void append(std::string_view s) {
+        if (structured_) {
+            events_.push_back({.type = DumpEvent::Type::kText, .text = std::string(s)});
+        } else {
+            out_.append(s);
+        }
+    }
+    void push(char c) {
+        if (structured_) {
+            events_.push_back({.type = DumpEvent::Type::kText, .text = std::string(1, c)});
+        } else {
+            out_.push_back(c);
+        }
+    }
+    // Emits an opaque field value. Unlike regular text, its whitespace and
+    // parentheses must not be interpreted as s-expression structure.
+    void atom(std::string_view s) {
+        if (structured_) {
+            events_.push_back({.type = DumpEvent::Type::kAtom, .text = std::string(s)});
+        } else {
+            out_.append(s);
+        }
+    }
+    void space() { push(' '); }
 
     // Partial predicates (a WHEN of a simple CASE) have a null left operand,
     // printed as '_'.
     void visit_opt(const Node* node) {
         if (node == nullptr) {
-            out_.push_back('_');
+            push('_');
         } else {
             visit(node);
         }
@@ -123,7 +168,7 @@ private:
     void name_parts(const AstList<NamePart>& parts) {
         for (uint32_t i = 0; i < parts.size; ++i) {
             if (i > 0) {
-                out_.push_back('.');
+                push('.');
             }
             append(parts[i].text);
         }
@@ -136,20 +181,22 @@ private:
         }
     }
 
-    void type(const TypeName* t) {
+    void type(const TypeName* t) { visit(t); }
+
+    void type_impl(const TypeName* t) {
         append(t->name);
         if (!t->num_args.empty()) {
-            out_.push_back('(');
+            push('(');
             for (uint32_t i = 0; i < t->num_args.size; ++i) {
                 if (i > 0) {
-                    out_.push_back(',');
+                    push(',');
                 }
                 append(t->num_args[i]);
             }
-            out_.push_back(')');
+            push(')');
         }
         if (!t->type_args.empty()) {
-            out_.push_back('(');
+            push('(');
             for (uint32_t i = 0; i < t->type_args.size; ++i) {
                 if (i > 0) {
                     append(", ");
@@ -160,7 +207,7 @@ private:
                 }
                 type(t->type_args[i]);
             }
-            out_.push_back(')');
+            push(')');
         }
         if (t->time_zone == TimeZoneSpec::kWith) {
             append(" WITH TIME ZONE");
@@ -177,7 +224,7 @@ private:
             case FrameBoundType::kPreceding:
                 append("(preceding ");
                 visit(bound.value);
-                out_.push_back(')');
+                push(')');
                 break;
             case FrameBoundType::kCurrentRow:
                 append("(current row)");
@@ -185,7 +232,7 @@ private:
             case FrameBoundType::kFollowing:
                 append("(following ");
                 visit(bound.value);
-                out_.push_back(')');
+                push(')');
                 break;
             case FrameBoundType::kUnboundedFollowing:
                 append("(unbounded following)");
@@ -206,16 +253,13 @@ private:
         } else if (item->null_ordering == NullOrdering::kLast) {
             append(" nulls last");
         }
-        out_.push_back(')');
+        push(')');
     }
 
     template <typename T> void pattern_clauses(const T* n) {
         for (const MeasureDefinition* measure : n->measures) {
-            append(" (measure ");
-            visit(measure->expression);
             space();
-            append(measure->name.text);
-            out_.push_back(')');
+            visit(measure);
         }
         if (n->rows_per_match != RowsPerMatch::kUnspecified) {
             append(n->rows_per_match == RowsPerMatch::kOne ? " one-row" : " all-rows");
@@ -234,32 +278,34 @@ private:
                 space();
                 append(n->after_match.variable.text);
             }
-            out_.push_back(')');
+            push(')');
         }
         if (n->has_pattern) {
             append(n->seek ? " (seek-pattern " : " (pattern ");
             append(n->pattern);
-            out_.push_back(')');
+            push(')');
         }
         for (const SubsetDefinition* subset : n->subsets) {
-            append(" (subset ");
-            append(subset->name.text);
-            for (const NamePart& variable : subset->variables) {
-                space();
-                append(variable.text);
-            }
-            out_.push_back(')');
+            space();
+            visit(subset);
         }
         for (const VariableDefinition* variable : n->variables) {
-            append(" (define ");
-            append(variable->name.text);
             space();
-            visit(variable->expression);
-            out_.push_back(')');
+            visit(variable);
         }
     }
 
     void visit(const Node* node) {
+        if (!structured_) {
+            visit_impl(node);
+            return;
+        }
+        events_.push_back({.type = DumpEvent::Type::kBegin, .node = node});
+        visit_impl(node);
+        events_.push_back({.type = DumpEvent::Type::kEnd});
+    }
+
+    void visit_impl(const Node* node) {
         switch (node->kind) {
             case NodeKind::kIdentifier:
                 append(node->as<Identifier>()->name);
@@ -267,7 +313,7 @@ private:
             case NodeKind::kDereference: {
                 const auto* n = node->as<DereferenceExpression>();
                 visit(n->base);
-                out_.push_back('.');
+                push('.');
                 append(n->field);
                 break;
             }
@@ -279,8 +325,8 @@ private:
                 append(n->value);
                 if (n->escape != '\0') {
                     append(" UESCAPE '");
-                    out_.push_back(n->escape);
-                    out_.push_back('\'');
+                    push(n->escape);
+                    push('\'');
                 }
                 break;
             }
@@ -298,12 +344,12 @@ private:
                 }
                 append(n->value);
                 space();
-                append(n->from_unit);
+                atom(n->from_unit);
                 if (!n->to_unit.empty()) {
                     append(" TO ");
-                    append(n->to_unit);
+                    atom(n->to_unit);
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kTypedLiteral: {
@@ -353,7 +399,7 @@ private:
                     space();
                     append(std::to_string(n->precision));
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kExtract: {
@@ -379,7 +425,7 @@ private:
                 append(names[static_cast<uint8_t>(n->field)]);
                 space();
                 visit(n->value);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kNormalize: {
@@ -414,7 +460,7 @@ private:
                     append(" format-");
                     append(formats[static_cast<uint8_t>(n->format)]);
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kJsonPathParameter: {
@@ -423,7 +469,7 @@ private:
                 append(n->name.text);
                 space();
                 visit(n->value);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kJsonPathInvocation: {
@@ -440,7 +486,7 @@ private:
                     space();
                     visit(parameter);
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kJsonMember: {
@@ -452,7 +498,7 @@ private:
                 }
                 space();
                 visit(n->value);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kJson: {
@@ -490,12 +536,12 @@ private:
                         space();
                         visit(member);
                     }
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->returning != nullptr) {
                     append(" (returning ");
                     type(n->returning);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->has_output_format) {
                     static constexpr std::string_view formats[] = {
@@ -546,30 +592,30 @@ private:
                         append(n->unique_keys ? " unique" : " nonunique");
                     }
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kArithmeticBinary: {
                 const auto* n = node->as<ArithmeticBinaryExpression>();
-                out_.push_back('(');
+                push('(');
                 append(arithmetic_op_symbol(n->op));
                 space();
                 visit(n->left);
                 space();
                 visit(n->right);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kArithmeticUnary: {
                 const auto* n = node->as<ArithmeticUnaryExpression>();
                 append(n->negative ? "(neg " : "(pos ");
                 visit(n->value);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kComparison: {
                 const auto* n = node->as<ComparisonExpression>();
-                out_.push_back('(');
+                push('(');
                 if (n->op == ComparisonOp::kIsDistinctFrom && n->negated) {
                     append("isnotdistinct");
                 } else {
@@ -579,14 +625,14 @@ private:
                 visit_opt(n->left);
                 space();
                 visit(n->right);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kIsNull: {
                 const auto* n = node->as<IsNullPredicate>();
                 append(n->negated ? "(notnull " : "(isnull ");
                 visit_opt(n->value);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kBetween: {
@@ -600,14 +646,14 @@ private:
                 visit(n->min);
                 space();
                 visit(n->max);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kInList: {
                 const auto* n = node->as<InListExpression>();
                 append("(list");
                 each<Expression*>(n->items, &Dumper::visit_expr);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kInPredicate: {
@@ -616,12 +662,12 @@ private:
                 visit_opt(n->value);
                 space();
                 visit(n->value_list);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kLike: {
                 const auto* n = node->as<LikePredicate>();
-                out_.push_back('(');
+                push('(');
                 if (n->negated) {
                     append("not");
                 }
@@ -632,9 +678,9 @@ private:
                 if (n->escape != nullptr) {
                     append(" (esc ");
                     visit(n->escape);
-                    out_.push_back(')');
+                    push(')');
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kLogicalBinary: {
@@ -643,25 +689,25 @@ private:
                 visit(n->left);
                 space();
                 visit(n->right);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kNot: {
                 append("(not ");
                 visit(node->as<NotExpression>()->value);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kExists: {
                 append("(exists ");
                 visit(node->as<ExistsPredicate>()->query);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kUnique: {
                 append("(unique ");
                 visit(node->as<UniquePredicate>()->query);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kWhenClause: {
@@ -670,7 +716,7 @@ private:
                 visit(n->when);
                 space();
                 visit(n->result);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kSimpleCase: {
@@ -681,9 +727,9 @@ private:
                 if (n->else_result != nullptr) {
                     append(" (else ");
                     visit(n->else_result);
-                    out_.push_back(')');
+                    push(')');
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kSearchedCase: {
@@ -693,9 +739,9 @@ private:
                 if (n->else_result != nullptr) {
                     append(" (else ");
                     visit(n->else_result);
-                    out_.push_back(')');
+                    push(')');
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kCast: {
@@ -704,7 +750,7 @@ private:
                 visit(n->expression);
                 space();
                 type(n->type);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kFunctionCall: {
@@ -724,12 +770,12 @@ private:
                 if (!n->order_by.empty()) {
                     append(" (ord");
                     each<SortItem*>(n->order_by, &Dumper::visit_sort_item);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->filter != nullptr) {
                     append(" (filter ");
                     visit(n->filter);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->null_treatment != NullTreatment::kNone) {
                     append(n->null_treatment == NullTreatment::kIgnore ? " ignore-nulls"
@@ -742,9 +788,9 @@ private:
                 if (n->has_window_ref) {
                     append(" (over ");
                     append(n->window_ref.text);
-                    out_.push_back(')');
+                    push(')');
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kCallArgument: {
@@ -756,7 +802,7 @@ private:
                 }
                 visit(n->value);
                 if (n->has_name) {
-                    out_.push_back(')');
+                    push(')');
                 }
                 break;
             }
@@ -767,7 +813,7 @@ private:
                 space();
                 append(n->method.text);
                 each<CallArgument*>(n->args, &Dumper::visit_argument);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kStaticMethodCall: {
@@ -777,7 +823,7 @@ private:
                 space();
                 append(n->method.text);
                 each<CallArgument*>(n->args, &Dumper::visit_argument);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kWindow: {
@@ -790,19 +836,19 @@ private:
                 if (!n->partition_by.empty()) {
                     append(" (part");
                     each<Expression*>(n->partition_by, &Dumper::visit_expr);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (!n->order_by.empty()) {
                     append(" (order");
                     each<SortItem*>(n->order_by, &Dumper::visit_sort_item);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->frame != nullptr) {
                     space();
                     visit(n->frame);
                 }
                 pattern_clauses(n);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kWindowFrame: {
@@ -811,13 +857,13 @@ private:
                 append(frame_type_name(n->frame_type));
                 append(" (start ");
                 frame_bound(n->start);
-                out_.push_back(')');
+                push(')');
                 if (n->has_end) {
                     append(" (end ");
                     frame_bound(n->end);
-                    out_.push_back(')');
+                    push(')');
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kMeasure: {
@@ -831,7 +877,7 @@ private:
                     append(" over ");
                     append(n->window_ref.text);
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kSubscript: {
@@ -840,7 +886,7 @@ private:
                 visit(n->base);
                 space();
                 visit(n->index);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kLambda: {
@@ -854,38 +900,38 @@ private:
                 }
                 append(") ");
                 visit(n->body);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kRow: {
                 const auto* n = node->as<Row>();
                 append("(row");
                 each<Expression*>(n->items, &Dumper::visit_expr);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kArrayConstructor: {
                 const auto* n = node->as<ArrayConstructor>();
                 append("(array");
                 each<Expression*>(n->items, &Dumper::visit_expr);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kSubqueryExpression: {
                 append("(subquery ");
                 visit(node->as<SubqueryExpression>()->query);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kTypeName:
-                type(node->as<TypeName>());
+                type_impl(node->as<TypeName>());
                 break;
             case NodeKind::kParameter:
-                out_.push_back('?');
+                push('?');
                 break;
             case NodeKind::kBooleanTest: {
                 const auto* n = node->as<BooleanTestPredicate>();
-                out_.push_back('(');
+                push('(');
                 if (n->negated) {
                     append("not");
                 }
@@ -901,7 +947,7 @@ private:
                         break;
                 }
                 visit_opt(n->value);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kTrim: {
@@ -923,7 +969,7 @@ private:
                     space();
                 }
                 visit(n->source);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kSubstring: {
@@ -936,7 +982,7 @@ private:
                     space();
                     visit(n->length);
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kPosition: {
@@ -945,7 +991,7 @@ private:
                 visit(n->needle);
                 space();
                 visit(n->haystack);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kOverlay: {
@@ -960,7 +1006,7 @@ private:
                     space();
                     visit(n->length);
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kAtTimeZone: {
@@ -968,13 +1014,13 @@ private:
                 if (n->local) {
                     append("(atlocal ");
                     visit(n->value);
-                    out_.push_back(')');
+                    push(')');
                 } else {
                     append("(attz ");
                     visit(n->value);
                     space();
                     visit(n->zone);
-                    out_.push_back(')');
+                    push(')');
                 }
                 break;
             }
@@ -1000,7 +1046,7 @@ private:
                 visit_opt(n->value);
                 space();
                 visit(n->subquery);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kGroupingAuto:
@@ -1031,15 +1077,15 @@ private:
                     } else if (n->overflow_count == OverflowCount::kWithout) {
                         append(" without");
                     }
-                    out_.push_back(')');
+                    push(')');
                 }
                 append(" (ord");
                 each<SortItem*>(n->order_by, &Dumper::visit_sort_item);
-                out_.push_back(')');
+                push(')');
                 if (n->filter != nullptr) {
                     append(" (filter ");
                     visit(n->filter);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->window != nullptr) {
                     space();
@@ -1048,14 +1094,14 @@ private:
                     append(" over ");
                     append(n->window_ref.text);
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kGroupingOperation: {
                 const auto* n = node->as<GroupingOperation>();
                 append("(grouping");
                 each<Expression*>(n->args, &Dumper::visit_expr);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kQuantifiedComparison: {
@@ -1077,7 +1123,7 @@ private:
                 visit_opt(n->value);
                 space();
                 visit(n->subquery);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kSingleColumn: {
@@ -1088,7 +1134,7 @@ private:
                     space();
                     append(n->alias.text);
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kAllColumns: {
@@ -1097,7 +1143,7 @@ private:
                     visit(n->target);
                     append(".*");
                 } else if (n->prefix.empty()) {
-                    out_.push_back('*');
+                    push('*');
                 } else {
                     name_parts(n->prefix);
                     append(".*");
@@ -1122,7 +1168,7 @@ private:
                     space();
                     visit(n->query_period);
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kQueryPeriod: {
@@ -1130,7 +1176,7 @@ private:
                 append(n->range_type == QueryRangeType::kTimestamp ? "(asof TIMESTAMP "
                                                                    : "(asof VERSION ");
                 visit(n->end);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kAliasedRelation: {
@@ -1147,9 +1193,9 @@ private:
                         }
                         append(n->column_aliases[i].text);
                     }
-                    out_.push_back(')');
+                    push(')');
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kJoin: {
@@ -1166,7 +1212,7 @@ private:
                 if (n->on != nullptr) {
                     append(" (on ");
                     visit(n->on);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (!n->using_columns.empty()) {
                     append(" (using (");
@@ -1178,13 +1224,13 @@ private:
                     }
                     append("))");
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kLateral: {
                 append("(lateral ");
                 visit(node->as<Lateral>()->query);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kNearest: {
@@ -1194,7 +1240,7 @@ private:
                 if (n->where != nullptr) {
                     append(" (where ");
                     visit(n->where);
-                    out_.push_back(')');
+                    push(')');
                 }
                 append(" (match ");
                 visit(n->match);
@@ -1204,7 +1250,7 @@ private:
             case NodeKind::kTableSubquery: {
                 append("(tsub ");
                 visit(node->as<TableSubquery>()->query);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kTableSample: {
@@ -1214,14 +1260,14 @@ private:
                 visit(n->relation);
                 space();
                 visit(n->percentage);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kUnnest: {
                 const auto* n = node->as<Unnest>();
                 append(n->with_ordinality ? "(unnest-ord" : "(unnest");
                 each<Expression*>(n->expressions, &Dumper::visit_expr);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kMatchRecognize: {
@@ -1231,22 +1277,46 @@ private:
                 if (!n->partition_by.empty()) {
                     append(" (part");
                     each<Expression*>(n->partition_by, &Dumper::visit_expr);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (!n->order_by.empty()) {
                     append(" (order");
                     each<SortItem*>(n->order_by, &Dumper::visit_sort_item);
-                    out_.push_back(')');
+                    push(')');
                 }
                 pattern_clauses(n);
-                out_.push_back(')');
+                push(')');
                 break;
             }
-            case NodeKind::kMeasureDefinition:
-            case NodeKind::kSubsetDefinition:
-            case NodeKind::kVariableDefinition:
-                append("(pattern-definition)");
+            case NodeKind::kMeasureDefinition: {
+                const auto* n = node->as<MeasureDefinition>();
+                append("(measure ");
+                visit(n->expression);
+                space();
+                append(n->name.text);
+                push(')');
                 break;
+            }
+            case NodeKind::kSubsetDefinition: {
+                const auto* n = node->as<SubsetDefinition>();
+                append("(subset ");
+                append(n->name.text);
+                for (const NamePart& variable : n->variables) {
+                    space();
+                    append(variable.text);
+                }
+                push(')');
+                break;
+            }
+            case NodeKind::kVariableDefinition: {
+                const auto* n = node->as<VariableDefinition>();
+                append("(define ");
+                append(n->name.text);
+                space();
+                visit(n->expression);
+                push(')');
+                break;
+            }
             case NodeKind::kTableFunction: {
                 const auto* n = node->as<TableFunction>();
                 append(n->with_ordinality ? "(ptf-ord " : "(ptf ");
@@ -1261,9 +1331,9 @@ private:
                         space();
                         name_parts(name.parts);
                     }
-                    out_.push_back(')');
+                    push(')');
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kTableFunctionArgument: {
@@ -1285,13 +1355,13 @@ private:
                             space();
                             type(n->descriptor_types[i]);
                         }
-                        out_.push_back(')');
+                        push(')');
                     }
-                    out_.push_back(')');
+                    push(')');
                 } else {
                     append(" (input ");
                     visit(n->table);
-                    out_.push_back(')');
+                    push(')');
                     if (n->has_alias) {
                         append(" as ");
                         append(n->alias.text);
@@ -1303,18 +1373,18 @@ private:
                     if (n->has_partition_by) {
                         append(" (part");
                         each<Expression*>(n->partition_by, &Dumper::visit_expr);
-                        out_.push_back(')');
+                        push(')');
                     }
                     if (!n->order_by.empty()) {
                         append(" (order");
                         each<SortItem*>(n->order_by, &Dumper::visit_sort_item);
-                        out_.push_back(')');
+                        push(')');
                     }
                     if (n->has_empty_option) {
                         append(n->prune_when_empty ? " prune" : " keep");
                     }
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kJsonTable: {
@@ -1328,13 +1398,13 @@ private:
                 if (n->has_plan) {
                     append(n->plan_default ? " (plan-default " : " (plan ");
                     append(n->plan);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->error_on_error)
                     append(" error");
                 if (n->empty_on_error)
                     append(" empty");
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kJsonTableColumn: {
@@ -1394,12 +1464,12 @@ private:
                 if (n->empty_default != nullptr) {
                     append(" (empty-default ");
                     visit(n->empty_default);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->error_default != nullptr) {
                     append(" (error-default ");
                     visit(n->error_default);
-                    out_.push_back(')');
+                    push(')');
                 }
                 append(" empty-");
                 append(std::to_string(static_cast<uint8_t>(n->empty_behavior)));
@@ -1409,14 +1479,14 @@ private:
                 append(std::to_string(static_cast<uint8_t>(n->error_behavior)));
                 append("-");
                 append(std::to_string(static_cast<uint8_t>(n->error_query_behavior)));
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kValues: {
                 const auto* n = node->as<Values>();
                 append("(values");
                 each<Expression*>(n->rows, &Dumper::visit_expr);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kSortItem:
@@ -1428,7 +1498,7 @@ private:
                 append(n->name.text);
                 space();
                 visit(n->window);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kWithQuery: {
@@ -1443,11 +1513,11 @@ private:
                         }
                         append(n->column_aliases[i].text);
                     }
-                    out_.push_back(')');
+                    push(')');
                 }
                 space();
                 visit(n->query);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kSessionProperty: {
@@ -1456,7 +1526,7 @@ private:
                 name_parts(n->name);
                 space();
                 visit(n->value);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kInlineFunction: {
@@ -1471,11 +1541,11 @@ private:
                         space();
                     }
                     type(parameter.type);
-                    out_.push_back(')');
+                    push(')');
                 }
                 append(") (returns ");
                 type(n->return_type);
-                out_.push_back(')');
+                push(')');
                 if (n->has_language) {
                     append(" language-");
                     append(n->language.text);
@@ -1499,7 +1569,7 @@ private:
                     name_parts(property.name);
                     space();
                     visit(property.value);
-                    out_.push_back(')');
+                    push(')');
                 }
                 append(" (return ");
                 visit(n->return_expression);
@@ -1510,7 +1580,7 @@ private:
                 const auto* n = node->as<With>();
                 append(n->recursive ? "(with recursive" : "(with");
                 each<WithQuery*>(n->queries, &Dumper::visit_with_query);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kQuerySpecification: {
@@ -1520,16 +1590,16 @@ private:
                     append(" distinct");
                 }
                 each<SelectItem*>(n->select_items, &Dumper::visit_select_item);
-                out_.push_back(')');
+                push(')');
                 if (!n->from.empty()) {
                     append(" (from");
                     each<Relation*>(n->from, &Dumper::visit_relation);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->where != nullptr) {
                     append(" (where ");
                     visit(n->where);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (!n->group_by.empty()) {
                     append(" (group");
@@ -1537,24 +1607,24 @@ private:
                         append(" distinct");
                     }
                     each<Expression*>(n->group_by, &Dumper::visit_expr);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->having != nullptr) {
                     append(" (having ");
                     visit(n->having);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (!n->window_definitions.empty()) {
                     append(" (win");
                     each<WindowDefinition*>(n->window_definitions, &Dumper::visit_window_def);
-                    out_.push_back(')');
+                    push(')');
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kSetOperation: {
                 const auto* n = node->as<SetOperation>();
-                out_.push_back('(');
+                push('(');
                 append(set_op_name(n->op));
                 if (n->all) {
                     append(" all");
@@ -1569,14 +1639,14 @@ private:
                             }
                             append(n->corresponding_by[i].text);
                         }
-                        out_.push_back(')');
+                        push(')');
                     }
                 }
                 space();
                 visit(n->left);
                 space();
                 visit(n->right);
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kQuery: {
@@ -1595,17 +1665,17 @@ private:
                 if (!n->order_by.empty()) {
                     append(" (order");
                     each<SortItem*>(n->order_by, &Dumper::visit_sort_item);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->offset != nullptr) {
                     append(" (offset ");
                     visit(n->offset);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->limit != nullptr) {
                     append(" (limit ");
                     visit(n->limit);
-                    out_.push_back(')');
+                    push(')');
                 }
                 if (n->fetch_first != nullptr || n->fetch_with_ties) {
                     append(" (fetch");
@@ -1616,9 +1686,9 @@ private:
                     if (n->fetch_with_ties) {
                         append(" ties");
                     }
-                    out_.push_back(')');
+                    push(')');
                 }
-                out_.push_back(')');
+                push(')');
                 break;
             }
             case NodeKind::kExplain: {
@@ -1635,11 +1705,11 @@ private:
                     append(opt.name.text);
                     space();
                     append(opt.value.text);
-                    out_.push_back(')');
+                    push(')');
                 }
                 space();
                 visit(n->statement);
-                out_.push_back(')');
+                push(')');
                 break;
             }
         }
@@ -1649,13 +1719,321 @@ private:
     void visit_expr(Expression* n) { visit(n); }
     void visit_argument(CallArgument* n) { visit(n); }
     void visit_when(WhenClause* n) { visit(n); }
-    void visit_sort_item(SortItem* n) { sort_item(n); }
+    void visit_sort_item(SortItem* n) { visit(n); }
     void visit_select_item(SelectItem* n) { visit(n); }
     void visit_relation(Relation* n) { visit(n); }
     void visit_with_query(WithQuery* n) { visit(n); }
     void visit_window_def(WindowDefinition* n) { visit(n); }
 
     std::string out_;
+    std::vector<DumpEvent> events_;
+    bool structured_;
+};
+
+struct TreeRecord;
+
+struct TreePart {
+    std::string text;
+    std::unique_ptr<TreeRecord> child;
+    bool atom = false;
+};
+
+struct TreeRecord {
+    const Node* node = nullptr;
+    std::vector<TreePart> parts;
+};
+
+struct TreeToken {
+    enum class Type {
+        kOpen,
+        kClose,
+        kAtom,
+        kChild,
+    };
+
+    Type type;
+    std::string text;
+    const TreeRecord* child = nullptr;
+};
+
+struct DisplayNode {
+    std::string label;
+    std::vector<DisplayNode> children;
+    bool atom = false;
+};
+
+class TreeRenderer {
+public:
+    std::string run(const std::vector<DumpEvent>& events, bool show_locations) {
+        show_locations_ = show_locations;
+        size_t index = 0;
+        const std::unique_ptr<TreeRecord> root = parse_record(events, index);
+        render(render_record(*root), "", true, true);
+        return std::move(out_);
+    }
+
+private:
+    static bool is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+    std::unique_ptr<TreeRecord> parse_record(const std::vector<DumpEvent>& events, size_t& index) {
+        auto result = std::make_unique<TreeRecord>();
+        result->node = events[index].node;
+        ++index;
+        while (index < events.size() && events[index].type != DumpEvent::Type::kEnd) {
+            TreePart part;
+            if (events[index].type == DumpEvent::Type::kBegin) {
+                part.child = parse_record(events, index);
+            } else {
+                part.text = events[index].text;
+                part.atom = events[index].type == DumpEvent::Type::kAtom;
+                ++index;
+            }
+            result->parts.push_back(std::move(part));
+        }
+        ++index;
+        return result;
+    }
+
+    static std::string flatten(const TreeRecord& record) {
+        std::string result;
+        for (const TreePart& part : record.parts) {
+            if (part.child != nullptr) {
+                result.append(flatten(*part.child));
+            } else {
+                result.append(part.text);
+            }
+        }
+        return result;
+    }
+
+    static bool is_compact_list(const TreeRecord& record) {
+        for (const TreePart& part : record.parts) {
+            if (part.child != nullptr) {
+                return false;
+            }
+            for (const char c : part.text) {
+                if (!is_space(c)) {
+                    return c == '(';
+                }
+            }
+        }
+        return false;
+    }
+
+    static std::vector<TreeToken> tokenize(const TreeRecord& record) {
+        std::vector<TreeToken> tokens;
+        std::string atom;
+        char quote = '\0';
+        const auto flush_atom = [&] {
+            if (!atom.empty()) {
+                tokens.push_back({.type = TreeToken::Type::kAtom, .text = std::move(atom)});
+                atom.clear();
+            }
+        };
+        for (const TreePart& part : record.parts) {
+            if (part.child != nullptr) {
+                flush_atom();
+                tokens.push_back({.type = TreeToken::Type::kChild, .child = part.child.get()});
+                continue;
+            }
+            if (part.atom) {
+                flush_atom();
+                tokens.push_back({.type = TreeToken::Type::kAtom, .text = part.text});
+                continue;
+            }
+            const std::string& text = part.text;
+            for (size_t i = 0; i < text.size(); ++i) {
+                const char c = text[i];
+                if (quote != '\0') {
+                    atom.push_back(c);
+                    if (c == quote) {
+                        if (i + 1 < text.size() && text[i + 1] == quote) {
+                            atom.push_back(text[++i]);
+                        } else {
+                            quote = '\0';
+                        }
+                    }
+                } else if (c == '\'' || c == '"' || c == '`') {
+                    quote = c;
+                    atom.push_back(c);
+                } else if (is_space(c)) {
+                    flush_atom();
+                } else if (c == '(' || c == ')') {
+                    flush_atom();
+                    tokens.push_back(
+                        {.type = c == '(' ? TreeToken::Type::kOpen : TreeToken::Type::kClose});
+                } else {
+                    atom.push_back(c);
+                }
+            }
+        }
+        flush_atom();
+        return tokens;
+    }
+
+    static bool is_operator(std::string_view head) {
+        static constexpr std::string_view operators[] = {
+            "+",
+            "-",
+            "*",
+            "/",
+            "%",
+            "||",
+            "=",
+            "<>",
+            "<",
+            ">",
+            "<=",
+            ">=",
+            "and",
+            "or",
+            "not",
+        };
+        for (const std::string_view op : operators) {
+            if (head == op) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    DisplayNode parse_value(const std::vector<TreeToken>& tokens, size_t& index) const {
+        if (tokens[index].type == TreeToken::Type::kChild) {
+            return render_record(*tokens[index++].child);
+        }
+        if (tokens[index].type == TreeToken::Type::kAtom) {
+            return {.label = tokens[index++].text, .atom = true};
+        }
+        if (tokens[index].type == TreeToken::Type::kClose) {
+            ++index;
+            return {};
+        }
+
+        ++index;
+        DisplayNode result;
+        if (index < tokens.size() && tokens[index].type == TreeToken::Type::kClose) {
+            ++index;
+            result.label = "()";
+            return result;
+        }
+        DisplayNode head = parse_value(tokens, index);
+        if (head.atom) {
+            result.label = std::move(head.label);
+        } else {
+            result.label = "group";
+            result.children.push_back(std::move(head));
+        }
+        while (index < tokens.size() && tokens[index].type != TreeToken::Type::kClose) {
+            result.children.push_back(parse_value(tokens, index));
+        }
+        ++index;
+
+        bool inline_atoms = !is_operator(result.label);
+        for (const DisplayNode& child : result.children) {
+            inline_atoms = inline_atoms && child.atom;
+        }
+        if (inline_atoms) {
+            for (const DisplayNode& child : result.children) {
+                result.label.push_back(' ');
+                result.label.append(child.label);
+            }
+            result.children.clear();
+        }
+        return result;
+    }
+
+    DisplayNode render_record(const TreeRecord& record) const {
+        const bool compact_list = is_compact_list(record);
+        DisplayNode result;
+        if (!record.parts.empty() && record.parts[0].child != nullptr) {
+            const TreeRecord& base = *record.parts[0].child;
+            if (record.node->kind == NodeKind::kCallArgument) {
+                return render_record(base);
+            }
+            if (is_compact_list(base) && (record.node->kind == NodeKind::kDereference ||
+                                          record.node->kind == NodeKind::kAllColumns)) {
+                result.label = record.node->kind == NodeKind::kDereference ? "dereference "
+                                                                           : "row-dereference ";
+                for (const TreePart& part : record.parts) {
+                    result.label.append(part.text);
+                }
+                result.children.push_back(render_record(base));
+            } else {
+                result.label = flatten(record);
+                result.atom = !show_locations_;
+            }
+        } else if (!compact_list) {
+            result.label = flatten(record);
+            result.atom = !show_locations_;
+            // Composite types contain real TypeName children. Keep the full
+            // type as the parent label, but expose nested nodes when locations
+            // are requested instead of silently discarding their positions.
+            if (show_locations_ && record.node->kind == NodeKind::kTypeName) {
+                for (const TreePart& part : record.parts) {
+                    if (part.child != nullptr) {
+                        result.children.push_back(render_record(*part.child));
+                    }
+                }
+            }
+        } else {
+            const std::vector<TreeToken> tokens = tokenize(record);
+            size_t index = 0;
+            result = parse_value(tokens, index);
+            if (index != tokens.size()) {
+                result = {.label = flatten(record), .atom = !show_locations_};
+            }
+        }
+        if (show_locations_) {
+            std::string location = " [";
+            location.append(std::to_string(record.node->location.line));
+            location.push_back(':');
+            location.append(std::to_string(record.node->location.column));
+            location.push_back(']');
+            const size_t field = compact_list ? result.label.find(' ') : std::string::npos;
+            if (field == std::string::npos) {
+                result.label.append(location);
+            } else {
+                result.label.insert(field, location);
+            }
+        }
+        return result;
+    }
+
+    void push(char c) { out_.push_back(c); }
+
+    void append_text(std::string_view text, const std::string& continuation_prefix) {
+        size_t line_start = 0;
+        while (true) {
+            const size_t line_end = text.find('\n', line_start);
+            if (line_start != 0) {
+                push('\n');
+                out_.append(continuation_prefix);
+            }
+            out_.append(text.substr(line_start, line_end - line_start));
+            if (line_end == std::string_view::npos) {
+                break;
+            }
+            line_start = line_end + 1;
+        }
+    }
+
+    void render(const DisplayNode& node, const std::string& prefix, bool last, bool root = false) {
+        if (!out_.empty()) {
+            push('\n');
+        }
+        if (!root) {
+            out_.append(prefix);
+            out_.append(last ? "└─ " : "├─ ");
+        }
+        const std::string child_prefix = prefix + (root ? "" : (last ? "   " : "│  "));
+        append_text(node.label, child_prefix);
+        for (size_t i = 0; i < node.children.size(); ++i) {
+            render(node.children[i], child_prefix, i + 1 == node.children.size());
+        }
+    }
+
+    std::string out_;
+    bool show_locations_ = false;
 };
 
 } // namespace
@@ -1663,6 +2041,12 @@ private:
 std::string dump(const Node* node) {
     Dumper dumper;
     return dumper.run(node);
+}
+
+std::string dump_tree(const Node* node, const AstTreeDumpOptions& options) {
+    Dumper dumper(true);
+    TreeRenderer renderer;
+    return renderer.run(dumper.run_tree(node), options.show_locations);
 }
 
 } // namespace pl::prism::syntax

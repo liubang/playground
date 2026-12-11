@@ -37,6 +37,16 @@ std::string dump_statement(std::string_view sql) {
     return dump(result.root);
 }
 
+std::string dump_statement_tree(std::string_view sql, const AstTreeDumpOptions& options = {}) {
+    Parser parser(sql);
+    ParseResult result = parser.parse_statement();
+    if (!result.ok()) {
+        ADD_FAILURE() << "parse failed for: " << sql;
+        return {};
+    }
+    return dump_tree(result.root, options);
+}
+
 std::string dump_expression(std::string_view sql) {
     Parser parser(sql);
     ParseResult result = parser.parse_expression();
@@ -47,6 +57,16 @@ std::string dump_expression(std::string_view sql) {
         return {};
     }
     return dump(result.root);
+}
+
+std::string dump_expression_tree(std::string_view sql, const AstTreeDumpOptions& options = {}) {
+    Parser parser(sql);
+    ParseResult result = parser.parse_expression();
+    if (!result.ok()) {
+        ADD_FAILURE() << "parse failed for: " << sql;
+        return {};
+    }
+    return dump_tree(result.root, options);
 }
 
 bool has_error(std::string_view sql) {
@@ -897,6 +917,125 @@ TEST(ParserTest, WithPreludeCanPrecedeNamedQueries) {
         has_error("WITH SESSION query_max_memory = '1GB', FUNCTION abc() RETURNS int RETURN 42, "
                   "SESSION query_max_total_memory = '1GB' SELECT 1"));
     EXPECT_TRUE(has_error("WITH FUNCTION f() RETURNS INTEGER SELECT 1"));
+}
+
+TEST(AstTreeDumpTest, FieldTree) {
+    EXPECT_EQ(R"(query
+└─ spec
+   ├─ select
+   │  └─ col a
+   └─ from
+      └─ table t)",
+              dump_statement_tree("SELECT a FROM t"));
+}
+
+TEST(AstTreeDumpTest, Locations) {
+    EXPECT_EQ(R"(query [1:1]
+└─ spec [1:1]
+   ├─ select
+   │  └─ col [1:8]
+   │     └─ a [1:8]
+   └─ from
+      └─ table [2:6] t)",
+              dump_statement_tree("SELECT a\nFROM t", {.show_locations = true}));
+}
+
+TEST(AstTreeDumpTest, QuotedAtomsStayIntact) {
+    const std::string tree = dump_statement_tree("SELECT 'a (b) c' AS \"x y\"");
+    EXPECT_NE(std::string::npos, tree.find("col 'a (b) c' \"x y\"")) << tree;
+}
+
+TEST(AstTreeDumpTest, MultilineAtomsKeepTreeIndentation) {
+    EXPECT_EQ(R"(query
+└─ spec
+   └─ select
+      └─ col 'first
+         second')",
+              dump_statement_tree("SELECT 'first\nsecond'"));
+}
+
+TEST(AstTreeDumpTest, NonListNodesPreserveTheirCompleteContents) {
+    EXPECT_EQ("DATE '2024-01-01'", dump_expression_tree("DATE '2024-01-01'"));
+    EXPECT_EQ("U&'' UESCAPE ')'", dump_expression_tree("U&'' UESCAPE ')'"));
+    EXPECT_EQ(R"(+
+├─ DATE '2024-01-01'
+└─ 1)",
+              dump_expression_tree("DATE '2024-01-01' + 1"));
+    EXPECT_EQ("cast x DECIMAL(10,2)", dump_expression_tree("CAST(x AS DECIMAL(10,2))"));
+}
+
+TEST(AstTreeDumpTest, TransparentArgumentsPreserveExpressionTrees) {
+    EXPECT_EQ(R"(call
+├─ f
+└─ +
+   ├─ a
+   └─ b)",
+              dump_expression_tree("f(a + b)"));
+}
+
+TEST(AstTreeDumpTest, ComplexDereferenceBasesRemainTrees) {
+    EXPECT_EQ(R"(+
+├─ dereference .b
+│  └─ subscript a 1
+└─ 2)",
+              dump_expression_tree("a[1].b + 2"));
+    EXPECT_EQ(R"(query
+└─ spec
+   └─ select
+      └─ row-dereference .*
+         └─ row 1 2)",
+              dump_statement_tree("SELECT ROW(1, 2).*"));
+}
+
+TEST(AstTreeDumpTest, NonListNodeLocationsDoNotChangeStructure) {
+    EXPECT_EQ("a.b [1:1]", dump_expression_tree("a.b", {.show_locations = true}));
+    EXPECT_EQ(R"(call [1:1]
+├─ f
+└─ x [1:3])",
+              dump_expression_tree("f(x)", {.show_locations = true}));
+    EXPECT_NE(std::string::npos,
+              dump_expression_tree("CAST(x AS DECIMAL(10,2))", {.show_locations = true})
+                  .find("DECIMAL(10,2) [1:11]"));
+}
+
+TEST(AstTreeDumpTest, IntervalFieldPrecisionStaysAtomic) {
+    EXPECT_EQ("interval '1' SECOND(1, 2)", dump_expression_tree("INTERVAL '1' SECOND(1, 2)"));
+    EXPECT_EQ("interval '1' DAY(1) TO SECOND(2)",
+              dump_expression_tree("INTERVAL '1' DAY(1) TO SECOND(2)"));
+    EXPECT_EQ("interval [1:1] '1' SECOND(1, 2)",
+              dump_expression_tree("INTERVAL '1' SECOND(1, 2)", {.show_locations = true}));
+}
+
+TEST(AstTreeDumpTest, NestedTypeLocationsRemainVisible) {
+    EXPECT_EQ(R"(cast [1:1]
+├─ x [1:6]
+└─ ARRAY(BIGINT) [1:11]
+   └─ BIGINT [1:17])",
+              dump_expression_tree("CAST(x AS ARRAY(BIGINT))", {.show_locations = true}));
+    EXPECT_EQ("cast x ARRAY(BIGINT)", dump_expression_tree("CAST(x AS ARRAY(BIGINT))"));
+}
+
+TEST(AstTreeDumpTest, PatternDefinitionsHaveLocations) {
+    const std::string tree = dump_expression_tree(
+        "LAST(z) OVER (MEASURES z AS last_z ROWS CURRENT ROW PATTERN (A) DEFINE a AS true)",
+        {.show_locations = true});
+    EXPECT_NE(std::string::npos, tree.find("measure [")) << tree;
+    EXPECT_NE(std::string::npos, tree.find("define [")) << tree;
+    EXPECT_EQ(std::string::npos, tree.find('@')) << tree;
+}
+
+TEST(AstTreeDumpTest, NestedPatternGroupsKeepAllBranches) {
+    const std::string tree = dump_expression_tree(
+        "rank() OVER (ROWS CURRENT ROW PATTERN ((((A) | (B)))) DEFINE A AS true, B AS true)");
+    const size_t pattern = tree.find("pattern");
+    const size_t define = tree.find("define");
+    ASSERT_NE(std::string::npos, pattern) << tree;
+    ASSERT_NE(std::string::npos, define) << tree;
+    ASSERT_LT(pattern, define) << tree;
+    const std::string pattern_tree = tree.substr(pattern, define - pattern);
+    EXPECT_NE(std::string::npos, pattern_tree.find('A')) << tree;
+    EXPECT_NE(std::string::npos, pattern_tree.find('B')) << tree;
+    EXPECT_NE(std::string::npos, pattern_tree.find('|')) << tree;
 }
 
 } // namespace
