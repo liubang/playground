@@ -130,9 +130,16 @@ PlanNode* AstToPlan::translate_query(const syn::Query* query) {
              "WITH SESSION/FUNCTION is not supported by the plan transform yet");
         return nullptr;
     }
+    std::vector<CteDefinition> definitions;
     if (query->with != nullptr) {
-        fail(query->with->location, "WITH is not supported by the plan transform yet");
-        return nullptr;
+        definitions.reserve(query->with->queries.size);
+        for (const syn::WithQuery* cte : query->with->queries) {
+            PlanNode* cte_plan = translate_query(cte->query);
+            if (cte_plan == nullptr) {
+                return nullptr;
+            }
+            definitions.push_back(CteDefinition{cte->name, cte->column_aliases, cte_plan});
+        }
     }
     PlanNode* source = translate_query_body(query->body);
     if (source == nullptr) {
@@ -146,6 +153,10 @@ PlanNode* AstToPlan::translate_query(const syn::Query* query) {
         query->fetch_with_ties) {
         syn::Expression* count = query->limit != nullptr ? query->limit : query->fetch_first;
         source = make<Limit>(query->location, count, query->offset, query->fetch_with_ties, source);
+    }
+    if (query->with != nullptr) {
+        source = make<With>(
+            query->with->location, query->with->recursive, make_list(definitions), source);
     }
     return source;
 }

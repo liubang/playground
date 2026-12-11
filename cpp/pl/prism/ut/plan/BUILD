@@ -26,10 +26,12 @@ cc_test(
     name = "plan_test",
     srcs = ["plan_test.cpp"],
     copts = TEST_COPTS,
+    data = ["//cpp/pl/prism/testdata:golden"],
     linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/prism/plan",
         "//cpp/pl/prism/syntax",
+        "@bazel_tools//tools/cpp/runfiles",
         "@googletest//:gtest_main",
     ],
 )

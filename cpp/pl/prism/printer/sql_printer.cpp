@@ -285,15 +285,16 @@ private:
             append(text);
             return;
         }
-        // Re-quote a Trino-style "quoted" identifier with the dialect's quote
-        // character, decoding the "" escape and escaping the target quote.
+        // Re-quote an identifier with the dialect's quote character, decoding
+        // doubled source quotes and escaping quotes in the target dialect.
+        const char source_quote = text.front();
         const char quote = dialect_.identifier_quote;
         out_.push_back(quote);
         for (size_t i = 1; i + 1 < text.size(); ++i) {
             const char c = text[i];
-            if (c == '"' && text[i + 1] == '"') {
+            if (c == source_quote && text[i + 1] == source_quote) {
                 ++i;
-                out_.push_back('"');
+                out_.push_back(source_quote);
                 continue;
             }
             if (c == quote) {

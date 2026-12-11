@@ -48,6 +48,7 @@ enum class PlanKind : uint16_t {
     kLimit,
     kJoin,
     kSetOperation,
+    kWith,
 };
 
 struct PlanNode {
@@ -225,6 +226,14 @@ struct Join final : PlanNode {
           using_columns(u) {}
 };
 
+// One named query of a WITH clause. References to the CTE remain TableScan
+// nodes because name resolution is deliberately outside this structural plan.
+struct CteDefinition {
+    syntax::NamePart name;
+    syntax::AstList<syntax::NamePart> column_aliases;
+    PlanNode* query;
+};
+
 // UNION / INTERSECT / EXCEPT [ALL | DISTINCT] (left-deep binary, matching
 // the AST shape).
 struct SetOperation final : PlanNode {
@@ -236,6 +245,17 @@ struct SetOperation final : PlanNode {
 
     SetOperation(syntax::SourceLocation loc, syntax::SetOp o, bool a, PlanNode* l, PlanNode* r)
         : PlanNode(kKind, loc), op(o), all(a), left(l), right(r) {}
+};
+
+// WITH [RECURSIVE] name [(column, ...)] AS (query), ... <source>.
+struct With final : PlanNode {
+    static constexpr PlanKind kKind = PlanKind::kWith;
+    bool recursive;
+    syntax::AstList<CteDefinition> definitions;
+    PlanNode* source;
+
+    With(syntax::SourceLocation loc, bool r, syntax::AstList<CteDefinition> d, PlanNode* s)
+        : PlanNode(kKind, loc), recursive(r), definitions(d), source(s) {}
 };
 
 } // namespace pl::prism::plan

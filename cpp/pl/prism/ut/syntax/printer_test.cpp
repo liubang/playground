@@ -280,8 +280,17 @@ TEST(SqlPrinter, SparkIdentifierQuoting) {
     EXPECT_EQ("SELECT `a b` FROM `my table`",
               print_stmt("SELECT \"a b\" FROM \"my table\"", dialect::spark()));
     EXPECT_EQ("SELECT `a\"b` FROM t", print_stmt("SELECT \"a\"\"b\" FROM t", dialect::spark()));
+    EXPECT_EQ("SELECT `a``b` FROM t", print_stmt("SELECT \"a`b\" FROM t", dialect::spark()));
     // Trino keeps the raw quoted text.
     EXPECT_EQ("SELECT \"a b\" FROM t", print_stmt("SELECT \"a b\" FROM t"));
+}
+
+TEST(SqlPrinter, BacktickAndUtf8Identifiers) {
+    EXPECT_EQ("SELECT \"a`b\" FROM t", print_stmt("SELECT `a``b` FROM t"));
+    EXPECT_EQ("SELECT \"商品名称\" FROM \"订单 表\"",
+              print_stmt("SELECT `商品名称` FROM `订单 表`"));
+    EXPECT_EQ("SELECT `商品名称` FROM `订单 表`",
+              print_stmt("SELECT \"商品名称\" FROM \"订单 表\"", dialect::spark()));
 }
 
 TEST(SqlPrinter, SparkIlikeRewrite) {

@@ -15,6 +15,9 @@
 // Authors: liubang (it.liubang@gmail.com)
 // Created: 2026/09/14 15:20
 
+#include <fstream>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -22,9 +25,27 @@
 #include "cpp/pl/prism/plan/plan_dump.h"
 #include "cpp/pl/prism/syntax/parser.h"
 #include "gtest/gtest.h"
+#include "tools/cpp/runfiles/runfiles.h"
 
 namespace pl::prism::plan {
 namespace {
+
+std::string read_plan_testdata(const char* basename) {
+    std::string error;
+    std::unique_ptr<bazel::tools::cpp::runfiles::Runfiles> runfiles(
+        bazel::tools::cpp::runfiles::Runfiles::CreateForTest(&error));
+    EXPECT_TRUE(runfiles != nullptr) << error;
+    if (runfiles == nullptr) {
+        return {};
+    }
+    const std::string path =
+        runfiles->Rlocation(std::string("playground/cpp/pl/prism/testdata/") + basename);
+    std::ifstream in(path);
+    EXPECT_TRUE(in.good()) << "cannot open plan testdata: " << path;
+    std::ostringstream contents;
+    contents << in.rdbuf();
+    return contents.str();
+}
 
 // Parses a statement, translates it to a logical plan and dumps the plan.
 std::string plan_of(std::string_view sql) {
@@ -104,6 +125,17 @@ TEST(AstToPlan, ValuesAndTableCommand) {
     EXPECT_EQ("(values (row 1 2) (row 3 4))", plan_of("VALUES (1, 2), (3, 4)"));
     EXPECT_EQ("(scan t)", plan_of("TABLE t"));
     EXPECT_EQ("(scan catalog.schema.t)", plan_of("TABLE catalog.schema.t"));
+}
+
+TEST(AstToPlan, WithClause) {
+    EXPECT_EQ("(with (cte x (project (col 1) _)) "
+              "(cte y (a b) (project (col 2) (col 3) _)) (project * (scan x)))",
+              plan_of("WITH x AS (SELECT 1), y(a, b) AS (SELECT 2, 3) SELECT * FROM x"));
+    EXPECT_EQ("(with recursive (cte r (project (col 1) _)) (project * (scan r)))",
+              plan_of("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r"));
+    EXPECT_EQ("(with (cte x (with (cte y (project (col 1) _)) (project * (scan y)))) "
+              "(project * (scan x)))",
+              plan_of("WITH x AS (WITH y AS (SELECT 1) SELECT * FROM y) SELECT * FROM x"));
 }
 
 TEST(AstToPlan, WindowExtraction) {
@@ -188,8 +220,6 @@ TEST(AstToPlan, UnsupportedConstructs) {
               plan_error("WITH SESSION key = 'value' SELECT 1"));
     EXPECT_EQ("WITH SESSION/FUNCTION is not supported by the plan transform yet",
               plan_error("WITH FUNCTION f() RETURNS bigint RETURN 42 SELECT f()"));
-    EXPECT_EQ("WITH is not supported by the plan transform yet",
-              plan_error("WITH t AS (SELECT 1) SELECT * FROM t"));
     EXPECT_EQ("LATERAL is not supported by the plan transform yet",
               plan_error("SELECT * FROM LATERAL (SELECT 1) AS l"));
     EXPECT_EQ("TABLESAMPLE is not supported by the plan transform yet",
@@ -204,6 +234,35 @@ TEST(AstToPlan, UnsupportedConstructs) {
 
 TEST(AstToPlan, RejectsNonQuery) {
     EXPECT_EQ("plan transform expects a Query node", plan_error("EXPLAIN SELECT 1"));
+}
+
+TEST(PlanCorpus, ComplexSyntheticStatement) {
+    const std::string sql = read_plan_testdata("complex_plan_statement.txt");
+    ASSERT_FALSE(sql.empty());
+
+    syntax::Parser parser(sql);
+    const syntax::ParseResult parsed = parser.parse_statement();
+    ASSERT_TRUE(parsed.ok()) << (parsed.errors.empty() ? "" : parsed.errors[0].message);
+
+    AstToPlan planner;
+    const PlanResult result = planner.translate(parsed.root);
+    ASSERT_TRUE(result.ok()) << (result.errors.empty() ? "" : result.errors[0].message);
+    ASSERT_NE(result.root, nullptr);
+
+    const std::string plan = dump(result.root);
+    for (const std::string_view cte :
+         {"latest_flags", "totals", "station_windows", "baseline", "incoming", "adjustments"}) {
+        EXPECT_NE(std::string::npos, plan.find("(cte " + std::string(cte) + " ")) << plan;
+    }
+    EXPECT_NE(std::string::npos, plan.find("(window (fns")) << plan;
+
+    const std::string tree = dump_tree(result.root);
+    EXPECT_NE(std::string::npos, tree.find("With")) << tree;
+    EXPECT_NE(std::string::npos, tree.find("\"样本名称\"")) << tree;
+    EXPECT_NE(std::string::npos, tree.find("TableScan(synthetic.sample_snapshot AS info)")) << tree;
+
+    const std::string spark_tree = dump_tree(result.root, {.dialect = dialect::spark()});
+    EXPECT_NE(std::string::npos, spark_tree.find("`样本名称`")) << spark_tree;
 }
 
 TEST(PlanTreeDumpTest, SqlExpressions) {
@@ -259,6 +318,27 @@ TEST(PlanTreeDumpTest, SqlIdentifiersUseDialect) {
 └─ source: TableScan(`t t` AS `u u`))",
               plan_tree_of("SELECT \"a b\" AS \"x y\" FROM \"t t\" AS \"u u\"",
                            {.dialect = dialect::spark()}));
+}
+
+TEST(PlanTreeDumpTest, WithClause) {
+    EXPECT_EQ(R"(With
+├─ cte[0]: x(a) -> Project
+│  ├─ output: 1
+│  └─ source: _
+└─ source: Project
+   ├─ output: *
+   └─ source: TableScan(x))",
+              plan_tree_of("WITH x(a) AS (SELECT 1) SELECT * FROM x"));
+    EXPECT_NE(
+        std::string::npos,
+        plan_tree_of("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r").find("With [recursive]"));
+}
+
+TEST(PlanTreeDumpTest, BacktickUtf8Identifiers) {
+    EXPECT_EQ(R"(Project
+├─ output: "t"."商品名称" AS "商品名称"
+└─ source: TableScan("订单 表" AS "t"))",
+              plan_tree_of("SELECT `t`.`商品名称` AS `商品名称` FROM `订单 表` AS `t`"));
 }
 
 } // namespace

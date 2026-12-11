@@ -121,6 +121,15 @@ TEST(LexerTest, QuotedIdentifier) {
     EXPECT_EQ(source, result.tokens[0].text(source));
 }
 
+TEST(LexerTest, BacktickQuotedUtf8Identifier) {
+    constexpr std::string_view source = "`商品``名称`";
+    auto result = lex(source);
+    EXPECT_TRUE(result.errors.empty());
+    ASSERT_EQ(2, result.tokens.size());
+    EXPECT_EQ(TokenType::kQuotedIdentifier, result.tokens[0].type);
+    EXPECT_EQ(source, result.tokens[0].text(source));
+}
+
 TEST(LexerTest, StringWithDoubledQuote) {
     constexpr std::string_view source = "'it''s'";
     auto result = lex(source);
@@ -224,9 +233,11 @@ TEST(LexerTest, UnterminatedString) {
 }
 
 TEST(LexerTest, UnterminatedQuotedIdentifier) {
-    auto result = lex("\"abc");
-    ASSERT_EQ(1, result.errors.size());
-    EXPECT_EQ(TokenType::kIllegal, result.tokens[0].type);
+    for (std::string_view source : {"\"abc", "`abc"}) {
+        auto result = lex(source);
+        ASSERT_EQ(1, result.errors.size()) << source;
+        EXPECT_EQ(TokenType::kIllegal, result.tokens[0].type) << source;
+    }
 }
 
 TEST(LexerTest, UnterminatedBlockComment) {
@@ -236,7 +247,7 @@ TEST(LexerTest, UnterminatedBlockComment) {
 }
 
 TEST(LexerTest, UnexpectedCharacter) {
-    auto result = lex("`");
+    auto result = lex("@");
     ASSERT_EQ(1, result.errors.size());
     EXPECT_EQ(TokenType::kIllegal, result.tokens[0].type);
 }
@@ -289,6 +300,8 @@ TEST(LexerTest, TrailingQuotePairsFollowGreedyEscapeSemantics) {
         {"'abc'''", TokenType::kString, true},
         {"\"abc\"\"", TokenType::kQuotedIdentifier, false},
         {"\"abc\"\"\"", TokenType::kQuotedIdentifier, true},
+        {"`abc``", TokenType::kQuotedIdentifier, false},
+        {"`abc```", TokenType::kQuotedIdentifier, true},
     };
 
     for (const auto& test : kCases) {
@@ -304,7 +317,7 @@ TEST(LexerTest, TrailingQuotePairsFollowGreedyEscapeSemantics) {
 }
 
 TEST(LexerTest, DeterministicRandomInputsStayWithinSourceBounds) {
-    static constexpr std::string_view kAlphabet = "abcSLCT09_'\"&xXuU+-*/|!=<>:;,.()[]? \n\t$";
+    static constexpr std::string_view kAlphabet = "abcSLCT09_'\"`&xXuU+-*/|!=<>:;,.()[]? \n\t$";
     std::mt19937 rng(20261211);
     std::uniform_int_distribution<uint32_t> length(0, 48);
     std::uniform_int_distribution<size_t> character(0, kAlphabet.size() - 1);

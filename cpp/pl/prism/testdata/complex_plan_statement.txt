@@ -1,0 +1,215 @@
+-- Fully synthetic scientific-observation query for logical-plan coverage.
+-- All identifiers and values are fictional; this is not derived from production SQL.
+SELECT
+    `visual`.`观测日期` AS `观测日期`,
+    `visual`.`区域名称` AS `区域名称`,
+    `visual`.`站点Id` AS `站点Id`,
+    `visual`.`站点名称` AS `站点名称`,
+    `visual`.`样本Id` AS `样本Id`,
+    `visual`.`样本名称` AS `样本名称`,
+    `visual`.`一级分类` AS `一级分类`,
+    `visual`.`二级分类` AS `二级分类`,
+    `visual`.`是否近期启用` AS `是否近期启用`,
+    `visual`.`温度区间` AS `温度区间`,
+    `visual`.`数据分组` AS `数据分组`,
+    `visual`.`是否标记` AS `是否标记`,
+    COALESCE(`visual`.`total_value`, NULL) AS `总量`,
+    COALESCE(`visual`.`average_value`, NULL) AS `平均值`,
+    COALESCE(`visual`.`incoming_amount`, NULL) AS `到达量`,
+    COALESCE(`visual`.`baseline_value`, NULL) AS `基线值`,
+    COALESCE(`visual`.`adjustment_value`, NULL) AS `调整量`
+FROM (
+    SELECT
+        `t`.`观测日期` AS `观测日期`,
+        `t`.`区域名称` AS `区域名称`,
+        `t`.`站点Id` AS `站点Id`,
+        `t`.`站点名称` AS `站点名称`,
+        `t`.`样本Id` AS `样本Id`,
+        `t`.`样本名称` AS `样本名称`,
+        `t`.`一级分类` AS `一级分类`,
+        `t`.`二级分类` AS `二级分类`,
+        `t`.`是否近期启用` AS `是否近期启用`,
+        `t`.`温度区间` AS `温度区间`,
+        `t`.`数据分组` AS `数据分组`,
+        `t`.`是否标记` AS `是否标记`,
+        SUM(`t`.`total_value`) AS `total_value`,
+        AVG(`t`.`average_value`) AS `average_value`,
+        SUM(`t`.`incoming_amount`) AS `incoming_amount`,
+        MAX(`t`.`baseline_value`) AS `baseline_value`,
+        SUM(`t`.`adjustment_value`) AS `adjustment_value`
+    FROM (
+        WITH latest_flags AS (
+            SELECT day_key, station_id, sample_id, flag
+            FROM (
+                SELECT
+                    day_key,
+                    station_id,
+                    sample_id,
+                    CASE
+                        WHEN source_kind = 1 THEN 'alpha'
+                        WHEN source_kind = 2 THEN 'beta'
+                        ELSE 'other'
+                    END AS flag,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY station_id, sample_id
+                        ORDER BY updated_at DESC
+                    ) AS dedup_rank
+                FROM synthetic.flag_history
+                WHERE day_key BETWEEN 20300101 AND 20300103
+                  AND record_state = 6
+            ) AS ranked
+            WHERE dedup_rank = 1
+        ),
+        totals AS (
+            SELECT
+                day_key,
+                station_id,
+                sample_id,
+                SUM(measured_value) AS total_value,
+                AVG(measured_value) AS average_value
+            FROM synthetic.measurement_fact
+            WHERE day_key BETWEEN 20300101 AND 20300103
+              AND station_id IN (101, 102, 103, 104)
+              AND measure_type = 0
+            GROUP BY 1, 2, 3
+        ),
+        station_windows AS (
+            SELECT
+                DATE2DATEKEY(DATE_ADD(TO_DATE(day_key), 1)) AS next_day,
+                station_id,
+                station_name,
+                CASE
+                    WHEN start_time IS NULL OR start_time = '' THEN 6
+                    ELSE CAST(SUBSTR(start_time, 1, 2) AS INT)
+                END AS start_hour
+            FROM synthetic.station_dimension
+            WHERE day_key BETWEEN 20300101 AND 20300103
+        ),
+        baseline AS (
+            SELECT
+                b.day_key,
+                b.station_id,
+                w.station_name,
+                b.sample_id,
+                b.baseline_value
+            FROM synthetic.baseline_fact AS b
+            INNER JOIN station_windows AS w
+                ON b.day_key = w.next_day
+               AND b.station_id = w.station_id
+               AND b.observed_hour = w.start_hour
+            WHERE b.day_key BETWEEN 20300102 AND 20300104
+        ),
+        incoming AS (
+            SELECT
+                FROM_UNIXTIME(h.event_time / 1000, 'yyyyMMdd') AS event_day,
+                h.station_id,
+                d.sample_id,
+                SUM(
+                    CASE d.unit_id
+                        WHEN 1 THEN d.amount / 10
+                        WHEN 2 THEN d.amount / 100
+                        WHEN 3 THEN d.amount / 1000
+                        ELSE d.amount
+                    END
+                ) AS incoming_amount
+            FROM synthetic.incoming_detail AS d
+            LEFT JOIN synthetic.incoming_header AS h
+                ON d.day_key = h.day_key
+               AND d.batch_id = h.batch_id
+            WHERE d.day_key BETWEEN 20300101 AND 20300103
+              AND h.status NOT IN (1, 2, 9)
+              AND h.station_id IN (101, 102, 103, 104)
+            GROUP BY 1, 2, 3
+        ),
+        adjustments AS (
+            SELECT
+                day_key,
+                station_id,
+                sample_id,
+                COALESCE(delta_value, 0) AS adjustment_value
+            FROM synthetic.adjustment_fact
+            WHERE day_key BETWEEN 20300101 AND 20300103
+              AND COALESCE(delta_value, 0) <> 0
+        )
+        SELECT
+            DATE2DATEKEY(DATE_ADD(TO_DATE(info.day_key), 1)) AS `观测日期`,
+            station.region_name AS `区域名称`,
+            info.station_id AS `站点Id`,
+            station.station_name AS `站点名称`,
+            info.sample_id AS `样本Id`,
+            info.sample_name AS `样本名称`,
+            info.category1_name AS `一级分类`,
+            info.category2_name AS `二级分类`,
+            IF(station.active_days + 1 > 30, '否', '是') AS `是否近期启用`,
+            CASE
+                WHEN info.temperature_level = 1 THEN '低温'
+                WHEN info.temperature_level = 2 THEN '恒温'
+                WHEN info.temperature_level = 3 THEN '高温'
+                ELSE '未分类'
+            END AS `温度区间`,
+            CASE
+                WHEN info.sample_id = 9001 THEN 'control'
+                WHEN flags.flag = 'beta' THEN 'experimental'
+                WHEN flags.flag <> 'beta' AND info.category2_name = 'mineral' THEN 'reference'
+                ELSE 'standard'
+            END AS `数据分组`,
+            IF(labels.sample_id IS NOT NULL AND flags.flag IN ('alpha', 'beta'), '是', '否')
+                AS `是否标记`,
+            COALESCE(totals.total_value, 0) AS `total_value`,
+            COALESCE(totals.average_value, 0) AS `average_value`,
+            COALESCE(incoming.incoming_amount, 0) AS `incoming_amount`,
+            COALESCE(baseline.baseline_value, 0) AS `baseline_value`,
+            COALESCE(adjustments.adjustment_value, 0) AS `adjustment_value`
+        FROM synthetic.sample_snapshot AS info
+        LEFT JOIN synthetic.station_dimension AS station
+            ON info.day_key = station.day_key
+           AND info.station_id = station.station_id
+        LEFT JOIN latest_flags AS flags
+            ON info.day_key = flags.day_key
+           AND info.station_id = flags.station_id
+           AND info.sample_id = flags.sample_id
+        LEFT JOIN synthetic.category_map AS mapping
+            ON info.category_code = mapping.category_code
+           AND CASE
+                WHEN info.sample_id = 9001 THEN 'control'
+                WHEN flags.flag = 'beta' THEN 'experimental'
+                ELSE 'standard'
+               END = mapping.group_name
+        LEFT JOIN totals AS totals
+            ON info.day_key = totals.day_key
+           AND info.station_id = totals.station_id
+           AND info.sample_id = totals.sample_id
+        LEFT JOIN baseline AS baseline
+            ON DATE2DATEKEY(DATE_ADD(TO_DATE(info.day_key), 1)) = baseline.day_key
+           AND info.station_id = baseline.station_id
+           AND info.sample_id = baseline.sample_id
+        LEFT JOIN incoming AS incoming
+            ON FROM_UNIXTIME(info.day_key * 1000, 'yyyyMMdd') = incoming.event_day
+           AND info.station_id = incoming.station_id
+           AND info.sample_id = incoming.sample_id
+        LEFT JOIN adjustments AS adjustments
+            ON info.day_key = adjustments.day_key
+           AND info.station_id = adjustments.station_id
+           AND info.sample_id = adjustments.sample_id
+        LEFT JOIN (
+            SELECT DISTINCT day_key, sample_id
+            FROM synthetic.sample_labels
+            WHERE label_code = 'active'
+              AND day_key BETWEEN 20300101 AND 20300103
+        ) AS labels
+            ON info.day_key = labels.day_key
+           AND info.sample_id = labels.sample_id
+        WHERE info.day_key BETWEEN 20300101 AND 20300103
+          AND station.region_id IN ('north', 'south')
+          AND info.station_id IN (101, 102, 103, 104)
+          AND (
+                COALESCE(totals.total_value, 0) > 0
+                OR COALESCE(incoming.incoming_amount, 0) > 0
+                OR COALESCE(baseline.baseline_value, 0) > 0
+          )
+          AND info.category1_id IN (11, 12, 13)
+          AND info.sample_id NOT IN (9998, 9999)
+          AND info.sample_name NOT LIKE '%draft%'
+    ) AS `t`
+    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+) AS `visual`

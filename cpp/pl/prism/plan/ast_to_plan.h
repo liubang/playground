@@ -42,12 +42,13 @@ struct PlanResult {
 // A QuerySpecification becomes the chain
 //   Project -> Window? -> Filter(having)? -> Aggregation? -> Filter(where)?
 //   -> <relation plan of FROM>
-// and a Query adds Sort / Limit on top of its body.
+// and a Query adds Sort / Limit on top of its body, then wraps the result in
+// With when a CTE clause is present.
 //
 // The produced plan stays valid as long as the AstToPlan object and the
 // source AST (and its source text) are alive.
 //
-// Not yet supported (reported as errors, never silently dropped): WITH,
+// Not yet supported (reported as errors, never silently dropped):
 // LATERAL, TABLESAMPLE, set-operation CORRESPONDING, and the (expr).* select
 // form. Aliases of non-table relations are scoping information and pass
 // through without being recorded.

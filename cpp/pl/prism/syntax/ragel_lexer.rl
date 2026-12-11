@@ -57,6 +57,7 @@
 
     sq = "'";
     dq = '"';
+    bq = '`';
     unicode_string_start = [uU] "&" sq;
     binary_string_start = [xX] sq;
 
@@ -91,6 +92,11 @@
         };
         dq >mark_token => {
             emit_quoted(TokenType::kQuotedIdentifier, 0, '"',
+                        "unterminated quoted identifier");
+            fbreak;
+        };
+        bq >mark_token => {
+            emit_quoted(TokenType::kQuotedIdentifier, 0, '`',
                         "unterminated quoted identifier");
             fbreak;
         };

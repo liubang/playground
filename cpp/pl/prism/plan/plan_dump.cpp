@@ -261,6 +261,23 @@ private:
                 out_.push_back(')');
                 break;
             }
+            case PlanKind::kWith: {
+                const auto* n = node->as<With>();
+                append(n->recursive ? "(with recursive" : "(with");
+                for (const CteDefinition& cte : n->definitions) {
+                    append(" (cte ");
+                    append(cte.name.text);
+                    if (!cte.column_aliases.empty()) {
+                        space();
+                        name_list(cte.column_aliases);
+                    }
+                    source(cte.query);
+                    out_.push_back(')');
+                }
+                source(n->source);
+                out_.push_back(')');
+                break;
+            }
             case PlanKind::kSetOperation: {
                 const auto* n = node->as<SetOperation>();
                 switch (n->op) {
@@ -536,6 +553,23 @@ private:
                 if (!n->using_columns.empty()) {
                     result.children.push_back(text("using: " + name_list(n->using_columns)));
                 }
+                break;
+            }
+            case PlanKind::kWith: {
+                const auto* n = node->as<With>();
+                result.label = node_label(node, n->recursive ? "With [recursive]" : "With");
+                for (uint32_t i = 0; i < n->definitions.size; ++i) {
+                    const CteDefinition& cte = n->definitions[i];
+                    DisplayNode definition = build(cte.query);
+                    std::string label = "cte[" + std::to_string(i) +
+                                        "]: " + printer::print_name(cte.name, options_.dialect);
+                    if (!cte.column_aliases.empty()) {
+                        label.append(name_list(cte.column_aliases));
+                    }
+                    definition.label = label + " -> " + definition.label;
+                    result.children.push_back(std::move(definition));
+                }
+                source(result, n->source);
                 break;
             }
             case PlanKind::kSetOperation: {
