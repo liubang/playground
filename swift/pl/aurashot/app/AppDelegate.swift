@@ -52,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         #if AURASHOT_E2E
             ScrollingCaptureE2E.startIfRequested()
+            P0E2E.startIfRequested()
         #endif
     }
 

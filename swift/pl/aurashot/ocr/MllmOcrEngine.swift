@@ -177,11 +177,66 @@ final class MllmServerClient: @unchecked Sendable {
     /// boot already in flight (see bootTask). Returns false when the
     /// boot failed or timed out — the caller then falls back to the
     /// one-shot CLI.
+    private final class BootWait: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Error>?
+        private var cancelled = false
+
+        func install(_ continuation: CheckedContinuation<Bool, Error>) {
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func complete(_ result: Bool) {
+            lock.lock()
+            let continuation = continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(returning: result)
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let continuation = continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(throwing: CancellationError())
+        }
+    }
+
     func start(binary: String, model: String, mmproj: String) async -> Bool {
+        await sharedBootTask(binary: binary, model: model, mmproj: mmproj).value
+    }
+
+    /// Waits for the shared boot without retaining the recognition image after
+    /// its caller cancels. The boot itself continues for the next OCR request.
+    func startCancellable(binary: String, model: String, mmproj: String) async throws -> Bool {
+        let task = sharedBootTask(binary: binary, model: model, mmproj: mmproj)
+        let wait = BootWait()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                wait.install(continuation)
+                Task {
+                    await wait.complete(task.value)
+                }
+            }
+        } onCancel: {
+            wait.cancel()
+        }
+    }
+
+    private func sharedBootTask(binary: String, model: String, mmproj: String) -> Task<Bool, Never> {
         lock.lock()
         if let bootTask {
             lock.unlock()
-            return await bootTask.value
+            return bootTask
         }
         _status = Status(phase: .booting, binary: binary)
         // The boot-wait loop polls isHealthy(); a stale cached answer
@@ -204,7 +259,7 @@ final class MllmServerClient: @unchecked Sendable {
         }
         bootTask = task
         lock.unlock()
-        return await task.value
+        return task
     }
 
     /// The actual spawn + readiness wait. Cold model load can take tens
@@ -390,12 +445,16 @@ final class MllmOcrEngine: OcrEngine, @unchecked Sendable {
 
     /// Server first (warm model), CLI one-shot as the fallback.
     private func recognizeText(_ image: CGImage) async throws -> String {
+        try Task.checkCancellation()
         // 1. A healthy server is already up (spawned by us earlier, or by
         //    the user by hand).
         if await server.isHealthy() {
             do {
                 return try await server.ocr(png: Self.encodePNG(image), maxTokens: 2048)
             } catch let error as URLError {
+                if error.code == .cancelled || Task.isCancelled {
+                    throw CancellationError()
+                }
                 // Transport-level failure: the server died between the
                 // health probe and the request (or the cached answer
                 // went stale). Drop the cache and fall through to
@@ -408,13 +467,16 @@ final class MllmOcrEngine: OcrEngine, @unchecked Sendable {
             }
         }
         // 2. Boot our own server when the binary is available.
+        try Task.checkCancellation()
         if let serverBinary = Self.resolveServer() {
             let (model, mmproj) = try Self.resolveModels()
-            if await server.start(binary: serverBinary, model: model, mmproj: mmproj) {
+            if try await server.startCancellable(binary: serverBinary, model: model, mmproj: mmproj) {
+                try Task.checkCancellation()
                 return try await server.ocr(png: Self.encodePNG(image), maxTokens: 2048)
             }
         }
         // 3. One-shot CLI fallback (pays a cold model load per call).
+        try Task.checkCancellation()
         let cli = try Self.resolveCLI()
         let (model, mmproj) = try Self.resolveModels()
         let imageURL = try Self.writeTempPNG(image)
@@ -542,84 +604,128 @@ final class MllmOcrEngine: OcrEngine, @unchecked Sendable {
         "<|begin_of_sentence|>User: <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>"
             + "OCR:\nAssistant:\n"
 
+    private final class CLIExecutionState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
+
     private static func runCLI(cli: String, model: String, mmproj: String, image: URL) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: cli)
-            process.arguments = [
-                "-m", model,
-                "--mmproj", mmproj,
-                "-p", ocrPrompt,
-                "--image", image.path,
-                "-n", "2048",
-                "--backend", "metal",
-                "--ctx", "8192",
-            ]
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
+        let process = Process()
+        let cancellation = CLIExecutionState()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                process.executableURL = URL(fileURLWithPath: cli)
+                process.arguments = [
+                    "-m", model,
+                    "--mmproj", mmproj,
+                    "-p", ocrPrompt,
+                    "--image", image.path,
+                    "-n", "2048",
+                    "--backend", "metal",
+                    "--ctx", "8192",
+                ]
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
 
-            var stdoutData = Data()
-            var stderrData = Data()
-            let lock = NSLock()
-            var resumed = false
-            let finish: (Result<String, Error>) -> Void = { result in
-                lock.lock()
-                defer { lock.unlock() }
-                guard !resumed else { return }
-                resumed = true
-                continuation.resume(with: result)
-            }
+                var stdoutData = Data()
+                var stderrData = Data()
+                let lock = NSLock()
+                var resumed = false
+                let finish: (Result<String, Error>) -> Void = { result in
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    continuation.resume(with: result)
+                }
 
-            stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                lock.lock()
-                stdoutData.append(handle.availableData)
-                lock.unlock()
-            }
-            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                lock.lock()
-                stderrData.append(handle.availableData)
-                lock.unlock()
-            }
+                stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+                    lock.lock()
+                    stdoutData.append(handle.availableData)
+                    lock.unlock()
+                }
+                stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+                    lock.lock()
+                    stderrData.append(handle.availableData)
+                    lock.unlock()
+                }
 
-            // Generous timeout: cold model load on a big image can be slow.
-            let watchdog = DispatchWorkItem {
-                process.terminate()
-                finish(.failure(OcrError.processFailed("超时（120s）")))
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: watchdog)
+                // Generous timeout: cold model load on a big image can be slow.
+                let watchdog = DispatchWorkItem {
+                    process.terminate()
+                    finish(.failure(OcrError.processFailed("超时（120s）")))
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: watchdog)
 
-            process.terminationHandler = { proc in
-                watchdog.cancel()
-                stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                // Process exit does NOT imply the pipe was drained by
-                // the handlers — whatever is still buffered would be
-                // lost, truncating the tail of the output. The process
-                // is dead, so these reads hit EOF immediately.
-                let outTail = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                let errTail = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                lock.lock()
-                stdoutData.append(outTail)
-                stderrData.append(errTail)
-                let out = stdoutData
-                let err = stderrData
-                lock.unlock()
-                guard proc.terminationStatus == 0 else {
-                    let detail = String(data: err, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
-                    finish(.failure(OcrError.processFailed(detail)))
+                process.terminationHandler = { proc in
+                    watchdog.cancel()
+                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+                    // Process exit does NOT imply the pipe was drained by
+                    // the handlers — whatever is still buffered would be
+                    // lost, truncating the tail of the output. The process
+                    // is dead, so these reads hit EOF immediately.
+                    let outTail = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    let errTail = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    lock.lock()
+                    stdoutData.append(outTail)
+                    stderrData.append(errTail)
+                    let out = stdoutData
+                    let err = stderrData
+                    lock.unlock()
+                    if cancellation.isCancelled {
+                        finish(.failure(CancellationError()))
+                        return
+                    }
+                    guard proc.terminationStatus == 0 else {
+                        let detail = String(data: err, encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
+                        finish(.failure(OcrError.processFailed(detail)))
+                        return
+                    }
+                    finish(.success(String(data: out, encoding: .utf8) ?? ""))
+                }
+
+                guard !Task.isCancelled else {
+                    cancellation.cancel()
+                    watchdog.cancel()
+                    finish(.failure(CancellationError()))
                     return
                 }
-                finish(.success(String(data: out, encoding: .utf8) ?? ""))
+                do {
+                    try process.run()
+                    // Covers cancellation between the guard above and run().
+                    if Task.isCancelled {
+                        cancellation.cancel()
+                        process.terminate()
+                    }
+                } catch {
+                    watchdog.cancel()
+                    if Task.isCancelled || cancellation.isCancelled {
+                        finish(.failure(CancellationError()))
+                    } else {
+                        finish(.failure(OcrError.processFailed(error.localizedDescription)))
+                    }
+                }
             }
-
-            do {
-                try process.run()
-            } catch {
-                watchdog.cancel()
-                finish(.failure(OcrError.processFailed(error.localizedDescription)))
+        } onCancel: {
+            cancellation.cancel()
+            if process.isRunning {
+                process.terminate()
             }
         }
     }

@@ -1,0 +1,304 @@
+import AppKit
+@testable import AuraShot
+import XCTest
+
+final class AnnotationDocumentTests: XCTestCase {
+    private func rectangle(_ x: CGFloat = 0) -> Annotation {
+        Annotation(tool: .rectangle, start: CGPoint(x: x, y: 0), end: CGPoint(x: x + 20, y: 20))
+    }
+
+    func testAppendUndoRedoAndClear() {
+        var document = AnnotationDocument()
+        document.append(rectangle())
+        document.append(rectangle(30))
+        XCTAssertEqual(document.annotations.count, 2)
+        XCTAssertTrue(document.canUndo)
+        XCTAssertFalse(document.canRedo)
+
+        XCTAssertTrue(document.undo())
+        XCTAssertEqual(document.annotations, [rectangle()])
+        XCTAssertTrue(document.canRedo)
+        XCTAssertTrue(document.redo())
+        XCTAssertEqual(document.annotations.count, 2)
+
+        document.clear()
+        XCTAssertTrue(document.isEmpty)
+        XCTAssertTrue(document.undo())
+        XCTAssertEqual(document.annotations.count, 2)
+    }
+
+    func testContinuousTransactionIsOneHistoryStep() {
+        var document = AnnotationDocument()
+        document.append(rectangle())
+        document.beginTransaction()
+        for x in 1 ... 20 {
+            document.updateTransaction { annotations in
+                annotations[0] = annotations[0].translated(by: CGPoint(x: x, y: 0))
+            }
+        }
+        XCTAssertTrue(document.canUndo)
+        XCTAssertTrue(document.commitTransaction())
+        let moved = document.annotations
+        XCTAssertTrue(document.undo())
+        XCTAssertEqual(document.annotations, [rectangle()])
+        XCTAssertTrue(document.redo())
+        XCTAssertEqual(document.annotations, moved)
+    }
+
+    func testSelectionAndAnnotationsShareHistorySnapshot() {
+        var document = AnnotationDocument()
+        let originalSelection = CGRect(x: 20, y: 30, width: 200, height: 100)
+        document.selection = originalSelection
+        document.append(rectangle())
+        document.beginTransaction()
+        document.selection = originalSelection.offsetBy(dx: 40, dy: 50)
+        document.updateTransaction { $0[0] = $0[0].translated(by: CGPoint(x: 40, y: 50)) }
+        XCTAssertTrue(document.commitTransaction())
+        let movedSelection = document.selection
+        let movedAnnotations = document.annotations
+
+        XCTAssertTrue(document.undo())
+        XCTAssertEqual(document.selection, originalSelection)
+        XCTAssertEqual(document.annotations, [rectangle()])
+        XCTAssertTrue(document.redo())
+        XCTAssertEqual(document.selection, movedSelection)
+        XCTAssertEqual(document.annotations, movedAnnotations)
+    }
+
+    func testNoOpTransactionDoesNotDestroyRedo() {
+        var document = AnnotationDocument()
+        document.append(rectangle())
+        XCTAssertTrue(document.undo())
+        document.beginTransaction()
+        XCTAssertFalse(document.commitTransaction())
+        XCTAssertTrue(document.canRedo)
+        XCTAssertTrue(document.redo())
+    }
+
+    func testRollbackRestoresGestureCheckpoint() {
+        var document = AnnotationDocument()
+        document.append(rectangle())
+        document.beginTransaction()
+        document.updateTransaction { $0[0] = $0[0].translated(by: CGPoint(x: 50, y: 50)) }
+        document.rollbackTransaction()
+        XCTAssertEqual(document.annotations, [rectangle()])
+        XCTAssertFalse(document.isTransacting)
+    }
+
+    func testNewEditInvalidatesRedo() {
+        var document = AnnotationDocument()
+        document.append(rectangle())
+        XCTAssertTrue(document.undo())
+        document.append(rectangle(80))
+        XCTAssertFalse(document.canRedo)
+        XCTAssertEqual(document.annotations, [rectangle(80)])
+    }
+
+    func testHistoryIsBounded() {
+        var document = AnnotationDocument()
+        for index in 0 ..< AnnotationDocument.historyLimit + 10 {
+            document.append(rectangle(CGFloat(index * 30)))
+        }
+        for _ in 0 ..< AnnotationDocument.historyLimit {
+            XCTAssertTrue(document.undo())
+        }
+        XCTAssertFalse(document.canUndo)
+        XCTAssertEqual(document.annotations.count, 10)
+    }
+
+    func testAnnotationHitTestingIncludesStrokeAndText() {
+        let line = Annotation(tool: .arrow, start: .zero, end: CGPoint(x: 100, y: 0))
+        XCTAssertTrue(line.hitTest(CGPoint(x: 50, y: 4)))
+        XCTAssertFalse(line.hitTest(CGPoint(x: 50, y: 30)))
+        let text = Annotation(tool: .text, start: CGPoint(x: 10, y: 10), end: .zero, text: "AuraShot")
+        XCTAssertTrue(text.hitTest(CGPoint(x: 20, y: 15)))
+    }
+}
+
+final class OcrImagePreprocessorTests: XCTestCase {
+    func testPaddingTransformRoundTripsSourceCenter() throws {
+        let context = try XCTUnwrap(try CGContext(
+            data: nil, width: 100, height: 60,
+            bitsPerComponent: 8, bytesPerRow: 400,
+            space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
+        ))
+        context.setFillColor(NSColor.white.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: 100, height: 60))
+        let prepared = try OcrImagePreprocessor.prepare(XCTUnwrap(context.makeImage()))
+        XCTAssertGreaterThan(prepared.upscaleFactor, 1)
+        let mapped = prepared.mapBoxToSource(CGRect(
+            x: prepared.contentRect.minX + prepared.contentRect.width * 0.25,
+            y: prepared.contentRect.minY + prepared.contentRect.height * 0.25,
+            width: prepared.contentRect.width * 0.5,
+            height: prepared.contentRect.height * 0.5,
+        ))
+        XCTAssertEqual(mapped.minX, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(mapped.minY, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(mapped.width, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(mapped.height, 0.5, accuracy: 0.0001)
+    }
+}
+
+final class OcrReadingOrderTests: XCTestCase {
+    private func block(
+        _ text: String,
+        x: CGFloat,
+        y: CGFloat,
+        width: CGFloat = 100,
+        height: CGFloat = 20,
+    ) -> OcrBlock {
+        OcrBlock(
+            rect: CGRect(x: x, y: y, width: width, height: height),
+            text: text,
+            kind: .text,
+            confidence: 1,
+        )
+    }
+
+    func testOrdinaryPageStaysInRowMajorOrder() {
+        let blocks = [
+            block("C", x: 0, y: 60),
+            block("A", x: 0, y: 0),
+            block("B", x: 0, y: 30),
+        ]
+        XCTAssertEqual(OcrReadingOrder.sort(blocks, imageWidth: 500).map(\.text), ["A", "B", "C"])
+    }
+
+    func testStableTwoColumnGutterUsesHeaderThenColumns() {
+        let blocks = [
+            block("R2", x: 300, y: 90),
+            block("L3", x: 0, y: 120),
+            block("Header", x: 0, y: 0, width: 400, height: 30),
+            block("L1", x: 0, y: 60),
+            block("R1", x: 300, y: 60),
+            block("L2", x: 0, y: 90),
+        ]
+        XCTAssertEqual(
+            OcrReadingOrder.sort(blocks, imageWidth: 500).map(\.text),
+            ["Header", "L1", "L2", "L3", "R1", "R2"],
+        )
+    }
+
+    func testUnalignedColumnStartsAreNotMisclassifiedAsHeaders() {
+        let blocks = [
+            block("R3", x: 300, y: 90),
+            block("L4", x: 0, y: 120),
+            block("L1", x: 0, y: 0),
+            block("R1", x: 300, y: 15),
+            block("L2", x: 0, y: 60),
+            block("R2", x: 300, y: 60),
+            block("L3", x: 0, y: 90),
+        ]
+        XCTAssertEqual(
+            OcrReadingOrder.sort(blocks, imageWidth: 500).map(\.text),
+            ["L1", "L2", "L3", "L4", "R1", "R2", "R3"],
+        )
+    }
+
+    func testLongImageSegmentsOverlapAndCoverFullHeight() {
+        let segments = VisionOcrEngine.segmentRects(width: 1000, height: 5000)
+        XCTAssertEqual(segments.count, 3)
+        XCTAssertEqual(segments[0], CGRect(x: 0, y: 0, width: 1000, height: 2000))
+        XCTAssertEqual(segments[1].minY, 1840)
+        XCTAssertEqual(segments.last?.maxY, 5000)
+        XCTAssertLessThan(segments[1].minY, segments[0].maxY)
+        XCTAssertEqual(VisionOcrEngine.segmentRects(width: 1000, height: 2600).count, 1)
+    }
+
+    func testStitchDeduplicatesWhenBothCentersOwnTheLine() {
+        let segments = [CGRect(x: 0, y: 0, width: 1000, height: 2000), CGRect(x: 0, y: 1840, width: 1000, height: 1160)]
+        let first = block("LongOverlap 1900", x: 60, y: 1890, width: 400, height: 50)
+        let second = block("LongOverlap 1900", x: 62, y: 1915, width: 400, height: 50)
+        let result = VisionOcrEngine.stitch([[first], [second]], segments: segments, imageHeight: 3000)
+        XCTAssertEqual(result.count, 1)
+        XCTAssertEqual(result.first?.text, "LongOverlap 1900")
+    }
+
+    func testStitchKeepsMatchedLineWhenNeitherCenterOwnsIt() {
+        let segments = [CGRect(x: 0, y: 0, width: 1000, height: 2000), CGRect(x: 0, y: 1840, width: 1000, height: 1160)]
+        let first = block("LongOverlap 1900", x: 60, y: 1900, width: 400, height: 50)
+        let second = block("LongOverlap 1900", x: 62, y: 1890, width: 400, height: 50)
+        let result = VisionOcrEngine.stitch([[first], [second]], segments: segments, imageHeight: 3000)
+        XCTAssertEqual(result.count, 1)
+    }
+
+    func testStitchToleratesMinorTextRecognitionDifferences() {
+        let segments = [CGRect(x: 0, y: 0, width: 1000, height: 2000), CGRect(x: 0, y: 1840, width: 1000, height: 1160)]
+        let first = block("LongOverlap 1900", x: 60, y: 1890, width: 400, height: 50)
+        let substituted = block("LongOverlap 19O0", x: 62, y: 1915, width: 400, height: 50)
+        XCTAssertEqual(VisionOcrEngine.stitch([[first], [substituted]], segments: segments, imageHeight: 3000).count, 1)
+
+        let short = block("1900", x: 60, y: 1890, width: 100, height: 50)
+        let truncated = block("190", x: 62, y: 1915, width: 100, height: 50)
+        XCTAssertEqual(VisionOcrEngine.stitch([[short], [truncated]], segments: segments, imageHeight: 3000).count, 1)
+    }
+}
+
+final class AnnotationEditingGeometryTests: XCTestCase {
+    func testHorizontalLineHasUsableSelectionAndResizeGeometry() {
+        let line = Annotation(tool: .line, start: .zero, end: CGPoint(x: 100, y: 0))
+        XCTAssertGreaterThan(line.selectionRect.width, 100)
+        XCTAssertGreaterThan(line.selectionRect.height, 0)
+        let resized = line.resized(
+            from: line.selectionRect,
+            to: CGRect(x: 0, y: 0, width: line.selectionRect.width * 2, height: 16),
+        )
+        XCTAssertGreaterThan(resized.end.x - resized.start.x, 100)
+    }
+
+    func testTextResizeScalesFontWithoutDuplicatingAnnotation() {
+        let text = Annotation(
+            tool: .text,
+            start: CGPoint(x: 10, y: 10),
+            end: CGPoint(x: 10, y: 10),
+            text: "AuraShot",
+            fontSize: 20,
+        )
+        let source = text.selectionRect
+        let resized = text.resized(
+            from: source,
+            to: CGRect(x: 0, y: 0, width: source.width * 2, height: source.height * 2),
+        )
+        XCTAssertEqual(resized.fontSize, 40, accuracy: 0.001)
+        XCTAssertEqual(resized.text, "AuraShot")
+    }
+
+    func testTextEdgeHandlesScaleAndKeepOppositeAnchors() {
+        let text = Annotation(
+            tool: .text,
+            start: CGPoint(x: 10, y: 10),
+            end: CGPoint(x: 10, y: 10),
+            text: "AuraShot",
+            fontSize: 20,
+        )
+        let source = text.selectionRect
+        let right = text.resized(
+            from: source,
+            to: CGRect(x: source.minX, y: source.minY, width: source.width * 2, height: source.height),
+        )
+        XCTAssertEqual(right.fontSize, 40, accuracy: 0.001)
+        XCTAssertEqual(right.selectionRect.minX, source.minX, accuracy: 0.001)
+
+        let left = text.resized(
+            from: source,
+            to: CGRect(x: source.minX - source.width, y: source.minY, width: source.width * 2, height: source.height),
+        )
+        XCTAssertEqual(left.fontSize, 40, accuracy: 0.001)
+        XCTAssertEqual(left.selectionRect.maxX, source.maxX, accuracy: 0.001)
+
+        let top = text.resized(
+            from: source,
+            to: CGRect(x: source.minX, y: source.minY, width: source.width, height: source.height * 2),
+        )
+        XCTAssertEqual(top.fontSize, 40, accuracy: 0.001)
+        XCTAssertEqual(top.selectionRect.minY, source.minY, accuracy: 0.001)
+
+        let bottom = text.resized(
+            from: source,
+            to: CGRect(x: source.minX, y: source.minY - source.height, width: source.width, height: source.height * 2),
+        )
+        XCTAssertEqual(bottom.fontSize, 40, accuracy: 0.001)
+        XCTAssertEqual(bottom.selectionRect.maxY, source.maxY, accuracy: 0.001)
+    }
+}

@@ -17,6 +17,7 @@ final class SettingsWindowController: NSObject {
     private var borderShadowCheckbox: NSButton?
     private var patternField: NSTextField?
     private var patternPreview: NSTextField?
+    private var ocrProviderPopup: NSPopUpButton?
     private var ocrEngineLabel: NSTextField?
     private var ocrModelLabel: NSTextField?
     private var ocrServerStatusLabel: NSTextField?
@@ -153,7 +154,14 @@ final class SettingsWindowController: NSObject {
         preview.textColor = .tertiaryLabelColor
         patternPreview = preview
 
-        // OCR section: engine binary + model directory + live status.
+        // OCR section: instant Vision by default, optional local mllm.
+        let ocrProvider = NSPopUpButton(
+            title: "", target: self, action: #selector(ocrProviderChanged(_:)),
+        )
+        ocrProvider.addItems(withTitles: OcrProvider.allCases.map(\.displayName))
+        ocrProviderPopup = ocrProvider
+
+        // mllm engine binary + model directory + live status.
         let ocrEngineLabel = NSTextField(labelWithString: "")
         ocrEngineLabel.lineBreakMode = .byTruncatingMiddle
         ocrEngineLabel.font = .systemFont(ofSize: 12)
@@ -239,9 +247,10 @@ final class SettingsWindowController: NSObject {
         addRow([NSGridCell.emptyContentView, preview])
 
         addSection("OCR", topPadding: 10)
-        addFillRow([label("OCR 引擎"), ocrEngineRow])
-        addFillRow([label("OCR 模型目录"), ocrModelRow])
-        addFillRow([label("OCR 服务"), serverRow])
+        addRow([label("识别通道"), ocrProvider])
+        addFillRow([label("mllm 引擎"), ocrEngineRow])
+        addFillRow([label("mllm 模型目录"), ocrModelRow])
+        addFillRow([label("mllm 服务"), serverRow])
 
         grid.column(at: 0).xPlacement = .trailing
         grid.column(at: 1).xPlacement = .leading
@@ -284,6 +293,7 @@ final class SettingsWindowController: NSObject {
         autoSaveCheckbox?.state = settings.autoSave ? .on : .off
         borderShadowCheckbox?.state = settings.borderShadow ? .on : .off
         patternField?.stringValue = settings.filenamePattern
+        ocrProviderPopup?.selectItem(at: OcrProvider.allCases.firstIndex(of: settings.ocrProvider) ?? 0)
         updatePatternPreview()
         updateOcrStatus()
         // Pick up crashed children / external servers asynchronously.
@@ -418,6 +428,11 @@ final class SettingsWindowController: NSObject {
 
     @objc private func toggleBorderShadow(_ sender: NSButton) {
         Settings.shared.borderShadow = (sender.state == .on)
+    }
+
+    @objc private func ocrProviderChanged(_ sender: NSPopUpButton) {
+        guard OcrProvider.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        Settings.shared.ocrProvider = OcrProvider.allCases[sender.indexOfSelectedItem]
     }
 
     @objc private func chooseOcrEngine() {

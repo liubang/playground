@@ -52,6 +52,8 @@ final class SelectionView: NSView {
         /// stretched during the gesture and re-baked on mouse-up.
         case mosaicResize(handle: Handle, index: Int)
         case mosaicMove(index: Int, offset: CGPoint)
+        case annotationMove(index: Int, origin: CGPoint, annotation: Annotation)
+        case annotationResize(handle: Handle, index: Int, original: Annotation, originalRect: CGRect)
     }
 
     private enum Handle: CaseIterable {
@@ -63,13 +65,23 @@ final class SelectionView: NSView {
     private var dragKind: DragKind = .none
     private var suppressSuction = false
 
-    private var selection: CGRect?
+    private var selection: CGRect? {
+        get { document.selection }
+        set { document.selection = newValue }
+    }
+
     private var cursor: CGPoint?
     private var hoverCandidate: (rect: CGRect, name: String)?
     private var pendingAnnotation: Annotation?
 
-    private(set) var annotations: [Annotation] = []
+    private var document = AnnotationDocument()
+    private var annotations: [Annotation] {
+        document.annotations
+    }
+
     private var activeTool: AnnotationTool?
+    private var selectedAnnotationIndex: Int?
+    private var editingTextIndex: Int?
 
     /// Index of the still-editable mosaic region (dotted outline +
     /// 8 handles). Set when a mosaic drag commits; cleared when the
@@ -231,18 +243,86 @@ final class SelectionView: NSView {
         let before = affectedRect()
         body()
         setNeedsDisplay(before.union(affectedRect()))
+        toolbar.updateHistory(
+            canUndo: document.canUndo,
+            canRedo: document.canRedo,
+            hasAnnotations: !document.isEmpty,
+        )
+    }
+
+    private func mutateAnnotations(_ body: (inout [Annotation]) -> Void) {
+        if document.isTransacting {
+            document.updateTransaction(body)
+        } else {
+            document.perform(body)
+        }
     }
 
     // MARK: - Public editing API (keyboard entry points)
 
     func undoAnnotation() {
-        guard !annotations.isEmpty else { return }
+        endTextEdit(commit: true)
         withDirtyTracking {
-            annotations.removeLast()
-            if let index = activeMosaicIndex, index >= annotations.count {
+            if document.undo() {
                 activeMosaicIndex = nil
+                selectedAnnotationIndex = nil
+                syncNextStepNumber()
             }
         }
+        updateToolbarPlacement()
+    }
+
+    func redoAnnotation() {
+        endTextEdit(commit: true)
+        withDirtyTracking {
+            if document.redo() {
+                activeMosaicIndex = nil
+                selectedAnnotationIndex = nil
+                syncNextStepNumber()
+            }
+        }
+        updateToolbarPlacement()
+    }
+
+    @discardableResult
+    func deleteSelectedAnnotation() -> Bool {
+        guard let selectedAnnotationIndex, annotations.indices.contains(selectedAnnotationIndex) else { return false }
+        withDirtyTracking {
+            document.perform { annotations in
+                annotations.remove(at: selectedAnnotationIndex)
+                var number = 1
+                for index in annotations.indices where annotations[index].tool == .step {
+                    annotations[index].number = number
+                    number += 1
+                }
+            }
+            self.selectedAnnotationIndex = nil
+            activeMosaicIndex = nil
+            syncNextStepNumber()
+        }
+        return true
+    }
+
+    @discardableResult
+    func nudgeSelectedAnnotation(by delta: CGPoint) -> Bool {
+        guard let selectedAnnotationIndex, annotations.indices.contains(selectedAnnotationIndex),
+              let selection
+        else { return false }
+        let annotation = annotations[selectedAnnotationIndex]
+        let rect = annotation.selectionRect
+        let dx = min(max(delta.x, selection.minX - rect.minX), selection.maxX - rect.maxX)
+        let dy = min(max(delta.y, selection.minY - rect.minY), selection.maxY - rect.maxY)
+        guard dx != 0 || dy != 0 else { return false }
+        withDirtyTracking {
+            document.perform { annotations in
+                annotations[selectedAnnotationIndex] = annotation.translated(by: CGPoint(x: dx, y: dy))
+            }
+        }
+        return true
+    }
+
+    private func syncNextStepNumber() {
+        nextStepNumber = (annotations.filter { $0.tool == .step }.map(\.number).max() ?? 0) + 1
     }
 
     // MARK: - Toolbar
@@ -253,13 +333,16 @@ final class SelectionView: NSView {
             // The toolbar toggled itself already; mirror its state and
             // show the style palette while a tool is armed.
             setTool(toolbar.activeTool)
-            updateToolbarPlacement()
         case .undo:
             undoAnnotation()
+        case .redo:
+            redoAnnotation()
         case .clearAll:
             withDirtyTracking {
-                annotations.removeAll()
+                document.clear()
                 activeMosaicIndex = nil
+                selectedAnnotationIndex = nil
+                syncNextStepNumber()
             }
         case .ocr:
             if let selection, selection.width >= 3, selection.height >= 3 {
@@ -336,7 +419,7 @@ final class SelectionView: NSView {
 
     private func stampStep(at p: CGPoint) {
         withDirtyTracking {
-            annotations.append(Annotation(
+            document.append(Annotation(
                 tool: .step,
                 start: p,
                 end: p,
@@ -348,13 +431,25 @@ final class SelectionView: NSView {
     }
 
     private func beginTextEdit(at p: CGPoint) {
+        beginTextEdit(at: p, existing: nil)
+    }
+
+    private func beginTextEdit(at p: CGPoint, existing index: Int?) {
         endTextEdit(commit: true)
-        let fontSize = palette.currentFontSize
+        let existing = index.flatMap { annotations.indices.contains($0) ? annotations[$0] : nil }
+        let font = existing.flatMap { annotation in
+            annotation.fontName.flatMap { NSFont(name: $0, size: annotation.fontSize) }
+        } ?? (index == nil ? palette.currentFont() : NSFont.boldSystemFont(ofSize: existing?.fontSize ?? 16))
+        let fontSize = font.pointSize
+        let origin = existing.map { CGPoint(x: $0.start.x, y: $0.start.y - 2) }
+            ?? CGPoint(x: p.x, y: p.y - fontSize * 0.4)
+        let textWidth = existing.map { ($0.text as NSString).size(withAttributes: [.font: font]).width + 28 } ?? 180
         let field = NSTextField(frame: CGRect(
-            x: p.x, y: p.y - fontSize * 0.4, width: 180, height: fontSize * 1.6,
+            x: origin.x, y: origin.y, width: max(180, textWidth), height: fontSize * 1.6,
         ))
-        field.font = palette.currentFont()
-        field.textColor = palette.currentColor
+        field.font = font
+        field.textColor = existing?.color ?? palette.currentColor
+        field.stringValue = existing?.text ?? ""
         field.isBezeled = false
         field.drawsBackground = true
         field.backgroundColor = NSColor.black.withAlphaComponent(0.35)
@@ -363,6 +458,7 @@ final class SelectionView: NSView {
         field.action = #selector(textEditCommitted(_:))
         addSubview(field)
         window?.makeFirstResponder(field)
+        editingTextIndex = index
         textEditor = field
     }
 
@@ -373,20 +469,40 @@ final class SelectionView: NSView {
     private func endTextEdit(commit: Bool) {
         guard let editor = textEditor else { return }
         let text = editor.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if commit, !text.isEmpty {
+        let existingIndex = editingTextIndex
+        if commit {
             withDirtyTracking {
-                annotations.append(Annotation(
-                    tool: .text,
-                    start: CGPoint(x: editor.frame.minX, y: editor.frame.minY + 2),
-                    end: editor.frame.origin,
-                    text: text,
-                    color: palette.currentColor,
-                    fontSize: palette.currentFontSize,
-                    fontName: palette.currentFont().fontName,
-                ))
+                if let existingIndex, annotations.indices.contains(existingIndex) {
+                    document.perform { annotations in
+                        if text.isEmpty {
+                            annotations.remove(at: existingIndex)
+                        } else {
+                            annotations[existingIndex].text = text
+                            annotations[existingIndex].start = CGPoint(x: editor.frame.minX, y: editor.frame.minY + 2)
+                            annotations[existingIndex].end = editor.frame.origin
+                            annotations[existingIndex].color = editor.textColor ?? palette.currentColor
+                            annotations[existingIndex].fontSize = editor.font?.pointSize ?? palette.currentFontSize
+                            annotations[existingIndex].fontName = editor.font?.fontName
+                        }
+                    }
+                    if text.isEmpty {
+                        selectedAnnotationIndex = nil
+                    }
+                } else if !text.isEmpty {
+                    document.append(Annotation(
+                        tool: .text,
+                        start: CGPoint(x: editor.frame.minX, y: editor.frame.minY + 2),
+                        end: editor.frame.origin,
+                        text: text,
+                        color: editor.textColor ?? palette.currentColor,
+                        fontSize: editor.font?.pointSize ?? palette.currentFontSize,
+                        fontName: editor.font?.fontName,
+                    ))
+                }
             }
         }
         editor.removeFromSuperview()
+        editingTextIndex = nil
         textEditor = nil
         window?.makeFirstResponder(self)
     }
@@ -466,7 +582,14 @@ final class SelectionView: NSView {
             case .editing:
                 guard let sel = selection else { mode = .idle; beginNewSelection(at: p); return }
                 if clickCount == 2, sel.contains(effectivePoint: p), activeTool == nil {
-                    confirmSelection()
+                    if let index = annotations.indices.reversed().first(where: {
+                        annotations[$0].tool == .text && annotations[$0].hitTest(p)
+                    }) {
+                        selectedAnnotationIndex = index
+                        beginTextEdit(at: p, existing: index)
+                    } else {
+                        confirmSelection()
+                    }
                     return
                 }
                 // An active mosaic region wins the hit-test: its handles
@@ -475,10 +598,12 @@ final class SelectionView: NSView {
                 if let index = activeMosaicIndex, index < annotations.count {
                     let region = annotations[index].rect
                     if let handle = hitHandle(p, in: region) {
+                        document.beginTransaction()
                         dragKind = .mosaicResize(handle: handle, index: index)
                         return
                     }
                     if region.contains(p) {
+                        document.beginTransaction()
                         dragKind = .mosaicMove(
                             index: index,
                             offset: CGPoint(x: p.x - region.minX, y: p.y - region.minY),
@@ -487,9 +612,24 @@ final class SelectionView: NSView {
                     }
                     activeMosaicIndex = nil
                 }
+                if activeTool == nil, let index = selectedAnnotationIndex,
+                   annotations.indices.contains(index), annotations[index].tool != .mosaic,
+                   let handle = hitHandle(p, in: annotations[index].selectionRect)
+                {
+                    document.beginTransaction()
+                    dragKind = .annotationResize(
+                        handle: handle,
+                        index: index,
+                        original: annotations[index],
+                        originalRect: annotations[index].selectionRect,
+                    )
+                    return
+                }
                 if let handle = hitHandle(p, in: sel) {
+                    document.beginTransaction()
                     dragKind = .resize(handle: handle, original: sel, baseAnnotations: annotations)
                 } else if let tool = activeTool, sel.contains(effectivePoint: p) {
+                    selectedAnnotationIndex = nil
                     let point = clamp(p, to: sel)
                     switch tool {
                     case .text:
@@ -499,7 +639,25 @@ final class SelectionView: NSView {
                     default:
                         dragKind = .annotate(start: point)
                     }
+                } else if sel.contains(effectivePoint: p),
+                          let index = annotations.indices.reversed().first(where: { annotations[$0].hitTest(p) })
+                {
+                    document.beginTransaction()
+                    selectedAnnotationIndex = index
+                    if annotations[index].tool == .mosaic {
+                        activeMosaicIndex = index
+                        let region = annotations[index].rect
+                        dragKind = .mosaicMove(
+                            index: index,
+                            offset: CGPoint(x: p.x - region.minX, y: p.y - region.minY),
+                        )
+                    } else {
+                        activeMosaicIndex = nil
+                        dragKind = .annotationMove(index: index, origin: p, annotation: annotations[index])
+                    }
                 } else if sel.contains(effectivePoint: p) {
+                    selectedAnnotationIndex = nil
+                    document.beginTransaction()
                     dragKind = .move(
                         offset: CGPoint(x: p.x - sel.minX, y: p.y - sel.minY),
                         original: sel,
@@ -536,7 +694,7 @@ final class SelectionView: NSView {
                 // Annotations ride along with the selection: re-derive
                 // from the gesture-start snapshot to avoid drift.
                 if !baseAnnotations.isEmpty {
-                    annotations = baseAnnotations.map { $0.mapped(from: original, to: resized) }
+                    mutateAnnotations { $0 = baseAnnotations.map { $0.mapped(from: original, to: resized) } }
                 }
             case let .move(offset, original, baseAnnotations):
                 var origin = CGPoint(x: clamped.x - offset.x, y: clamped.y - offset.y)
@@ -546,22 +704,46 @@ final class SelectionView: NSView {
                 selection = moved
                 if !baseAnnotations.isEmpty {
                     let delta = CGPoint(x: moved.minX - original.minX, y: moved.minY - original.minY)
-                    annotations = baseAnnotations.map { $0.translated(by: delta) }
+                    mutateAnnotations { $0 = baseAnnotations.map { $0.translated(by: delta) } }
                 }
             case let .mosaicResize(handle, index):
                 guard index < annotations.count, let sel = selection else { return }
                 let original = annotations[index].rect
                 let rect = resizedRect(original: original, handle: handle, to: clamp(clamped, to: sel))
-                annotations[index].start = rect.origin
-                annotations[index].end = CGPoint(x: rect.maxX, y: rect.maxY)
+                mutateAnnotations { annotations in
+                    annotations[index].start = rect.origin
+                    annotations[index].end = CGPoint(x: rect.maxX, y: rect.maxY)
+                }
             case let .mosaicMove(index, offset):
                 guard index < annotations.count, let sel = selection else { return }
                 let size = annotations[index].rect.size
                 var origin = CGPoint(x: clamped.x - offset.x, y: clamped.y - offset.y)
                 origin.x = min(max(origin.x, sel.minX), sel.maxX - size.width)
                 origin.y = min(max(origin.y, sel.minY), sel.maxY - size.height)
-                annotations[index].start = origin
-                annotations[index].end = CGPoint(x: origin.x + size.width, y: origin.y + size.height)
+                mutateAnnotations { annotations in
+                    annotations[index].start = origin
+                    annotations[index].end = CGPoint(x: origin.x + size.width, y: origin.y + size.height)
+                }
+            case let .annotationMove(index, origin, annotation):
+                guard index < annotations.count, let sel = selection else { return }
+                let point = clamp(clamped, to: sel)
+                let proposed = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+                let rect = annotation.selectionRect
+                let delta = CGPoint(
+                    x: min(max(proposed.x, sel.minX - rect.minX), sel.maxX - rect.maxX),
+                    y: min(max(proposed.y, sel.minY - rect.minY), sel.maxY - rect.maxY),
+                )
+                mutateAnnotations { $0[index] = annotation.translated(by: delta) }
+            case let .annotationResize(handle, index, original, originalRect):
+                guard index < annotations.count, let sel = selection else { return }
+                let rect = resizedRect(
+                    original: originalRect,
+                    handle: handle,
+                    to: clamp(clamped, to: sel),
+                ).intersection(sel)
+                mutateAnnotations { annotations in
+                    annotations[index] = original.resized(from: originalRect, to: rect)
+                }
             case let .annotate(start):
                 guard let tool = activeTool, let sel = selection else { return }
                 let point = clamp(clamped, to: sel)
@@ -628,6 +810,7 @@ final class SelectionView: NSView {
                 // the selection (and with it the regions) moved or
                 // resized, re-bake every patch at its new location.
                 rebakeAllMosaics()
+                document.commitTransaction()
             case let .annotate(start):
                 _ = start
                 guard var pending = pendingAnnotation else { break }
@@ -642,7 +825,7 @@ final class SelectionView: NSView {
                             scale: pending.mosaicScale,
                         )
                     }
-                    annotations.append(pending)
+                    document.append(pending)
                     // Fresh mosaics stay active (dotted outline + handles)
                     // so the region can be fine-tuned right away.
                     if pending.tool == .mosaic {
@@ -653,6 +836,9 @@ final class SelectionView: NSView {
                 // The patch was drawn STRETCHED during the gesture; re-bake
                 // the pixellation at full pixel resolution for the final rect.
                 rebakeActiveMosaic()
+                document.commitTransaction()
+            case .annotationMove, .annotationResize:
+                document.commitTransaction()
             }
         }
         updateToolbarPlacement()
@@ -684,6 +870,11 @@ final class SelectionView: NSView {
                 if let sel = selection {
                     if closeButtonRect(sel).insetBy(dx: -6, dy: -6).contains(p) {
                         NSCursor.arrow.set()
+                    } else if activeTool == nil, let index = selectedAnnotationIndex,
+                              annotations.indices.contains(index), annotations[index].tool != .mosaic,
+                              hitHandle(p, in: annotations[index].selectionRect) != nil
+                    {
+                        NSCursor.arrow.set()
                     } else if let index = activeMosaicIndex, index < annotations.count,
                               hitHandle(p, in: annotations[index].rect) != nil
                               || annotations[index].rect.contains(p)
@@ -708,8 +899,10 @@ final class SelectionView: NSView {
         dragKind = .newSelection(anchor: p)
         // Annotations and the armed tool belong to the old region; a
         // fresh selection starts clean.
-        annotations.removeAll()
+        document = AnnotationDocument()
         activeMosaicIndex = nil
+        selectedAnnotationIndex = nil
+        editingTextIndex = nil
         nextStepNumber = 1
         setTool(nil)
         // Starting a drag on top of a window usually means "a region
@@ -719,15 +912,19 @@ final class SelectionView: NSView {
         selection = CGRect(origin: p, size: .zero)
     }
 
-    private func setTool(_ tool: AnnotationTool?) {
+    func setTool(_ tool: AnnotationTool?) {
         // Clearing activeMosaicIndex drops the dotted chrome → redraw.
         withDirtyTracking {
             activeTool = tool
+            if tool != nil {
+                selectedAnnotationIndex = nil
+            }
             toolbar.setActiveTool(tool)
             palette.activate(tool)
             // Switching tools finalizes the editable mosaic region.
             activeMosaicIndex = nil
         }
+        updateToolbarPlacement()
     }
 
     /// Re-renders the pixellated patch of the active mosaic region at
@@ -737,13 +934,18 @@ final class SelectionView: NSView {
         guard let index = activeMosaicIndex, index < annotations.count,
               annotations[index].tool == .mosaic, let display else { return }
         withDirtyTracking {
-            annotations[index].mosaicScale = palette.currentMosaicScale
-            annotations[index].patch = Mosaic.patch(
+            let scale = palette.currentMosaicScale
+            let viewRect = annotations[index].rect
+            let patch = Mosaic.patch(
                 snapshot: display.snapshot.image,
-                viewRect: annotations[index].rect,
+                viewRect: viewRect,
                 display: display,
-                scale: annotations[index].mosaicScale,
+                scale: scale,
             )
+            mutateAnnotations { annotations in
+                annotations[index].mosaicScale = scale
+                annotations[index].patch = patch
+            }
         }
     }
 
@@ -754,12 +956,15 @@ final class SelectionView: NSView {
     private func rebakeAllMosaics() {
         guard let display else { return }
         for index in annotations.indices where annotations[index].tool == .mosaic {
-            annotations[index].patch = Mosaic.patch(
+            let viewRect = annotations[index].rect
+            let scale = annotations[index].mosaicScale
+            let patch = Mosaic.patch(
                 snapshot: display.snapshot.image,
-                viewRect: annotations[index].rect,
+                viewRect: viewRect,
                 display: display,
-                scale: annotations[index].mosaicScale,
+                scale: scale,
             )
+            mutateAnnotations { $0[index].patch = patch }
         }
     }
 
@@ -897,6 +1102,12 @@ final class SelectionView: NSView {
         }
         pendingAnnotation?.draw()
 
+        if activeTool == nil, let index = selectedAnnotationIndex,
+           annotations.indices.contains(index), annotations[index].tool != .mosaic
+        {
+            drawAnnotationSelection(annotations[index])
+        }
+
         // Mosaic region chrome: the dotted outline + 8 grip dots, both
         // DURING the initial drag (the patch doesn't exist yet —
         // without this the gesture is invisible) and while the
@@ -930,6 +1141,24 @@ final class SelectionView: NSView {
             return true
         default:
             return false
+        }
+    }
+
+    private func drawAnnotationSelection(_ annotation: Annotation) {
+        let rect = annotation.selectionRect
+        Self.selectionBlue.setStroke()
+        let outline = NSBezierPath(rect: rect)
+        outline.lineWidth = 1.2
+        outline.setLineDash([4, 3], count: 2, phase: 0)
+        outline.stroke()
+        for (_, point) in handlePoints(rect) {
+            let handle = CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8)
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: handle).fill()
+            Self.selectionBlue.setStroke()
+            let border = NSBezierPath(ovalIn: handle)
+            border.lineWidth = 1.5
+            border.stroke()
         }
     }
 

@@ -115,6 +115,26 @@ final class OverlayWindow: NSPanel {
             } else {
                 NSSound.beep()
             }
+        case 51, 117: // delete / forward delete
+            if !selectionView.deleteSelectedAnnotation() {
+                NSSound.beep()
+            }
+        case 123: // left arrow
+            if !selectionView.nudgeSelectedAnnotation(by: CGPoint(x: event.modifierFlags.contains(.shift) ? -10 : -1, y: 0)) {
+                NSSound.beep()
+            }
+        case 124: // right arrow
+            if !selectionView.nudgeSelectedAnnotation(by: CGPoint(x: event.modifierFlags.contains(.shift) ? 10 : 1, y: 0)) {
+                NSSound.beep()
+            }
+        case 125: // down arrow
+            if !selectionView.nudgeSelectedAnnotation(by: CGPoint(x: 0, y: event.modifierFlags.contains(.shift) ? -10 : -1)) {
+                NSSound.beep()
+            }
+        case 126: // up arrow
+            if !selectionView.nudgeSelectedAnnotation(by: CGPoint(x: 0, y: event.modifierFlags.contains(.shift) ? 10 : 1)) {
+                NSSound.beep()
+            }
         default:
             guard event.modifierFlags.contains(.command),
                   let chars = event.charactersIgnoringModifiers?.lowercased()
@@ -142,7 +162,11 @@ final class OverlayWindow: NSPanel {
                     NSSound.beep()
                 }
             case "z":
-                selectionView.undoAnnotation()
+                if event.modifierFlags.contains(.shift) {
+                    selectionView.redoAnnotation()
+                } else {
+                    selectionView.undoAnnotation()
+                }
             default:
                 super.keyDown(with: event)
             }

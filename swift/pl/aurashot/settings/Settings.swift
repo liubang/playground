@@ -60,6 +60,18 @@ struct KeyCombo: Codable, Equatable {
     }
 }
 
+enum OcrProvider: String, CaseIterable {
+    case vision
+    case mllm
+
+    var displayName: String {
+        switch self {
+        case .vision: "Apple Vision（即时）"
+        case .mllm: "PaddleOCR-VL（高质量）"
+        }
+    }
+}
+
 /// UserDefaults-backed app settings. Single shared instance; hotkey
 /// edits notify through onHotkeysChanged so the AppDelegate can
 /// re-register with Carbon immediately.
@@ -77,6 +89,10 @@ final class Settings {
         static let autoSave = "save.autoSave"
         static let borderShadow = "output.borderShadow"
         static let filenamePattern = "save.filenamePattern"
+        static let ocrProvider = "ocr.provider"
+        static let ocrWindowFrame = "ocr.windowFrame"
+        static let ocrSplitRatio = "ocr.splitRatio"
+        static let ocrAlwaysOnTop = "ocr.alwaysOnTop"
         static let ocrEnginePath = "ocr.enginePath"
         // Legacy key, superseded by ocr.enginePath; still honored for the
         // one-shot CLI fallback and as a sibling hint for mllm_server.
@@ -158,7 +174,33 @@ final class Settings {
         set { defaults.set(newValue, forKey: Key.filenamePattern) }
     }
 
-    // MARK: - OCR engine paths
+    // MARK: - OCR engine
+
+    /// Apple Vision is the zero-setup default. Selecting mllm is an
+    /// explicit opt-in to loading the larger local model.
+    var ocrProvider: OcrProvider {
+        get {
+            OcrProvider(rawValue: defaults.string(forKey: Key.ocrProvider) ?? "") ?? .vision
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.ocrProvider) }
+    }
+
+    var ocrWindowFrame: String? {
+        get { defaults.string(forKey: Key.ocrWindowFrame) }
+        set { defaults.set(newValue, forKey: Key.ocrWindowFrame) }
+    }
+
+    /// Nil means no user-selected divider position yet; the result window
+    /// can choose a ratio appropriate for the current capture.
+    var ocrSplitRatio: Double? {
+        get { defaults.object(forKey: Key.ocrSplitRatio) as? Double }
+        set { defaults.set(newValue, forKey: Key.ocrSplitRatio) }
+    }
+
+    var ocrAlwaysOnTop: Bool {
+        get { defaults.object(forKey: Key.ocrAlwaysOnTop) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.ocrAlwaysOnTop) }
+    }
 
     /// Explicit mllm_server path; empty = auto (well-known install
     /// location, then the server bundled inside AuraShot.app).

@@ -7,6 +7,7 @@ final class ToolStripView: NSView {
     enum Action {
         case tool(AnnotationTool)
         case undo
+        case redo
         case clearAll
         case ocr
         case scrolling
@@ -41,6 +42,7 @@ final class ToolStripView: NSView {
         .button(symbol: "1.circle.fill", tip: "序号", action: .tool(.step)),
         .separator,
         .button(symbol: "arrow.uturn.backward", tip: "撤销 (⌘Z)", action: .undo),
+        .button(symbol: "arrow.uturn.forward", tip: "重做 (⇧⌘Z)", action: .redo),
         .button(symbol: "trash", tip: "清空标注", action: .clearAll),
         .separator,
         .button(symbol: "xmark", tip: "取消 (Esc)", action: .cancel),
@@ -103,6 +105,18 @@ final class ToolStripView: NSView {
         }
     }
 
+    func updateHistory(canUndo: Bool, canRedo: Bool, hasAnnotations: Bool) {
+        for (index, item) in items.enumerated() {
+            guard let button = buttons[index], case let .button(_, _, action) = item else { continue }
+            switch action {
+            case .undo: button.isEnabled = canUndo
+            case .redo: button.isEnabled = canRedo
+            case .clearAll: button.isEnabled = hasAnnotations
+            default: break
+            }
+        }
+    }
+
     private func buildButtons() {
         var x = padding
         let y = (stripHeight - buttonSize.height) / 2
@@ -146,6 +160,7 @@ final class ToolStripView: NSView {
             }
         }
         updateButtonStyles()
+        updateHistory(canUndo: false, canRedo: false, hasAnnotations: false)
     }
 
     /// A hand-drawn Latin "A" in the same optical size/thinness as

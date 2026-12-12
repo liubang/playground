@@ -21,7 +21,7 @@ enum AnnotationTool: String, CaseIterable {
 /// Rendering draws into the CURRENT NSGraphicsContext, so the same
 /// code path serves both the on-screen overlay and offscreen export
 /// (ImageCompositor sets up a bitmap context with the right transform).
-struct Annotation {
+struct Annotation: Equatable {
     var tool: AnnotationTool
     var start: CGPoint
     var end: CGPoint
@@ -67,6 +67,69 @@ struct Annotation {
         }
     }
 
+    /// Bounds used by selection chrome and eight-handle resizing. A small
+    /// margin makes horizontal/vertical strokes draggable; text measures its
+    /// real glyph run instead of relying on the original click endpoint.
+    var selectionRect: CGRect {
+        if tool == .text {
+            let font = fontName.flatMap { NSFont(name: $0, size: fontSize) }
+                ?? NSFont.boldSystemFont(ofSize: fontSize)
+            let size = (text as NSString).size(withAttributes: [.font: font])
+            return CGRect(origin: start, size: size).insetBy(dx: -4, dy: -4)
+        }
+        return rect.insetBy(dx: -4, dy: -4)
+    }
+
+    /// Resizes geometry from one selection box to another. Text scales its
+    /// font, step markers only move, and other annotations affine-map their
+    /// points. Mosaic keeps its separate pixel-patch resize path.
+    func resized(from src: CGRect, to dst: CGRect) -> Annotation {
+        guard src.width > 0, src.height > 0 else { return self }
+        if tool == .step {
+            var copy = self
+            copy.start = CGPoint(x: dst.midX, y: dst.midY)
+            copy.end = copy.start
+            return copy
+        }
+        var copy = self
+        if tool == .text {
+            let widthRatio = dst.width / src.width
+            let heightRatio = dst.height / src.height
+            let widthChanged = abs(widthRatio - 1) > 0.001
+            let heightChanged = abs(heightRatio - 1) > 0.001
+            let scale: CGFloat = switch (widthChanged, heightChanged) {
+            case (true, false): widthRatio
+            case (false, true): heightRatio
+            default: min(widthRatio, heightRatio)
+            }
+            copy.fontSize = max(6, fontSize * max(0.1, scale))
+            let measured = copy.selectionRect
+            let leftMoved = abs(dst.minX - src.minX) > 0.001
+            let rightMoved = abs(dst.maxX - src.maxX) > 0.001
+            let bottomMoved = abs(dst.minY - src.minY) > 0.001
+            let topMoved = abs(dst.maxY - src.maxY) > 0.001
+            let x = if leftMoved, !rightMoved {
+                dst.maxX - measured.width + 4
+            } else if rightMoved, !leftMoved {
+                dst.minX + 4
+            } else {
+                dst.midX - measured.width / 2 + 4
+            }
+            let y = if bottomMoved, !topMoved {
+                dst.maxY - measured.height + 4
+            } else if topMoved, !bottomMoved {
+                dst.minY + 4
+            } else {
+                dst.midY - measured.height / 2 + 4
+            }
+            copy.start = CGPoint(x: x, y: y)
+            copy.end = copy.start
+            return copy
+        }
+        copy = mapped(from: src, to: dst)
+        return copy
+    }
+
     /// Freehand strokes decimate samples closer than this (points) —
     /// unthrottled mouseDragged delivery would otherwise grow the
     /// point list without bound and every redraw re-strokes all of it.
@@ -108,6 +171,36 @@ struct Annotation {
         copy.end = map(end)
         copy.points = points.map(map)
         return copy
+    }
+
+    /// Generous point hit-testing for moving existing annotations. Text
+    /// measures its glyphs because its start/end points are only a baseline.
+    func hitTest(_ point: CGPoint, tolerance: CGFloat = 7) -> Bool {
+        switch tool {
+        case .line, .arrow:
+            return Self.distance(point, toSegmentFrom: start, to: end) <= tolerance + lineWidth / 2
+        case .freehand:
+            guard points.count > 1 else { return false }
+            return zip(points, points.dropFirst()).contains {
+                Self.distance(point, toSegmentFrom: $0, to: $1) <= tolerance + lineWidth / 2
+            }
+        case .text:
+            let font = fontName.flatMap { NSFont(name: $0, size: fontSize) }
+                ?? NSFont.boldSystemFont(ofSize: fontSize)
+            let size = (text as NSString).size(withAttributes: [.font: font])
+            return CGRect(origin: start, size: size).insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+        default:
+            return rect.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+        }
+    }
+
+    private static func distance(_ point: CGPoint, toSegmentFrom start: CGPoint, to end: CGPoint) -> CGFloat {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let lengthSquared = dx * dx + dy * dy
+        guard lengthSquared > 0 else { return hypot(point.x - start.x, point.y - start.y) }
+        let t = min(1, max(0, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared))
+        return hypot(point.x - start.x - t * dx, point.y - start.y - t * dy)
     }
 
     func draw() {
