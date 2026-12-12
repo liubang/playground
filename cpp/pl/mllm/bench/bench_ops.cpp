@@ -151,6 +151,53 @@ void bench_gemv_f32(Backend& backend, int out_dim, int in_dim) {
                 bytes / (ms / 1e3) / 1e9);
 }
 
+void bench_gemv_f16(Backend& backend, int out_dim, int in_dim) {
+    static std::vector<BenchWeight> pool;
+    auto& w = pool.emplace_back(HostBuf::alloc({out_dim, in_dim}, DType::kF16),
+                                "f16_" + std::to_string(out_dim) + "x" + std::to_string(in_dim));
+    auto x = HostBuf::alloc({1, in_dim}, DType::kF32);
+    auto out = HostBuf::alloc({1, out_dim}, DType::kF32);
+    x.fill_random(1);
+    {
+        std::mt19937 rng(2);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        auto* dst = static_cast<uint16_t*>(w.buf.view.data());
+        const int64_t n = static_cast<int64_t>(out_dim) * in_dim;
+        for (int64_t i = 0; i < n; ++i) {
+            dst[static_cast<size_t>(i)] = fp32_to_fp16(dist(rng));
+        }
+    }
+
+    std::array names = {std::string_view{w.name}};
+    std::array<TensorView, 1> views = {w.buf.view};
+    if (!backend.ImportWeights(views, names).ok()) {
+        std::fprintf(stderr, "gemv f16: import failed\n");
+        return;
+    }
+
+    constexpr int kReps = 64;
+    const double chain_ms =
+        bench_ms(
+            [&] {
+                for (int r = 0; r < kReps; ++r) {
+                    auto s = backend.MatMul(out.view, x.view, w.name);
+                    if (!s.ok()) {
+                        std::fprintf(stderr, "gemv f16 chain failed: %s\n", s.message.c_str());
+                    }
+                }
+                sync_backend(backend);
+            },
+            20) /
+        kReps;
+
+    const double bytes = (static_cast<double>(out_dim) * in_dim + in_dim + out_dim) * 2.0;
+    std::printf("gemv f16  %6d x %-6d : %9.3f ms  %8.1f GB/s (chained)\n",
+                out_dim,
+                in_dim,
+                chain_ms,
+                bytes / (chain_ms / 1e3) / 1e9);
+}
+
 void bench_gemv_q8_0(Backend& backend, int out_dim, int in_dim) {
     static std::vector<BenchWeight> pool;
     auto& w = pool.emplace_back(HostBuf::alloc({out_dim, in_dim}, DType::kQ8_0),
@@ -490,6 +537,15 @@ int main(int argc, char** argv) {
     for (auto [o, i] : std::vector<std::pair<int, int>>{
              {4096, 4096}, {11008, 4096}, {4096, 11008}, {32000, 4096}}) {
         bench_gemv_f32(*backend, o, i);
+    }
+    std::printf("# gemv f16 qwen3-0.6B / PaddleOCR-VL decode shapes\n");
+    for (auto [o, i] : std::vector<std::pair<int, int>>{{2048, 1024},
+                                                        {1024, 1024},
+                                                        {1024, 2048},
+                                                        {3072, 1024},
+                                                        {1024, 3072},
+                                                        {103424, 1024}}) {
+        bench_gemv_f16(*backend, o, i);
     }
     std::printf("# gemv q8_0 fused dequant (metal decode path)\n");
     for (auto [o, i] : std::vector<std::pair<int, int>>{

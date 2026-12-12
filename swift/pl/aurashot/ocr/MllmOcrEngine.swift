@@ -598,16 +598,19 @@ final class MllmOcrEngine: OcrEngine, @unchecked Sendable {
     }
 
     /// Separated from Settings so discovery order can be tested with empty
-    /// fixture files rather than multi-GB checkpoints.
+    /// fixture files rather than multi-GB checkpoints. A pure Q8_0 LM halves
+    /// decode bandwidth; the BF16 LM remains the fallback when Q8_0 is absent.
     static func resolveModels(in dirs: [String]) throws -> (model: String, mmproj: String) {
         for version in ["1.8", "1.6"] {
             for dir in dirs {
-                let model = dir + "/PaddleOCR-VL-\(version)-GGUF.gguf"
-                let mmproj = dir + "/PaddleOCR-VL-\(version)-GGUF-mmproj.gguf"
-                if FileManager.default.fileExists(atPath: model),
-                   FileManager.default.fileExists(atPath: mmproj)
-                {
-                    return (model, mmproj)
+                let stem = dir + "/PaddleOCR-VL-\(version)-GGUF"
+                let mmproj = stem + "-mmproj.gguf"
+                for model in [stem + "-Q8_0.gguf", stem + ".gguf"] {
+                    if FileManager.default.fileExists(atPath: model),
+                       FileManager.default.fileExists(atPath: mmproj)
+                    {
+                        return (model, mmproj)
+                    }
                 }
             }
         }

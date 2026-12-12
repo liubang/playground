@@ -282,6 +282,22 @@ TEST(ResizeBicubicTest, RejectsBadInput) {
     EXPECT_FALSE(ResizeBicubic(invalid, 4, 4).ok());
 }
 
+TEST(ResizeBicubicTest, ParallelResizeIsDeterministic) {
+    Image src;
+    src.width = 317;
+    src.height = 241;
+    src.pixels.resize(static_cast<size_t>(src.width) * src.height * 3);
+    for (size_t i = 0; i < src.pixels.size(); ++i) {
+        src.pixels[i] = static_cast<float>((i * 37 + i / 11) % 251) / 251.0f;
+    }
+
+    auto first = ResizeBicubic(src, 641, 479);
+    auto second = ResizeBicubic(src, 641, 479);
+    ASSERT_TRUE(first.ok());
+    ASSERT_TRUE(second.ok());
+    EXPECT_EQ(first.value().pixels, second.value().pixels);
+}
+
 // ---------------------------------------------------------------------------
 // NormalizeInPlace
 // ---------------------------------------------------------------------------

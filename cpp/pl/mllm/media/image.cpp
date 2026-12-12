@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -141,13 +142,14 @@ Image resize_bicubic_1d(const Image& src, int32_t dst_w, int32_t dst_h, bool hor
     const double filter_scale = std::max(1.0, scale);
     const double support = 2.0 * filter_scale;
 
+    std::vector<std::vector<std::pair<int32_t, float>>> tap_table(static_cast<size_t>(n_dst));
     for (int32_t d = 0; d < n_dst; ++d) {
         const double center = (static_cast<double>(d) + 0.5) * scale;
         const int32_t lo = std::max(0, static_cast<int32_t>(std::ceil(center - support)));
         const int32_t hi = std::min(n_src, static_cast<int32_t>(std::floor(center + support)) + 1);
 
         // Gather + normalize the kernel weights for this output coordinate.
-        std::vector<std::pair<int32_t, float>> taps;
+        auto& taps = tap_table[static_cast<size_t>(d)];
         taps.reserve(static_cast<size_t>(std::max(0, hi - lo)));
         float wsum = 0.0f;
         for (int32_t s = lo; s < hi; ++s) {
@@ -163,24 +165,68 @@ Image resize_bicubic_1d(const Image& src, int32_t dst_w, int32_t dst_h, bool hor
                 wgt /= wsum;
             }
         }
+    }
 
-        const int32_t sweep = horizontal ? src.height : dst_w;
-        for (int32_t other = 0; other < sweep; ++other) {
-            const int32_t oy = horizontal ? other : d;
-            const int32_t ox = horizontal ? d : other;
-            float* dst = out.pixels.data() + (static_cast<size_t>(oy) * static_cast<size_t>(dst_w) +
-                                              static_cast<size_t>(ox)) *
-                                                 3;
-            for (int32_t c = 0; c < 3; ++c) {
-                double acc = 0.0;
-                for (const auto& [idx, wgt] : taps) {
-                    const int32_t sy = horizontal ? other : idx;
-                    const int32_t sx = horizontal ? idx : other;
-                    acc += static_cast<double>(wgt) * static_cast<double>(src.row(sy)[sx * 3 + c]);
+    // Render contiguous output rows in both passes. The horizontal pass used
+    // to visit one output column at a time, which thrashed both source and
+    // destination cache lines. Each output still performs exactly the same
+    // f64 accumulation in the same tap order, so parallelism is bit-exact.
+    const int32_t outer_count = horizontal ? src.height : n_dst;
+    const int32_t inner_count = horizontal ? n_dst : dst_w;
+    auto render_rows = [&](int32_t outer_begin, int32_t outer_end) {
+        for (int32_t outer = outer_begin; outer < outer_end; ++outer) {
+            for (int32_t inner = 0; inner < inner_count; ++inner) {
+                const int32_t d = horizontal ? inner : outer;
+                const int32_t other = horizontal ? outer : inner;
+                const int32_t oy = horizontal ? other : d;
+                const int32_t ox = horizontal ? d : other;
+                float* dst =
+                    out.pixels.data() + (static_cast<size_t>(oy) * static_cast<size_t>(dst_w) +
+                                         static_cast<size_t>(ox)) *
+                                            3;
+                const auto& taps = tap_table[static_cast<size_t>(d)];
+                for (int32_t c = 0; c < 3; ++c) {
+                    double acc = 0.0;
+                    for (const auto& [idx, wgt] : taps) {
+                        const int32_t sy = horizontal ? other : idx;
+                        const int32_t sx = horizontal ? idx : other;
+                        acc +=
+                            static_cast<double>(wgt) * static_cast<double>(src.row(sy)[sx * 3 + c]);
+                    }
+                    dst[c] = static_cast<float>(acc);
                 }
-                dst[c] = static_cast<float>(acc);
             }
         }
+    };
+
+    constexpr size_t kParallelPixelThreshold = 256 * 256;
+    const size_t output_pixels = static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h);
+    const unsigned int hardware_threads = std::thread::hardware_concurrency();
+    const int32_t available_threads =
+        hardware_threads == 0 ? 1 : static_cast<int32_t>(hardware_threads);
+    int32_t thread_count = std::min<int32_t>(8, available_threads);
+    thread_count = std::min(thread_count, outer_count);
+    if (output_pixels < kParallelPixelThreshold || thread_count <= 1) {
+        render_rows(0, outer_count);
+        return out;
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(thread_count - 1));
+    const int32_t rows_per_worker = (outer_count + thread_count - 1) / thread_count;
+    for (int32_t i = 0; i < thread_count - 1; ++i) {
+        const int32_t begin = i * rows_per_worker;
+        const int32_t end = std::min(begin + rows_per_worker, outer_count);
+        if (begin < end) {
+            workers.emplace_back(render_rows, begin, end);
+        }
+    }
+    const int32_t main_begin = (thread_count - 1) * rows_per_worker;
+    if (main_begin < outer_count) {
+        render_rows(main_begin, outer_count);
+    }
+    for (auto& worker : workers) {
+        worker.join();
     }
     return out;
 }

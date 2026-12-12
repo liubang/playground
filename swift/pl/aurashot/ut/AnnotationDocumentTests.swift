@@ -423,6 +423,31 @@ final class OcrReadingOrderTests: XCTestCase {
         XCTAssertTrue(resolved.mmproj.hasSuffix("PaddleOCR-VL-1.6-GGUF-mmproj.gguf"))
     }
 
+    func testModelResolutionPrefersQ8AndFallsBackToBf16() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aurashot-model-q8-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let stem = "PaddleOCR-VL-1.8-GGUF"
+        for name in [stem + ".gguf", stem + "-mmproj.gguf"] {
+            let path = directory.appendingPathComponent(name).path
+            XCTAssertTrue(FileManager.default.createFile(atPath: path, contents: Data()))
+        }
+        var resolved = try MllmOcrEngine.resolveModels(in: [directory.path])
+        XCTAssertTrue(resolved.model.hasSuffix(stem + ".gguf"))
+
+        let q8 = directory.appendingPathComponent(stem + "-Q8_0.gguf")
+        XCTAssertTrue(FileManager.default.createFile(atPath: q8.path, contents: Data()))
+        resolved = try MllmOcrEngine.resolveModels(in: [directory.path])
+        XCTAssertEqual(resolved.model, q8.path)
+        XCTAssertTrue(resolved.mmproj.hasSuffix(stem + "-mmproj.gguf"))
+
+        try FileManager.default.removeItem(at: q8)
+        resolved = try MllmOcrEngine.resolveModels(in: [directory.path])
+        XCTAssertTrue(resolved.model.hasSuffix(stem + ".gguf"))
+    }
+
     func testUnicodeAndVeryLongRemapsPreserveFullText() {
         let blocks = [
             block("Hello", x: 10, y: 10),
