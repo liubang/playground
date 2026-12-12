@@ -23,8 +23,9 @@
 #
 # Requirements (the test SKIPS with exit 0 when absent):
 #   - mllm_cli (arg $1, or ../cli/mllm_cli relative to this script)
-#   - python3 + Pillow, and the image generator (arg $2, auto-detected in
-#     the repo layout / bazel runfiles otherwise)
+#   - Python + Pillow (standalone runs use $PYTHON or python3) and the
+#     image generator (arg $2, auto-detected in the repo layout / runfiles;
+#     arg $3 supplies the executable, hermetic generator under Bazel)
 #   - model files under $MLLM_MODELS_DIR (default /tmp/mllm_models):
 #       paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF.gguf
 #       paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF-mmproj.gguf
@@ -36,6 +37,8 @@
 set -uo pipefail
 
 BACKEND="${BACKEND:-metal}"
+PYTHON="${PYTHON:-python3}"
+GEN_RUNNER="${3:-}"
 
 MLLM_CLI="${1:-}"
 if [[ -z "$MLLM_CLI" ]]; then
@@ -60,8 +63,8 @@ if [[ -z "$GEN_SCRIPT" || ! -f "$GEN_SCRIPT" ]]; then
     echo "SKIP: gen_doc_images.py not found"
     exit 0
 fi
-if ! python3 -c "import PIL" 2>/dev/null; then
-    echo "SKIP: python3 + Pillow not available"
+if [[ -z "$GEN_RUNNER" ]] && ! "$PYTHON" -c "import PIL" 2>/dev/null; then
+    echo "SKIP: Python + Pillow not available via $PYTHON"
     exit 0
 fi
 
@@ -98,7 +101,11 @@ LONGP="OCR: The quick brown fox jumps over the lazy dog. Invoices total one thou
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-python3 "$GEN_SCRIPT" "$WORK" >/dev/null
+if [[ -n "$GEN_RUNNER" ]]; then
+    "$GEN_RUNNER" "$WORK" >/dev/null
+else
+    "$PYTHON" "$GEN_SCRIPT" "$WORK" >/dev/null
+fi
 
 failures=0
 cases=0

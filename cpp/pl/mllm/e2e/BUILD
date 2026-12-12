@@ -37,8 +37,10 @@ sh_test(
     args = [
         "$(rootpath //cpp/pl/mllm/cli:mllm_cli)",
         "$(rootpath //cpp/pl/mllm/bench:testdata/gen_doc_images.py)",
+        "$(rootpath //cpp/pl/mllm/bench:gen_doc_images)",
     ],
     data = [
+        "//cpp/pl/mllm/bench:gen_doc_images",
         "//cpp/pl/mllm/bench:testdata/gen_doc_images.py",
         "//cpp/pl/mllm/cli:mllm_cli",
     ],

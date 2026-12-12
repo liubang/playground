@@ -15,14 +15,25 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/29 22:15
 
+load("@pip//:requirements.bzl", "requirement")
 load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_python//python:defs.bzl", "py_binary")
 load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
 
 package(default_visibility = ["//visibility:public"])
 
 # Deterministic OCR test-image generator, consumed by the e2e golden
-# regression (//cpp/pl/mllm/e2e:e2e_golden_ocr).
+# regression (//cpp/pl/mllm/e2e:e2e_golden_ocr). Ship Pillow in runfiles:
+# the Bazel test environment does not inherit the host's Python packages.
 exports_files(["testdata/gen_doc_images.py"])
+
+py_binary(
+    name = "gen_doc_images",
+    srcs = ["testdata/gen_doc_images.py"],
+    legacy_create_init = 0,
+    main = "testdata/gen_doc_images.py",
+    deps = [requirement("pillow")],
+)
 
 # End-to-end decode benchmark (SPEC §13.1): prefill/decode throughput, tok/s,
 # peak RSS, backend, git commit.
