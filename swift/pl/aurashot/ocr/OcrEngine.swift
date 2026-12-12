@@ -24,6 +24,19 @@ struct OcrTextMapping {
     var ranges: [NSRange]
 }
 
+/// A Live Text drag expressed in the same UTF-16 coordinates as NSTextView.
+/// Each block also carries its local range so the preview can highlight only
+/// the dragged portion rather than painting every intersected block wholesale.
+struct OcrLiveTextSelection {
+    struct BlockSelection {
+        let index: Int
+        let range: NSRange
+    }
+
+    let textRange: NSRange
+    let blocks: [BlockSelection]
+}
+
 /// Keeps OCR geometry attached to the right text while a model or the user
 /// edits the recognized string. Ranges and diff offsets are UTF-16, matching
 /// NSString/NSTextView rather than Swift Character counts.
@@ -44,6 +57,138 @@ enum OcrTextMapper {
             }
         }
         return (text, ranges)
+    }
+
+    static func lineRanges(for text: String) -> [NSRange] {
+        let lines = text.components(separatedBy: "\n")
+        var ranges: [NSRange] = []
+        var location = 0
+        for (index, line) in lines.enumerated() {
+            ranges.append(NSRange(location: location, length: line.utf16.count))
+            location += line.utf16.count + (index == lines.indices.last ? 0 : 1)
+        }
+        return ranges
+    }
+
+    /// Converts the normal capture overlay's AppKit coordinates to the
+    /// top-left-origin crop pixels used by Vision. Keeping this transform pure
+    /// makes the Retina scaling and y-flip testable without a screen window.
+    static func canvasPointToImage(
+        _ point: CGPoint,
+        selection: CGRect,
+        cropSize: CGSize,
+    ) -> CGPoint? {
+        guard selection.width > 0, selection.height > 0,
+              cropSize.width > 0, cropSize.height > 0
+        else { return nil }
+        return CGPoint(
+            x: (point.x - selection.minX) / selection.width * cropSize.width,
+            y: (selection.maxY - point.y) / selection.height * cropSize.height,
+        )
+    }
+
+    static func imageRectToCanvas(
+        _ rect: CGRect,
+        selection: CGRect,
+        cropSize: CGSize,
+    ) -> CGRect? {
+        guard selection.width > 0, selection.height > 0,
+              cropSize.width > 0, cropSize.height > 0
+        else { return nil }
+        let scaleX = selection.width / cropSize.width
+        let scaleY = selection.height / cropSize.height
+        return CGRect(
+            x: selection.minX + rect.minX * scaleX,
+            y: selection.maxY - rect.maxY * scaleY,
+            width: rect.width * scaleX,
+            height: rect.height * scaleY,
+        )
+    }
+
+    /// Hit-tests a block in image pixels. A small slop makes thin Vision boxes
+    /// easier to grab; during a drag the nearest block is used so leaving a box
+    /// or the image does not truncate the selection.
+    static func blockIndex(
+        at point: CGPoint,
+        in blocks: [OcrBlock],
+        allowsNearest: Bool = false,
+    ) -> Int? {
+        if let hit = blocks.indices.first(where: {
+            blocks[$0].rect.insetBy(dx: -3, dy: -3).contains(point)
+        }) {
+            return hit
+        }
+        guard allowsNearest else { return nil }
+        return blocks.indices.min { lhs, rhs in
+            func distanceSquared(_ index: Int) -> CGFloat {
+                let rect = blocks[index].rect
+                let dx = max(0, max(rect.minX - point.x, point.x - rect.maxX))
+                let dy = max(0, max(rect.minY - point.y, point.y - rect.maxY))
+                return dx * dx + dy * dy
+            }
+            return distanceSquared(lhs) < distanceSquared(rhs)
+        }
+    }
+
+    static func liveTextSelection(
+        blocks: [OcrBlock],
+        ranges: [NSRange],
+        start: CGPoint,
+        end: CGPoint,
+    ) -> OcrLiveTextSelection? {
+        guard !blocks.isEmpty, blocks.count == ranges.count,
+              let startPosition = liveTextPosition(at: start, blocks: blocks, ranges: ranges),
+              let endPosition = liveTextPosition(at: end, blocks: blocks, ranges: ranges)
+        else { return nil }
+        let lower = min(startPosition, endPosition)
+        let upper = max(startPosition, endPosition)
+        var selectedBlocks: [OcrLiveTextSelection.BlockSelection] = []
+        for (index, range) in ranges.enumerated() {
+            let start = max(lower, range.location)
+            let end = min(upper, NSMaxRange(range))
+            guard end > start else { continue }
+            selectedBlocks.append(.init(
+                index: index,
+                range: NSRange(location: start - range.location, length: end - start),
+            ))
+        }
+        return OcrLiveTextSelection(
+            textRange: NSRange(location: lower, length: upper - lower),
+            blocks: selectedBlocks,
+        )
+    }
+
+    private static func liveTextPosition(
+        at point: CGPoint,
+        blocks: [OcrBlock],
+        ranges: [NSRange],
+    ) -> Int? {
+        guard let index = blockIndex(at: point, in: blocks, allowsNearest: true) else { return nil }
+        let block = blocks[index]
+        let local = liveTextOffset(at: point, in: block)
+        return ranges[index].location + local
+    }
+
+    private static func liveTextOffset(at point: CGPoint, in block: OcrBlock) -> Int {
+        let ranges = lineRanges(for: block.text)
+        guard !ranges.isEmpty, block.rect.width > 0, block.rect.height > 0 else { return 0 }
+        let xRatio = min(1, max(0, (point.x - block.rect.minX) / block.rect.width))
+        let yRatio = min(1, max(0, (point.y - block.rect.minY) / block.rect.height))
+        let lineIndex = min(ranges.count - 1, Int(yRatio * CGFloat(ranges.count)))
+        let lineRange = ranges[lineIndex]
+        let line = (block.text as NSString).substring(with: lineRange) as NSString
+        let rawOffset = Int((CGFloat(line.length) * xRatio).rounded())
+        return lineRange.location + composedOffset(rawOffset, in: line)
+    }
+
+    private static func composedOffset(_ offset: Int, in text: NSString) -> Int {
+        let offset = min(max(0, offset), text.length)
+        guard offset > 0, offset < text.length else { return offset }
+        let sequence = text.rangeOfComposedCharacterSequence(at: offset)
+        let lower = sequence.location
+        let upper = NSMaxRange(sequence)
+        guard lower < offset else { return offset }
+        return offset - lower < upper - offset ? lower : upper
     }
 
     static func remap(

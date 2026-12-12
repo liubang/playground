@@ -140,6 +140,117 @@ final class OcrImagePreprocessorTests: XCTestCase {
     }
 }
 
+final class LiveTextSelectionTests: XCTestCase {
+    private func block(_ text: String, y: CGFloat, height: CGFloat = 20, width: CGFloat = 100) -> OcrBlock {
+        OcrBlock(
+            rect: CGRect(x: 0, y: y, width: width, height: height),
+            text: text,
+            kind: .text,
+            confidence: 1,
+        )
+    }
+
+    func testSingleBlockDragSelectsPartialUTF16Range() throws {
+        let blocks = [block("ABCDEF", y: 0, width: 600)]
+        let layout = OcrTextMapper.layout(for: blocks)
+        let selection = OcrTextMapper.liveTextSelection(
+            blocks: blocks,
+            ranges: layout.ranges,
+            start: CGPoint(x: 50, y: 10),
+            end: CGPoint(x: 450, y: 10),
+        )
+        XCTAssertEqual(selection?.textRange, NSRange(location: 1, length: 4))
+        XCTAssertEqual(try (layout.text as NSString).substring(with: XCTUnwrap(selection?.textRange)), "BCDE")
+        XCTAssertEqual(selection?.blocks.first?.range, NSRange(location: 1, length: 4))
+    }
+
+    func testCrossBlockAndBackwardDragProduceSameContinuousRange() throws {
+        let blocks = [block("Hello", y: 0), block("World", y: 30)]
+        let layout = OcrTextMapper.layout(for: blocks)
+        let start = CGPoint(x: 50, y: 10)
+        let end = CGPoint(x: 50, y: 40)
+        let forward = OcrTextMapper.liveTextSelection(
+            blocks: blocks, ranges: layout.ranges, start: start, end: end,
+        )
+        let backward = OcrTextMapper.liveTextSelection(
+            blocks: blocks, ranges: layout.ranges, start: end, end: start,
+        )
+        XCTAssertEqual(forward?.textRange, NSRange(location: 3, length: 6))
+        XCTAssertEqual(backward?.textRange, forward?.textRange)
+        XCTAssertEqual(try (layout.text as NSString).substring(with: XCTUnwrap(forward?.textRange)), "lo\nWor")
+        XCTAssertEqual(forward?.blocks.map(\.index), [0, 1])
+        XCTAssertEqual(forward?.blocks.map(\.range), [
+            NSRange(location: 3, length: 2),
+            NSRange(location: 0, length: 3),
+        ])
+    }
+
+    func testMultilineBlockTracksVerticalLinePosition() throws {
+        let blocks = [block("AB\nCD", y: 0, height: 40)]
+        let layout = OcrTextMapper.layout(for: blocks)
+        let selection = OcrTextMapper.liveTextSelection(
+            blocks: blocks,
+            ranges: layout.ranges,
+            start: CGPoint(x: 0, y: 0),
+            end: CGPoint(x: 100, y: 39),
+        )
+        XCTAssertEqual(selection?.textRange, NSRange(location: 0, length: 5))
+        XCTAssertEqual(try (layout.text as NSString).substring(with: XCTUnwrap(selection?.textRange)), "AB\nCD")
+    }
+
+    func testSelectionNeverSplitsComposedCharacter() throws {
+        let blocks = [block("A😀B", y: 0, width: 400)]
+        let layout = OcrTextMapper.layout(for: blocks)
+        let selection = OcrTextMapper.liveTextSelection(
+            blocks: blocks,
+            ranges: layout.ranges,
+            start: CGPoint(x: 100, y: 10),
+            end: CGPoint(x: 200, y: 10),
+        )
+        XCTAssertEqual(selection?.textRange, NSRange(location: 1, length: 2))
+        XCTAssertEqual(try (layout.text as NSString).substring(with: XCTUnwrap(selection?.textRange)), "😀")
+    }
+
+    func testCaptureCanvasMappingFlipsYAndScalesRetinaPixels() throws {
+        let selection = CGRect(x: 40, y: 50, width: 200, height: 100)
+        let crop = CGSize(width: 400, height: 200)
+        let pixel = try XCTUnwrap(OcrTextMapper.canvasPointToImage(
+            CGPoint(x: 65, y: 140),
+            selection: selection,
+            cropSize: crop,
+        ))
+        XCTAssertEqual(pixel, CGPoint(x: 50, y: 20))
+
+        let imageRect = CGRect(x: 20, y: 40, width: 100, height: 50)
+        let viewRect = try XCTUnwrap(OcrTextMapper.imageRectToCanvas(
+            imageRect,
+            selection: selection,
+            cropSize: crop,
+        ))
+        XCTAssertEqual(viewRect, CGRect(x: 50, y: 105, width: 50, height: 25))
+        let roundTrip = try XCTUnwrap(OcrTextMapper.canvasPointToImage(
+            CGPoint(x: viewRect.midX, y: viewRect.midY),
+            selection: selection,
+            cropSize: crop,
+        ))
+        XCTAssertEqual(roundTrip.x, imageRect.midX, accuracy: 0.0001)
+        XCTAssertEqual(roundTrip.y, imageRect.midY, accuracy: 0.0001)
+    }
+
+    func testCaptureCanvasMappingRejectsDegenerateGeometry() {
+        XCTAssertNil(OcrTextMapper.canvasPointToImage(
+            .zero,
+            selection: .zero,
+            cropSize: CGSize(width: 100, height: 100),
+        ))
+        XCTAssertNil(OcrTextMapper.imageRectToCanvas(
+            CGRect(x: 0, y: 0, width: 10, height: 10),
+            selection: CGRect(x: 0, y: 0, width: 100, height: 100),
+            cropSize: .zero,
+        ))
+    }
+}
+
 final class OcrReadingOrderTests: XCTestCase {
     private func block(
         _ text: String,

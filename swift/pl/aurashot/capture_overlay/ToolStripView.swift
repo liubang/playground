@@ -50,7 +50,7 @@ final class ToolStripView: NSView {
         .separator,
         .button(symbol: "xmark", tip: "取消 (Esc)", action: .cancel),
         .button(symbol: "rectangle.expand.vertical", tip: "滚动截图", action: .scrolling),
-        .button(symbol: "text.viewfinder", tip: "识别文字 (OCR)", action: .ocr),
+        .button(symbol: "text.viewfinder", tip: "高级文字校对 (OCR)", action: .ocr),
         .button(symbol: "square.and.arrow.down", tip: "保存到文件 (⌘S)", action: .save),
         .button(symbol: "pin", tip: "贴图 (⌘P)", action: .pin),
         .button(symbol: "checkmark", tip: "复制到剪贴板并关闭 (⏎)", action: .done),
@@ -62,6 +62,8 @@ final class ToolStripView: NSView {
     private let stripHeight: CGFloat = 46
     private var buttons: [Int: NSButton] = [:]
     private var hoveredButton: NSButton?
+    private var scrollingConfirmation = false
+    private var liveTextConfirmation = false
 
     override var intrinsicContentSize: CGSize {
         var width = padding * 2
@@ -98,15 +100,41 @@ final class ToolStripView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    /// A dedicated scrolling hotkey turns the primary confirmation button
-    /// into Start instead of leaving a misleading Copy icon in that mode.
+    /// Scrolling capture and Live Text temporarily change what the primary
+    /// button confirms. Both states share one renderer so leaving Live Text
+    /// cannot accidentally erase the scrolling mode (or vice versa).
     func setScrollingConfirmation(_ scrolling: Bool) {
+        scrollingConfirmation = scrolling
+        updatePrimaryButton()
+    }
+
+    func setLiveTextConfirmation(_ liveText: Bool) {
+        liveTextConfirmation = liveText
+        updatePrimaryButton()
+    }
+
+    private func updatePrimaryButton() {
         for (index, item) in items.enumerated() {
             guard case .button(_, _, .done) = item,
                   let button = buttons[index] else { continue }
-            let tip = scrolling ? "开始滚动截图 (⏎)" : "复制到剪贴板并关闭 (⏎)"
-            button.image = Self.symbolImage(scrolling ? "play" : "checkmark", description: tip)
-            button.attributedTitle = Self.primaryTitle(scrolling ? "开始" : "复制")
+            let tip: String
+            let title: String
+            let symbol: String
+            if liveTextConfirmation {
+                tip = "复制所选文字并关闭 (⏎)"
+                title = "复制"
+                symbol = "checkmark"
+            } else if scrollingConfirmation {
+                tip = "开始滚动截图 (⏎)"
+                title = "开始"
+                symbol = "play"
+            } else {
+                tip = "复制图片到剪贴板并关闭 (⏎)"
+                title = "复制"
+                symbol = "checkmark"
+            }
+            button.image = Self.symbolImage(symbol, description: tip)
+            button.attributedTitle = Self.primaryTitle(title)
             button.toolTip = tip
             button.setAccessibilityLabel(tip)
         }

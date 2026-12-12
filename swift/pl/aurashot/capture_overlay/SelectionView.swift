@@ -85,6 +85,29 @@ final class SelectionView: NSView {
     private var activeTool: AnnotationTool?
     private var selectedAnnotationIndex: Int?
     private var editingTextIndex: Int?
+    private var scrollingConfirmation = false
+
+    /// Live Text stays in crop-pixel coordinates (top-left origin), just like
+    /// Vision's OCR result. Only drawing and hit-testing cross into AppKit's
+    /// bottom-left view coordinates. Keeping the source space intact lets the
+    /// same UTF-16 mapper serve both this canvas and the proofreading window.
+    private struct LiveTextState {
+        let blocks: [OcrBlock]
+        let ranges: [NSRange]
+        let text: String
+        let cropSize: CGSize
+        var selection: OcrLiveTextSelection?
+    }
+
+    private var liveTextState: LiveTextState?
+    private var liveTextMode = false
+    private var liveTextLoading = false
+    private var liveTextTask: Task<Void, Never>?
+    private var liveTextGeneration = 0
+    private var liveTextAnchor: Int?
+    private var liveTextDragStart: CGPoint?
+    private var liveTextDragging = false
+    private var liveTextHighlightedBlock: Int?
 
     /// Index of the still-editable mosaic region (dotted outline +
     /// 8 handles). Set when a mosaic drag commits; cleared when the
@@ -115,6 +138,30 @@ final class SelectionView: NSView {
 
     var currentAutoSnapDepth: Int {
         snapPolicy.depth
+    }
+
+    var isLiveTextActive: Bool {
+        liveTextMode
+    }
+
+    var isRecognizingLiveText: Bool {
+        liveTextLoading
+    }
+
+    var currentLiveText: String? {
+        liveTextState?.text
+    }
+
+    var currentLiveTextBlocks: [OcrBlock] {
+        liveTextState?.blocks ?? []
+    }
+
+    var currentLiveTextCropSize: CGSize {
+        liveTextState?.cropSize ?? .zero
+    }
+
+    var currentLiveTextSelection: OcrLiveTextSelection? {
+        liveTextState?.selection
     }
 
     // MARK: - Subviews
@@ -176,9 +223,15 @@ final class SelectionView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
+    deinit {
+        liveTextTask?.cancel()
+    }
+
     /// Switches from frozen to live: installs the captured background,
     /// the suction table and the cross-display canvas.
     func arm(canvas: Canvas, display: DisplayContext, scrollingConfirmation: Bool = false) {
+        _ = exitLiveText()
+        self.scrollingConfirmation = scrollingConfirmation
         toolbar.setScrollingConfirmation(scrollingConfirmation)
         self.canvas = canvas
         self.display = display
@@ -348,6 +401,11 @@ final class SelectionView: NSView {
     // MARK: - Toolbar
 
     private func handleToolbar(_ action: ToolStripView.Action) {
+        if case .done = action {
+            // The primary action belongs to Live Text while that mode is active.
+        } else {
+            _ = exitLiveText()
+        }
         switch action {
         case .tool:
             // The toolbar toggled itself already; mirror its state and
@@ -381,13 +439,315 @@ final class SelectionView: NSView {
         case .save:
             onSave?()
         case .done:
-            confirmSelection()
+            performPrimaryAction()
         }
     }
 
     private func confirmSelection() {
         guard let selection, selection.width >= 3, selection.height >= 3 else { return }
         onConfirm?()
+    }
+
+    /// The toolbar checkmark, Return and ⌘C all share this entry point. In
+    /// Live Text mode it copies text; everywhere else it keeps the original
+    /// copy-image-and-close behavior.
+    func performPrimaryAction() {
+        if liveTextMode {
+            copyLiveTextSelection()
+        } else {
+            confirmSelection()
+        }
+    }
+
+    /// Returns true when Escape was consumed to leave Live Text. A second
+    /// Escape follows the OverlayWindow's normal session cancellation path.
+    func exitLiveText() -> Bool {
+        let wasActive = liveTextMode || liveTextLoading || liveTextTask != nil
+        liveTextGeneration &+= 1
+        liveTextTask?.cancel()
+        liveTextTask = nil
+        liveTextMode = false
+        liveTextLoading = false
+        liveTextState = nil
+        liveTextAnchor = nil
+        liveTextDragStart = nil
+        liveTextDragging = false
+        liveTextHighlightedBlock = nil
+        toolbar.setLiveTextConfirmation(false)
+        if phase == .live {
+            hint.isHidden = true
+        }
+        if wasActive {
+            needsDisplay = true
+            NSCursor.arrow.set()
+        }
+        return wasActive
+    }
+
+    // MARK: - Live Text on the capture canvas
+
+    private func beginLiveText(at point: CGPoint) {
+        guard !scrollingConfirmation, activeTool == nil,
+              let selection, let display,
+              selection.contains(effectivePoint: point),
+              selection.width >= 3, selection.height >= 3
+        else { return }
+        let crop = display.cropRectPixels(forSelectionPoints: selection)
+        guard crop.width >= 2, crop.height >= 2,
+              let cropped = display.snapshot.image.cropping(to: crop)
+        else {
+            NSSound.beep()
+            return
+        }
+
+        _ = exitLiveText()
+        liveTextGeneration &+= 1
+        let generation = liveTextGeneration
+        liveTextMode = true
+        liveTextLoading = true
+        selectedAnnotationIndex = nil
+        activeMosaicIndex = nil
+        toolbar.setLiveTextConfirmation(true)
+        hint.stringValue = "正在识别文字…"
+        hint.isHidden = false
+        needsDisplay = true
+
+        let engine = VisionOcrEngine()
+        liveTextTask = Task { [weak self] in
+            do {
+                let result = try await engine.recognize(cropped)
+                try Task.checkCancellation()
+                await MainActor.run {
+                    guard let self, self.liveTextGeneration == generation,
+                          self.liveTextMode, self.selection == selection
+                    else { return }
+                    self.liveTextTask = nil
+                    self.liveTextLoading = false
+                    self.installLiveText(result, requestedAt: point)
+                }
+            } catch is CancellationError {
+                // exitLiveText() has already restored the capture canvas.
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.liveTextGeneration == generation,
+                          self.liveTextMode, self.selection == selection
+                    else { return }
+                    self.liveTextTask = nil
+                    self.liveTextLoading = false
+                    self.hint.stringValue = "文字识别失败 · Esc 返回截图"
+                    self.hint.isHidden = false
+                    NSLog("AuraShot canvas Live Text failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func installLiveText(_ result: [OcrBlock], requestedAt point: CGPoint) {
+        guard let stateCrop = liveTextCropSize() else { return }
+        let blocks = OcrReadingOrder.sort(result, imageWidth: stateCrop.width)
+        let mapping = OcrTextMapper.layout(for: blocks)
+        liveTextState = LiveTextState(
+            blocks: blocks,
+            ranges: mapping.ranges,
+            text: mapping.text,
+            cropSize: stateCrop,
+            selection: nil,
+        )
+        liveTextHighlightedBlock = nil
+        if blocks.isEmpty {
+            hint.stringValue = "未识别到文字 · Esc 返回截图"
+            hint.isHidden = false
+        } else {
+            hint.isHidden = true
+            if let pixel = liveTextPixel(for: point),
+               let hit = OcrTextMapper.blockIndex(at: pixel, in: blocks)
+            {
+                selectLiveTextBlock(hit)
+            }
+        }
+        needsDisplay = true
+    }
+
+    private func liveTextCropSize() -> CGSize? {
+        guard let selection, let display else { return nil }
+        return display.cropRectPixels(forSelectionPoints: selection).size
+    }
+
+    /// AppKit view point → Vision crop pixels. Vision's y axis points down.
+    private func liveTextPixel(for point: CGPoint) -> CGPoint? {
+        guard let state = liveTextState, let selection,
+              selection.contains(effectivePoint: point),
+              selection.width > 0, selection.height > 0
+        else { return nil }
+        return OcrTextMapper.canvasPointToImage(
+            point,
+            selection: selection,
+            cropSize: state.cropSize,
+        )
+    }
+
+    /// Vision crop pixels → AppKit view rect.
+    private func liveTextViewRect(for pixelRect: CGRect) -> CGRect? {
+        guard let state = liveTextState, let selection,
+              state.cropSize.width > 0, state.cropSize.height > 0
+        else { return nil }
+        return OcrTextMapper.imageRectToCanvas(
+            pixelRect,
+            selection: selection,
+            cropSize: state.cropSize,
+        )
+    }
+
+    private func handleLiveTextDown(at point: CGPoint, clickCount: Int) {
+        guard var state = liveTextState, !liveTextLoading,
+              let pixel = liveTextPixel(for: point),
+              let hit = OcrTextMapper.blockIndex(at: pixel, in: state.blocks)
+        else {
+            liveTextState?.selection = nil
+            liveTextHighlightedBlock = nil
+            liveTextAnchor = nil
+            liveTextDragStart = nil
+            liveTextDragging = false
+            return
+        }
+        liveTextHighlightedBlock = hit
+        if clickCount >= 2 {
+            selectLiveTextBlock(hit)
+            liveTextAnchor = nil
+            liveTextDragStart = nil
+            liveTextDragging = false
+            return
+        }
+        state.selection = nil
+        liveTextState = state
+        liveTextAnchor = hit
+        liveTextDragStart = point
+        liveTextDragging = false
+    }
+
+    private func handleLiveTextDrag(to point: CGPoint) {
+        guard var state = liveTextState, let anchor = liveTextAnchor,
+              let start = liveTextDragStart, !liveTextLoading
+        else { return }
+        if !liveTextDragging, hypot(point.x - start.x, point.y - start.y) < 2 {
+            return
+        }
+        guard let startPixel = liveTextPixel(for: start),
+              let endPixel = liveTextPixel(for: point)
+        else { return }
+        liveTextDragging = true
+        state.selection = OcrTextMapper.liveTextSelection(
+            blocks: state.blocks,
+            ranges: state.ranges,
+            start: startPixel,
+            end: endPixel,
+        )
+        liveTextState = state
+        liveTextHighlightedBlock = anchor
+    }
+
+    private func handleLiveTextUp() {
+        if !liveTextDragging, let anchor = liveTextAnchor {
+            selectLiveTextBlock(anchor)
+        }
+        liveTextAnchor = nil
+        liveTextDragStart = nil
+        liveTextDragging = false
+    }
+
+    private func selectLiveTextBlock(_ index: Int) {
+        guard var state = liveTextState, state.blocks.indices.contains(index),
+              state.ranges.indices.contains(index)
+        else { return }
+        let range = state.ranges[index]
+        state.selection = OcrLiveTextSelection(
+            textRange: range,
+            blocks: [OcrLiveTextSelection.BlockSelection(
+                index: index,
+                range: NSRange(location: 0, length: range.length),
+            )],
+        )
+        liveTextState = state
+        liveTextHighlightedBlock = index
+    }
+
+    private func copyLiveTextSelection() {
+        guard !liveTextLoading, let state = liveTextState,
+              let selection = state.selection
+        else {
+            NSSound.beep()
+            return
+        }
+        let text = (state.text as NSString).substring(with: selection.textRange)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            NSSound.beep()
+            return
+        }
+        ClipboardWriter.writeText(text)
+        _ = exitLiveText()
+        onCancel?()
+        OcrHud.show("已复制 \(text.count) 个字符", spinner: false)
+        OcrHud.dismiss(after: 2)
+    }
+
+    private func drawLiveText() {
+        guard liveTextMode, let state = liveTextState, let selection,
+              let highlighted = liveTextHighlightedBlock,
+              state.blocks.indices.contains(highlighted),
+              let highlightedRect = liveTextViewRect(for: state.blocks[highlighted].rect)
+        else { return }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: selection).setClip()
+        let outline = NSBezierPath(rect: highlightedRect)
+        outline.lineWidth = 1
+        NSColor.black.withAlphaComponent(0.45).setStroke()
+        outline.stroke()
+        NSColor.white.withAlphaComponent(0.85).setStroke()
+        NSBezierPath(rect: highlightedRect.insetBy(dx: 1, dy: 1)).stroke()
+
+        if let textSelection = state.selection {
+            for selected in textSelection.blocks {
+                drawLiveTextHighlight(index: selected.index, range: selected.range, state: state)
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        drawChip("Live Text · 划选文字 · Esc 返回", at: CGPoint(
+            x: selection.minX + 8,
+            y: selection.minY + 8,
+        ))
+    }
+
+    private func drawLiveTextHighlight(index: Int, range: NSRange, state: LiveTextState) {
+        guard state.blocks.indices.contains(index),
+              let rect = liveTextViewRect(for: state.blocks[index].rect)
+        else { return }
+        let lines = OcrTextMapper.lineRanges(for: state.blocks[index].text)
+        guard !lines.isEmpty, rect.width > 0, rect.height > 0 else { return }
+        let lineHeight = rect.height / CGFloat(lines.count)
+        for (lineIndex, line) in lines.enumerated() {
+            let start = max(range.location, line.location)
+            let end = min(NSMaxRange(range), NSMaxRange(line))
+            guard end > start, line.length > 0 else { continue }
+            let startRatio = CGFloat(start - line.location) / CGFloat(line.length)
+            let endRatio = CGFloat(end - line.location) / CGFloat(line.length)
+            // A view rect grows upward, whereas line zero is at its top.
+            let highlight = CGRect(
+                x: rect.minX + startRatio * rect.width,
+                y: rect.maxY - CGFloat(lineIndex + 1) * lineHeight,
+                width: max((endRatio - startRatio) * rect.width, 2),
+                height: lineHeight,
+            )
+            Self.selectionBlue.withAlphaComponent(0.34).setFill()
+            NSBezierPath(rect: highlight).fill()
+            Self.selectionBlue.withAlphaComponent(0.9).setStroke()
+            let underline = NSBezierPath()
+            underline.lineWidth = 1.5
+            underline.move(to: CGPoint(x: highlight.minX, y: highlight.minY))
+            underline.line(to: CGPoint(x: highlight.maxX, y: highlight.minY))
+            underline.stroke()
+        }
     }
 
     private func updateToolbarPlacement() {
@@ -604,6 +964,16 @@ final class SelectionView: NSView {
             endTextEdit(commit: true)
             cursor = p
 
+            if liveTextMode, mode == .editing, let sel = selection,
+               sel.contains(effectivePoint: p)
+            {
+                handleLiveTextDown(at: p, clickCount: clickCount)
+                return
+            }
+            if liveTextMode {
+                _ = exitLiveText()
+            }
+
             switch mode {
             case .idle:
                 updateAutoSnap(at: p)
@@ -618,8 +988,10 @@ final class SelectionView: NSView {
                     }) {
                         selectedAnnotationIndex = index
                         beginTextEdit(at: p, existing: index)
-                    } else {
+                    } else if scrollingConfirmation {
                         confirmSelection()
+                    } else {
+                        beginLiveText(at: p)
                     }
                     return
                 }
@@ -705,6 +1077,13 @@ final class SelectionView: NSView {
 
     private func handleDrag(at p: CGPoint, shift: Bool) {
         guard phase == .live else { return }
+        if liveTextMode {
+            withDirtyTracking {
+                cursor = p
+                handleLiveTextDrag(to: p)
+            }
+            return
+        }
         let clamped = clampToBounds(p)
 
         withDirtyTracking {
@@ -812,6 +1191,13 @@ final class SelectionView: NSView {
 
     private func handleUp(at p: CGPoint) {
         guard phase == .live else { return }
+        if liveTextMode {
+            withDirtyTracking {
+                cursor = p
+                handleLiveTextUp()
+            }
+            return
+        }
         let finished = dragKind
 
         withDirtyTracking {
@@ -893,6 +1279,17 @@ final class SelectionView: NSView {
         }
         withDirtyTracking {
             cursor = p
+            if liveTextMode {
+                if !liveTextLoading, let state = liveTextState,
+                   let pixel = liveTextPixel(for: p),
+                   OcrTextMapper.blockIndex(at: pixel, in: state.blocks) != nil
+                {
+                    NSCursor.iBeam.set()
+                } else {
+                    NSCursor.arrow.set()
+                }
+                return
+            }
             switch mode {
             case .idle:
                 updateAutoSnap(at: p)
@@ -929,6 +1326,7 @@ final class SelectionView: NSView {
     }
 
     private func beginNewSelection(at p: CGPoint) {
+        _ = exitLiveText()
         mode = .dragging
         dragKind = .newSelection(anchor: p)
         // Annotations and the armed tool belong to the old region; a
@@ -947,6 +1345,7 @@ final class SelectionView: NSView {
     }
 
     func setTool(_ tool: AnnotationTool?) {
+        _ = exitLiveText()
         // Clearing activeMosaicIndex drops the dotted chrome → redraw.
         withDirtyTracking {
             activeTool = tool
@@ -1256,6 +1655,8 @@ final class SelectionView: NSView {
         } else if let index = activeMosaicIndex, index < annotations.count {
             drawMosaicRegionChrome(annotations[index].rect)
         }
+
+        drawLiveText()
 
         if let hoverCandidate, selection == nil {
             drawHoverPreview(hoverCandidate)

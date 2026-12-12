@@ -13,7 +13,6 @@ final class OverlayWindow: NSPanel {
     let selectionView: SelectionView
 
     private let onCancel: () -> Void
-    private var onConfirm: (() -> Void)?
     private var onSaveKey: (() -> Void)?
     private var onOcr: (() -> Void)?
     private var onScrolling: (() -> Void)?
@@ -70,7 +69,6 @@ final class OverlayWindow: NSPanel {
         // note). The real desktop's hover popups may now collapse, but
         // their image is already in the snapshot the user is looking at.
         ignoresMouseEvents = false
-        self.onConfirm = onConfirm
         self.onOcr = onOcr
         self.onScrolling = onScrolling
         self.onPin = onPin
@@ -115,10 +113,12 @@ final class OverlayWindow: NSPanel {
         }
         switch event.keyCode {
         case Carbon.KeyCode.escape:
-            onCancel()
+            if !selectionView.exitLiveText() {
+                onCancel()
+            }
         case Carbon.KeyCode.ansiReturn, Carbon.KeyCode.keypadEnter:
             if hasConfirmableSelection {
-                onConfirm?()
+                selectionView.performPrimaryAction()
             } else {
                 NSSound.beep()
             }
@@ -152,7 +152,7 @@ final class OverlayWindow: NSPanel {
             switch chars {
             case "c":
                 if hasConfirmableSelection {
-                    onConfirm?()
+                    selectionView.performPrimaryAction()
                 } else {
                     NSSound.beep()
                 }

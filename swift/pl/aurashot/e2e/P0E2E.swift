@@ -33,6 +33,8 @@
                 report["autoSnap"] = autoSnap
                 let annotation = try verifyAnnotationPipeline()
                 report["annotation"] = annotation
+                let canvasLiveText = try await verifyCanvasLiveText()
+                report["canvasLiveText"] = canvasLiveText
                 let ocr = try await verifyOcrPipeline()
                 report["ocr"] = ocr
                 report["success"] = true
@@ -46,6 +48,140 @@
                 try? write(report, name: "status.json")
                 NSApp.terminate(nil)
             }
+        }
+
+        private func verifyCanvasLiveText() async throws -> [String: Any] {
+            guard let screen = NSScreen.main else { throw failure("没有主屏幕") }
+            let size = NSSize(width: 600, height: 200)
+            let image = try makeOcrFixture()
+            let snapshot = ScreenSnapshot(
+                image: image,
+                displayID: 1,
+                frameCG: CGRect(origin: .zero, size: size),
+                scale: 2,
+            )
+            let display = DisplayContext(
+                screen: screen,
+                frameNS: NSRect(origin: .zero, size: size),
+                snapshot: snapshot,
+            )
+            let selection = SelectionView(frame: NSRect(origin: .zero, size: size))
+            let window = P0AnnotationWindow(
+                contentRect: NSRect(x: -10000, y: -10000, width: size.width, height: size.height),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false,
+            )
+            window.contentView = selection
+            annotationWindow = window
+            window.makeKeyAndOrderFront(nil)
+            selection.arm(canvas: Canvas(displays: [display], windowCandidates: []), display: display)
+            drag(selection, in: window, from: CGPoint(x: 20, y: 20), to: CGPoint(x: 580, y: 180))
+            let selectedRect = CGRect(x: 20, y: 20, width: 560, height: 160)
+            guard selection.currentSelection == selectedRect else {
+                throw failure("Live Text 验收选区创建失败：\(String(describing: selection.currentSelection))")
+            }
+            guard let toolbar = selection.subviews.compactMap({ $0 as? ToolStripView }).first,
+                  toolbar.subviews.compactMap({ ($0 as? NSButton)?.toolTip }).contains("高级文字校对 (OCR)")
+            else { throw failure("普通截图工具栏缺少高级 OCR 校对入口") }
+
+            let textPoint = CGPoint(x: 200, y: 140)
+            click(selection, in: window, at: textPoint, clickCount: 2)
+            for _ in 0 ..< 150 where selection.isRecognizingLiveText || selection.currentLiveText == nil {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard selection.isLiveTextActive, !selection.isRecognizingLiveText,
+                  let recognized = selection.currentLiveText,
+                  recognized.localizedCaseInsensitiveContains("AuraShot"),
+                  let initialSelection = selection.currentLiveTextSelection,
+                  let initialText = Optional((recognized as NSString).substring(with: initialSelection.textRange)),
+                  initialText.localizedCaseInsensitiveContains("AuraShot")
+            else {
+                throw failure("普通截图双击未选中 AuraShot 文本块：\(selection.currentLiveText ?? "nil")")
+            }
+            let blocks = selection.currentLiveTextBlocks
+            guard let index = blocks.firstIndex(where: {
+                $0.text.localizedCaseInsensitiveContains("AuraShot")
+            }) else { throw failure("普通截图 Live Text 缺少 AuraShot 几何块") }
+            let block = blocks[index]
+            let cropSize = selection.currentLiveTextCropSize
+            guard let blockViewRect = OcrTextMapper.imageRectToCanvas(
+                block.rect,
+                selection: selectedRect,
+                cropSize: cropSize,
+            ) else { throw failure("普通截图 Live Text 坐标转换失败") }
+            let startPixel = CGPoint(
+                x: block.rect.minX + block.rect.width * 0.25,
+                y: block.rect.midY,
+            )
+            let endPixel = CGPoint(
+                x: block.rect.minX + block.rect.width * 0.75,
+                y: block.rect.midY,
+            )
+            let ranges = OcrTextMapper.layout(for: blocks).ranges
+            guard let expected = OcrTextMapper.liveTextSelection(
+                blocks: blocks,
+                ranges: ranges,
+                start: startPixel,
+                end: endPixel,
+            ) else { throw failure("无法计算普通截图 Live Text 预期选区") }
+            let expectedText = (recognized as NSString).substring(with: expected.textRange)
+            liveTextDrag(
+                selection,
+                in: window,
+                from: CGPoint(
+                    x: blockViewRect.minX + blockViewRect.width * 0.25,
+                    y: blockViewRect.midY,
+                ),
+                to: CGPoint(
+                    x: blockViewRect.minX + blockViewRect.width * 0.75,
+                    y: blockViewRect.midY,
+                ),
+            )
+            guard selection.currentLiveTextSelection?.textRange == expected.textRange,
+                  !expectedText.isEmpty,
+                  expectedText != block.text
+            else {
+                let actual = selection.currentLiveTextSelection.map {
+                    (recognized as NSString).substring(with: $0.textRange)
+                } ?? "nil"
+                throw failure("普通截图 Live Text 部分划选错误：expected=\(expectedText), actual=\(actual)")
+            }
+            window.layoutIfNeeded()
+            selection.layoutSubtreeIfNeeded()
+            try save(selection, name: "canvas-live-text-selection.png")
+
+            var cancelled = false
+            selection.onCancel = { cancelled = true }
+            NSPasteboard.general.clearContents()
+            guard let copyButton = toolbar.subviews.compactMap({ $0 as? NSButton }).first(where: {
+                $0.toolTip == "复制所选文字并关闭 (⏎)"
+            }) else { throw failure("Live Text 主复制按钮未切换为文字模式") }
+            copyButton.sendAction(copyButton.action, to: copyButton.target)
+            guard cancelled, !selection.isLiveTextActive,
+                  NSPasteboard.general.string(forType: .string) == expectedText
+            else {
+                throw failure("普通截图 Live Text 复制或关闭回调错误：\(NSPasteboard.general.string(forType: .string) ?? "nil")")
+            }
+
+            click(selection, in: window, at: textPoint, clickCount: 2)
+            for _ in 0 ..< 150 where selection.isRecognizingLiveText || selection.currentLiveText == nil {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard selection.currentLiveText != nil,
+                  selection.exitLiveText(),
+                  !selection.isLiveTextActive,
+                  !selection.exitLiveText()
+            else { throw failure("Esc 的 Live Text 退出/二次取消语义错误") }
+            return [
+                "recognized": recognized,
+                "doubleClickSelection": initialText,
+                "dragSelection": expectedText,
+                "clipboard": expectedText,
+                "copyClosed": cancelled,
+                "escapeConsumedOnce": true,
+                "advancedOcrEntry": true,
+            ]
         }
 
         private func verifyOcrPipeline() async throws -> [String: Any] {
@@ -287,6 +423,49 @@
                 throw failure("双击文本块未放大定位：selected=\(String(describing: controller.selectedBlockIndex)), scale=\(controller.previewScale), rect=\(targetRect), visible=\(controller.previewVisibleRect)")
             }
             let doubleClickScale = controller.previewScale
+
+            let liveBlock = controller.visibleBlocks[target]
+            let startPixel = CGPoint(
+                x: liveBlock.rect.minX + liveBlock.rect.width * 0.25,
+                y: liveBlock.rect.midY,
+            )
+            let endPixel = CGPoint(
+                x: liveBlock.rect.minX + liveBlock.rect.width * 0.75,
+                y: liveBlock.rect.midY,
+            )
+            let liveLayout = OcrTextMapper.layout(for: controller.visibleBlocks)
+            guard let expectedSelection = OcrTextMapper.liveTextSelection(
+                blocks: controller.visibleBlocks,
+                ranges: liveLayout.ranges,
+                start: startPixel,
+                end: endPixel,
+            ) else { throw failure("无法计算 Live Text 预期选区") }
+            let expectedLiveText = (controller.recognizedText as NSString).substring(
+                with: expectedSelection.textRange,
+            )
+            liveTextDrag(
+                preview,
+                in: window,
+                from: CGPoint(x: targetRect.minX + targetRect.width * 0.25, y: targetRect.midY),
+                to: CGPoint(x: targetRect.minX + targetRect.width * 0.75, y: targetRect.midY),
+            )
+            guard controller.selectedRecognizedText == expectedLiveText,
+                  !expectedLiveText.isEmpty,
+                  expectedLiveText != liveBlock.text,
+                  controller.selectedBlockIndex == target
+            else {
+                throw failure("Live Text 原图划选未同步右侧文本：expected=\(expectedLiveText), actual=\(controller.selectedRecognizedText)")
+            }
+            try save(preview, name: "live-text-selection.png")
+            liveTextDrag(
+                preview,
+                in: window,
+                from: CGPoint(x: targetRect.midX, y: targetRect.midY),
+                to: CGPoint(x: targetRect.midX, y: targetRect.midY),
+            )
+            guard controller.selectedRecognizedText == liveBlock.text else {
+                throw failure("Live Text 接入后单击不再选择完整文本块：\(controller.selectedRecognizedText)")
+            }
             controller.present(image: image, scale: 1)
             guard abs(controller.previewVisibleRect.maxY - controller.previewContentSize.height) < 1.5 else {
                 throw failure("复用窗口展示新长图时未立即回到阅读起点：visible=\(controller.previewVisibleRect), content=\(controller.previewContentSize)")
@@ -305,6 +484,7 @@
                 "actualScale": 1,
                 "doubleClickScale": doubleClickScale,
                 "selectedMiddleBlock": target,
+                "liveTextSelection": expectedLiveText,
             ]
         }
 
@@ -652,6 +832,30 @@
             }
             view.mouseDown(with: event(.leftMouseDown))
             view.mouseUp(with: event(.leftMouseUp))
+        }
+
+        private func liveTextDrag(
+            _ view: NSView,
+            in window: NSWindow,
+            from start: CGPoint,
+            to end: CGPoint,
+        ) {
+            func event(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
+                NSEvent.mouseEvent(
+                    with: type,
+                    location: view.convert(point, to: nil),
+                    modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    eventNumber: 0,
+                    clickCount: 1,
+                    pressure: type == .leftMouseUp ? 0 : 1,
+                )!
+            }
+            view.mouseDown(with: event(.leftMouseDown, start))
+            view.mouseDragged(with: event(.leftMouseDragged, end))
+            view.mouseUp(with: event(.leftMouseUp, end))
         }
 
         private func move(_ view: SelectionView, in window: NSWindow, to point: CGPoint) {
