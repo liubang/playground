@@ -106,6 +106,13 @@ final class OverlayWindow: NSPanel {
     }
 
     override func keyDown(with event: NSEvent) {
+        if !event.modifierFlags.contains(.command),
+           let characters = event.charactersIgnoringModifiers,
+           characters == "[" || characters == "]",
+           selectionView.adjustAutoSnapLevel(deeper: characters == "]")
+        {
+            return
+        }
         switch event.keyCode {
         case Carbon.KeyCode.escape:
             onCancel()

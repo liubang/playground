@@ -377,3 +377,91 @@ final class FilenamePatternTests: XCTestCase {
         XCTAssertTrue(name.hasSuffix(".png"))
     }
 }
+
+final class AutoSnapPolicyTests: XCTestCase {
+    private let rootRect = CGRect(x: 0, y: 0, width: 400, height: 300)
+    private let containerRect = CGRect(x: 20, y: 20, width: 360, height: 260)
+    private let leafRect = CGRect(x: 60, y: 60, width: 100, height: 80)
+
+    private func makeRoot(children: [AutoSnapNode]? = nil) -> AutoSnapNode {
+        AutoSnapNode(
+            rect: rootRect,
+            name: "Window",
+            children: children ?? [
+                AutoSnapNode(rect: containerRect, name: "Container", children: [
+                    AutoSnapNode(rect: leafRect, name: "Leaf"),
+                ]),
+                AutoSnapNode(rect: CGRect(x: 50, y: 50, width: 120, height: 100), name: "Small"),
+            ],
+        )
+    }
+
+    func testHoverNeverImplicitlyDescends() {
+        var policy = AutoSnapPolicy(roots: [makeRoot()])
+        XCTAssertEqual(policy.hover(at: CGPoint(x: 80, y: 80))?.rect, rootRect)
+        XCTAssertEqual(policy.depth, 1)
+        XCTAssertEqual(policy.hover(at: CGPoint(x: 100, y: 100))?.rect, rootRect)
+        XCTAssertEqual(policy.depth, 1)
+    }
+
+    func testDescendChoosesSmallestDirectChildThenNestedChild() {
+        var policy = AutoSnapPolicy(roots: [makeRoot()])
+        policy.hover(at: CGPoint(x: 80, y: 80))
+        XCTAssertEqual(policy.descend(at: CGPoint(x: 80, y: 80))?.name, "Small")
+        XCTAssertEqual(policy.depth, 2)
+
+        policy.ascend(at: CGPoint(x: 80, y: 80))
+        policy.hover(at: CGPoint(x: 250, y: 200))
+        XCTAssertEqual(policy.descend(at: CGPoint(x: 250, y: 200))?.name, "Container")
+        policy.hover(at: CGPoint(x: 100, y: 100))
+        // The pointer left Container? It is still inside, so the selected node
+        // remains stable even though Small also contains the new pointer.
+        XCTAssertEqual(policy.current?.name, "Container")
+    }
+
+    func testNestedDescendAndAscend() {
+        let root = AutoSnapNode(rect: rootRect, name: "Window", children: [
+            AutoSnapNode(rect: containerRect, name: "Container", children: [
+                AutoSnapNode(rect: leafRect, name: "Leaf"),
+            ]),
+        ])
+        var policy = AutoSnapPolicy(roots: [root])
+        policy.hover(at: CGPoint(x: 100, y: 100))
+        policy.descend(at: CGPoint(x: 100, y: 100))
+        XCTAssertEqual(policy.descend(at: CGPoint(x: 100, y: 100))?.name, "Leaf")
+        XCTAssertEqual(policy.depth, 3)
+        XCTAssertEqual(policy.ascend(at: CGPoint(x: 100, y: 100))?.name, "Container")
+        XCTAssertEqual(policy.ascend(at: CGPoint(x: 100, y: 100))?.name, "Window")
+        XCTAssertEqual(policy.depth, 1)
+    }
+
+    func testLeavingChildFallsBackToRootInsteadOfSibling() {
+        var policy = AutoSnapPolicy(roots: [makeRoot()])
+        policy.hover(at: CGPoint(x: 250, y: 200))
+        XCTAssertEqual(policy.descend(at: CGPoint(x: 250, y: 200))?.name, "Container")
+        policy.hover(at: CGPoint(x: 10, y: 10))
+        XCTAssertEqual(policy.current?.name, "Window")
+        XCTAssertEqual(policy.depth, 1)
+    }
+
+    func testInvalidChildrenAreIgnored() {
+        let root = AutoSnapNode(rect: rootRect, name: "Window", children: [
+            AutoSnapNode(rect: rootRect, name: "Same area"),
+            AutoSnapNode(rect: CGRect(x: 390, y: 20, width: 100, height: 100), name: "Outside"),
+        ])
+        var policy = AutoSnapPolicy(roots: [root])
+        policy.hover(at: CGPoint(x: 395, y: 30))
+        policy.descend(at: CGPoint(x: 395, y: 30))
+        XCTAssertEqual(policy.current?.name, "Window")
+        XCTAssertEqual(policy.depth, 1)
+    }
+
+    func testAsyncHierarchyDoesNotChangePreviewUntilExplicitDescend() {
+        var policy = AutoSnapPolicy(roots: [AutoSnapNode(rect: rootRect, name: "Window")])
+        policy.hover(at: CGPoint(x: 100, y: 100))
+        policy.replaceRoot(at: 0, with: makeRoot(), at: CGPoint(x: 100, y: 100))
+        XCTAssertEqual(policy.current?.name, "Window")
+        XCTAssertEqual(policy.depth, 1)
+        XCTAssertEqual(policy.descend(at: CGPoint(x: 100, y: 100))?.name, "Small")
+    }
+}

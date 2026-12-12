@@ -274,7 +274,7 @@ final class CaptureSessionController {
     private func installGlobalMouseMonitor() {
         stopGlobalMouseMonitor()
         let mask: NSEvent.EventTypeMask = [
-            .leftMouseDown, .leftMouseDragged, .leftMouseUp, .mouseMoved,
+            .leftMouseDown, .leftMouseDragged, .leftMouseUp, .mouseMoved, .scrollWheel,
         ]
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
             guard let self else { return }
@@ -287,6 +287,7 @@ final class CaptureSessionController {
                     type: event.type,
                     clickCount: clickCount,
                     shift: shift,
+                    scrollDelta: event.scrollingDeltaY,
                 )
             }
         }

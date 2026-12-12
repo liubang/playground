@@ -28,7 +28,10 @@ final class SelectionView: NSView {
 
     private var canvas: Canvas?
     private var display: DisplayContext?
-    private var candidateRects: [(rect: CGRect, name: String)] = []
+    private var snapPolicy = AutoSnapPolicy(roots: [])
+    private var snapSources: [WindowCandidate] = []
+    private var requestedHierarchyRoots: Set<Int> = []
+    private var armGeneration = 0
     /// The snapshot wrapped once at arm time — draw() used to rebuild
     /// the NSImage on every single redraw.
     private var snapshotImage: NSImage?
@@ -71,7 +74,7 @@ final class SelectionView: NSView {
     }
 
     private var cursor: CGPoint?
-    private var hoverCandidate: (rect: CGRect, name: String)?
+    private var hoverCandidate: (rect: CGRect, name: String, depth: Int)?
     private var pendingAnnotation: Annotation?
 
     private var document = AnnotationDocument()
@@ -102,6 +105,16 @@ final class SelectionView: NSView {
 
     var currentAnnotations: [Annotation] {
         annotations
+    }
+
+    /// Exposed for AppKit acceptance tests and diagnostics; interaction still
+    /// goes through the same policy used by hover, wheel and click.
+    var currentAutoSnapRect: CGRect? {
+        hoverCandidate?.rect
+    }
+
+    var currentAutoSnapDepth: Int {
+        snapPolicy.depth
     }
 
     // MARK: - Subviews
@@ -170,14 +183,21 @@ final class SelectionView: NSView {
         self.canvas = canvas
         self.display = display
         snapshotImage = NSImage(cgImage: display.snapshot.image, size: display.frameNS.size)
-        candidateRects = canvas.windowCandidates.compactMap { candidate in
+        armGeneration &+= 1
+        requestedHierarchyRoots = []
+        snapSources = []
+        var roots: [AutoSnapNode] = []
+        for candidate in canvas.windowCandidates {
             let ns = CoordinateSpace.rectToNS(candidate.frameCG)
-            guard ns.intersects(display.frameNS) else { return nil }
-            return (
+            guard ns.intersects(display.frameNS) else { continue }
+            roots.append(AutoSnapNode(
                 rect: ns.offsetBy(dx: -display.frameNS.minX, dy: -display.frameNS.minY),
                 name: candidate.ownerName,
-            )
+            ))
+            snapSources.append(candidate)
         }
+        snapPolicy = AutoSnapPolicy(roots: roots)
+        hoverCandidate = nil
         hint.isHidden = true
         layer?.backgroundColor = nil
         phase = .live
@@ -206,7 +226,7 @@ final class SelectionView: NSView {
             rect = rect.union(hoverCandidate.rect.insetBy(dx: -34, dy: -34))
             // App-name chip above the rect.
             rect = rect.union(CGRect(x: hoverCandidate.rect.minX, y: hoverCandidate.rect.maxY,
-                                     width: 260, height: 44))
+                                     width: 440, height: 44))
         }
         if magnifierActive, let cursor {
             rect = rect.union(magnifierDirtyRect(at: cursor))
@@ -525,6 +545,11 @@ final class SelectionView: NSView {
         handleMoved(at: localPoint(event))
     }
 
+    override func scrollWheel(with event: NSEvent) {
+        guard event.scrollingDeltaY != 0 else { return }
+        adjustAutoSnapLevel(deeper: event.scrollingDeltaY > 0, at: localPoint(event))
+    }
+
     // MARK: - Global mouse events (screens where another app is active)
 
     func handleGlobalMouse(
@@ -532,6 +557,7 @@ final class SelectionView: NSView {
         type: NSEvent.EventType,
         clickCount: Int,
         shift: Bool,
+        scrollDelta: CGFloat = 0,
     ) {
         guard phase == .live, let canvas, let display else { return }
         let pointNS = CoordinateSpace.pointToNS(pointCG)
@@ -545,6 +571,10 @@ final class SelectionView: NSView {
         case .leftMouseDragged: handleDrag(at: p, shift: shift)
         case .leftMouseUp: handleUp(at: p)
         case .mouseMoved: handleMoved(at: p)
+        case .scrollWheel:
+            if scrollDelta != 0 {
+                adjustAutoSnapLevel(deeper: scrollDelta > 0, at: p)
+            }
         default: break
         }
     }
@@ -576,6 +606,7 @@ final class SelectionView: NSView {
 
             switch mode {
             case .idle:
+                updateAutoSnap(at: p)
                 beginNewSelection(at: p)
             case .dragging:
                 break // a second button down mid-drag: ignore
@@ -795,11 +826,14 @@ final class SelectionView: NSView {
                 if sel.width >= 3, sel.height >= 3 {
                     mode = .editing
                 } else {
-                    // Click, not a drag: pick the topmost window under the
-                    // cursor; empty desktop clicks reset to idle.
-                    if let hit = candidateRects.first(where: { $0.rect.contains(p) }) {
+                    // Click confirms exactly the hierarchy level previewed by
+                    // hover. If no mouse-moved event arrived, refresh the same
+                    // policy first rather than maintaining a second hit-test.
+                    updateAutoSnap(at: p)
+                    if let hit = hoverCandidate {
                         selection = hit.rect.intersection(bounds)
                         mode = .editing
+                        hoverCandidate = nil
                     } else {
                         selection = nil
                         mode = .idle
@@ -861,7 +895,7 @@ final class SelectionView: NSView {
             cursor = p
             switch mode {
             case .idle:
-                hoverCandidate = candidateRects.first { $0.rect.contains(p) }
+                updateAutoSnap(at: p)
                 NSCursor.crosshair.set()
             case .dragging:
                 break
@@ -907,7 +941,7 @@ final class SelectionView: NSView {
         setTool(nil)
         // Starting a drag on top of a window usually means "a region
         // around this window", not "this window" (design §6.3).
-        suppressSuction = candidateRects.contains { $0.rect.contains(p) }
+        suppressSuction = snapPolicy.flattened.contains { $0.rect.contains(p) }
         hoverCandidate = nil
         selection = CGRect(origin: p, size: .zero)
     }
@@ -1021,12 +1055,115 @@ final class SelectionView: NSView {
 
     // MARK: - Suction helpers
 
+    private func updateAutoSnap(at point: CGPoint) {
+        snapPolicy.hover(at: point)
+        syncAutoSnapHover()
+        if snapPolicy.depth == 1, let rootIndex = snapPolicy.currentRootIndex {
+            requestAutoSnapHierarchy(rootIndex: rootIndex)
+        }
+    }
+
+    private func syncAutoSnapHover() {
+        guard let current = snapPolicy.current else {
+            hoverCandidate = nil
+            return
+        }
+        hoverCandidate = (rect: current.rect, name: current.name, depth: snapPolicy.depth)
+    }
+
+    /// `[` / wheel-down returns to the parent; `]` / wheel-up enters the
+    /// smallest direct child under the pointer. Returns whether depth changed.
+    @discardableResult
+    func adjustAutoSnapLevel(deeper: Bool, at point: CGPoint? = nil) -> Bool {
+        guard phase == .live, mode == .idle, let point = point ?? cursor else { return false }
+        let oldDepth = snapPolicy.depth
+        withDirtyTracking {
+            cursor = point
+            if deeper {
+                snapPolicy.descend(at: point)
+            } else {
+                snapPolicy.ascend(at: point)
+            }
+            syncAutoSnapHover()
+        }
+        return oldDepth != snapPolicy.depth
+    }
+
+    private func requestAutoSnapHierarchy(rootIndex: Int) {
+        guard snapSources.indices.contains(rootIndex), !requestedHierarchyRoots.contains(rootIndex) else {
+            return
+        }
+        requestedHierarchyRoots.insert(rootIndex)
+        let source = snapSources[rootIndex]
+        let generation = armGeneration
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let hierarchy = WindowGeometry.accessibilityHierarchy(for: source)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, armGeneration == generation, let hierarchy else { return }
+                guard let local = localSnapNode(hierarchy) else { return }
+                let applied = applyAutoSnapHierarchy(
+                    local, rootIndex: rootIndex, pointer: mousePointInDisplay(),
+                )
+                if !applied {
+                    // The pointer left before this result arrived. Allow a
+                    // later hover of the same window to issue a fresh query.
+                    requestedHierarchyRoots.remove(rootIndex)
+                }
+            }
+        }
+    }
+
+    /// Applies a background AX result only while it still describes the root
+    /// currently previewed under the pointer. Internal visibility also lets
+    /// the AppKit E2E exercise the exact asynchronous installation path.
+    @discardableResult
+    func applyAutoSnapHierarchy(
+        _ hierarchy: AutoSnapNode,
+        rootIndex: Int,
+        pointer: CGPoint?,
+    ) -> Bool {
+        guard phase == .live, mode == .idle, let pointer,
+              snapPolicy.roots.indices.contains(rootIndex),
+              snapPolicy.currentRootIndex == rootIndex
+        else { return false }
+        let oldRoot = snapPolicy.roots[rootIndex].rect
+        let sameRoot = abs(oldRoot.minX - hierarchy.rect.minX) < 0.5
+            && abs(oldRoot.minY - hierarchy.rect.minY) < 0.5
+            && abs(oldRoot.width - hierarchy.rect.width) < 0.5
+            && abs(oldRoot.height - hierarchy.rect.height) < 0.5
+        guard sameRoot, hierarchy.rect.contains(pointer) else { return false }
+        withDirtyTracking {
+            snapPolicy.replaceRoot(at: rootIndex, with: hierarchy, at: pointer)
+            syncAutoSnapHover()
+        }
+        return true
+    }
+
+    private func mousePointInDisplay() -> CGPoint? {
+        guard let display else { return nil }
+        let pointNS = NSEvent.mouseLocation
+        guard display.frameNS.contains(pointNS) else { return nil }
+        return CGPoint(x: pointNS.x - display.frameNS.minX, y: pointNS.y - display.frameNS.minY)
+    }
+
+    private func localSnapNode(_ node: AutoSnapNode) -> AutoSnapNode? {
+        guard let display else { return nil }
+        let ns = CoordinateSpace.rectToNS(node.rect)
+        let rect = ns.offsetBy(dx: -display.frameNS.minX, dy: -display.frameNS.minY)
+        return AutoSnapNode(
+            rect: rect,
+            name: node.name,
+            children: node.children.compactMap(localSnapNode),
+        )
+    }
+
     private func suctionPoint(for p: CGPoint) -> CGPoint {
         let tolerance: CGFloat = 12
         var result = p
         var bestX = tolerance
         var bestY = tolerance
-        for (rect, _) in candidateRects where rect.insetBy(dx: -36, dy: -36).contains(p) {
+        for candidate in snapPolicy.flattened where candidate.rect.insetBy(dx: -36, dy: -36).contains(p) {
+            let rect = candidate.rect
             for edgeX in [rect.minX, rect.maxX] {
                 let d = abs(p.x - edgeX)
                 if d < bestX {
@@ -1189,14 +1326,14 @@ final class SelectionView: NSView {
         }
     }
 
-    private func drawHoverPreview(_ candidate: (rect: CGRect, name: String)) {
+    private func drawHoverPreview(_ candidate: (rect: CGRect, name: String, depth: Int)) {
         // Same blue hairline as the selection frame; the cutout + halo
         // are already handled in draw(_:).
         let edge = NSBezierPath(rect: candidate.rect)
         edge.lineWidth = 1.5
         Self.selectionBlue.setStroke()
         edge.stroke()
-        drawChip(candidate.name, at: CGPoint(
+        drawChip("\(candidate.name) · L\(candidate.depth) · 滚轮/[ ]", at: CGPoint(
             x: candidate.rect.minX,
             y: min(candidate.rect.maxY + 6, bounds.maxY - 24),
         ))

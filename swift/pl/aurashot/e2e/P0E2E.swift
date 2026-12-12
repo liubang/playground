@@ -29,6 +29,8 @@
                 try? FileManager.default.removeItem(at: directory)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 var report: [String: Any] = ["driverVersion": 1]
+                let autoSnap = try await verifyAutoSnapPipeline()
+                report["autoSnap"] = autoSnap
                 let annotation = try verifyAnnotationPipeline()
                 report["annotation"] = annotation
                 let ocr = try await verifyOcrPipeline()
@@ -343,6 +345,123 @@
             return true
         }
 
+        private func verifyAutoSnapPipeline() async throws -> [String: Any] {
+            guard let screen = NSScreen.main else { throw failure("没有主屏幕") }
+            let size = NSSize(width: 600, height: 400)
+            let image = try makeBitmap(width: 1200, height: 800) { rect in
+                NSColor.windowBackgroundColor.setFill()
+                rect.fill()
+            }
+            let snapshot = ScreenSnapshot(
+                image: image, displayID: 1,
+                frameCG: CGRect(origin: .zero, size: size), scale: 2,
+            )
+            let display = DisplayContext(
+                screen: screen, frameNS: NSRect(origin: .zero, size: size), snapshot: snapshot,
+            )
+            let rootRect = CGRect(x: 40, y: 40, width: 520, height: 300)
+            let containerRect = CGRect(x: 60, y: 60, width: 440, height: 240)
+            let leafRect = CGRect(x: 90, y: 90, width: 140, height: 100)
+            let candidate = WindowCandidate(
+                frameCG: CoordinateSpace.rectToCG(rootRect), ownerPID: 1, ownerName: "Fixture",
+            )
+            let window = OverlayWindow(screen: screen) {}
+            window.setFrameOrigin(CGPoint(x: -10000, y: -10000))
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil) }
+            window.arm(
+                canvas: Canvas(displays: [display], windowCandidates: [candidate]),
+                display: display,
+                onConfirm: {}, onSave: {}, onOcr: {}, onScrolling: {}, onPin: {},
+                scrollingConfirmation: false,
+            )
+            let selection = window.selectionView
+            let point = CGPoint(x: 120, y: 120)
+            move(selection, in: window, to: point)
+            guard selection.currentAutoSnapRect == rootRect, selection.currentAutoSnapDepth == 1 else {
+                throw failure("窗口级 hover 吸附失败：\(String(describing: selection.currentAutoSnapRect))")
+            }
+            let hierarchy = AutoSnapNode(rect: rootRect, name: "Fixture", children: [
+                AutoSnapNode(rect: containerRect, name: "Container", children: [
+                    AutoSnapNode(rect: leafRect, name: "Leaf"),
+                ]),
+            ])
+            guard selection.applyAutoSnapHierarchy(hierarchy, rootIndex: 0, pointer: point),
+                  selection.currentAutoSnapRect == rootRect
+            else { throw failure("异步 AX 层级到达后不应自动改变窗口预览") }
+            guard !selection.applyAutoSnapHierarchy(hierarchy, rootIndex: 0, pointer: CGPoint(x: 550, y: 350)) else {
+                throw failure("光标离开后的过期 AX 结果未被拒绝")
+            }
+            selection.handleGlobalMouse(
+                pointCG: CoordinateSpace.pointToCG(point), type: .scrollWheel,
+                clickCount: 0, shift: false, scrollDelta: 1,
+            )
+            guard selection.currentAutoSnapRect == containerRect, selection.currentAutoSnapDepth == 2 else {
+                throw failure("滚轮未进入容器层级：\(String(describing: selection.currentAutoSnapRect))")
+            }
+            selection.handleGlobalMouse(
+                pointCG: CoordinateSpace.pointToCG(point), type: .scrollWheel,
+                clickCount: 0, shift: false, scrollDelta: 1,
+            )
+            guard selection.currentAutoSnapRect == leafRect, selection.currentAutoSnapDepth == 3 else {
+                throw failure("滚轮未进入叶子层级：\(String(describing: selection.currentAutoSnapRect))")
+            }
+            key(window, characters: "[", keyCode: 33)
+            guard selection.currentAutoSnapRect == containerRect, selection.currentAutoSnapDepth == 2 else {
+                throw failure("[ 未返回父层级")
+            }
+            key(window, characters: "]", keyCode: 30)
+            guard selection.currentAutoSnapRect == leafRect, selection.currentAutoSnapDepth == 3 else {
+                throw failure("] 未重新进入子层级")
+            }
+            try save(selection, name: "auto-snap-overlay.png")
+            click(selection, in: window, at: point)
+            guard selection.currentSelection == leafRect else {
+                throw failure("单击选区与 hover 层级不一致：\(String(describing: selection.currentSelection))")
+            }
+            let accessibility = try await verifyRealAccessibilityHierarchy()
+            return [
+                "gesture": "hover/async-install/wheel/parent-key/child-key/click",
+                "selectedRect": NSStringFromRect(leafRect),
+                "accessibility": accessibility,
+            ]
+        }
+
+        private func verifyRealAccessibilityHierarchy() async throws -> String {
+            guard AXIsProcessTrustedWithOptions(nil), let screen = NSScreen.main else {
+                return "skipped: Accessibility permission unavailable"
+            }
+            let frame = NSRect(
+                x: screen.visibleFrame.minX + 80, y: screen.visibleFrame.minY + 100,
+                width: 420, height: 240,
+            )
+            let window = P0AnnotationWindow(
+                contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false,
+            )
+            window.title = "AuraShot AX Fixture"
+            let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+            let button = NSButton(title: "Snap child", target: nil, action: nil)
+            button.frame = NSRect(x: 40, y: 60, width: 160, height: 48)
+            content.addSubview(button)
+            window.contentView = content
+            window.orderFrontRegardless()
+            defer { window.orderOut(nil) }
+            try await Task.sleep(nanoseconds: 250_000_000)
+            let candidate = WindowCandidate(
+                frameCG: CoordinateSpace.rectToCG(window.frame),
+                ownerPID: ProcessInfo.processInfo.processIdentifier,
+                ownerName: "AuraShot E2E",
+            )
+            guard let hierarchy = WindowGeometry.accessibilityHierarchy(for: candidate) else {
+                throw failure("真实 AX 窗口匹配失败")
+            }
+            guard !hierarchy.children.isEmpty else { throw failure("真实 AX 子层级为空") }
+            guard hierarchy.children.allSatisfy({ hierarchy.rect.insetBy(dx: -1, dy: -1).contains($0.rect) }) else {
+                throw failure("真实 AX 子节点越过容器边界")
+            }
+            return "passed: \(hierarchy.children.count) direct children"
+        }
+
         private func verifyAnnotationPipeline() throws -> [String: Any] {
             let size = NSSize(width: 600, height: 400)
             let image = try makeBitmap(width: 1200, height: 800) { rect in
@@ -533,6 +652,25 @@
             }
             view.mouseDown(with: event(.leftMouseDown))
             view.mouseUp(with: event(.leftMouseUp))
+        }
+
+        private func move(_ view: SelectionView, in window: NSWindow, to point: CGPoint) {
+            let event = NSEvent.mouseEvent(
+                with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 0, pressure: 0,
+            )!
+            view.mouseMoved(with: event)
+        }
+
+        private func key(_ window: NSWindow, characters: String, keyCode: UInt16) {
+            let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil,
+                characters: characters, charactersIgnoringModifiers: characters,
+                isARepeat: false, keyCode: keyCode,
+            )!
+            window.keyDown(with: event)
         }
 
         private func drag(_ view: SelectionView, in window: NSWindow, from start: CGPoint, to end: CGPoint) {
