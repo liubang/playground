@@ -247,6 +247,14 @@ TEST(SqlPrinter, NumericIntervals) {
               print_expr("date_sub(event_time, INTERVAL 1 MINUTE)"));
     EXPECT_EQ("INTERVAL '1' MINUTE", print_expr("INTERVAL '1' MINUTE"));
     expect_expression_round_trip("INTERVAL -1 HOUR");
+    expect_expression_round_trip("INTERVAL 2 HOURS");
+    expect_expression_round_trip("CURRENT_TIMESTAMP - INTERVAL 2 HOURS");
+    EXPECT_EQ("INTERVAL 2 hours", print_expr("INTERVAL 2 hours"));
+}
+
+TEST(SqlPrinter, Utf8Identifiers) {
+    EXPECT_EQ("SELECT 城市, 日期 FROM 示例表", print_stmt("SELECT 城市, 日期 FROM 示例表"));
+    expect_statement_round_trip("SELECT 城市 AS 城市_ndv FROM 示例表");
 }
 
 TEST(SqlPrinter, LimitOffset) {

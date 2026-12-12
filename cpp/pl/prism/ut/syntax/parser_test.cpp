@@ -283,10 +283,23 @@ TEST(ParserTest, CaseExpressions) {
 
 TEST(ParserTest, NumericIntervals) {
     EXPECT_EQ("(interval 1 MINUTE)", dump_expression("INTERVAL 1 MINUTE"));
+    EXPECT_EQ("(interval 2 HOURS)", dump_expression("INTERVAL 2 HOURS"));
+    EXPECT_EQ("(interval 2 hours)", dump_expression("INTERVAL 2 hours"));
+    EXPECT_EQ("(interval '1' YEARS TO MONTHS)", dump_expression("INTERVAL '1' YEARS TO MONTHS"));
+    EXPECT_EQ("(interval '3' DAYS)", dump_expression("INTERVAL '3' DAYS"));
+    EXPECT_EQ("(interval '4' MINUTES)", dump_expression("INTERVAL '4' MINUTES"));
+    EXPECT_EQ("(interval '5' SECONDS)", dump_expression("INTERVAL '5' SECONDS"));
     EXPECT_EQ("(interval -1 HOUR)", dump_expression("INTERVAL -1 HOUR"));
     EXPECT_EQ("(call date_sub event_time (interval 1 MINUTE))",
               dump_expression("date_sub(event_time, INTERVAL 1 MINUTE)"));
     EXPECT_TRUE(has_expression_error("INTERVAL 1 FOO"));
+}
+
+TEST(ParserTest, Utf8Identifiers) {
+    EXPECT_EQ("(query (spec (select (col 城市) (col 日期)) (from (table 示例表))))",
+              dump_statement("SELECT 城市, 日期 FROM 示例表"));
+    EXPECT_EQ("城市_ndv", dump_expression("城市_ndv"));
+    EXPECT_EQ("café", dump_expression("café"));
 }
 
 TEST(ParserTest, Casts) {

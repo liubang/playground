@@ -191,6 +191,10 @@ TEST(AstToPlan, ScriptStatements) {
     EXPECT_NE(tree.find("statement[1]: ShowCreateTable"), std::string::npos) << tree;
 }
 
+TEST(AstToPlan, Utf8Identifiers) {
+    EXPECT_EQ("(project (col 城市) (scan 示例表))", plan_of("SELECT 城市 FROM 示例表"));
+}
+
 TEST(AstToPlan, JoinTree) {
     EXPECT_EQ("(project * (join LEFT (join INNER (scan a) (scan b) (on (= a.x b.x))) "
               "(scan c) (using (y))))",

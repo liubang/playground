@@ -386,8 +386,19 @@ TypeName* Parser::parse_type() {
 std::string_view Parser::parse_interval_unit() {
     const Token& start = cur();
     parse_name_part();
-    static constexpr std::array<std::string_view, 6> units{
-        "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+    // Hive accepts both singular and plural forms of the standard fields.
+    static constexpr std::array<std::string_view, 12> units{"YEAR",
+                                                            "MONTH",
+                                                            "DAY",
+                                                            "HOUR",
+                                                            "MINUTE",
+                                                            "SECOND",
+                                                            "YEARS",
+                                                            "MONTHS",
+                                                            "DAYS",
+                                                            "HOURS",
+                                                            "MINUTES",
+                                                            "SECONDS"};
     const bool valid_unit = std::any_of(units.begin(), units.end(), [&](std::string_view unit) {
         return iequals(start.text(source_), unit);
     });

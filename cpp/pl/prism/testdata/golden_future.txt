@@ -92,7 +92,6 @@ ALTER SCHEMA foo.bar RENAME TO baz
 ALTER SCHEMA "awesome schema"."awesome table" RENAME TO "even more awesome table"
 even more awesome table
 hello测试??world编码
-测试ABC测试
 测试ABC\
 测试ABC#试
 测试'A'B'C#''试

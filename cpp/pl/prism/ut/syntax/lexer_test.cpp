@@ -112,6 +112,38 @@ TEST(LexerTest, IdentifierCharacters) {
               types(result));
 }
 
+TEST(LexerTest, Utf8Identifiers) {
+    constexpr std::string_view source = "城市 café 表_名 𐀀 城市_ndv a$中文";
+    const auto result = lex(source);
+    EXPECT_TRUE(result.errors.empty());
+    EXPECT_EQ(std::vector<TokenType>({TokenType::kIdentifier,
+                                      TokenType::kIdentifier,
+                                      TokenType::kIdentifier,
+                                      TokenType::kIdentifier,
+                                      TokenType::kIdentifier,
+                                      TokenType::kIdentifier,
+                                      TokenType::kEof}),
+              types(result));
+    ASSERT_EQ(7, result.tokens.size());
+    EXPECT_EQ("城市", result.tokens[0].text(source));
+    EXPECT_EQ("café", result.tokens[1].text(source));
+    EXPECT_EQ("表_名", result.tokens[2].text(source));
+    EXPECT_EQ("𐀀", result.tokens[3].text(source));
+}
+
+TEST(LexerTest, MalformedUtf8IdentifiersAreRejected) {
+    // Overlong encoding, truncated sequence, UTF-16 surrogate and a value
+    // above U+10FFFF must not be accepted as identifier characters.
+    for (std::string_view source : {"\xC0\xAF", "\xE4\xB8", "\xED\xA0\x80", "\xF4\x90\x80\x80"}) {
+        SCOPED_TRACE(source);
+        const auto result = lex(source);
+        EXPECT_FALSE(result.errors.empty());
+        ASSERT_GE(result.tokens.size(), 2);
+        EXPECT_EQ(TokenType::kIllegal, result.tokens.front().type);
+        EXPECT_EQ(TokenType::kEof, result.tokens.back().type);
+    }
+}
+
 TEST(LexerTest, QuotedIdentifier) {
     constexpr std::string_view source = "\"select \"\"x\"\"\"";
     auto result = lex(source);

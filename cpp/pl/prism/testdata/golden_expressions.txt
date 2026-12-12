@@ -5,6 +5,7 @@ x.length()
 (((((((((((((((((((((((((((true)))))))))))))))))))))))))))
 ( 1 * -1 + 1 * -2 + 1 * -3 + 1 * -4 + 1 * -5 + 1 * -6 + 1 * -7 + 1 * -8 + 1 * -9 + 1 * -10 + 1 * -11 + 1 * -12 )
 a.b.c.d
+测试ABC测试
 array
 DATE
 'abc'
@@ -21,6 +22,8 @@ TIMESTAMP 'abc'
 INTERVAL '33' day
 33
 INTERVAL '33' day to second
+INTERVAL '2' HOURS
+INTERVAL 3 DAYS
 CHAR 'abc'
 9223372036854775807
 9223372036854775808

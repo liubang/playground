@@ -38,7 +38,23 @@
     any_count_line = (any - '\n') | newline;
     whitespace = (space - '\n')+ | newline;
 
-    identifier = (alpha | "_") (alnum | "_" | "$")*;
+    # Valid non-ASCII UTF-8 scalar sequences. Hive/Spark identifiers are
+    # deliberately permissive about Unicode categories, but malformed UTF-8,
+    # overlong encodings, surrogates and values above U+10FFFF remain illegal.
+    utf8_2 = 0xC2..0xDF 0x80..0xBF;
+    utf8_3 =
+        (0xE0 0xA0..0xBF 0x80..0xBF) |
+        (0xE1..0xEC 0x80..0xBF 0x80..0xBF) |
+        (0xED 0x80..0x9F 0x80..0xBF) |
+        (0xEE..0xEF 0x80..0xBF 0x80..0xBF);
+    utf8_4 =
+        (0xF0 0x90..0xBF 0x80..0xBF 0x80..0xBF) |
+        (0xF1..0xF3 0x80..0xBF 0x80..0xBF 0x80..0xBF) |
+        (0xF4 0x80..0x8F 0x80..0xBF 0x80..0xBF);
+    utf8_non_ascii = utf8_2 | utf8_3 | utf8_4;
+
+    identifier =
+        (alpha | "_" | utf8_non_ascii) (alnum | "_" | "$" | utf8_non_ascii)*;
 
     dec_digits = digit (digit | "_" digit)*;
     # The fractional scanner also accepts a leading underscore before a digit.
@@ -75,7 +91,8 @@
         block_comment;
 
         identifier >mark_token => {
-            emit(lookup_keyword(std::string_view(ts, static_cast<size_t>(te - ts))));
+            emit(lookup_keyword(std::string_view(reinterpret_cast<const char*>(ts),
+                                                 static_cast<size_t>(te - ts))));
             fbreak;
         };
         number >mark_token => { emit(TokenType::kNumber); fbreak; };
@@ -167,7 +184,7 @@
         any >mark_token => {
             emit(TokenType::kIllegal);
             report(token.offset, token.line, token.column,
-                   std::string("unexpected character '") + *ts + "'");
+                   std::string("unexpected character '") + static_cast<char>(*ts) + "'");
             fbreak;
         };
     *|;
@@ -185,12 +202,14 @@ void Lexer::report(uint32_t offset,
 }
 
 Token Lexer::next_token() {
-    const char* data = source_.data();
-    const char* p = data + pos_;
-    const char* pe = data + source_.size();
-    const char* eof = pe;
-    const char* ts = nullptr;
-    const char* te = nullptr;
+    // Ragel compares input bytes directly. Unsigned pointers are required for
+    // the UTF-8 ranges above to work on platforms where plain char is signed.
+    const auto* data = reinterpret_cast<const unsigned char*>(source_.data());
+    const auto* p = data + pos_;
+    const auto* pe = data + source_.size();
+    const auto* eof = pe;
+    const unsigned char* ts = nullptr;
+    const unsigned char* te = nullptr;
     static_assert(prism_start == prism_en_main);
     int cs = prism_en_main;
     [[maybe_unused]] int act = 0;
@@ -217,10 +236,10 @@ Token Lexer::next_token() {
                            uint32_t prefix_length,
                            char quote,
                            const char* error_message) {
-        const char* cursor = ts + prefix_length + 1;
+        const auto* cursor = ts + prefix_length + 1;
         bool closed = false;
         while (cursor < pe) {
-            const char c = *cursor++;
+            const char c = static_cast<char>(*cursor++);
             if (c == '\n') {
                 ++line_;
                 line_start_offset_ = static_cast<uint32_t>(cursor - data);
@@ -268,7 +287,8 @@ Token Lexer::next_token() {
     if (cs == prism_error && p < pe) {
         const uint32_t start = pos_++;
         const uint32_t column = start - line_start_offset_ + 1;
-        report(start, line_, column, std::string("unexpected character '") + *p + "'");
+        report(start, line_, column,
+               std::string("unexpected character '") + static_cast<char>(*p) + "'");
         return Token{TokenType::kIllegal, start, 1, line_, column};
     }
     return Token{TokenType::kEof, pos_, 0, line_, pos_ - line_start_offset_ + 1};
