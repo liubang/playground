@@ -43,6 +43,13 @@ std::string print_stmt(std::string_view sql, const dialect::Dialect& d = dialect
     return print(result.root, d);
 }
 
+std::string print_script(std::string_view sql, const dialect::Dialect& d = dialect::trino()) {
+    syntax::Parser parser(sql);
+    const syntax::ParseResult result = parser.parse_script();
+    EXPECT_TRUE(result.ok()) << sql;
+    return print(result.root, d);
+}
+
 void expect_statement_round_trip(std::string_view sql) {
     syntax::Parser first_parser(sql);
     const syntax::ParseResult first = first_parser.parse_statement();
@@ -50,6 +57,17 @@ void expect_statement_round_trip(std::string_view sql) {
     const std::string printed = print(first.root);
     syntax::Parser second_parser(printed);
     const syntax::ParseResult second = second_parser.parse_statement();
+    ASSERT_TRUE(second.ok()) << printed;
+    EXPECT_EQ(syntax::dump(first.root), syntax::dump(second.root)) << printed;
+}
+
+void expect_script_round_trip(std::string_view sql) {
+    syntax::Parser first_parser(sql);
+    const syntax::ParseResult first = first_parser.parse_script();
+    ASSERT_TRUE(first.ok()) << sql;
+    const std::string printed = print(first.root);
+    syntax::Parser second_parser(printed);
+    const syntax::ParseResult second = second_parser.parse_script();
     ASSERT_TRUE(second.ok()) << printed;
     EXPECT_EQ(syntax::dump(first.root), syntax::dump(second.root)) << printed;
 }
@@ -133,6 +151,17 @@ TEST(SqlPrinter, ShowMetadataStatements) {
     EXPECT_EQ("SHOW CREATE TABLE app.table_name", print_stmt("show create table app.table_name"));
     expect_statement_round_trip("SHOW PARTITIONS app.table_name");
     expect_statement_round_trip("SHOW CREATE TABLE \"app\".\"table\"");
+}
+
+TEST(SqlPrinter, ScriptStatements) {
+    EXPECT_EQ("SELECT 1;\nSELECT 2", print_script("SELECT 1; SELECT 2;"));
+    EXPECT_EQ("SELECT 1;\nSELECT 2", print_script("SELECT 1 SELECT 2"));
+    EXPECT_EQ("SHOW PARTITIONS catalog.schema.table_name;\n"
+              "SHOW CREATE TABLE catalog.schema.table_name",
+              print_script("SHOW PARTITIONS catalog.schema.table_name; "
+                           "SHOW CREATE TABLE catalog.schema.table_name"));
+    expect_script_round_trip("SELECT ';' AS value; SELECT 'second;value' AS value");
+    expect_script_round_trip("CREATE TABLE target AS SELECT a FROM source SELECT a FROM source");
 }
 
 TEST(SqlPrinter, ParenthesizedRelationStartingWithNestedQuery) {

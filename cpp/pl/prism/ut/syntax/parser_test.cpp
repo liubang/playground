@@ -38,6 +38,17 @@ std::string dump_statement(std::string_view sql) {
     return dump(result.root);
 }
 
+std::string dump_script(std::string_view sql) {
+    Parser parser(sql);
+    ParseResult result = parser.parse_script();
+    if (!result.ok()) {
+        ADD_FAILURE() << "script parse failed for: " << sql
+                      << "\n  error: " << result.errors[0].message;
+        return {};
+    }
+    return dump(result.root);
+}
+
 std::string dump_statement_tree(std::string_view sql, const AstTreeDumpOptions& options = {}) {
     Parser parser(sql);
     ParseResult result = parser.parse_statement();
@@ -73,6 +84,11 @@ std::string dump_expression_tree(std::string_view sql, const AstTreeDumpOptions&
 bool has_error(std::string_view sql) {
     Parser parser(sql);
     return !parser.parse_statement().ok();
+}
+
+bool has_script_error(std::string_view sql) {
+    Parser parser(sql);
+    return !parser.parse_script().ok();
 }
 
 bool has_expression_error(std::string_view sql) {
@@ -115,6 +131,45 @@ TEST(ParserTest, ShowMetadataStatements) {
     EXPECT_TRUE(has_error("SHOW CREATE TABLE"));
     EXPECT_TRUE(has_error("SHOW PARTITIONS"));
     EXPECT_TRUE(has_error("SHOW PARTITIONS app.table_name unexpected"));
+}
+
+TEST(ParserTest, ScriptStatements) {
+    EXPECT_EQ("(script (query (spec (select (col 1)))) (query (spec (select (col 2)))))",
+              dump_script("SELECT 1; SELECT 2;"));
+    EXPECT_EQ("(script (query (spec (select (col 1)))) (query (spec (select (col 2)))))",
+              dump_script("SELECT 1 SELECT 2"));
+    EXPECT_EQ("(query (spec (select (col 1))))", dump_script("SELECT 1;"));
+    EXPECT_EQ("(script (show partitions catalog.schema.table_name) "
+              "(show create-table catalog.schema.table_name))",
+              dump_script("SHOW PARTITIONS catalog.schema.table_name; "
+                          "SHOW CREATE TABLE catalog.schema.table_name"));
+
+    Parser parser("CREATE TABLE target AS SELECT a FROM source SELECT a FROM source");
+    const ParseResult result = parser.parse_script();
+    ASSERT_TRUE(result.ok()) << (result.errors.empty() ? "" : result.errors[0].message);
+    ASSERT_EQ(NodeKind::kScript, result.root->kind);
+    const auto* script = result.root->as<Script>();
+    ASSERT_EQ(2, script->statements.size);
+    EXPECT_EQ(NodeKind::kCreateTableAs, script->statements[0]->kind);
+    EXPECT_EQ(NodeKind::kQuery, script->statements[1]->kind);
+}
+
+TEST(ParserTest, ScriptBoundariesAreTokenAware) {
+    Parser parser("SELECT ';' AS value; -- comment with ;\n"
+                  "/* another ; comment */ SELECT 'second;value' AS value");
+    const ParseResult result = parser.parse_script();
+    ASSERT_TRUE(result.ok()) << (result.errors.empty() ? "" : result.errors[0].message);
+    ASSERT_EQ(NodeKind::kScript, result.root->kind);
+    EXPECT_EQ(2, result.root->as<Script>()->statements.size);
+
+    EXPECT_FALSE(has_script_error("WITH item AS (SELECT 1 AS value) "
+                                  "SELECT value FROM item; SELECT 2"));
+    EXPECT_FALSE(has_script_error("SELECT 1;;; SELECT 2;;"));
+    EXPECT_TRUE(has_error("SELECT 1; SELECT 2"));
+    EXPECT_TRUE(has_error("SELECT 1 SELECT 2"));
+    EXPECT_TRUE(has_script_error("SELECT 1 unexpected unexpected"));
+    EXPECT_TRUE(has_script_error("SELECT 1; unexpected"));
+    EXPECT_TRUE(has_script_error("SELECT 1; SET example = 'value'"));
 }
 
 TEST(ParserTest, SelectStarFromTable) {

@@ -86,9 +86,14 @@ class Parser {
 public:
     explicit Parser(std::string_view source);
 
-    // Parses a single statement (a Query in P0 scope), optionally followed by
-    // a semicolon. P1 turns this into a dispatch over statement families.
+    // Parses exactly one statement, optionally followed by semicolons.
     ParseResult parse_statement();
+
+    // Parses a script into a Script node when it contains multiple statements.
+    // Semicolons are recognized from lexer tokens, never from raw SQL text.
+    // A missing semicolon is accepted only before an unambiguous statement
+    // start; a single statement returns its original node type.
+    ParseResult parse_script();
 
     // Parses a single expression; useful for tests and tooling.
     ParseResult parse_expression();
@@ -111,6 +116,8 @@ private:
     // True if a query follows after n tokens, including balanced nested query
     // parentheses but excluding expressions/relations that start with a subquery.
     [[nodiscard]] bool is_query_start(uint32_t n) const;
+    [[nodiscard]] bool at_statement_start() const;
+    Node* parse_statement_node();
 
     [[noreturn]] void fail(const Token& token, std::string message);
 

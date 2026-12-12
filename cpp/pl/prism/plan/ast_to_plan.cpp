@@ -111,26 +111,45 @@ void AstToPlan::fail(syn::SourceLocation loc, std::string message) {
 
 PlanResult AstToPlan::translate(const syn::Node* statement) {
     PlanResult result;
-    if (statement->kind == syn::NodeKind::kCreateTableAs) {
-        const auto* create = statement->as<syn::CreateTableAs>();
-        PlanNode* source = translate_query(create->query);
-        if (source != nullptr) {
-            result.root =
-                make<CreateTable>(create->location, create->name, source, create->if_not_exists);
-        }
-    } else if (statement->kind == syn::NodeKind::kQuery) {
-        result.root = translate_query(statement->as<syn::Query>());
-    } else if (statement->kind == syn::NodeKind::kShow) {
-        const auto* show = statement->as<syn::ShowStatement>();
-        result.root = make<Show>(show->location, show->show_kind, show->name);
-    } else {
-        fail(statement->location, "plan transform expects a Query or CREATE TABLE AS node");
-    }
+    result.root = translate_statement(statement);
     result.errors = std::move(errors_);
     if (!result.ok()) {
         result.root = nullptr;
     }
     return result;
+}
+
+PlanNode* AstToPlan::translate_statement(const syn::Node* statement) {
+    if (statement->kind == syn::NodeKind::kCreateTableAs) {
+        const auto* create = statement->as<syn::CreateTableAs>();
+        PlanNode* source = translate_query(create->query);
+        if (source != nullptr) {
+            return make<CreateTable>(create->location, create->name, source, create->if_not_exists);
+        }
+        return nullptr;
+    }
+    if (statement->kind == syn::NodeKind::kQuery) {
+        return translate_query(statement->as<syn::Query>());
+    }
+    if (statement->kind == syn::NodeKind::kShow) {
+        const auto* show = statement->as<syn::ShowStatement>();
+        return make<Show>(show->location, show->show_kind, show->name);
+    }
+    if (statement->kind == syn::NodeKind::kScript) {
+        const auto* script = statement->as<syn::Script>();
+        std::vector<PlanNode*> statements;
+        statements.reserve(script->statements.size);
+        for (const syn::Node* child : script->statements) {
+            PlanNode* translated = translate_statement(child);
+            if (translated == nullptr) {
+                return nullptr;
+            }
+            statements.push_back(translated);
+        }
+        return make<Script>(script->location, make_list(statements));
+    }
+    fail(statement->location, "plan transform expects a Query or CREATE TABLE AS node");
+    return nullptr;
 }
 
 PlanNode* AstToPlan::translate_query(const syn::Query* query) {

@@ -304,6 +304,16 @@ private:
                 out_.push_back(')');
                 break;
             }
+            case PlanKind::kScript: {
+                const auto* n = node->as<Script>();
+                append("(script");
+                for (const PlanNode* statement : n->statements) {
+                    space();
+                    visit(statement);
+                }
+                out_.push_back(')');
+                break;
+            }
             case PlanKind::kCreateTable: {
                 const auto* n = node->as<CreateTable>();
                 append("(create-table ");
@@ -647,6 +657,16 @@ private:
                     result.children.push_back(std::move(definition));
                 }
                 source(result, n->source);
+                break;
+            }
+            case PlanKind::kScript: {
+                const auto* n = node->as<Script>();
+                result.label = node_label(node, "Script");
+                for (uint32_t i = 0; i < n->statements.size; ++i) {
+                    DisplayNode statement = build(n->statements[i]);
+                    statement.label = "statement[" + std::to_string(i) + "]: " + statement.label;
+                    result.children.push_back(std::move(statement));
+                }
                 break;
             }
             case PlanKind::kCreateTable: {

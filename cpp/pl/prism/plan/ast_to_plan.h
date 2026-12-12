@@ -56,7 +56,7 @@ class AstToPlan {
 public:
     AstToPlan() = default;
 
-    PlanResult translate(const syntax::Node* query);
+    PlanResult translate(const syntax::Node* statement);
 
 private:
     template <typename T, typename... Args> T* make(syntax::SourceLocation loc, Args&&... args) {
@@ -74,6 +74,7 @@ private:
 
     void fail(syntax::SourceLocation loc, std::string message);
 
+    PlanNode* translate_statement(const syntax::Node* statement);
     PlanNode* translate_query(const syntax::Query* query);
     PlanNode* translate_query_body(const syntax::Node* body);
     PlanNode* translate_query_specification(const syntax::QuerySpecification* spec);

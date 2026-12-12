@@ -1759,6 +1759,16 @@ private:
                 push(')');
                 break;
             }
+            case NodeKind::kScript: {
+                const auto* n = node->as<Script>();
+                append("(script");
+                for (Node* statement : n->statements) {
+                    space();
+                    visit(statement);
+                }
+                push(')');
+                break;
+            }
             case NodeKind::kCreateTableAs: {
                 const auto* n = node->as<CreateTableAs>();
                 append("(create-table-as ");

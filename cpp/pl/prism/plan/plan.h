@@ -53,6 +53,7 @@ enum class PlanKind : uint16_t {
     kWith,
     kCreateTable,
     kShow,
+    kScript,
 };
 
 struct PlanNode {
@@ -313,6 +314,15 @@ struct Show final : PlanNode {
 
     Show(syntax::SourceLocation loc, syntax::ShowKind k, syntax::AstList<syntax::NamePart> n)
         : PlanNode(kKind, loc), show_kind(k), name(n) {}
+};
+
+// An ordered sequence of independent statement plans.
+struct Script final : PlanNode {
+    static constexpr PlanKind kKind = PlanKind::kScript;
+    syntax::AstList<PlanNode*> statements;
+
+    Script(syntax::SourceLocation loc, syntax::AstList<PlanNode*> s)
+        : PlanNode(kKind, loc), statements(s) {}
 };
 
 } // namespace pl::prism::plan

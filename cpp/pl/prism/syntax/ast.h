@@ -147,6 +147,7 @@ enum class NodeKind : uint16_t {
     kExplain,
     kCreateTableAs,
     kShow,
+    kScript,
 };
 
 enum class ArithmeticOp : uint8_t {
@@ -1438,6 +1439,15 @@ struct Query final : Node {
           limit(lim),
           fetch_first(ff),
           fetch_with_ties(fwt) {}
+};
+
+// A sequence of independently parsed statements. Produced only by parse_script();
+// parse_statement() retains its strict single-statement contract.
+struct Script final : Node {
+    static constexpr NodeKind kKind = NodeKind::kScript;
+    AstList<Node*> statements;
+
+    Script(SourceLocation loc, AstList<Node*> s) : Node(kKind, loc), statements(s) {}
 };
 
 // CREATE TABLE [IF NOT EXISTS] name AS query

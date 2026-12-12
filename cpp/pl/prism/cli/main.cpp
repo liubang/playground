@@ -375,8 +375,7 @@ void report_parse_errors(const syn::ParseResult& result) {
 
 int cmd_parse(const Options& opts) {
     syn::Parser parser(opts.sql);
-    const syn::ParseResult result =
-        opts.expr ? parser.parse_expression() : parser.parse_statement();
+    const syn::ParseResult result = opts.expr ? parser.parse_expression() : parser.parse_script();
     if (!result.ok()) {
         report_parse_errors(result);
         return kExitFailure;
@@ -387,8 +386,7 @@ int cmd_parse(const Options& opts) {
 
 int cmd_ast(const Options& opts) {
     syn::Parser parser(opts.sql);
-    const syn::ParseResult result =
-        opts.expr ? parser.parse_expression() : parser.parse_statement();
+    const syn::ParseResult result = opts.expr ? parser.parse_expression() : parser.parse_script();
     if (!result.ok()) {
         report_parse_errors(result);
         return kExitFailure;
@@ -403,8 +401,7 @@ int cmd_ast(const Options& opts) {
 
 int cmd_print(const Options& opts) {
     syn::Parser parser(opts.sql);
-    const syn::ParseResult result =
-        opts.expr ? parser.parse_expression() : parser.parse_statement();
+    const syn::ParseResult result = opts.expr ? parser.parse_expression() : parser.parse_script();
     if (!result.ok()) {
         report_parse_errors(result);
         return kExitFailure;
@@ -415,7 +412,7 @@ int cmd_print(const Options& opts) {
 
 int cmd_plan(const Options& opts) {
     syn::Parser parser(opts.sql);
-    const syn::ParseResult parsed = parser.parse_statement();
+    const syn::ParseResult parsed = parser.parse_script();
     if (!parsed.ok()) {
         report_parse_errors(parsed);
         return kExitFailure;

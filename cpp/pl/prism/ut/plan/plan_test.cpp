@@ -59,6 +59,17 @@ std::string plan_of(std::string_view sql) {
     return dump(result.root);
 }
 
+std::string script_plan_of(std::string_view sql) {
+    syntax::Parser parser(sql);
+    const syntax::ParseResult parsed = parser.parse_script();
+    EXPECT_TRUE(parsed.ok()) << sql;
+    AstToPlan planner;
+    const PlanResult result = planner.translate(parsed.root);
+    EXPECT_TRUE(result.ok()) << sql << " -> "
+                             << (result.errors.empty() ? "" : result.errors[0].message);
+    return dump(result.root);
+}
+
 std::string plan_tree_of(std::string_view sql, const PlanTreeDumpOptions& options = {}) {
     syntax::Parser parser(sql);
     const syntax::ParseResult parsed = parser.parse_statement();
@@ -156,6 +167,28 @@ TEST(AstToPlan, ShowMetadataStatements) {
     EXPECT_EQ("(show create-table app.table_name)", plan_of("SHOW CREATE TABLE app.table_name"));
     EXPECT_EQ("ShowPartitions(app.table_name)", plan_tree_of("SHOW PARTITIONS app.table_name"));
     EXPECT_EQ("ShowCreateTable(app.table_name)", plan_tree_of("SHOW CREATE TABLE app.table_name"));
+}
+
+TEST(AstToPlan, ScriptStatements) {
+    EXPECT_EQ("(script (project (col 1) _) (project (col 2) _))",
+              script_plan_of("SELECT 1; SELECT 2"));
+    EXPECT_EQ("(script (project (col 1) _) (project (col 2) _))",
+              script_plan_of("SELECT 1 SELECT 2"));
+    EXPECT_EQ("(script (create-table target (project (col a) (scan source))) "
+              "(project (col a) (scan source)))",
+              script_plan_of("CREATE TABLE target AS SELECT a FROM source SELECT a FROM source"));
+
+    syntax::Parser parser("SHOW PARTITIONS catalog.schema.table_name; "
+                          "SHOW CREATE TABLE catalog.schema.table_name");
+    const syntax::ParseResult parsed = parser.parse_script();
+    ASSERT_TRUE(parsed.ok());
+    AstToPlan planner;
+    const PlanResult result = planner.translate(parsed.root);
+    ASSERT_TRUE(result.ok());
+    const std::string tree = dump_tree(result.root);
+    EXPECT_NE(tree.find("Script"), std::string::npos) << tree;
+    EXPECT_NE(tree.find("statement[0]: ShowPartitions"), std::string::npos) << tree;
+    EXPECT_NE(tree.find("statement[1]: ShowCreateTable"), std::string::npos) << tree;
 }
 
 TEST(AstToPlan, JoinTree) {

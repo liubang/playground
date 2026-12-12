@@ -48,16 +48,7 @@ ParseResult Parser::parse_statement() {
         return ParseResult{nullptr, std::move(errors_)};
     }
     try {
-        Node* root = nullptr;
-        if (at(TokenType::kKwExplain)) {
-            root = parse_explain();
-        } else if (at(TokenType::kKwCreate) && peek(1).type == TokenType::kKwTable) {
-            root = parse_create_table();
-        } else if (at_soft("show")) {
-            root = parse_show();
-        } else {
-            root = parse_query();
-        }
+        Node* root = parse_statement_node();
         while (match(TokenType::kSemicolon)) {
         }
         if (!at(TokenType::kEof)) {
@@ -67,6 +58,48 @@ ParseResult Parser::parse_statement() {
     } catch (const ParseAbort&) {
         return ParseResult{nullptr, std::move(errors_)};
     }
+}
+
+ParseResult Parser::parse_script() {
+    if (!errors_.empty()) {
+        return ParseResult{nullptr, std::move(errors_)};
+    }
+    try {
+        std::vector<Node*> statements{parse_statement_node()};
+        for (;;) {
+            bool separated = false;
+            while (match(TokenType::kSemicolon)) {
+                separated = true;
+            }
+            if (at(TokenType::kEof)) {
+                break;
+            }
+            if (!separated && !at_statement_start()) {
+                fail(cur(), "unexpected token after end of statement");
+            }
+            statements.push_back(parse_statement_node());
+        }
+        Node* root = statements.front();
+        if (statements.size() > 1) {
+            root = make<Script>(root->location, make_list(statements));
+        }
+        return ParseResult{root, {}};
+    } catch (const ParseAbort&) {
+        return ParseResult{nullptr, std::move(errors_)};
+    }
+}
+
+Node* Parser::parse_statement_node() {
+    if (at(TokenType::kKwExplain)) {
+        return parse_explain();
+    }
+    if (at(TokenType::kKwCreate) && peek(1).type == TokenType::kKwTable) {
+        return parse_create_table();
+    }
+    if (at_soft("show")) {
+        return parse_show();
+    }
+    return parse_query();
 }
 
 ParseResult Parser::parse_expression() {
@@ -145,6 +178,14 @@ std::string_view Parser::cur_text() const {
 
 SourceLocation Parser::loc_of(const Token& token) const {
     return SourceLocation{token.offset, token.line, token.column};
+}
+
+bool Parser::at_statement_start() const {
+    if (at(TokenType::kKwExplain) || at_soft("show") ||
+        (at(TokenType::kKwCreate) && peek(1).type == TokenType::kKwTable)) {
+        return true;
+    }
+    return is_query_start(0);
 }
 
 bool Parser::is_query_start(uint32_t n) const {

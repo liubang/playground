@@ -120,6 +120,7 @@ using syntax::QuerySpecification;
 using syntax::Row;
 using syntax::RowsPerMatch;
 using syntax::SampleType;
+using syntax::Script;
 using syntax::SearchedCaseExpression;
 using syntax::SessionProperty;
 using syntax::SetOp;
@@ -2319,6 +2320,16 @@ private:
             case NodeKind::kQuery:
                 query(node->as<Query>());
                 break;
+            case NodeKind::kScript: {
+                const auto* n = node->as<Script>();
+                for (uint32_t i = 0; i < n->statements.size; ++i) {
+                    if (i > 0) {
+                        append(";\n");
+                    }
+                    visit(n->statements[i]);
+                }
+                break;
+            }
             case NodeKind::kCreateTableAs: {
                 const auto* n = node->as<CreateTableAs>();
                 append("CREATE TABLE ");
