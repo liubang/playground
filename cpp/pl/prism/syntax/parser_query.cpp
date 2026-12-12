@@ -22,6 +22,35 @@
 
 namespace pl::prism::syntax {
 
+Node* Parser::parse_create_table() {
+    const SourceLocation loc = loc_of(advance()); // CREATE
+    expect(TokenType::kKwTable, "TABLE after CREATE");
+    bool if_not_exists = false;
+    if (match_soft("if")) {
+        expect(TokenType::kKwNot, "NOT after CREATE TABLE IF");
+        expect(TokenType::kKwExists, "EXISTS after CREATE TABLE IF NOT");
+        if_not_exists = true;
+    }
+    AstList<NamePart> name = parse_qualified_name();
+    expect(TokenType::kKwAs, "AS in CREATE TABLE AS");
+    Query* query = parse_query();
+    return make<CreateTableAs>(loc, name, query, if_not_exists);
+}
+
+Node* Parser::parse_show() {
+    const SourceLocation loc = loc_of(advance()); // SHOW
+    ShowKind kind;
+    if (match_soft("partitions")) {
+        kind = ShowKind::kPartitions;
+    } else if (match(TokenType::kKwCreate)) {
+        expect(TokenType::kKwTable, "TABLE after SHOW CREATE");
+        kind = ShowKind::kCreateTable;
+    } else {
+        fail(cur(), "expected PARTITIONS or CREATE TABLE after SHOW");
+    }
+    return make<ShowStatement>(loc, kind, parse_qualified_name());
+}
+
 Query* Parser::parse_query() {
     const SourceLocation loc = loc_of(cur());
     std::vector<QueryExtension*> extensions;
@@ -68,6 +97,27 @@ Query* Parser::parse_query() {
     if (match(TokenType::kKwLimit)) {
         if (!match_soft("all")) {
             limit = parse_expr();
+            // Hive/MySQL accept LIMIT offset, count. Normalize it to the same
+            // AST fields as OFFSET offset LIMIT count.
+            if (at(TokenType::kComma)) {
+                const Token comma = advance();
+                if (offset != nullptr) {
+                    fail(comma, "OFFSET clause specified twice");
+                }
+                offset = limit;
+                limit = parse_expr();
+            }
+        }
+        // MySQL/Presto also accept LIMIT count OFFSET offset. Store it in the
+        // same AST fields as the standard OFFSET ... LIMIT ... spelling.
+        if (at_soft("offset")) {
+            const Token offset_token = advance();
+            if (offset != nullptr) {
+                fail(offset_token, "OFFSET clause specified twice");
+            }
+            offset = parse_expr();
+            match_soft("row");
+            match_soft("rows");
         }
     } else if (at_soft("fetch")) {
         advance();
@@ -351,6 +401,58 @@ Node* Parser::parse_query_specification() {
         while (match(TokenType::kComma)) {
             group_by.push_back(parse_group_by_item());
         }
+        // Hive allows GROUPING SETS after the ordinary grouping keys without
+        // a separating comma: GROUP BY a, b GROUPING SETS ((a, b), (a)).
+        if (at(TokenType::kKwGrouping) && peek(1).type == TokenType::kIdentifier &&
+            iequals(peek(1).text(source_), "sets")) {
+            group_by.push_back(parse_group_by_item());
+        }
+        if (match(TokenType::kKwWith)) {
+            // Hive's suffix form applies ROLLUP/CUBE to the complete grouping
+            // list. WITH ROLLUP is not ROLLUP(a, b): it generates the prefixes
+            // (a, b), (a), (), whereas ROLLUP(a, b) also generates (b).
+            const Token modifier = advance();
+            if (modifier.type != TokenType::kKwRollup && modifier.type != TokenType::kKwCube) {
+                fail(modifier, "expected ROLLUP or CUBE after GROUP BY ... WITH");
+            }
+            const SourceLocation modifier_loc = loc_of(modifier);
+            if (modifier.type == TokenType::kKwCube) {
+                Expression* cube = make<FunctionCall>(modifier_loc,
+                                                      single_name("CUBE"),
+                                                      false,
+                                                      false,
+                                                      make_positional_arguments(group_by),
+                                                      nullptr,
+                                                      AstList<SortItem*>{},
+                                                      nullptr,
+                                                      NamePart{},
+                                                      false);
+                group_by = {cube};
+            } else {
+                std::vector<Expression*> sets;
+                for (size_t size = group_by.size();; --size) {
+                    const std::vector<Expression*> prefix(
+                        group_by.begin(),
+                        group_by.begin() +
+                            static_cast<std::vector<Expression*>::difference_type>(size));
+                    sets.push_back(make<Row>(modifier_loc, make_list(prefix)));
+                    if (size == 0) {
+                        break;
+                    }
+                }
+                Expression* grouping_sets = make<FunctionCall>(modifier_loc,
+                                                               single_name("GROUPING SETS"),
+                                                               false,
+                                                               false,
+                                                               make_positional_arguments(sets),
+                                                               nullptr,
+                                                               AstList<SortItem*>{},
+                                                               nullptr,
+                                                               NamePart{},
+                                                               false);
+                group_by = {grouping_sets};
+            }
+        }
     }
     Expression* having = nullptr;
     if (match(TokenType::kKwHaving)) {
@@ -453,10 +555,21 @@ SelectItem* Parser::parse_select_item() {
     NamePart alias{};
     bool has_alias = false;
     if (match(TokenType::kKwAs)) {
+        if (at(TokenType::kLParen) && expr->kind == NodeKind::kFunctionCall) {
+            advance();
+            std::vector<NamePart> aliases;
+            aliases.push_back(parse_name_part());
+            while (match(TokenType::kComma)) {
+                aliases.push_back(parse_name_part());
+            }
+            expect(TokenType::kRParen, "')' after UDTF column aliases");
+            return make<SingleColumn>(loc, expr, NamePart{}, false, make_list(aliases));
+        }
         alias = parse_name_part();
         has_alias = true;
-    } else if (at_name() && !at_soft("offset") && !at_soft("fetch") && !at_soft("limit") &&
-               !at_soft("window")) {
+    } else if ((at_name() || at_numeric_leading_name()) && !at_soft("offset") &&
+               !at_soft("fetch") && !at_soft("limit") &&
+               !(at_soft("window") && peek(2).type == TokenType::kKwAs)) {
         alias = parse_name_part();
         has_alias = true;
     }

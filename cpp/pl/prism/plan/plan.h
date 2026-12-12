@@ -33,10 +33,12 @@ namespace pl::prism::plan {
 //   projections. Aggregation carries the grouping keys only.
 // - Windowed expressions are shallow-collected from the select list into
 //   the Window node and ALSO remain inside the projections above it.
-// - Aliases of non-table relations are scoping information and are dropped;
-//   only TableScan records its alias.
+// - Plain aliases of non-table relations are scoping information and are dropped;
+//   RelationAlias preserves explicit column aliases on non-table relations.
 enum class PlanKind : uint16_t {
     kTableScan,
+    kRelationAlias,
+    kTableSample,
     kValues,
     kUnnest,
     kNearest,
@@ -49,6 +51,8 @@ enum class PlanKind : uint16_t {
     kJoin,
     kSetOperation,
     kWith,
+    kCreateTable,
+    kShow,
 };
 
 struct PlanNode {
@@ -77,6 +81,34 @@ struct TableScan final : PlanNode {
               bool ha,
               syntax::AstList<syntax::NamePart> ca)
         : PlanNode(kKind, loc), name(n), alias(a), has_alias(ha), column_aliases(ca) {}
+};
+
+// <source> AS alias (column, ...) for a non-table relation with column aliases.
+struct RelationAlias final : PlanNode {
+    static constexpr PlanKind kKind = PlanKind::kRelationAlias;
+    PlanNode* source;
+    syntax::NamePart alias;
+    syntax::AstList<syntax::NamePart> column_aliases;
+
+    RelationAlias(syntax::SourceLocation loc,
+                  PlanNode* s,
+                  syntax::NamePart a,
+                  syntax::AstList<syntax::NamePart> ca)
+        : PlanNode(kKind, loc), source(s), alias(a), column_aliases(ca) {}
+};
+
+// <source> TABLESAMPLE BERNOULLI/SYSTEM (percentage).
+struct TableSample final : PlanNode {
+    static constexpr PlanKind kKind = PlanKind::kTableSample;
+    PlanNode* source;
+    syntax::SampleType sample_type;
+    syntax::Expression* percentage;
+
+    TableSample(syntax::SourceLocation loc,
+                PlanNode* s,
+                syntax::SampleType t,
+                syntax::Expression* p)
+        : PlanNode(kKind, loc), source(s), sample_type(t), percentage(p) {}
 };
 
 // VALUES (1, 2), (3, 4) — rows are syntax::Row nodes or bare expressions.
@@ -114,8 +146,9 @@ struct Projection {
     syntax::Expression* expression = nullptr; // nullptr for star forms
     syntax::NamePart alias{};
     bool has_alias = false;
-    bool star = false;                             // `*` or `prefix.*`
-    syntax::AstList<syntax::NamePart> star_prefix; // empty for bare `*`
+    bool star = false;                                // `*` or `prefix.*`
+    syntax::AstList<syntax::NamePart> star_prefix;    // empty for bare `*`
+    syntax::AstList<syntax::NamePart> column_aliases; // Hive UDTF output columns
 };
 
 // SELECT [DISTINCT] item, ... — the top of a query specification chain.
@@ -256,6 +289,30 @@ struct With final : PlanNode {
 
     With(syntax::SourceLocation loc, bool r, syntax::AstList<CteDefinition> d, PlanNode* s)
         : PlanNode(kKind, loc), recursive(r), definitions(d), source(s) {}
+};
+
+// CREATE TABLE [IF NOT EXISTS] name AS <source>.
+struct CreateTable final : PlanNode {
+    static constexpr PlanKind kKind = PlanKind::kCreateTable;
+    syntax::AstList<syntax::NamePart> name;
+    PlanNode* source;
+    bool if_not_exists;
+
+    CreateTable(syntax::SourceLocation loc,
+                syntax::AstList<syntax::NamePart> n,
+                PlanNode* s,
+                bool ine = false)
+        : PlanNode(kKind, loc), name(n), source(s), if_not_exists(ine) {}
+};
+
+// SHOW PARTITIONS name | SHOW CREATE TABLE name.
+struct Show final : PlanNode {
+    static constexpr PlanKind kKind = PlanKind::kShow;
+    syntax::ShowKind show_kind;
+    syntax::AstList<syntax::NamePart> name;
+
+    Show(syntax::SourceLocation loc, syntax::ShowKind k, syntax::AstList<syntax::NamePart> n)
+        : PlanNode(kKind, loc), show_kind(k), name(n) {}
 };
 
 } // namespace pl::prism::plan

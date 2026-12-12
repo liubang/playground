@@ -86,6 +86,27 @@ private:
                 out_.push_back(')');
                 break;
             }
+            case PlanKind::kRelationAlias: {
+                const auto* n = node->as<RelationAlias>();
+                append("(alias");
+                source(n->source);
+                space();
+                append(n->alias.text);
+                space();
+                name_list(n->column_aliases);
+                out_.push_back(')');
+                break;
+            }
+            case PlanKind::kTableSample: {
+                const auto* n = node->as<TableSample>();
+                append(n->sample_type == syntax::SampleType::kBernoulli ? "(sample BERNOULLI"
+                                                                        : "(sample SYSTEM");
+                source(n->source);
+                space();
+                expr(n->percentage);
+                out_.push_back(')');
+                break;
+            }
             case PlanKind::kValues: {
                 const auto* n = node->as<Values>();
                 append("(values");
@@ -141,6 +162,11 @@ private:
                         if (p.has_alias) {
                             space();
                             append(p.alias.text);
+                        }
+                        if (!p.column_aliases.empty()) {
+                            append(" (as ");
+                            name_list(p.column_aliases);
+                            out_.push_back(')');
                         }
                         out_.push_back(')');
                     }
@@ -275,6 +301,25 @@ private:
                     out_.push_back(')');
                 }
                 source(n->source);
+                out_.push_back(')');
+                break;
+            }
+            case PlanKind::kCreateTable: {
+                const auto* n = node->as<CreateTable>();
+                append("(create-table ");
+                name_parts(n->name);
+                if (n->if_not_exists) {
+                    append(" if-not-exists");
+                }
+                source(n->source);
+                out_.push_back(')');
+                break;
+            }
+            case PlanKind::kShow: {
+                const auto* n = node->as<Show>();
+                append(n->show_kind == syntax::ShowKind::kPartitions ? "(show partitions "
+                                                                     : "(show create-table ");
+                name_parts(n->name);
                 out_.push_back(')');
                 break;
             }
@@ -421,6 +466,26 @@ private:
                 result.label = node_label(node, std::move(label));
                 break;
             }
+            case PlanKind::kRelationAlias: {
+                const auto* n = node->as<RelationAlias>();
+                std::string label = "RelationAlias AS ";
+                label.append(printer::print_name(n->alias, options_.dialect));
+                label.push_back(' ');
+                label.append(name_list(n->column_aliases));
+                result.label = node_label(node, std::move(label));
+                source(result, n->source);
+                break;
+            }
+            case PlanKind::kTableSample: {
+                const auto* n = node->as<TableSample>();
+                result.label = node_label(node,
+                                          n->sample_type == syntax::SampleType::kBernoulli
+                                              ? "TableSample [BERNOULLI]"
+                                              : "TableSample [SYSTEM]");
+                result.children.push_back(expression("percentage", n->percentage));
+                source(result, n->source);
+                break;
+            }
             case PlanKind::kValues: {
                 const auto* n = node->as<Values>();
                 result.label = node_label(node, "Values");
@@ -460,7 +525,19 @@ private:
                                  (p.star_prefix.empty() ? "*" : name_parts(p.star_prefix) + ".*")));
                         continue;
                     }
-                    if (options_.expressions == PlanExpressionFormat::kSql && p.has_alias) {
+                    if (!p.column_aliases.empty()) {
+                        DisplayNode output = expression("output", p.expression);
+                        if (options_.expressions == PlanExpressionFormat::kSql) {
+                            output.label.append(" AS ");
+                        } else {
+                            output.label.append(" (aliases ");
+                        }
+                        output.label.append(name_list(p.column_aliases));
+                        if (options_.expressions != PlanExpressionFormat::kSql) {
+                            output.label.push_back(')');
+                        }
+                        result.children.push_back(std::move(output));
+                    } else if (options_.expressions == PlanExpressionFormat::kSql && p.has_alias) {
                         DisplayNode output = expression("output", p.expression);
                         output.label.append(" AS ");
                         output.label.append(printer::print_name(p.alias, options_.dialect));
@@ -570,6 +647,22 @@ private:
                     result.children.push_back(std::move(definition));
                 }
                 source(result, n->source);
+                break;
+            }
+            case PlanKind::kCreateTable: {
+                const auto* n = node->as<CreateTable>();
+                result.label = node_label(node,
+                                          "CreateTable(" + name_parts(n->name) +
+                                              (n->if_not_exists ? ", if not exists" : "") + ")");
+                source(result, n->source);
+                break;
+            }
+            case PlanKind::kShow: {
+                const auto* n = node->as<Show>();
+                const std::string operation = n->show_kind == syntax::ShowKind::kPartitions
+                                                  ? "ShowPartitions("
+                                                  : "ShowCreateTable(";
+                result.label = node_label(node, operation + name_parts(n->name) + ")");
                 break;
             }
             case PlanKind::kSetOperation: {

@@ -132,6 +132,8 @@ const char* token_type_name(syn::TokenType type) {
             return ">=";
         case syn::TokenType::kPipe:
             return "|";
+        case syn::TokenType::kAmpersand:
+            return "&";
         case syn::TokenType::kConcat:
             return "||";
         case syn::TokenType::kArrow:

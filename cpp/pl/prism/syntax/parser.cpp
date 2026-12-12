@@ -48,8 +48,18 @@ ParseResult Parser::parse_statement() {
         return ParseResult{nullptr, std::move(errors_)};
     }
     try {
-        Node* root = at(TokenType::kKwExplain) ? parse_explain() : parse_query();
-        match(TokenType::kSemicolon);
+        Node* root = nullptr;
+        if (at(TokenType::kKwExplain)) {
+            root = parse_explain();
+        } else if (at(TokenType::kKwCreate) && peek(1).type == TokenType::kKwTable) {
+            root = parse_create_table();
+        } else if (at_soft("show")) {
+            root = parse_show();
+        } else {
+            root = parse_query();
+        }
+        while (match(TokenType::kSemicolon)) {
+        }
         if (!at(TokenType::kEof)) {
             fail(cur(), "unexpected token after end of statement");
         }
@@ -138,7 +148,8 @@ SourceLocation Parser::loc_of(const Token& token) const {
 }
 
 bool Parser::is_query_start(uint32_t n) const {
-    size_t idx = static_cast<size_t>(pos_) + n;
+    const size_t first = static_cast<size_t>(pos_) + n;
+    size_t idx = first;
     while (idx < tokens_.size() && tokens_[idx].type == TokenType::kLParen) {
         ++idx;
     }
@@ -149,8 +160,36 @@ bool Parser::is_query_start(uint32_t n) const {
     const bool table_query =
         type == TokenType::kKwTable &&
         (idx + 1 >= tokens_.size() || tokens_[idx + 1].type != TokenType::kLParen);
-    return type == TokenType::kKwSelect || type == TokenType::kKwWith ||
-           type == TokenType::kKwValues || table_query;
+    if (type != TokenType::kKwSelect && type != TokenType::kKwWith &&
+        type != TokenType::kKwValues && !table_query) {
+        return false;
+    }
+    if (tokens_[first].type != TokenType::kLParen) {
+        return true;
+    }
+
+    // Distinguish a nested query from an expression/relation that starts with
+    // a subquery. For example, ((SELECT ...) = 1) is an expression and
+    // ((SELECT ...) a JOIN t ON ...) is a relation, while
+    // ((SELECT ...) UNION ALL (SELECT ...)) is still a query.
+    uint32_t depth = 0;
+    for (size_t i = first; i < tokens_.size(); ++i) {
+        if (tokens_[i].type == TokenType::kLParen) {
+            ++depth;
+        } else if (tokens_[i].type == TokenType::kRParen && --depth == 0) {
+            if (i + 1 >= tokens_.size()) {
+                return false;
+            }
+            const Token& next = tokens_[i + 1];
+            return next.type == TokenType::kRParen || next.type == TokenType::kKwUnion ||
+                   next.type == TokenType::kKwIntersect || next.type == TokenType::kKwExcept ||
+                   next.type == TokenType::kKwOrder || next.type == TokenType::kKwLimit ||
+                   iequals(next.text(source_), "offset") || iequals(next.text(source_), "fetch");
+        }
+    }
+    // Keep malformed nested input on the query path so the parser reports the
+    // missing parenthesis at the query boundary.
+    return true;
 }
 
 void Parser::fail(const Token& token, std::string message) {
@@ -180,11 +219,35 @@ AstList<CallArgument*> Parser::make_positional_arguments(
 
 // Names.
 
+bool Parser::at_numeric_leading_name() const {
+    const Token& token = cur();
+    if (token.type != TokenType::kNumber || peek(1).type != TokenType::kIdentifier ||
+        token.offset + token.length != peek(1).offset ||
+        peek(1).text(source_).find_first_not_of('_') == std::string_view::npos) {
+        return false;
+    }
+    std::string_view number = token.text(source_);
+    if (!number.empty() && (number.back() == 'l' || number.back() == 'L' || number.back() == 'd' ||
+                            number.back() == 'D')) {
+        number.remove_suffix(1);
+    }
+    return number.find_first_not_of("0123456789_") == std::string_view::npos;
+}
+
 NamePart Parser::parse_name_part() {
     const Token& token = cur();
     if (at_name()) {
         advance();
         return NamePart{token.text(source_), token.type == TokenType::kQuotedIdentifier};
+    }
+    // Hive permits identifiers such as 1d_metric_value and 36_window in name
+    // positions. The lexer quite correctly sees a number followed by an
+    // identifier, so combine only adjacent tokens and only in name positions.
+    if (at_numeric_leading_name()) {
+        const uint32_t start = token.offset;
+        advance();
+        const Token suffix = advance();
+        return NamePart{source_.substr(start, suffix.offset + suffix.length - start), false};
     }
     fail(token, "expected identifier");
 }

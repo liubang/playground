@@ -27,6 +27,11 @@ namespace pl::prism::syntax {
 Relation* Parser::parse_relation() {
     Relation* left = parse_relation_primary();
     for (;;) {
+        // Hive places LATERAL VIEW after the whole input relation, which may
+        // itself be a join. Keeping the suffix here also permits further JOINs.
+        while (at_soft("lateral") && iequals(peek(1).text(source_), "view")) {
+            left = parse_lateral_view(loc_of(cur()), left);
+        }
         const SourceLocation loc = loc_of(cur());
         const bool natural = match(TokenType::kKwNatural);
 
@@ -166,6 +171,35 @@ Relation* Parser::parse_relation_primary() {
     return relation;
 }
 
+Relation* Parser::parse_lateral_view(SourceLocation loc, Relation* input) {
+    advance(); // LATERAL
+    if (!match_soft("view")) {
+        fail(cur(), "expected VIEW after LATERAL");
+    }
+    const bool outer = match(TokenType::kKwOuter);
+    Expression* function = parse_expr();
+    if (function->kind != NodeKind::kFunctionCall) {
+        fail(cur(), "expected function call in LATERAL VIEW");
+    }
+    NamePart table_alias{};
+    bool has_table_alias = false;
+    if (!at(TokenType::kKwAs)) {
+        table_alias = parse_name_part();
+        has_table_alias = true;
+    }
+    expect(TokenType::kKwAs, "AS in LATERAL VIEW");
+    std::vector<NamePart> column_aliases;
+    const bool parenthesized_aliases = match(TokenType::kLParen);
+    do {
+        column_aliases.push_back(parse_name_part());
+    } while (match(TokenType::kComma));
+    if (parenthesized_aliases) {
+        expect(TokenType::kRParen, "')' after LATERAL VIEW column aliases");
+    }
+    return make<LateralView>(
+        loc, input, function, table_alias, has_table_alias, make_list(column_aliases), outer);
+}
+
 Relation* Parser::parse_nearest(SourceLocation loc) {
     advance(); // NEAREST
     expect(TokenType::kLParen, "'(' after NEAREST");
@@ -259,10 +293,11 @@ Relation* Parser::maybe_alias(Relation* relation) {
     if (match(TokenType::kKwAs)) {
         alias = parse_name_part();
         has_alias = true;
-    } else if (at_name() && !at_soft("offset") && !at_soft("fetch") && !at_soft("limit") &&
-               !at_soft("window") && !at_soft("partition") && !at_soft("order") &&
-               !at_soft("prune") && !at_soft("keep") && !at_soft("plan") && !at_soft("error") &&
-               !at_soft("match_recognize") && !at_soft("tablesample") &&
+    } else if ((at_name() || at_numeric_leading_name()) && !at_soft("offset") &&
+               !at_soft("fetch") && !at_soft("limit") && !at_soft("window") &&
+               !at_soft("partition") && !at_soft("order") && !at_soft("prune") &&
+               !at_soft("error") && !at_soft("match_recognize") && !at_soft("tablesample") &&
+               !(at_soft("lateral") && iequals(peek(1).text(source_), "view")) &&
                pos_ != nearest_match_delimiter_) {
         alias = parse_name_part();
         has_alias = true;

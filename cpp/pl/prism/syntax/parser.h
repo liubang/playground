@@ -105,9 +105,11 @@ private:
     [[nodiscard]] bool at_soft(std::string_view word) const;
     bool match_soft(std::string_view word);
     [[nodiscard]] bool at_name() const;
+    [[nodiscard]] bool at_numeric_leading_name() const;
     [[nodiscard]] std::string_view cur_text() const;
     [[nodiscard]] SourceLocation loc_of(const Token& token) const;
-    // True if, skipping n leading '(' tokens, a query keyword follows.
+    // True if a query follows after n tokens, including balanced nested query
+    // parentheses but excluding expressions/relations that start with a subquery.
     [[nodiscard]] bool is_query_start(uint32_t n) const;
 
     [[noreturn]] void fail(const Token& token, std::string message);
@@ -146,6 +148,9 @@ private:
     // predicate follows.
     Expression* parse_predicate_tail(Expression* left);
     Expression* parse_concat();
+    Expression* parse_bitwise_or();
+    Expression* parse_bitwise_xor();
+    Expression* parse_bitwise_and();
     Expression* parse_additive();
     Expression* parse_multiplicative();
     Expression* parse_unary();
@@ -210,6 +215,8 @@ private:
     // Query structure (parser_query.cpp).
     Query* parse_query();
     Node* parse_explain();
+    Node* parse_create_table();
+    Node* parse_show();
     With* parse_with();
     InlineFunction* parse_inline_function();
     Node* parse_set_operation();
@@ -226,6 +233,7 @@ private:
     // Relations (parser_relation.cpp).
     Relation* parse_relation();
     Relation* parse_relation_primary();
+    Relation* parse_lateral_view(SourceLocation loc, Relation* input);
     Relation* parse_nearest(SourceLocation loc);
     Relation* maybe_alias(Relation* relation);
     Relation* parse_table_function(SourceLocation loc);

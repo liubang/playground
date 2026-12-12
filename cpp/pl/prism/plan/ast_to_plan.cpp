@@ -109,14 +109,23 @@ void AstToPlan::fail(syn::SourceLocation loc, std::string message) {
     errors_.push_back(PlanError{loc, std::move(message)});
 }
 
-PlanResult AstToPlan::translate(const syn::Node* query) {
+PlanResult AstToPlan::translate(const syn::Node* statement) {
     PlanResult result;
-    if (query->kind != syn::NodeKind::kQuery) {
-        fail(query->location, "plan transform expects a Query node");
-        result.errors = std::move(errors_);
-        return result;
+    if (statement->kind == syn::NodeKind::kCreateTableAs) {
+        const auto* create = statement->as<syn::CreateTableAs>();
+        PlanNode* source = translate_query(create->query);
+        if (source != nullptr) {
+            result.root =
+                make<CreateTable>(create->location, create->name, source, create->if_not_exists);
+        }
+    } else if (statement->kind == syn::NodeKind::kQuery) {
+        result.root = translate_query(statement->as<syn::Query>());
+    } else if (statement->kind == syn::NodeKind::kShow) {
+        const auto* show = statement->as<syn::ShowStatement>();
+        result.root = make<Show>(show->location, show->show_kind, show->name);
+    } else {
+        fail(statement->location, "plan transform expects a Query or CREATE TABLE AS node");
     }
-    result.root = translate_query(query->as<syn::Query>());
     result.errors = std::move(errors_);
     if (!result.ok()) {
         result.root = nullptr;
@@ -239,7 +248,8 @@ PlanNode* AstToPlan::translate_query_specification(const syn::QuerySpecification
     for (const syn::SelectItem* item : spec->select_items) {
         if (item->kind == syn::NodeKind::kSingleColumn) {
             const auto* n = item->as<syn::SingleColumn>();
-            projections.push_back(Projection{n->expression, n->alias, n->has_alias, false, {}});
+            projections.push_back(
+                Projection{n->expression, n->alias, n->has_alias, false, {}, n->column_aliases});
             continue;
         }
         const auto* n = item->as<syn::AllColumns>();
@@ -247,7 +257,7 @@ PlanNode* AstToPlan::translate_query_specification(const syn::QuerySpecification
             fail(n->location, "the (expr).* select form is not supported in plans yet");
             return nullptr;
         }
-        projections.push_back(Projection{nullptr, {}, false, true, n->prefix});
+        projections.push_back(Projection{nullptr, {}, false, true, n->prefix, {}});
     }
     return make<Project>(spec->location, make_list(projections), spec->distinct, source);
 }
@@ -288,18 +298,17 @@ PlanNode* AstToPlan::translate_relation(const syn::Relation* relation) {
             if (child == nullptr) {
                 return nullptr;
             }
-            // Only a TableScan records its alias; for other relations the
-            // alias is scoping information (name binding is out of scope).
-            if (!n->column_aliases.empty() && child->kind != PlanKind::kTableScan) {
-                fail(n->location, "column aliases on a non-table relation are not supported yet");
-                return nullptr;
-            }
             if (child->kind == PlanKind::kTableScan) {
                 auto* scan = child->as<TableScan>();
                 scan->alias = n->alias;
                 scan->has_alias = true;
                 scan->column_aliases = n->column_aliases;
+                return child;
             }
+            if (!n->column_aliases.empty()) {
+                return make<RelationAlias>(n->location, child, n->alias, n->column_aliases);
+            }
+            // Plain aliases on other relations are scoping information only.
             return child;
         }
         case syn::NodeKind::kJoin: {
@@ -319,6 +328,24 @@ PlanNode* AstToPlan::translate_relation(const syn::Relation* relation) {
             const auto* n = relation->as<syn::Unnest>();
             return make<Unnest>(n->location, n->expressions, n->with_ordinality);
         }
+        case syn::NodeKind::kLateralView: {
+            const auto* n = relation->as<syn::LateralView>();
+            PlanNode* input = translate_relation(n->relation);
+            if (input == nullptr) {
+                return nullptr;
+            }
+            // Hive LATERAL VIEW is a correlated UNNEST joined with its input.
+            // Table/column aliases are name-binding metadata, outside this plan.
+            PlanNode* unnest = make<Unnest>(
+                n->location, make_list(std::vector<syn::Expression*>{n->function}), false);
+            return make<Join>(n->location,
+                              n->outer ? syn::JoinType::kLeft : syn::JoinType::kCross,
+                              false,
+                              input,
+                              unnest,
+                              nullptr,
+                              syn::AstList<syn::NamePart>{});
+        }
         case syn::NodeKind::kNearest: {
             const auto* n = relation->as<syn::Nearest>();
             PlanNode* input = translate_relation(n->relation);
@@ -330,9 +357,14 @@ PlanNode* AstToPlan::translate_relation(const syn::Relation* relation) {
         case syn::NodeKind::kLateral:
             fail(relation->location, "LATERAL is not supported by the plan transform yet");
             return nullptr;
-        case syn::NodeKind::kTableSample:
-            fail(relation->location, "TABLESAMPLE is not supported by the plan transform yet");
-            return nullptr;
+        case syn::NodeKind::kTableSample: {
+            const auto* n = relation->as<syn::TableSample>();
+            PlanNode* input = translate_relation(n->relation);
+            if (input == nullptr) {
+                return nullptr;
+            }
+            return make<TableSample>(n->location, input, n->sample_type, n->percentage);
+        }
         default:
             fail(relation->location, "unsupported relation in plan transform");
             return nullptr;

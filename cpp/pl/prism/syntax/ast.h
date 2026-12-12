@@ -118,6 +118,7 @@ enum class NodeKind : uint16_t {
     kAliasedRelation,
     kJoin,
     kLateral,
+    kLateralView,
     kNearest,
     kTableSubquery,
     kTableSample,
@@ -144,6 +145,8 @@ enum class NodeKind : uint16_t {
     kWindowDefinition,
     // Statements
     kExplain,
+    kCreateTableAs,
+    kShow,
 };
 
 enum class ArithmeticOp : uint8_t {
@@ -153,6 +156,9 @@ enum class ArithmeticOp : uint8_t {
     kDivide,
     kModulus,
     kConcatenate,
+    kBitwiseOr,
+    kBitwiseXor,
+    kBitwiseAnd,
 };
 
 enum class ComparisonOp : uint8_t {
@@ -338,11 +344,11 @@ struct NullLiteral final : Expression {
     explicit NullLiteral(SourceLocation loc) : Expression(kKind, loc) {}
 };
 
-// INTERVAL [-] 'value' unit [TO unit]
+// INTERVAL [-] ('value' | number) unit [TO unit]
 struct IntervalLiteral final : Expression {
     static constexpr NodeKind kKind = NodeKind::kIntervalLiteral;
     bool negative;
-    std::string_view value; // raw string token text
+    std::string_view value; // raw string or number token text
     std::string_view from_unit;
     std::string_view to_unit; // empty when absent
 
@@ -539,21 +545,23 @@ struct InPredicate final : Expression {
         : Expression(kKind, loc), value(v), value_list(vl), negated(n) {}
 };
 
+enum class LikeOp {
+    kLike,
+    kILike,
+    kRLike,
+    kRegexp,
+};
+
 struct LikePredicate final : Expression {
     static constexpr NodeKind kKind = NodeKind::kLike;
     Expression* value;
     Expression* pattern;
-    Expression* escape;    // nullptr when absent
-    bool case_insensitive; // ILIKE
+    Expression* escape; // nullptr when absent; only LIKE/ILIKE accept ESCAPE
+    LikeOp op;
     bool negated;
 
-    LikePredicate(SourceLocation loc, Expression* v, Expression* p, Expression* e, bool ci, bool n)
-        : Expression(kKind, loc),
-          value(v),
-          pattern(p),
-          escape(e),
-          case_insensitive(ci),
-          negated(n) {}
+    LikePredicate(SourceLocation loc, Expression* v, Expression* p, Expression* e, LikeOp o, bool n)
+        : Expression(kKind, loc), value(v), pattern(p), escape(e), op(o), negated(n) {}
 };
 
 struct LogicalBinaryExpression final : Expression {
@@ -1004,15 +1012,16 @@ protected:
     SelectItem(NodeKind k, SourceLocation loc) : Node(k, loc) {}
 };
 
-// expression [AS alias]
+// expression [AS alias | AS (column_alias, ...)]
 struct SingleColumn final : SelectItem {
     static constexpr NodeKind kKind = NodeKind::kSingleColumn;
     Expression* expression;
     NamePart alias;
     bool has_alias;
+    AstList<NamePart> column_aliases; // Hive UDTF output columns, empty when absent
 
-    SingleColumn(SourceLocation loc, Expression* e, NamePart a, bool ha)
-        : SelectItem(kKind, loc), expression(e), alias(a), has_alias(ha) {}
+    SingleColumn(SourceLocation loc, Expression* e, NamePart a, bool ha, AstList<NamePart> ca = {})
+        : SelectItem(kKind, loc), expression(e), alias(a), has_alias(ha), column_aliases(ca) {}
 };
 
 // *, prefix.*, or (expression).* with optional column aliases.
@@ -1093,6 +1102,32 @@ struct Lateral final : Relation {
     Query* query;
 
     Lateral(SourceLocation loc, Query* q) : Relation(kKind, loc), query(q) {}
+};
+
+// relation LATERAL VIEW [OUTER] function(args) [table_alias] AS column_alias, ...
+struct LateralView final : Relation {
+    static constexpr NodeKind kKind = NodeKind::kLateralView;
+    Relation* relation;
+    Expression* function;
+    NamePart table_alias;
+    bool has_table_alias;
+    AstList<NamePart> column_aliases;
+    bool outer;
+
+    LateralView(SourceLocation loc,
+                Relation* r,
+                Expression* f,
+                NamePart ta,
+                bool hta,
+                AstList<NamePart> ca,
+                bool o)
+        : Relation(kKind, loc),
+          relation(r),
+          function(f),
+          table_alias(ta),
+          has_table_alias(hta),
+          column_aliases(ca),
+          outer(o) {}
 };
 
 // NEAREST (FROM relation [WHERE predicate] MATCH predicate)
@@ -1403,6 +1438,29 @@ struct Query final : Node {
           limit(lim),
           fetch_first(ff),
           fetch_with_ties(fwt) {}
+};
+
+// CREATE TABLE [IF NOT EXISTS] name AS query
+struct CreateTableAs final : Node {
+    static constexpr NodeKind kKind = NodeKind::kCreateTableAs;
+    AstList<NamePart> name;
+    Query* query;
+    bool if_not_exists;
+
+    CreateTableAs(SourceLocation loc, AstList<NamePart> n, Query* q, bool ine = false)
+        : Node(kKind, loc), name(n), query(q), if_not_exists(ine) {}
+};
+
+enum class ShowKind : uint8_t { kPartitions, kCreateTable };
+
+// SHOW PARTITIONS name | SHOW CREATE TABLE name
+struct ShowStatement final : Node {
+    static constexpr NodeKind kKind = NodeKind::kShow;
+    ShowKind show_kind;
+    AstList<NamePart> name;
+
+    ShowStatement(SourceLocation loc, ShowKind k, AstList<NamePart> n)
+        : Node(kKind, loc), show_kind(k), name(n) {}
 };
 
 struct ExplainOption {

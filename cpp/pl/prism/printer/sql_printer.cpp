@@ -40,6 +40,7 @@ using syntax::CallArgument;
 using syntax::Cast;
 using syntax::ComparisonExpression;
 using syntax::ComparisonOp;
+using syntax::CreateTableAs;
 using syntax::CurrentDateTime;
 using syntax::CurrentDateTimeKind;
 using syntax::DereferenceExpression;
@@ -80,6 +81,8 @@ using syntax::JsonValueExpression;
 using syntax::JsonWrapperBehavior;
 using syntax::LambdaExpression;
 using syntax::Lateral;
+using syntax::LateralView;
+using syntax::LikeOp;
 using syntax::LikePredicate;
 using syntax::ListaggExpression;
 using syntax::LogicalBinaryExpression;
@@ -121,6 +124,8 @@ using syntax::SearchedCaseExpression;
 using syntax::SessionProperty;
 using syntax::SetOp;
 using syntax::SetOperation;
+using syntax::ShowKind;
+using syntax::ShowStatement;
 using syntax::SimpleCaseExpression;
 using syntax::SkipTo;
 using syntax::SortItem;
@@ -165,11 +170,14 @@ constexpr uint8_t kPrecNot = 3;
 constexpr uint8_t kPrecPredicate = 4;
 constexpr uint8_t kPrecValue = 5; // predicate operands (concat level and above)
 constexpr uint8_t kPrecConcat = 6;
-constexpr uint8_t kPrecAdd = 7;
-constexpr uint8_t kPrecMul = 8;
-constexpr uint8_t kPrecUnary = 9;
-constexpr uint8_t kPrecPostfix = 10;
-constexpr uint8_t kPrecPrimary = 11;
+constexpr uint8_t kPrecBitwiseOr = 7;
+constexpr uint8_t kPrecBitwiseXor = 8;
+constexpr uint8_t kPrecBitwiseAnd = 9;
+constexpr uint8_t kPrecAdd = 10;
+constexpr uint8_t kPrecMul = 11;
+constexpr uint8_t kPrecUnary = 12;
+constexpr uint8_t kPrecPostfix = 13;
+constexpr uint8_t kPrecPrimary = 14;
 
 const char* comparison_op_symbol(ComparisonOp op) {
     switch (op) {
@@ -223,6 +231,12 @@ uint8_t precedence(const Expression* e) {
             switch (e->as<ArithmeticBinaryExpression>()->op) {
                 case ArithmeticOp::kConcatenate:
                     return kPrecConcat;
+                case ArithmeticOp::kBitwiseOr:
+                    return kPrecBitwiseOr;
+                case ArithmeticOp::kBitwiseXor:
+                    return kPrecBitwiseXor;
+                case ArithmeticOp::kBitwiseAnd:
+                    return kPrecBitwiseAnd;
                 case ArithmeticOp::kAdd:
                 case ArithmeticOp::kSubtract:
                     return kPrecAdd;
@@ -883,7 +897,7 @@ private:
     }
 
     void like(const LikePredicate* n) {
-        if (n->case_insensitive && !dialect_.ilike) {
+        if (n->op == LikeOp::kILike && !dialect_.ilike) {
             // No native ILIKE: rewrite as a case-folded LIKE.
             append("LOWER(");
             if (n->value != nullptr) {
@@ -904,7 +918,20 @@ private:
             if (n->negated) {
                 append("NOT ");
             }
-            append(n->case_insensitive ? "ILIKE " : "LIKE ");
+            switch (n->op) {
+                case LikeOp::kLike:
+                    append("LIKE ");
+                    break;
+                case LikeOp::kILike:
+                    append("ILIKE ");
+                    break;
+                case LikeOp::kRLike:
+                    append("RLIKE ");
+                    break;
+                case LikeOp::kRegexp:
+                    append("REGEXP ");
+                    break;
+            }
             expr(n->pattern, kPrecValue);
         }
         if (n->escape != nullptr) {
@@ -1121,6 +1148,15 @@ private:
                         break;
                     case ArithmeticOp::kConcatenate:
                         sym = "||";
+                        break;
+                    case ArithmeticOp::kBitwiseOr:
+                        sym = "|";
+                        break;
+                    case ArithmeticOp::kBitwiseXor:
+                        sym = "^";
+                        break;
+                    case ArithmeticOp::kBitwiseAnd:
+                        sym = "&";
                         break;
                 }
                 expr(n->left, prec);
@@ -1759,6 +1795,19 @@ private:
                 out_.push_back(')');
                 break;
             }
+            case NodeKind::kLateralView: {
+                const auto* n = r->as<LateralView>();
+                relation_primary(n->relation);
+                append(n->outer ? " LATERAL VIEW OUTER " : " LATERAL VIEW ");
+                expr(n->function, 0);
+                if (n->has_table_alias) {
+                    space();
+                    name_part(n->table_alias);
+                }
+                append(" AS ");
+                name_list(n->column_aliases);
+                break;
+            }
             case NodeKind::kNearest: {
                 const auto* n = r->as<Nearest>();
                 append("NEAREST (FROM ");
@@ -2157,6 +2206,11 @@ private:
                     append(" AS ");
                     name_part(n->alias);
                 }
+                if (!n->column_aliases.empty()) {
+                    append(" AS (");
+                    name_list(n->column_aliases);
+                    out_.push_back(')');
+                }
                 break;
             }
             case NodeKind::kAllColumns: {
@@ -2265,6 +2319,24 @@ private:
             case NodeKind::kQuery:
                 query(node->as<Query>());
                 break;
+            case NodeKind::kCreateTableAs: {
+                const auto* n = node->as<CreateTableAs>();
+                append("CREATE TABLE ");
+                if (n->if_not_exists) {
+                    append("IF NOT EXISTS ");
+                }
+                name_parts(n->name);
+                append(" AS ");
+                query(n->query);
+                break;
+            }
+            case NodeKind::kShow: {
+                const auto* n = node->as<ShowStatement>();
+                append(n->show_kind == ShowKind::kPartitions ? "SHOW PARTITIONS "
+                                                             : "SHOW CREATE TABLE ");
+                name_parts(n->name);
+                break;
+            }
             case NodeKind::kExplain: {
                 const auto* n = node->as<Explain>();
                 append("EXPLAIN ");

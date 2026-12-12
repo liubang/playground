@@ -67,6 +67,7 @@ enum class TokenType : uint16_t {
     kGte,
     kConcat,
     kPipe,
+    kAmpersand,
     kArrow,
     kFatArrow,
     kQuestion,

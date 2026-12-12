@@ -91,6 +91,73 @@ TEST(AstToPlan, FullQuerySpecificationChain) {
                       "HAVING count(*) > 1 ORDER BY c DESC OFFSET 5 LIMIT 10"));
 }
 
+TEST(AstToPlan, HiveAngleBracketTypes) {
+    EXPECT_EQ("(project (col (cast x ARRAY(BIGINT))) (scan t))",
+              plan_of("SELECT CAST(x AS ARRAY<BIGINT>) FROM t"));
+}
+
+TEST(AstToPlan, HiveBitwiseOperators) {
+    EXPECT_EQ("(project * (filter (<> (& flags 256) 0) (scan t)))",
+              plan_of("SELECT * FROM t WHERE flags & 256 <> 0"));
+}
+
+TEST(AstToPlan, HiveUdtfColumnAliases) {
+    EXPECT_EQ("(project (col (call posexplode items) (as (pos item))) (scan t))",
+              plan_of("SELECT posexplode(items) AS (pos, item) FROM t"));
+    const std::string tree = plan_tree_of("SELECT posexplode(items) AS (pos, item) FROM t");
+    EXPECT_NE(tree.find("(pos, item)"), std::string::npos) << tree;
+}
+
+TEST(AstToPlan, HiveNumericLeadingAlias) {
+    EXPECT_EQ("(project (col amount 20_metric_value) (scan t))",
+              plan_of("SELECT amount AS 20_metric_value FROM t"));
+    EXPECT_EQ("(project (col amount 20_adjusted_amount) "
+              "(col (call COALESCE 3p_input_value 0)) (col 90_result) (scan t))",
+              plan_of("SELECT amount 20_adjusted_amount, COALESCE(3p_input_value, 0), "
+                      "90_result FROM t"));
+    EXPECT_EQ("(project (col 36_window.base_item_id) (scan 36_window))",
+              plan_of("SELECT 36_window.base_item_id FROM 36_window"));
+    EXPECT_EQ("(project (col 36_window.x) (project (col 1 x) _))",
+              plan_of("SELECT 36_window.x FROM (SELECT 1 AS x) 36_window"));
+}
+
+TEST(AstToPlan, HiveEquality) {
+    EXPECT_EQ("(project (col 0L) _)", plan_of("SELECT 0L"));
+    EXPECT_EQ("(project (col 0D) _)", plan_of("SELECT 0D"));
+    EXPECT_EQ("(project (col (call MAX x) at) (col (call SUM x) over) (agg (keys) (scan t)))",
+              plan_of("SELECT MAX(x) at, SUM(x) over FROM t"));
+    EXPECT_EQ("(project * (filter (= status 2) (scan t)))",
+              plan_of("SELECT * FROM t WHERE status == 2"));
+}
+
+TEST(AstToPlan, DeepLogicalChain) {
+    std::string sql = "SELECT * FROM t WHERE x0 = 0";
+    for (int i = 1; i <= 504; ++i) {
+        sql += " OR x" + std::to_string(i) + " = " + std::to_string(i);
+    }
+    const std::string plan = plan_of(sql);
+    EXPECT_NE(plan.find("(= x504 504)"), std::string::npos);
+}
+
+TEST(AstToPlan, CreateTableAs) {
+    EXPECT_EQ("(create-table target (project (col a) (scan source)))",
+              plan_of("CREATE TABLE target AS SELECT a FROM source"));
+    EXPECT_EQ("(create-table target if-not-exists (project (col a) (scan source)))",
+              plan_of("CREATE TABLE IF NOT EXISTS target AS SELECT a FROM source"));
+    EXPECT_NE(plan_tree_of("CREATE TABLE IF NOT EXISTS target AS SELECT a FROM source")
+                  .find("CreateTable(target, if not exists)"),
+              std::string::npos);
+    const std::string tree = plan_tree_of("CREATE TABLE target AS SELECT a FROM source");
+    EXPECT_NE(tree.find("CreateTable(target)"), std::string::npos) << tree;
+}
+
+TEST(AstToPlan, ShowMetadataStatements) {
+    EXPECT_EQ("(show partitions app.table_name)", plan_of("SHOW PARTITIONS app.table_name"));
+    EXPECT_EQ("(show create-table app.table_name)", plan_of("SHOW CREATE TABLE app.table_name"));
+    EXPECT_EQ("ShowPartitions(app.table_name)", plan_tree_of("SHOW PARTITIONS app.table_name"));
+    EXPECT_EQ("ShowCreateTable(app.table_name)", plan_tree_of("SHOW CREATE TABLE app.table_name"));
+}
+
 TEST(AstToPlan, JoinTree) {
     EXPECT_EQ("(project * (join LEFT (join INNER (scan a) (scan b) (on (= a.x b.x))) "
               "(scan c) (using (y))))",
@@ -99,6 +166,11 @@ TEST(AstToPlan, JoinTree) {
     EXPECT_EQ("(project * (join CROSS (scan a) (scan b)))", plan_of("SELECT * FROM a, b"));
     EXPECT_EQ("(project * (join CROSS (scan t) (unnest arr)))",
               plan_of("SELECT * FROM t, UNNEST(arr) AS u"));
+    EXPECT_EQ("(project * (join LEFT "
+              "(union all (project (col 1 id) _) (project (col 2 id) _)) "
+              "(project (col 1 id) _) (on (= a1.id a2.id))))",
+              plan_of("SELECT * FROM (((SELECT 1 AS id) UNION ALL (SELECT 2 AS id)) a1 "
+                      "LEFT JOIN (SELECT 1 AS id) a2 ON a1.id = a2.id)"));
 }
 
 TEST(AstToPlan, NearestRelation) {
@@ -199,18 +271,80 @@ TEST(AstToPlan, DistinctAndGrouping) {
               plan_of("SELECT a FROM t GROUP BY DISTINCT a"));
     EXPECT_EQ("(project (col (call count *)) (agg (keys (call ROLLUP a b)) (scan t)))",
               plan_of("SELECT count(*) FROM t GROUP BY ROLLUP(a, b)"));
+    EXPECT_EQ("(project (col a) (agg (keys a b "
+              "(call GROUPING SETS (row a b) (row a) (row))) (scan t)))",
+              plan_of("SELECT a FROM t GROUP BY a, b GROUPING SETS ((a, b), (a), ())"));
+    EXPECT_EQ("(project (col a) (agg (keys (call GROUPING SETS "
+              "(row a b c) (row a b) (row a) (row))) (scan t)))",
+              plan_of("SELECT a FROM t GROUP BY a, b, c WITH ROLLUP"));
+    EXPECT_EQ("(project (col a) (agg (keys (call CUBE a b c)) (scan t)))",
+              plan_of("SELECT a FROM t GROUP BY a, b, c WITH CUBE"));
 }
 
 TEST(AstToPlan, AliasedSubqueryPassesThrough) {
-    // The alias of a non-table relation is scoping information: dropped.
+    EXPECT_NE(plan_of("SELECT ((SELECT city_filter FROM P0) = '')").find("(subquery"),
+              std::string::npos);
+    // The plain alias of a non-table relation is scoping information: dropped.
     EXPECT_EQ("(project * (filter (> a 0) (project (col a) (scan t))))",
               plan_of("SELECT * FROM (SELECT a FROM t) AS u WHERE a > 0"));
+}
+
+TEST(AstToPlan, NonTableColumnAliases) {
+    EXPECT_EQ("(project * (alias (project (col a) (scan t)) u (x)))",
+              plan_of("SELECT * FROM (SELECT a FROM t) AS u(x)"));
+    EXPECT_EQ("(project * (alias (values (row 1 2)) v (x y)))",
+              plan_of("SELECT * FROM (VALUES (1, 2)) AS v(x, y)"));
+    EXPECT_EQ("(project * (alias (unnest-ord arr) u (x n)))",
+              plan_of("SELECT * FROM UNNEST(arr) WITH ORDINALITY AS u(x, n)"));
+}
+
+TEST(AstToPlan, TableSample) {
+    EXPECT_EQ("(project * (sample BERNOULLI (scan t) 50))",
+              plan_of("SELECT * FROM t TABLESAMPLE BERNOULLI (50)"));
+    EXPECT_EQ("(project * (sample SYSTEM (scan t) 25))",
+              plan_of("SELECT * FROM t TABLESAMPLE SYSTEM (25)"));
+}
+
+TEST(AstToPlan, LateralView) {
+    EXPECT_EQ("(project (col item) (join CROSS (scan t) (unnest (call EXPLODE items))))",
+              plan_of("SELECT item FROM t LATERAL VIEW EXPLODE(items) AS item"));
+    EXPECT_EQ(
+        "(project (col pos) (col item) "
+        "(join LEFT (scan t) (unnest (call POSEXPLODE items))))",
+        plan_of("SELECT pos, item FROM t LATERAL VIEW OUTER POSEXPLODE(items) p AS pos, item"));
+    EXPECT_EQ("(project (col item) (join CROSS (project (col items) (scan t)) "
+              "(unnest (call EXPLODE items))))",
+              plan_of("SELECT item FROM (SELECT items FROM t) plan "
+                      "LATERAL VIEW EXPLODE(items) sales AS item"));
+    EXPECT_EQ("(project (col item) (join CROSS "
+              "(join INNER (scan a) (scan b) (on (= a.id b.id))) "
+              "(unnest (call EXPLODE a.items))))",
+              plan_of("SELECT item FROM a JOIN b ON a.id = b.id "
+                      "LATERAL VIEW EXPLODE(a.items) AS item"));
+}
+
+TEST(AstToPlan, CurrentDateTimeEmptyParens) {
+    EXPECT_EQ("(project (col (current CURRENT_DATE) dt) _)",
+              plan_of("SELECT CURRENT_DATE() AS dt"));
+    EXPECT_EQ("(project (col (current CURRENT_TIMESTAMP) ts) _)",
+              plan_of("SELECT CURRENT_TIMESTAMP() AS ts"));
+}
+
+TEST(AstToPlan, RegexPredicates) {
+    EXPECT_EQ("(project (col a) (filter (rlike a 'x.*') (scan t)))",
+              plan_of("SELECT a FROM t WHERE a RLIKE 'x.*'"));
+    EXPECT_EQ("(project (col a) (filter (notregexp a 'x.*') (scan t)))",
+              plan_of("SELECT a FROM t WHERE a NOT REGEXP 'x.*'"));
 }
 
 TEST(AstToPlan, LimitForms) {
     EXPECT_EQ("(project * (scan t))",
               plan_of("SELECT * FROM t LIMIT ALL")); // LIMIT ALL is a no-op
     EXPECT_EQ("(limit (offset 5) (project * (scan t)))", plan_of("SELECT * FROM t OFFSET 5"));
+    EXPECT_EQ("(limit (count 10) (offset 5) (project * (scan t)))",
+              plan_of("SELECT * FROM t LIMIT 10 OFFSET 5"));
+    EXPECT_EQ("(limit (count 10) (offset 5) (project * (scan t)))",
+              plan_of("SELECT * FROM t LIMIT 5, 10"));
     EXPECT_EQ("(limit (count 3) ties (project * (scan t)))",
               plan_of("SELECT * FROM t FETCH FIRST 3 ROWS WITH TIES"));
 }
@@ -222,18 +356,15 @@ TEST(AstToPlan, UnsupportedConstructs) {
               plan_error("WITH FUNCTION f() RETURNS bigint RETURN 42 SELECT f()"));
     EXPECT_EQ("LATERAL is not supported by the plan transform yet",
               plan_error("SELECT * FROM LATERAL (SELECT 1) AS l"));
-    EXPECT_EQ("TABLESAMPLE is not supported by the plan transform yet",
-              plan_error("SELECT * FROM t TABLESAMPLE BERNOULLI (50)"));
     EXPECT_EQ("set-operation CORRESPONDING is not supported yet",
               plan_error("SELECT 1 UNION CORRESPONDING SELECT 1"));
     EXPECT_EQ("the (expr).* select form is not supported in plans yet",
               plan_error("SELECT (ROW(1, 2)).* FROM t"));
-    EXPECT_EQ("column aliases on a non-table relation are not supported yet",
-              plan_error("SELECT * FROM (SELECT 1) AS u(x)"));
 }
 
 TEST(AstToPlan, RejectsNonQuery) {
-    EXPECT_EQ("plan transform expects a Query node", plan_error("EXPLAIN SELECT 1"));
+    EXPECT_EQ("plan transform expects a Query or CREATE TABLE AS node",
+              plan_error("EXPLAIN SELECT 1"));
 }
 
 TEST(PlanCorpus, ComplexSyntheticStatement) {

@@ -38,6 +38,12 @@ const char* arithmetic_op_symbol(ArithmeticOp op) {
             return "%";
         case ArithmeticOp::kConcatenate:
             return "||";
+        case ArithmeticOp::kBitwiseOr:
+            return "|";
+        case ArithmeticOp::kBitwiseXor:
+            return "^";
+        case ArithmeticOp::kBitwiseAnd:
+            return "&";
     }
     return "?";
 }
@@ -303,6 +309,31 @@ private:
         events_.push_back({.type = DumpEvent::Type::kBegin, .node = node});
         visit_impl(node);
         events_.push_back({.type = DumpEvent::Type::kEnd});
+    }
+
+    void visit_logical_binary(const LogicalBinaryExpression* node) {
+        // OR/AND chains are left-deep. Emit their left spine iteratively so a
+        // generated predicate with hundreds of terms cannot overflow the stack.
+        std::vector<const LogicalBinaryExpression*> chain;
+        const Expression* left = node;
+        while (left->kind == NodeKind::kLogicalBinary) {
+            const auto* current = left->as<LogicalBinaryExpression>();
+            if (structured_ && current != node) {
+                events_.push_back({.type = DumpEvent::Type::kBegin, .node = current});
+            }
+            append(current->op == LogicalOp::kAnd ? "(and " : "(or ");
+            chain.push_back(current);
+            left = current->left;
+        }
+        visit(left);
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            space();
+            visit((*it)->right);
+            push(')');
+            if (structured_ && *it != node) {
+                events_.push_back({.type = DumpEvent::Type::kEnd});
+            }
+        }
     }
 
     void visit_impl(const Node* node) {
@@ -671,7 +702,20 @@ private:
                 if (n->negated) {
                     append("not");
                 }
-                append(n->case_insensitive ? "ilike " : "like ");
+                switch (n->op) {
+                    case LikeOp::kLike:
+                        append("like ");
+                        break;
+                    case LikeOp::kILike:
+                        append("ilike ");
+                        break;
+                    case LikeOp::kRLike:
+                        append("rlike ");
+                        break;
+                    case LikeOp::kRegexp:
+                        append("regexp ");
+                        break;
+                }
                 visit_opt(n->value);
                 space();
                 visit(n->pattern);
@@ -683,15 +727,9 @@ private:
                 push(')');
                 break;
             }
-            case NodeKind::kLogicalBinary: {
-                const auto* n = node->as<LogicalBinaryExpression>();
-                append(n->op == LogicalOp::kAnd ? "(and " : "(or ");
-                visit(n->left);
-                space();
-                visit(n->right);
-                push(')');
+            case NodeKind::kLogicalBinary:
+                visit_logical_binary(node->as<LogicalBinaryExpression>());
                 break;
-            }
             case NodeKind::kNot: {
                 append("(not ");
                 visit(node->as<NotExpression>()->value);
@@ -1134,6 +1172,16 @@ private:
                     space();
                     append(n->alias.text);
                 }
+                if (!n->column_aliases.empty()) {
+                    append(" (as (");
+                    for (uint32_t i = 0; i < n->column_aliases.size; ++i) {
+                        if (i > 0) {
+                            space();
+                        }
+                        append(n->column_aliases[i].text);
+                    }
+                    append("))");
+                }
                 push(')');
                 break;
             }
@@ -1231,6 +1279,26 @@ private:
                 append("(lateral ");
                 visit(node->as<Lateral>()->query);
                 push(')');
+                break;
+            }
+            case NodeKind::kLateralView: {
+                const auto* n = node->as<LateralView>();
+                append(n->outer ? "(lateral-view outer " : "(lateral-view ");
+                visit(n->relation);
+                space();
+                visit(n->function);
+                if (n->has_table_alias) {
+                    space();
+                    append(n->table_alias.text);
+                }
+                append(" (as (");
+                for (uint32_t i = 0; i < n->column_aliases.size; ++i) {
+                    if (i > 0) {
+                        space();
+                    }
+                    append(n->column_aliases[i].text);
+                }
+                append(")))");
                 break;
             }
             case NodeKind::kNearest: {
@@ -1688,6 +1756,26 @@ private:
                     }
                     push(')');
                 }
+                push(')');
+                break;
+            }
+            case NodeKind::kCreateTableAs: {
+                const auto* n = node->as<CreateTableAs>();
+                append("(create-table-as ");
+                name_parts(n->name);
+                if (n->if_not_exists) {
+                    append(" if-not-exists");
+                }
+                space();
+                visit(n->query);
+                push(')');
+                break;
+            }
+            case NodeKind::kShow: {
+                const auto* n = node->as<ShowStatement>();
+                append(n->show_kind == ShowKind::kPartitions ? "(show partitions "
+                                                             : "(show create-table ");
+                name_parts(n->name);
                 push(')');
                 break;
             }

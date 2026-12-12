@@ -84,6 +84,70 @@ TEST(SqlPrinter, MinimalParens) {
     EXPECT_EQ("(a = b) IS NULL", print_expr("(a = b) IS NULL"));
 }
 
+TEST(SqlPrinter, WindowAsSelectAlias) {
+    EXPECT_EQ("SELECT a AS window FROM t", print_stmt("SELECT a window FROM t"));
+    EXPECT_EQ("SELECT MAX(x) AS at, SUM(x) AS over FROM t",
+              print_stmt("SELECT MAX(x) at, SUM(x) over FROM t"));
+    expect_statement_round_trip("SELECT a window FROM t");
+    expect_statement_round_trip("SELECT MAX(x) at, SUM(x) over FROM t");
+    expect_statement_round_trip("SELECT SUM(x) OVER w AS s FROM t WINDOW w AS ()");
+}
+
+TEST(SqlPrinter, HiveNumericLeadingAlias) {
+    EXPECT_EQ("SELECT amount AS 20_metric_value FROM t",
+              print_stmt("SELECT amount AS 20_metric_value FROM t"));
+    EXPECT_EQ("SELECT amount AS 20_adjusted_amount FROM t",
+              print_stmt("SELECT amount 20_adjusted_amount FROM t"));
+    expect_statement_round_trip("SELECT amount AS 20_metric_value FROM t");
+    expect_statement_round_trip("SELECT COALESCE(3p_input_value, 0), 90_result FROM t");
+    expect_statement_round_trip("SELECT 36_window.base_item_id FROM 36_window");
+    expect_statement_round_trip("SELECT 36_window.x FROM (SELECT 1 AS x) 36_window");
+    expect_statement_round_trip("SELECT 1d_metric_value FROM t");
+}
+
+TEST(SqlPrinter, HiveEqualityNormalizesToEquals) {
+    EXPECT_EQ("status = 2", print_expr("status == 2"));
+    expect_expression_round_trip("a.x == b.x AND c != 0");
+}
+
+TEST(SqlPrinter, HiveBitwiseOperators) {
+    EXPECT_EQ("a | b ^ c & d + e", print_expr("a | b ^ c & d + e"));
+    EXPECT_EQ("(a | b) ^ c", print_expr("(a | b) ^ c"));
+    EXPECT_EQ("a & b + c", print_expr("a & (b + c)"));
+    EXPECT_EQ("(a & b) + c", print_expr("(a & b) + c"));
+    expect_expression_round_trip("flags & 256 <> 0");
+}
+
+TEST(SqlPrinter, CreateTableAs) {
+    EXPECT_EQ("CREATE TABLE target AS SELECT a FROM source",
+              print_stmt("create table target as select a from source"));
+    EXPECT_EQ("CREATE TABLE IF NOT EXISTS target AS SELECT a FROM source",
+              print_stmt("create table if not exists target as select a from source"));
+    expect_statement_round_trip("CREATE TABLE IF NOT EXISTS target AS SELECT a FROM source");
+    expect_statement_round_trip(
+        "CREATE TABLE target AS WITH item AS (SELECT 1 AS value) SELECT value FROM item");
+}
+
+TEST(SqlPrinter, ShowMetadataStatements) {
+    EXPECT_EQ("SHOW PARTITIONS app.table_name", print_stmt("show partitions app.table_name"));
+    EXPECT_EQ("SHOW CREATE TABLE app.table_name", print_stmt("show create table app.table_name"));
+    expect_statement_round_trip("SHOW PARTITIONS app.table_name");
+    expect_statement_round_trip("SHOW CREATE TABLE \"app\".\"table\"");
+}
+
+TEST(SqlPrinter, ParenthesizedRelationStartingWithNestedQuery) {
+    expect_expression_round_trip("((SELECT city_filter FROM P0) = '')");
+    expect_statement_round_trip("SELECT * FROM (((SELECT 1 AS id) UNION ALL (SELECT 2 AS id)) a1 "
+                                "LEFT JOIN (SELECT 1 AS id) a2 ON a1.id = a2.id)");
+}
+
+TEST(SqlPrinter, HiveAngleBracketTypesNormalize) {
+    EXPECT_EQ("CAST(x AS ARRAY(BIGINT))", print_expr("CAST(x AS ARRAY<BIGINT>)"));
+    EXPECT_EQ("CAST(x AS MAP(VARCHAR, ARRAY(BIGINT)))",
+              print_expr("CAST(x AS MAP<VARCHAR, ARRAY<BIGINT>>)"));
+    expect_expression_round_trip("CAST(x AS ARRAY<ROW(tag VARCHAR)>)");
+}
+
 TEST(SqlPrinter, RowsNormalizeToKeywordForm) {
     EXPECT_EQ("ROW(1, 2)", print_expr("(1, 2)"));
     EXPECT_EQ("ROW()", print_expr("ROW()"));
@@ -143,6 +207,53 @@ TEST(SqlPrinter, NamedAndMethodCalls) {
     }
 }
 
+TEST(SqlPrinter, NumericIntervals) {
+    EXPECT_EQ("0L", print_expr("0L"));
+    EXPECT_EQ("0D", print_expr("0D"));
+    EXPECT_EQ("ARRAY[-3.5D, 0.0d]", print_expr("ARRAY[-3.5D, 0.0d]"));
+    expect_expression_round_trip("42l");
+    expect_expression_round_trip("42d");
+    EXPECT_EQ("INTERVAL 1 MINUTE", print_expr("INTERVAL 1 MINUTE"));
+    EXPECT_EQ("date_sub(event_time, INTERVAL 1 MINUTE)",
+              print_expr("date_sub(event_time, INTERVAL 1 MINUTE)"));
+    EXPECT_EQ("INTERVAL '1' MINUTE", print_expr("INTERVAL '1' MINUTE"));
+    expect_expression_round_trip("INTERVAL -1 HOUR");
+}
+
+TEST(SqlPrinter, LimitOffset) {
+    EXPECT_EQ("SELECT * FROM t OFFSET 5 ROWS LIMIT 10",
+              print_stmt("SELECT * FROM t LIMIT 10 OFFSET 5"));
+    EXPECT_EQ("SELECT * FROM t OFFSET 5 ROWS LIMIT 10", print_stmt("SELECT * FROM t LIMIT 5, 10"));
+    expect_statement_round_trip("SELECT * FROM t LIMIT 10 OFFSET 5");
+    expect_statement_round_trip("SELECT * FROM t LIMIT 5, 10");
+}
+
+TEST(SqlPrinter, HiveUdtfColumnAliases) {
+    EXPECT_EQ("SELECT posexplode(items) AS (pos, item) FROM t",
+              print_stmt("SELECT posexplode(items) AS (pos, item) FROM t"));
+    expect_statement_round_trip("SELECT posexplode(items) AS (pos, item) FROM t");
+}
+
+TEST(SqlPrinter, LateralView) {
+    expect_statement_round_trip(
+        "SELECT pos, item FROM t LATERAL VIEW POSEXPLODE(items) p AS (pos, item)");
+    EXPECT_EQ("SELECT item FROM t LATERAL VIEW EXPLODE(items) AS item",
+              print_stmt("SELECT item FROM t LATERAL VIEW EXPLODE(items) AS item"));
+    EXPECT_EQ(
+        "SELECT pos, item FROM t LATERAL VIEW OUTER POSEXPLODE(items) p AS pos, item",
+        print_stmt("SELECT pos, item FROM t LATERAL VIEW OUTER POSEXPLODE(items) p AS pos, item"));
+    expect_statement_round_trip("SELECT a, b FROM t LATERAL VIEW EXPLODE(xs) x AS a "
+                                "LATERAL VIEW EXPLODE(ys) y AS b");
+    expect_statement_round_trip("SELECT item FROM a JOIN b ON a.id = b.id "
+                                "LATERAL VIEW EXPLODE(a.items) AS item");
+}
+
+TEST(SqlPrinter, RegexPredicates) {
+    EXPECT_EQ("a RLIKE 'x.*'", print_expr("a RLIKE 'x.*'"));
+    EXPECT_EQ("a NOT REGEXP 'x.*'", print_expr("a NOT REGEXP 'x.*'"));
+    expect_expression_round_trip("CASE WHEN a RLIKE 'x.*' THEN 1 ELSE 0 END");
+}
+
 TEST(SqlPrinter, WindowFunctions) {
     EXPECT_EQ("row_number() OVER (PARTITION BY a ORDER BY b DESC NULLS LAST ROWS BETWEEN "
               "UNBOUNDED PRECEDING AND CURRENT ROW)",
@@ -169,12 +280,23 @@ TEST(SqlPrinter, Listagg) {
 TEST(SqlPrinter, GroupingSetsAsFunctionCallShape) {
     EXPECT_EQ("SELECT a FROM t GROUP BY GROUPING SETS(ROW(a), ROW())",
               print_stmt("SELECT a FROM t GROUP BY GROUPING SETS ((a), ())"));
+    EXPECT_EQ("SELECT a FROM t GROUP BY a, b, GROUPING SETS(ROW(a, b), ROW(a), ROW())",
+              print_stmt("SELECT a FROM t GROUP BY a, b GROUPING SETS ((a, b), (a), ())"));
     EXPECT_EQ("SELECT a FROM t GROUP BY CUBE(a, b), ROLLUP(c)",
               print_stmt("SELECT a FROM t GROUP BY CUBE(a, b), ROLLUP(c)"));
     EXPECT_EQ("SELECT a FROM t GROUP BY ROW()", print_stmt("SELECT a FROM t GROUP BY ()"));
     EXPECT_EQ("SELECT a FROM t GROUP BY AUTO", print_stmt("SELECT a FROM t GROUP BY AUTO"));
     EXPECT_EQ("SELECT a FROM t GROUP BY DISTINCT a",
               print_stmt("SELECT a FROM t GROUP BY DISTINCT a"));
+}
+
+TEST(SqlPrinter, HiveGroupByWithRollupAndCube) {
+    EXPECT_EQ("SELECT a FROM t GROUP BY GROUPING SETS(ROW(a, b, c), ROW(a, b), ROW(a), ROW())",
+              print_stmt("SELECT a FROM t GROUP BY a, b, c WITH ROLLUP"));
+    EXPECT_EQ("SELECT a FROM t GROUP BY CUBE(a, b, c)",
+              print_stmt("SELECT a FROM t GROUP BY a, b, c WITH CUBE"));
+    expect_statement_round_trip("SELECT a FROM t GROUP BY a, b, c WITH ROLLUP");
+    expect_statement_round_trip("SELECT a FROM t GROUP BY a, b, c WITH CUBE");
 }
 
 TEST(SqlPrinter, DefaultQuantifiersDropped) {
@@ -311,7 +433,10 @@ TEST(SqlPrinter, SparkTryCastPreservesSemantics) {
 }
 
 TEST(SqlPrinter, Trino476ScalarAndTemporalForms) {
+    EXPECT_EQ("CURRENT_DATE", print_expr("current_date()"));
+    EXPECT_EQ("CURRENT_TIMESTAMP", print_expr("current_timestamp()"));
     EXPECT_EQ("CURRENT_TIMESTAMP(6)", print_expr("current_timestamp(6)"));
+    expect_expression_round_trip("date_sub(CURRENT_DATE(), 1)");
     EXPECT_EQ("CURRENT_ROLE", print_expr("current_role"));
     EXPECT_EQ("EXTRACT(DAY_OF_MONTH FROM x)", print_expr("extract(day_of_month from x)"));
     EXPECT_EQ("NORMALIZE(x)", print_expr("normalize(x)"));

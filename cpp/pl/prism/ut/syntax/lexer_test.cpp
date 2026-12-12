@@ -180,6 +180,27 @@ TEST(LexerTest, BasePrefixWithoutDigitsIsIllegal) {
     EXPECT_EQ(TokenType::kIllegal, result.tokens[0].type);
 }
 
+TEST(LexerTest, HiveNumericLiteralSuffix) {
+    auto result = lex("0L 42l 0x2aL 0D 42d 0.0D -3.5d 1e3D");
+    EXPECT_TRUE(result.errors.empty());
+    EXPECT_EQ(std::vector<TokenType>({TokenType::kNumber,
+                                      TokenType::kNumber,
+                                      TokenType::kNumber,
+                                      TokenType::kNumber,
+                                      TokenType::kNumber,
+                                      TokenType::kNumber,
+                                      TokenType::kMinus,
+                                      TokenType::kNumber,
+                                      TokenType::kNumber,
+                                      TokenType::kEof}),
+              types(result));
+    EXPECT_EQ("0L", result.tokens[0].text("0L 42l 0x2aL 0D 42d 0.0D -3.5d 1e3D"));
+    EXPECT_EQ("42l", result.tokens[1].text("0L 42l 0x2aL 0D 42d"));
+    EXPECT_EQ("0x2aL", result.tokens[2].text("0L 42l 0x2aL 0D 42d"));
+    EXPECT_EQ("0D", result.tokens[3].text("0L 42l 0x2aL 0D 42d"));
+    EXPECT_EQ("42d", result.tokens[4].text("0L 42l 0x2aL 0D 42d"));
+}
+
 TEST(LexerTest, NumberFollowedByIdentifier) {
     // "1e" is not a valid exponent: lexes as number "1" then identifier "e".
     auto result = lex("1e");
@@ -209,18 +230,26 @@ TEST(LexerTest, CommentBetweenTokens) {
 }
 
 TEST(LexerTest, Operators) {
-    auto result = lex("<> != <= >= < > = || :: -> => + - * / % ( ) [ ] , ; . :");
+    auto result = lex("== <> != <= >= < > = || :: -> => + - * / % ( ) [ ] , ; . :");
     EXPECT_TRUE(result.errors.empty());
     EXPECT_EQ(std::vector<TokenType>(
-                  {TokenType::kNeq,       TokenType::kNeq,      TokenType::kLte,
-                   TokenType::kGte,       TokenType::kLt,       TokenType::kGt,
-                   TokenType::kEq,        TokenType::kConcat,   TokenType::kDoubleColon,
-                   TokenType::kArrow,     TokenType::kFatArrow, TokenType::kPlus,
-                   TokenType::kMinus,     TokenType::kStar,     TokenType::kSlash,
-                   TokenType::kPercent,   TokenType::kLParen,   TokenType::kRParen,
-                   TokenType::kLBracket,  TokenType::kRBracket, TokenType::kComma,
-                   TokenType::kSemicolon, TokenType::kDot,      TokenType::kColon,
-                   TokenType::kEof}),
+                  {TokenType::kEq,          TokenType::kNeq,       TokenType::kNeq,
+                   TokenType::kLte,         TokenType::kGte,       TokenType::kLt,
+                   TokenType::kGt,          TokenType::kEq,        TokenType::kConcat,
+                   TokenType::kDoubleColon, TokenType::kArrow,     TokenType::kFatArrow,
+                   TokenType::kPlus,        TokenType::kMinus,     TokenType::kStar,
+                   TokenType::kSlash,       TokenType::kPercent,   TokenType::kLParen,
+                   TokenType::kRParen,      TokenType::kLBracket,  TokenType::kRBracket,
+                   TokenType::kComma,       TokenType::kSemicolon, TokenType::kDot,
+                   TokenType::kColon,       TokenType::kEof}),
+              types(result));
+}
+
+TEST(LexerTest, BitwiseOperators) {
+    auto result = lex("& | ^");
+    EXPECT_TRUE(result.errors.empty());
+    EXPECT_EQ(std::vector<TokenType>(
+                  {TokenType::kAmpersand, TokenType::kPipe, TokenType::kCaret, TokenType::kEof}),
               types(result));
 }
 

@@ -145,14 +145,17 @@ Expression* Parser::parse_predicate_tail(Expression* left) {
             break;
     }
 
-    // [NOT] BETWEEN / [NOT] IN / [NOT] LIKE / [NOT] ILIKE
+    // [NOT] BETWEEN / IN / LIKE / ILIKE / RLIKE / REGEXP
     bool negated = false;
     if (at(TokenType::kKwNot)) {
         const Token& next = peek(1);
-        const bool starts_predicate =
-            next.type == TokenType::kKwBetween || next.type == TokenType::kKwIn ||
-            next.type == TokenType::kKwLike ||
-            (next.type == TokenType::kIdentifier && iequals(next.text(source_), "ilike"));
+        const bool soft_predicate =
+            next.type == TokenType::kIdentifier &&
+            (iequals(next.text(source_), "ilike") || iequals(next.text(source_), "rlike") ||
+             iequals(next.text(source_), "regexp"));
+        const bool starts_predicate = next.type == TokenType::kKwBetween ||
+                                      next.type == TokenType::kKwIn ||
+                                      next.type == TokenType::kKwLike || soft_predicate;
         if (!starts_predicate) {
             return nullptr;
         }
@@ -190,15 +193,23 @@ Expression* Parser::parse_predicate_tail(Expression* left) {
         expect(TokenType::kRParen, "')' after IN list");
         return make<InPredicate>(loc, left, value_list, negated);
     }
-    if (at(TokenType::kKwLike) || at_soft("ilike")) {
-        const bool ci = at(TokenType::kIdentifier);
-        advance();
+    if (at(TokenType::kKwLike) || at_soft("ilike") || at_soft("rlike") || at_soft("regexp")) {
+        LikeOp op = LikeOp::kLike;
+        if (match_soft("ilike")) {
+            op = LikeOp::kILike;
+        } else if (match_soft("rlike")) {
+            op = LikeOp::kRLike;
+        } else if (match_soft("regexp")) {
+            op = LikeOp::kRegexp;
+        } else {
+            advance(); // LIKE
+        }
         Expression* pattern = parse_concat();
         Expression* escape = nullptr;
-        if (match(TokenType::kKwEscape)) {
+        if ((op == LikeOp::kLike || op == LikeOp::kILike) && match(TokenType::kKwEscape)) {
             escape = parse_concat();
         }
-        return make<LikePredicate>(loc, left, pattern, escape, ci, negated);
+        return make<LikePredicate>(loc, left, pattern, escape, op, negated);
     }
     // Row match predicate: value MATCH [UNIQUE] [SIMPLE | PARTIAL | FULL] (q).
     if (!negated && pos_ != nearest_match_delimiter_ && at_soft("match")) {
@@ -226,17 +237,47 @@ Expression* Parser::parse_predicate_tail(Expression* left) {
         }
     }
     if (negated) {
-        fail(cur(), "expected BETWEEN, IN or LIKE after NOT");
+        fail(cur(), "expected BETWEEN, IN, LIKE, RLIKE or REGEXP after NOT");
     }
     return nullptr;
 }
 
 Expression* Parser::parse_concat() {
-    Expression* left = parse_additive();
+    Expression* left = parse_bitwise_or();
     while (at(TokenType::kConcat)) {
         const SourceLocation loc = loc_of(advance());
         left = make<ArithmeticBinaryExpression>(
-            loc, ArithmeticOp::kConcatenate, left, parse_additive());
+            loc, ArithmeticOp::kConcatenate, left, parse_bitwise_or());
+    }
+    return left;
+}
+
+Expression* Parser::parse_bitwise_or() {
+    Expression* left = parse_bitwise_xor();
+    while (at(TokenType::kPipe)) {
+        const SourceLocation loc = loc_of(advance());
+        left = make<ArithmeticBinaryExpression>(
+            loc, ArithmeticOp::kBitwiseOr, left, parse_bitwise_xor());
+    }
+    return left;
+}
+
+Expression* Parser::parse_bitwise_xor() {
+    Expression* left = parse_bitwise_and();
+    while (at(TokenType::kCaret)) {
+        const SourceLocation loc = loc_of(advance());
+        left = make<ArithmeticBinaryExpression>(
+            loc, ArithmeticOp::kBitwiseXor, left, parse_bitwise_and());
+    }
+    return left;
+}
+
+Expression* Parser::parse_bitwise_and() {
+    Expression* left = parse_additive();
+    while (at(TokenType::kAmpersand)) {
+        const SourceLocation loc = loc_of(advance());
+        left = make<ArithmeticBinaryExpression>(
+            loc, ArithmeticOp::kBitwiseAnd, left, parse_additive());
     }
     return left;
 }
@@ -308,7 +349,9 @@ Expression* Parser::parse_postfix() {
             }
             continue;
         }
-        if (at(TokenType::kKwAt)) {
+        if (at(TokenType::kKwAt) &&
+            (iequals(peek(1).text(source_), "local") ||
+             (iequals(peek(1).text(source_), "time") && iequals(peek(2).text(source_), "zone")))) {
             const SourceLocation at_loc = loc_of(advance());
             if (match_soft("local")) {
                 expr = make<AtTimeZone>(at_loc, expr, nullptr, true);
@@ -330,6 +373,9 @@ Expression* Parser::parse_primary() {
     const SourceLocation loc = loc_of(token);
     switch (token.type) {
         case TokenType::kNumber:
+            if (at_numeric_leading_name()) {
+                return parse_named_primary(loc);
+            }
             advance();
             return make<NumberLiteral>(loc, token.text(source_));
         case TokenType::kString:
@@ -368,8 +414,8 @@ Expression* Parser::parse_primary() {
             return make<ExistsPredicate>(loc, query);
         }
         case TokenType::kKwInterval:
-            if (peek(1).type != TokenType::kString && peek(1).type != TokenType::kPlus &&
-                peek(1).type != TokenType::kMinus) {
+            if (peek(1).type != TokenType::kString && peek(1).type != TokenType::kNumber &&
+                peek(1).type != TokenType::kPlus && peek(1).type != TokenType::kMinus) {
                 return parse_named_primary(loc);
             }
             advance();

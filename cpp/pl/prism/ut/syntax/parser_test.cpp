@@ -15,6 +15,7 @@
 // Authors: liubang (it.liubang@gmail.com)
 // Created: 2026/09/13 13:24
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 
@@ -81,6 +82,39 @@ bool has_expression_error(std::string_view sql) {
 
 TEST(ParserTest, SelectLiteral) {
     EXPECT_EQ("(query (spec (select (col 1))))", dump_statement("SELECT 1"));
+    EXPECT_EQ("(query (spec (select (col 0L) (col 42l) (col 0D) (col 42d))))",
+              dump_statement("SELECT 0L, 42l, 0D, 42d"));
+}
+
+TEST(ParserTest, CreateTableAs) {
+    EXPECT_EQ("(create-table-as target (query (spec (select (col a)) (from (table source)))))",
+              dump_statement("CREATE TABLE target AS SELECT a FROM source"));
+    EXPECT_EQ("(create-table-as target if-not-exists "
+              "(query (spec (select (col a)) (from (table source)))))",
+              dump_statement("CREATE TABLE IF NOT EXISTS target AS SELECT a FROM source"));
+    EXPECT_TRUE(has_error("CREATE TABLE IF EXISTS target AS SELECT 1"));
+    const std::string dumped = dump_statement(
+        "CREATE TABLE target AS WITH item AS (SELECT 1 AS value) SELECT value FROM item");
+    EXPECT_NE(dumped.find("(create-table-as target (query (with"), std::string::npos) << dumped;
+    EXPECT_TRUE(has_error("CREATE TABLE target SELECT 1"));
+}
+
+TEST(ParserTest, ShowMetadataStatements) {
+    EXPECT_EQ("(show partitions app.table_name)", dump_statement("SHOW PARTITIONS app.table_name"));
+    EXPECT_EQ("(show create-table app.table_name)",
+              dump_statement("show create table app.table_name"));
+    EXPECT_EQ("(show partitions \"app\".\"table\")",
+              dump_statement("SHOW PARTITIONS \"app\".\"table\""));
+    EXPECT_NE(dump_statement_tree("SHOW CREATE TABLE app.table_name").find("show"),
+              std::string::npos);
+
+    EXPECT_TRUE(has_error("SHOW"));
+    EXPECT_TRUE(has_error("SHOW TABLES app"));
+    EXPECT_TRUE(has_error("SHOW CREATE app.table_name"));
+    EXPECT_TRUE(has_error("SHOW CREATE VIEW app.view_name"));
+    EXPECT_TRUE(has_error("SHOW CREATE TABLE"));
+    EXPECT_TRUE(has_error("SHOW PARTITIONS"));
+    EXPECT_TRUE(has_error("SHOW PARTITIONS app.table_name unexpected"));
 }
 
 TEST(ParserTest, SelectStarFromTable) {
@@ -99,11 +133,53 @@ TEST(ParserTest, PrefixedStar) {
 TEST(ParserTest, SelectAliases) {
     EXPECT_EQ("(query (spec (select (col a) (col b c) (col d e))))",
               dump_statement("SELECT a, b AS c, d e"));
+    EXPECT_EQ("(query (spec (select (col (call MAX x) at) (col (call SUM x) over)) "
+              "(from (table t))))",
+              dump_statement("SELECT MAX(x) at, SUM(x) over FROM t"));
+    EXPECT_EQ("(query (spec (select (col (call SUM x (over w)) s)) (from (table t)) "
+              "(win (wdef w (over)))))",
+              dump_statement("SELECT SUM(x) OVER w AS s FROM t WINDOW w AS ()"));
+    EXPECT_EQ("(query (spec (select (col a window)) (from (table t))))",
+              dump_statement("SELECT a window FROM t"));
+}
+
+TEST(ParserTest, HiveNumericLeadingNames) {
+    EXPECT_EQ("(query (spec (select (col amount 20_metric_value) (col id 1v1_result_count))))",
+              dump_statement("SELECT amount AS 20_metric_value, id AS 1v1_result_count"));
+    EXPECT_FALSE(has_error("WITH 36_window AS (SELECT 1 AS x) SELECT x FROM 36_window"));
+    EXPECT_FALSE(has_error("SELECT 36_window.x FROM (SELECT 1 AS x) 36_window"));
+    EXPECT_EQ("(query (spec (select (col 1d_metric_value)) (from (table t))))",
+              dump_statement("SELECT 1d_metric_value FROM t"));
+    EXPECT_EQ("(query (spec (select (col amount 20_adjusted_amount) "
+              "(col (call COALESCE 3p_input_value 0)) (col 90_result)) (from (table t))))",
+              dump_statement("SELECT amount 20_adjusted_amount, COALESCE(3p_input_value, 0), "
+                             "90_result FROM t"));
+    EXPECT_EQ("(query (spec (select (col 36_window.base_item_id)) (from (table 36_window))))",
+              dump_statement("SELECT 36_window.base_item_id FROM 36_window"));
+    EXPECT_TRUE(has_error("SELECT 1 AS 1.2x"));
+}
+
+TEST(ParserTest, DeepLogicalExpressionDump) {
+    std::string sql = "x0";
+    for (int i = 1; i <= 600; ++i) {
+        sql += " OR x" + std::to_string(i);
+    }
+    const std::string dumped = dump_expression(sql);
+    EXPECT_EQ(600, std::count(dumped.begin(), dumped.end(), ')'));
+    EXPECT_NE(dumped.find("(or (or x0 x1) x2)"), std::string::npos);
+    const std::string tree = dump_expression_tree(sql);
+    EXPECT_NE(tree.find("x600"), std::string::npos);
 }
 
 TEST(ParserTest, ArithmeticPrecedence) {
     EXPECT_EQ("(+ 1 (* 2 3))", dump_expression("1 + 2 * 3"));
     EXPECT_EQ("(* (+ 1 2) 3)", dump_expression("(1 + 2) * 3"));
+}
+
+TEST(ParserTest, HiveBitwiseOperators) {
+    EXPECT_EQ("(| a (^ b (& c (+ d e))))", dump_expression("a | b ^ c & d + e"));
+    EXPECT_EQ("(<> (& flags 256) 0)", dump_expression("flags & 256 <> 0"));
+    EXPECT_EQ("(^ (| a b) c)", dump_expression("(a | b) ^ c"));
 }
 
 TEST(ParserTest, ConcatBindsLooserThanAdditive) {
@@ -133,6 +209,10 @@ TEST(ParserTest, InPredicates) {
 TEST(ParserTest, LikePredicates) {
     EXPECT_EQ("(like a 'x%' (esc '!'))", dump_expression("a LIKE 'x%' ESCAPE '!'"));
     EXPECT_EQ("(notilike a 'x%')", dump_expression("a NOT ILIKE 'x%'"));
+    EXPECT_EQ("(rlike a 'x.*')", dump_expression("a RLIKE 'x.*'"));
+    EXPECT_EQ("(notregexp a 'x.*')", dump_expression("a NOT REGEXP 'x.*'"));
+    EXPECT_EQ("(case (when (rlike a 'x.*') 1) (else 0))",
+              dump_expression("CASE WHEN a RLIKE 'x.*' THEN 1 ELSE 0 END"));
 }
 
 TEST(ParserTest, DistinctFrom) {
@@ -146,10 +226,23 @@ TEST(ParserTest, CaseExpressions) {
     EXPECT_EQ("(case (when (> x 1) 2))", dump_expression("CASE WHEN x > 1 THEN 2 END"));
 }
 
+TEST(ParserTest, NumericIntervals) {
+    EXPECT_EQ("(interval 1 MINUTE)", dump_expression("INTERVAL 1 MINUTE"));
+    EXPECT_EQ("(interval -1 HOUR)", dump_expression("INTERVAL -1 HOUR"));
+    EXPECT_EQ("(call date_sub event_time (interval 1 MINUTE))",
+              dump_expression("date_sub(event_time, INTERVAL 1 MINUTE)"));
+    EXPECT_TRUE(has_expression_error("INTERVAL 1 FOO"));
+}
+
 TEST(ParserTest, Casts) {
     EXPECT_EQ("(cast x DECIMAL(10,2))", dump_expression("CAST(x AS DECIMAL(10,2))"));
     EXPECT_EQ("(trycast x VARCHAR)", dump_expression("TRY_CAST(x AS VARCHAR)"));
     EXPECT_EQ("(cast x ARRAY(BIGINT))", dump_expression("CAST(x AS ARRAY(BIGINT))"));
+    EXPECT_EQ("(cast x ARRAY(BIGINT))", dump_expression("CAST(x AS ARRAY<BIGINT>)"));
+    EXPECT_EQ("(cast x MAP(VARCHAR, ARRAY(BIGINT)))",
+              dump_expression("CAST(x AS MAP<VARCHAR, ARRAY<BIGINT>>)"));
+    EXPECT_EQ("(cast x ROW(sids ARRAY(VARCHAR)))",
+              dump_expression("CAST(x AS ROW(sids ARRAY(VARCHAR)))"));
     EXPECT_EQ("(cast x ROW(a INT, b VARCHAR(3)))",
               dump_expression("CAST(x AS ROW(a INT, b VARCHAR(3)))"));
     EXPECT_EQ("(cast x DOUBLE PRECISION)", dump_expression("CAST(x AS DOUBLE PRECISION)"));
@@ -243,6 +336,8 @@ TEST(ParserTest, Literals) {
 }
 
 TEST(ParserTest, ScalarSubqueryAndExists) {
+    EXPECT_EQ("(= (subquery (query (spec (select (col city_filter)) (from (table P0))))) '')",
+              dump_expression("((SELECT city_filter FROM P0) = '')"));
     EXPECT_EQ("(subquery (query (spec (select (col (call max x))) (from (table t)))))",
               dump_expression("(SELECT max(x) FROM t)"));
     EXPECT_EQ("(exists (query (spec (select (col 1)) (from (table t)) (where (= a b)))))",
@@ -303,10 +398,22 @@ TEST(ParserTest, NearestRelation) {
                   .find("(nearest (alias (table q) match) (match (pos true)))"));
 }
 
+TEST(ParserTest, HiveTableFunctionKeywordsAsRelationAliases) {
+    EXPECT_FALSE(has_error("SELECT item FROM (SELECT items FROM t) plan "
+                           "LATERAL VIEW EXPLODE(items) sales AS item"));
+    EXPECT_FALSE(has_error("SELECT * FROM a JOIN (SELECT 1 AS id) keep ON keep.id = a.id"));
+}
+
 TEST(ParserTest, TableSubquery) {
     EXPECT_EQ("(query (spec (select *) (from (alias (tsub (query (spec (select (col 1))))) "
               "t))))",
               dump_statement("SELECT * FROM (SELECT 1) t"));
+}
+
+TEST(ParserTest, ParenthesizedRelationStartingWithNestedQuery) {
+    EXPECT_FALSE(has_error("SELECT * FROM (((SELECT 1 AS id) UNION ALL (SELECT 2 AS id)) a1 "
+                           "LEFT JOIN (SELECT 1 AS id) a2 ON a1.id = a2.id)"));
+    EXPECT_FALSE(has_error("SELECT * FROM ((SELECT 1) UNION ALL (SELECT 2)) AS u"));
 }
 
 TEST(ParserTest, Unnest) {
@@ -370,6 +477,16 @@ TEST(ParserTest, GroupByRollupAndCube) {
               dump_statement("SELECT k FROM t GROUP BY a, CUBE (b, c)"));
 }
 
+TEST(ParserTest, HiveGroupByWithRollupAndCube) {
+    EXPECT_EQ("(query (spec (select (col a)) (from (table t)) "
+              "(group (call GROUPING SETS (row a b c) (row a b) (row a) (row)))))",
+              dump_statement("SELECT a FROM t GROUP BY a, b, c WITH ROLLUP"));
+    EXPECT_EQ("(query (spec (select (col a)) (from (table t)) "
+              "(group (call CUBE a b c))))",
+              dump_statement("SELECT a FROM t GROUP BY a, b, c WITH CUBE"));
+    EXPECT_TRUE(has_error("SELECT a FROM t GROUP BY a WITH UNKNOWN"));
+}
+
 TEST(ParserTest, LimitAll) {
     EXPECT_EQ("(query (spec (select (col x)) (from (table t))))",
               dump_statement("SELECT x FROM t LIMIT ALL"));
@@ -377,6 +494,9 @@ TEST(ParserTest, LimitAll) {
 
 TEST(ParserTest, TrailingSemicolon) {
     EXPECT_EQ("(query (spec (select (col 1))))", dump_statement("SELECT 1;"));
+    EXPECT_EQ("(query (spec (select (col 1))))", dump_statement("SELECT 1;;"));
+    EXPECT_EQ("(query (spec (select (col 1))))", dump_statement("SELECT 1; ;"));
+    EXPECT_TRUE(has_error("SELECT 1; SELECT 2"));
 }
 
 TEST(ParserTest, StringLiteralVariants) {
@@ -411,6 +531,30 @@ TEST(ParserTest, Lateral) {
     EXPECT_EQ("(query (spec (select *) (from (table t) (alias (lateral "
               "(query (spec (select (col a)) (from (table u)) (where (= u.id t.id))))) l))))",
               dump_statement("SELECT * FROM t, LATERAL (SELECT a FROM u WHERE u.id = t.id) l"));
+}
+
+TEST(ParserTest, LateralView) {
+    EXPECT_EQ("(query (spec (select (col item)) (from (lateral-view (table t) "
+              "(call EXPLODE items) (as (item))))))",
+              dump_statement("SELECT item FROM t LATERAL VIEW EXPLODE(items) AS item"));
+    EXPECT_EQ("(query (spec (select (col pos) (col item)) (from (lateral-view outer (table t) "
+              "(call POSEXPLODE items) p (as (pos item))))))",
+              dump_statement(
+                  "SELECT pos, item FROM t LATERAL VIEW OUTER POSEXPLODE(items) p AS pos, item"));
+    EXPECT_FALSE(has_error("SELECT a, b FROM t LATERAL VIEW EXPLODE(xs) x AS a "
+                           "LATERAL VIEW EXPLODE(ys) y AS b"));
+    EXPECT_FALSE(has_error("SELECT item FROM a JOIN b ON a.id = b.id "
+                           "LATERAL VIEW EXPLODE(a.items) AS item"));
+    EXPECT_EQ(
+        dump_statement("SELECT pos, item FROM t LATERAL VIEW POSEXPLODE(items) p AS pos, item"),
+        dump_statement("SELECT pos, item FROM t LATERAL VIEW POSEXPLODE(items) p AS (pos, item)"));
+}
+
+TEST(ParserTest, HiveUdtfColumnAliases) {
+    EXPECT_EQ("(query (spec (select (col (call posexplode items) (as (pos item)))) "
+              "(from (table t))))",
+              dump_statement("SELECT posexplode(items) AS (pos, item) FROM t"));
+    EXPECT_TRUE(has_error("SELECT a AS (x) FROM t"));
 }
 
 TEST(ParserTest, TableSample) {
@@ -471,6 +615,11 @@ TEST(ParserTest, AtTimeZone) {
               dump_expression("x AT TIME ZONE INTERVAL '1' HOUR + y"));
 }
 
+TEST(ParserTest, HiveEquality) {
+    EXPECT_EQ("(= status 2)", dump_expression("status == 2"));
+    EXPECT_EQ("(and (= a.x b.x) (<> c 0))", dump_expression("a.x == b.x AND c != 0"));
+}
+
 TEST(ParserTest, QuantifiedComparison) {
     EXPECT_EQ("(qcmp = any x (query (spec (select (col y)) (from (table t)))))",
               dump_expression("x = ANY (SELECT y FROM t)"));
@@ -495,6 +644,7 @@ TEST(ParserTest, AggregateOrderBy) {
 }
 
 TEST(ParserTest, NamedWindow) {
+    EXPECT_FALSE(has_error("SELECT rank() OVER w WINDOW w AS (PARTITION BY x)"));
     EXPECT_EQ(
         "(query (spec (select (col (call rank (over w)))) (from (table t)) "
         "(win (wdef w (over (part x) (order (item y)))))))",
@@ -514,10 +664,22 @@ TEST(ParserTest, FetchClause) {
               dump_statement("SELECT * FROM t OFFSET 2 ROWS FETCH FIRST 1 ROW ONLY"));
 }
 
+TEST(ParserTest, LimitOffset) {
+    EXPECT_EQ("(query (spec (select *) (from (table t))) (offset 5) (limit 10))",
+              dump_statement("SELECT * FROM t LIMIT 10 OFFSET 5"));
+    EXPECT_EQ("(query (spec (select *) (from (table t))) (offset 5) (limit 10))",
+              dump_statement("SELECT * FROM t LIMIT 5, 10"));
+    EXPECT_TRUE(has_error("SELECT * FROM t OFFSET 1 LIMIT 2 OFFSET 3"));
+    EXPECT_TRUE(has_error("SELECT * FROM t OFFSET 1 LIMIT 2, 3"));
+}
+
 TEST(ParserTest, GroupingSets) {
     EXPECT_EQ("(query (spec (select (col a)) (from (table t)) "
               "(group (call GROUPING SETS (row a b) (row) (row c)))))",
               dump_statement("SELECT a FROM t GROUP BY GROUPING SETS ((a, b), (), (c))"));
+    EXPECT_EQ("(query (spec (select (col a)) (from (table t)) "
+              "(group a b (call GROUPING SETS (row a b) (row a) (row)))))",
+              dump_statement("SELECT a FROM t GROUP BY a, b GROUPING SETS ((a, b), (a), ())"));
     EXPECT_EQ("(query (spec (select (col a)) (from (table t)) (group (row))))",
               dump_statement("SELECT a FROM t GROUP BY ()"));
 }
@@ -678,6 +840,8 @@ TEST(ParserTest, RowDereferenceStar) {
 }
 
 TEST(ParserTest, Trino476ScalarExpressions) {
+    EXPECT_EQ("(current CURRENT_DATE)", dump_expression("CURRENT_DATE()"));
+    EXPECT_EQ("(current CURRENT_TIMESTAMP)", dump_expression("CURRENT_TIMESTAMP()"));
     EXPECT_EQ("(current CURRENT_TIMESTAMP 6)", dump_expression("CURRENT_TIMESTAMP(6)"));
     EXPECT_EQ("(current LOCALTIME)", dump_expression("LOCALTIME"));
     EXPECT_EQ("(current CURRENT_USER)", dump_expression("CURRENT_USER"));

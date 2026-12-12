@@ -205,7 +205,7 @@ Expression* Parser::finish_function_call(SourceLocation loc,
     Window* window = nullptr;
     NamePart window_ref{};
     bool has_window_ref = false;
-    if (at_soft("over")) {
+    if (at_soft("over") && (peek(1).type == TokenType::kLParen || is_name_token(peek(1).type))) {
         advance();
         if (at(TokenType::kLParen)) {
             window = parse_window();

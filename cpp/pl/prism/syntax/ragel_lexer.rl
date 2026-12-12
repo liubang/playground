@@ -53,7 +53,8 @@
         "0" [xX] hex_digits |
         "0" [oO] oct_digits |
         "0" [bB] bin_digits;
-    number = decimal_number | base_number;
+    number = (decimal_number [dD]) | ((dec_digits | base_number) [lL]) |
+             decimal_number | base_number;
 
     sq = "'";
     dq = '"';
@@ -101,6 +102,7 @@
             fbreak;
         };
 
+        "==" >mark_token => { emit(TokenType::kEq); fbreak; };
         "<>" >mark_token => { emit(TokenType::kNeq); fbreak; };
         "!=" >mark_token => { emit(TokenType::kNeq); fbreak; };
         "<=" >mark_token => { emit(TokenType::kLte); fbreak; };
@@ -123,6 +125,7 @@
         "["  >mark_token => { emit(TokenType::kLBracket); fbreak; };
         "]"  >mark_token => { emit(TokenType::kRBracket); fbreak; };
         "|" >mark_token => { emit(TokenType::kPipe); fbreak; };
+        "&" >mark_token => { emit(TokenType::kAmpersand); fbreak; };
         "{"  >mark_token => { emit(TokenType::kLBrace); fbreak; };
         "}"  >mark_token => { emit(TokenType::kRBrace); fbreak; };
         "^"  >mark_token => { emit(TokenType::kCaret); fbreak; };

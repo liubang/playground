@@ -213,6 +213,11 @@ Expression* Parser::parse_current_date_time(SourceLocation loc) {
     bool has_precision = false;
     uint32_t precision = 0;
     if (match(TokenType::kLParen)) {
+        // Hive/Spark accept empty parentheses as the same niladic expression.
+        // They do not turn CURRENT_DATE(3) into a valid precision form.
+        if (match(TokenType::kRParen)) {
+            return make<CurrentDateTime>(loc, kind);
+        }
         if (!allows_precision) {
             fail(cur(), "precision is not allowed for this current date/time expression");
         }
@@ -313,20 +318,34 @@ TypeName* Parser::parse_type() {
     std::vector<NamePart> field_names;
 
     if (iequals(name, "array")) {
-        expect(TokenType::kLParen, "'(' after ARRAY");
+        const bool angle_brackets = match(TokenType::kLt);
+        if (!angle_brackets) {
+            expect(TokenType::kLParen, "'(' after ARRAY");
+        }
         type_args.push_back(parse_type());
-        expect(TokenType::kRParen, "')' after ARRAY element type");
+        if (angle_brackets) {
+            expect(TokenType::kGt, "'>' after ARRAY element type");
+        } else {
+            expect(TokenType::kRParen, "')' after ARRAY element type");
+        }
     } else if (iequals(name, "map")) {
-        expect(TokenType::kLParen, "'(' after MAP");
+        const bool angle_brackets = match(TokenType::kLt);
+        if (!angle_brackets) {
+            expect(TokenType::kLParen, "'(' after MAP");
+        }
         type_args.push_back(parse_type());
         expect(TokenType::kComma, "',' between MAP key and value types");
         type_args.push_back(parse_type());
-        expect(TokenType::kRParen, "')' after MAP types");
+        if (angle_brackets) {
+            expect(TokenType::kGt, "'>' after MAP types");
+        } else {
+            expect(TokenType::kRParen, "')' after MAP types");
+        }
     } else if (iequals(name, "row")) {
         expect(TokenType::kLParen, "'(' after ROW");
         if (!at(TokenType::kRParen)) {
             do {
-                if (at(TokenType::kIdentifier) && peek(1).type == TokenType::kIdentifier) {
+                if (at_name() && is_name_token(peek(1).type)) {
                     field_names.push_back(parse_name_part());
                 } else {
                     field_names.push_back(NamePart{});
@@ -405,8 +424,8 @@ Expression* Parser::parse_interval(SourceLocation loc) {
         match(TokenType::kPlus);
     }
     const Token& value = cur();
-    if (value.type != TokenType::kString) {
-        fail(value, "expected string literal in INTERVAL");
+    if (value.type != TokenType::kString && value.type != TokenType::kNumber) {
+        fail(value, "expected string or numeric literal in INTERVAL");
     }
     advance();
     const std::string_view from_unit = parse_interval_unit();
