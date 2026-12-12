@@ -26,9 +26,24 @@ private final class OcrResultPanel: NSPanel {
     }
 }
 
-/// Original capture with OCR boxes projected into its aspect-fit rectangle.
-/// Pixel boxes use a top-left origin; AppKit drawing and hit-testing use a
-/// bottom-left origin, so both conversions stay in this one view.
+enum OcrPreviewZoomMode: Int, CaseIterable {
+    case fitWindow
+    case fitWidth
+    case actualSize
+    case custom
+
+    var title: String {
+        switch self {
+        case .fitWindow: "适应窗口"
+        case .fitWidth: "适应宽度"
+        case .actualSize: "100%"
+        case .custom: "自定义"
+        }
+    }
+}
+
+/// Scrollable original capture. The document is sized in view points while
+/// OCR blocks stay in image pixels, so every zoom mode shares one transform.
 private final class OcrPreviewView: NSView {
     var image: CGImage? {
         didSet {
@@ -47,15 +62,20 @@ private final class OcrPreviewView: NSView {
         didSet { needsDisplay = true }
     }
 
+    var mode: OcrPreviewZoomMode = .fitWindow
+    private(set) var displayScale: CGFloat = 1
     var onSelectBlock: ((Int) -> Void)?
+    var onZoomBlock: ((Int) -> Void)?
+    var onZoomChanged: (() -> Void)?
+
     private var renderedImage: NSImage?
+    private var viewportSize = CGSize.zero
+    private var customScale: CGFloat = 1
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.underPageBackgroundColor.cgColor
-        layer?.cornerRadius = 8
-        layer?.masksToBounds = true
     }
 
     @available(*, unavailable)
@@ -63,37 +83,102 @@ private final class OcrPreviewView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    private var imageRect: CGRect {
-        guard let image, image.width > 0, image.height > 0, bounds.width > 0, bounds.height > 0 else {
-            return .null
+    private(set) var imageRect: CGRect = .null
+
+    var contentSize: CGSize {
+        frame.size
+    }
+
+    func updateViewport(_ size: CGSize) {
+        viewportSize = size
+        relayout()
+    }
+
+    func setMode(_ mode: OcrPreviewZoomMode) {
+        if mode == .custom {
+            customScale = displayScale
         }
-        let scale = min(bounds.width / CGFloat(image.width), bounds.height / CGFloat(image.height))
-        let size = NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+        self.mode = mode
+        relayout()
+    }
+
+    func magnify(by factor: CGFloat) {
+        customScale = min(4, max(0.02, displayScale * factor))
+        mode = .custom
+        relayout()
+        onZoomChanged?()
+    }
+
+    private func relayout() {
+        guard let image, image.width > 0, image.height > 0 else {
+            imageRect = .null
+            frame.size = viewportSize
+            return
+        }
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        switch mode {
+        case .fitWindow:
+            displayScale = min(viewportSize.width / width, viewportSize.height / height)
+        case .fitWidth:
+            displayScale = viewportSize.width / width
+        case .actualSize:
+            displayScale = 1
+        case .custom:
+            displayScale = customScale
+        }
+        displayScale = min(4, max(0.02, displayScale))
+        let scaled = CGSize(width: width * displayScale, height: height * displayScale)
+        frame.size = CGSize(
+            width: max(viewportSize.width, scaled.width),
+            height: max(viewportSize.height, scaled.height),
+        )
+        imageRect = CGRect(
+            x: (frame.width - scaled.width) / 2,
+            y: (frame.height - scaled.height) / 2,
+            width: scaled.width,
+            height: scaled.height,
+        )
+        needsDisplay = true
+    }
+
+    func rectForBlock(_ index: Int) -> CGRect {
+        guard let image, blocks.indices.contains(index), !imageRect.isNull else { return .null }
+        let block = blocks[index]
         return CGRect(
-            x: bounds.midX - size.width / 2,
-            y: bounds.midY - size.height / 2,
-            width: size.width,
-            height: size.height,
+            x: imageRect.minX + block.rect.minX / CGFloat(image.width) * imageRect.width,
+            y: imageRect.maxY - block.rect.maxY / CGFloat(image.height) * imageRect.height,
+            width: block.rect.width / CGFloat(image.width) * imageRect.width,
+            height: block.rect.height / CGFloat(image.height) * imageRect.height,
         )
     }
 
-    private func viewRect(for block: OcrBlock, in destination: CGRect) -> CGRect {
-        guard let image else { return .null }
-        return CGRect(
-            x: destination.minX + block.rect.minX / CGFloat(image.width) * destination.width,
-            y: destination.maxY - block.rect.maxY / CGFloat(image.height) * destination.height,
-            width: block.rect.width / CGFloat(image.width) * destination.width,
-            height: block.rect.height / CGFloat(image.height) * destination.height,
-        )
+    func revealBlock(_ index: Int, magnify: Bool = false) {
+        if magnify {
+            customScale = max(1, displayScale)
+            mode = .custom
+            relayout()
+        }
+        let rect = rectForBlock(index)
+        guard !rect.isNull else { return }
+        enclosingScrollView?.layoutSubtreeIfNeeded()
+        scrollToVisible(rect.insetBy(dx: -24, dy: -24))
+    }
+
+    func scrollToBeginning() {
+        guard let scrollView = enclosingScrollView else { return }
+        let clipView = scrollView.contentView
+        let origin = NSPoint(x: 0, y: max(0, frame.height - clipView.bounds.height))
+        clipView.scroll(to: origin)
+        scrollView.reflectScrolledClipView(clipView)
     }
 
     override func draw(_: NSRect) {
         super.draw(bounds)
-        let destination = imageRect
-        guard !destination.isNull, let renderedImage else { return }
-        renderedImage.draw(in: destination)
-        for (index, block) in blocks.enumerated() {
-            let rect = viewRect(for: block, in: destination)
+        guard !imageRect.isNull, let renderedImage else { return }
+        renderedImage.draw(in: imageRect)
+        for (index, _) in blocks.enumerated() {
+            let rect = rectForBlock(index)
             let selected = index == highlightedBlock
             let color = NSColor.controlAccentColor
             color.withAlphaComponent(selected ? 0.24 : 0.08).setFill()
@@ -107,15 +192,21 @@ private final class OcrPreviewView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        let destination = imageRect
-        guard let image, destination.contains(point) else { return }
+        guard let image, imageRect.contains(point) else { return }
         let pixel = CGPoint(
-            x: (point.x - destination.minX) / destination.width * CGFloat(image.width),
-            y: (destination.maxY - point.y) / destination.height * CGFloat(image.height),
+            x: (point.x - imageRect.minX) / imageRect.width * CGFloat(image.width),
+            y: (imageRect.maxY - point.y) / imageRect.height * CGFloat(image.height),
         )
-        if let index = blocks.indices.first(where: { blocks[$0].rect.contains(pixel) }) {
+        guard let index = blocks.indices.first(where: { blocks[$0].rect.contains(pixel) }) else { return }
+        if event.clickCount == 2 {
+            onZoomBlock?(index)
+        } else {
             onSelectBlock?(index)
         }
+    }
+
+    override func magnify(with event: NSEvent) {
+        magnify(by: 1 + event.magnification)
     }
 }
 
@@ -127,11 +218,13 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
 
     private var window: OcrResultPanel?
     private var previewView: OcrPreviewView?
+    private var previewScrollView: NSScrollView?
     private var textView: NSTextView?
     private var splitView: NSSplitView?
     private var statusLabel: NSTextField?
     private var statsLabel: NSTextField?
     private var providerPopup: NSPopUpButton?
+    private var zoomPopup: NSPopUpButton?
     private var spinner: NSProgressIndicator?
     private var copyButton: NSButton?
     private var searchField: NSSearchField?
@@ -141,6 +234,8 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     private var recognitionTask: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var blockRanges: [NSRange] = []
+    private var mappedText = ""
+    private var isNormalizingText = false
     private var searchMatches: [NSRange] = []
     private var currentMatchIndex: Int?
     private var adjustingSplit = false
@@ -153,6 +248,11 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         textView?.string ?? ""
     }
 
+    var selectedRecognizedText: String {
+        guard let textView else { return "" }
+        return NSString(string: textView.string).substring(with: textView.selectedRange())
+    }
+
     var visibleBlocks: [OcrBlock] = []
     var searchMatchCount: Int {
         searchMatches.count
@@ -160,6 +260,35 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
 
     var selectedBlockIndex: Int? {
         previewView?.highlightedBlock
+    }
+
+    var previewMode: OcrPreviewZoomMode {
+        previewView?.mode ?? .fitWindow
+    }
+
+    var previewScale: CGFloat {
+        previewView?.displayScale ?? 1
+    }
+
+    var previewContentSize: CGSize {
+        previewView?.contentSize ?? .zero
+    }
+
+    var previewVisibleRect: CGRect {
+        previewView?.visibleRect ?? .null
+    }
+
+    var previewDocumentView: NSView? {
+        previewView
+    }
+
+    func previewRectForBlock(_ index: Int) -> CGRect {
+        previewView?.rectForBlock(index) ?? .null
+    }
+
+    func setPreviewZoom(_ mode: OcrPreviewZoomMode) {
+        previewView?.setMode(mode)
+        zoomPopup?.selectItem(at: mode.rawValue)
     }
 
     func editRecognizedText(_ text: String) {
@@ -174,6 +303,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         previewView?.image = image
         previewView?.blocks = []
         previewView?.highlightedBlock = nil
+        mappedText = ""
         providerPopup?.selectItem(at: OcrProvider.allCases.firstIndex(of: Settings.shared.ocrProvider) ?? 0)
         textView?.string = ""
         blockRanges = []
@@ -190,6 +320,12 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         applyWindowBehavior()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        window.layoutIfNeeded()
+        if let previewScrollView {
+            previewView?.updateViewport(previewScrollView.contentSize)
+        }
+        setPreviewZoom(image.height > image.width * 3 / 2 ? .fitWidth : .fitWindow)
+        previewView?.scrollToBeginning()
         startRecognition(provider: Settings.shared.ocrProvider)
     }
 
@@ -222,7 +358,9 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     }
 
     private func apply(result: [OcrBlock], provider: OcrProvider) {
-        let text = result.map(\.text).joined(separator: "\n")
+        let layout = OcrTextMapper.layout(for: result)
+        let text = layout.text
+        mappedText = text
         textView?.string = text
         visibleBlocks = result
         previewView?.blocks = result
@@ -237,30 +375,35 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
             setSplitRatio(0.42)
         }
         textView?.scrollToBeginningOfDocument(nil)
-    }
-
-    private func rebuildBlockRanges() {
-        var location = 0
-        blockRanges = visibleBlocks.indices.map { index in
-            let length = (visibleBlocks[index].text as NSString).length
-            let range = NSRange(location: location, length: length)
-            location += length + (index == visibleBlocks.indices.last ? 0 : 1)
-            return range
+        if !result.isEmpty {
+            previewView?.revealBlock(0)
         }
     }
 
-    func selectTextBlock(_ index: Int) {
+    private func rebuildBlockRanges() {
+        blockRanges = OcrTextMapper.layout(for: visibleBlocks).ranges
+    }
+
+    func selectTextBlock(_ index: Int, magnifyPreview: Bool = false) {
         guard blockRanges.indices.contains(index), let textView else { return }
         previewView?.highlightedBlock = index
         textView.setSelectedRange(blockRanges[index])
         textView.scrollRangeToVisible(blockRanges[index])
+        previewView?.revealBlock(index, magnify: magnifyPreview)
+        if magnifyPreview {
+            zoomPopup?.selectItem(at: OcrPreviewZoomMode.custom.rawValue)
+        }
     }
 
     func textViewDidChangeSelection(_: Notification) {
         guard let textView, !blockRanges.isEmpty else { return }
         let location = textView.selectedRange().location
-        previewView?.highlightedBlock = blockRanges.firstIndex {
+        let index = blockRanges.firstIndex {
             NSLocationInRange(location, $0) || location == NSMaxRange($0)
+        }
+        previewView?.highlightedBlock = index
+        if let index {
+            previewView?.revealBlock(index)
         }
     }
 
@@ -354,9 +497,30 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     }
 
     private func handleTextEdit() {
+        guard !isNormalizingText else { return }
+        let rawText = textView?.string ?? ""
+        let newText = OcrTextMapper.normalizeLineEndings(rawText)
+        if rawText != newText {
+            isNormalizingText = true
+            textView?.string = newText
+            isNormalizingText = false
+        }
+        if !visibleBlocks.isEmpty, visibleBlocks.count == blockRanges.count {
+            let mapping = OcrTextMapper.remap(
+                blocks: visibleBlocks,
+                ranges: blockRanges,
+                oldText: mappedText,
+                newText: newText,
+            )
+            visibleBlocks = mapping.blocks
+            blockRanges = mapping.ranges
+            previewView?.blocks = mapping.blocks
+        } else {
+            blockRanges = []
+        }
+        mappedText = newText
         updateStats()
-        copyButton?.isEnabled = !(textView?.string.isEmpty ?? true)
-        blockRanges = []
+        copyButton?.isEnabled = !newText.isEmpty
         previewView?.highlightedBlock = nil
         updateSearch(selectFirst: false)
     }
@@ -373,6 +537,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         sourceImage = nil
         visibleBlocks = []
         blockRanges = []
+        mappedText = ""
         previewView?.image = nil
         previewView?.blocks = []
         textView?.string = ""
@@ -459,10 +624,14 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         let popup = NSPopUpButton(title: "", target: self, action: #selector(providerChanged(_:)))
         popup.addItems(withTitles: OcrProvider.allCases.map(\.displayName))
         providerPopup = popup
+        let zoom = NSPopUpButton(title: "", target: self, action: #selector(zoomChanged(_:)))
+        zoom.addItems(withTitles: OcrPreviewZoomMode.allCases.map(\.title))
+        zoom.toolTip = "原图缩放；双击文本框可放大"
+        zoomPopup = zoom
         let top = NSButton(checkboxWithTitle: "置顶", target: self, action: #selector(topChanged(_:)))
         top.font = .systemFont(ofSize: 12)
         topButton = top
-        let topLine = NSStackView(views: [title, status, spinner, NSView(), top, popup])
+        let topLine = NSStackView(views: [title, status, spinner, NSView(), zoom, top, popup])
         topLine.orientation = .horizontal
         topLine.alignment = .centerY
         topLine.distribution = .fill
@@ -472,8 +641,28 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
 
         let preview = OcrPreviewView()
         preview.onSelectBlock = { [weak self] index in self?.selectTextBlock(index) }
+        preview.onZoomBlock = { [weak self] index in self?.selectTextBlock(index, magnifyPreview: true) }
+        preview.onZoomChanged = { [weak self] in
+            self?.zoomPopup?.selectItem(at: OcrPreviewZoomMode.custom.rawValue)
+        }
         previewView = preview
-        let imagePane = labeledPane(title: "原图（点击文本框定位）", body: preview)
+        let imageScroll = NSScrollView()
+        imageScroll.hasVerticalScroller = true
+        imageScroll.hasHorizontalScroller = true
+        imageScroll.autohidesScrollers = true
+        imageScroll.borderType = .noBorder
+        imageScroll.drawsBackground = true
+        imageScroll.backgroundColor = .underPageBackgroundColor
+        imageScroll.contentView.postsBoundsChangedNotifications = true
+        imageScroll.documentView = preview
+        previewScrollView = imageScroll
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(previewViewportChanged(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: imageScroll.contentView,
+        )
+        let imagePane = labeledPane(title: "原图（点击定位 · 双击放大 · 双指缩放）", body: imageScroll)
 
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -568,6 +757,17 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         applyWindowBehavior()
         content.layoutSubtreeIfNeeded()
         setSplitRatio(Settings.shared.ocrSplitRatio ?? 0.5)
+        preview.updateViewport(imageScroll.contentSize)
+    }
+
+    @objc private func zoomChanged(_ sender: NSPopUpButton) {
+        guard let mode = OcrPreviewZoomMode(rawValue: sender.indexOfSelectedItem) else { return }
+        previewView?.setMode(mode)
+    }
+
+    @objc private func previewViewportChanged(_: Notification) {
+        guard let previewScrollView else { return }
+        previewView?.updateViewport(previewScrollView.contentSize)
     }
 
     private func labeledPane(title: String, body: NSView) -> NSView {

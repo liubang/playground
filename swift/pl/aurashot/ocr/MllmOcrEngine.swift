@@ -425,22 +425,57 @@ final class MllmOcrEngine: OcrEngine, @unchecked Sendable {
             lock.unlock()
         }
 
+        // Vision supplies stable reading-order geometry while the model
+        // produces higher-quality text. Both requests run concurrently.
+        async let visionBlocks = VisionOcrEngine().recognize(image)
         let text = try await recognizeText(image)
-        // PaddleOCR-VL's tokenizer emits raw SentencePiece word markers
-        // (U+2581) for spaces; users want real whitespace on the
-        // clipboard.
-        let cleaned = text.replacingOccurrences(of: "▁", with: " ")
-        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.cleanRecognizedText(text)
         guard !trimmed.isEmpty else { throw OcrError.emptyResult }
 
-        // The engine returns plain text without boxes — one block covering
-        // the whole image until per-region output exists.
-        return [OcrBlock(
-            rect: CGRect(x: 0, y: 0, width: image.width, height: image.height),
-            text: trimmed,
-            kind: .text,
-            confidence: 1.0,
-        )]
+        let geometry = try? await visionBlocks
+        try Task.checkCancellation()
+        return Self.align(visionBlocks: geometry ?? [], refinedText: trimmed, image: image)
+    }
+
+    /// Converts model control tokens to user-visible plain text. In addition
+    /// to SentencePiece word markers, PaddleOCR-VL can emit structural cell
+    /// markers and <nl>; 1.8 uses these more often on full-page OCR.
+    static func cleanRecognizedText(_ text: String) -> String {
+        var cleaned = text.replacingOccurrences(of: "<nl>", with: "\n")
+        for marker in ["<ecel>", "<fcel>", "<xcel>", "<lcel>", "<ucel>"] {
+            cleaned = cleaned.replacingOccurrences(of: marker, with: "")
+        }
+        return cleaned
+            .replacingOccurrences(of: "▁", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Attaches model text to Vision boxes. Equal line counts take an exact
+    /// fast path; merged/split lines use the same UTF-16 diff mapping as the
+    /// interactive editor, preserving usable image/text linkage.
+    static func align(visionBlocks: [OcrBlock], refinedText: String, image: CGImage) -> [OcrBlock] {
+        guard !visionBlocks.isEmpty else {
+            return [OcrBlock(
+                rect: CGRect(x: 0, y: 0, width: image.width, height: image.height),
+                text: refinedText,
+                kind: .text,
+                confidence: 1.0,
+            )]
+        }
+        let layout = OcrTextMapper.layout(for: visionBlocks)
+        let mapped = OcrTextMapper.remap(
+            blocks: visionBlocks,
+            ranges: layout.ranges,
+            oldText: layout.text,
+            newText: refinedText,
+        )
+        if mapped.blocks.isEmpty {
+            var fallback = visionBlocks[0]
+            fallback.rect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            fallback.text = refinedText
+            return [fallback]
+        }
+        return mapped.blocks
     }
 
     /// Server first (warm model), CLI one-shot as the fallback.
@@ -551,27 +586,33 @@ final class MllmOcrEngine: OcrEngine, @unchecked Sendable {
         """)
     }
 
-    /// The PaddleOCR-VL checkpoint pair under the configured directory.
-    /// Without an explicit setting, the legacy ~/models location is
-    /// probed as a fallback so existing installs keep working.
+    /// Resolves 1.8 by default, while accepting an explicitly configured
+    /// 1.6 pair and probing the previous default locations during upgrades.
     static func resolveModels() throws -> (model: String, mmproj: String) {
         var dirs = [Settings.shared.ocrModelDir.path]
         if !Settings.shared.isModelDirCustomized {
-            let legacy = Settings.legacyModelDir.path
-            if legacy != dirs[0] {
-                dirs.append(legacy)
+            dirs.append(Settings.legacyModelDir.path)
+            dirs.append(contentsOf: Settings.previousModelDirs.map(\.path))
+        }
+        return try resolveModels(in: dirs)
+    }
+
+    /// Separated from Settings so discovery order can be tested with empty
+    /// fixture files rather than multi-GB checkpoints.
+    static func resolveModels(in dirs: [String]) throws -> (model: String, mmproj: String) {
+        for version in ["1.8", "1.6"] {
+            for dir in dirs {
+                let model = dir + "/PaddleOCR-VL-\(version)-GGUF.gguf"
+                let mmproj = dir + "/PaddleOCR-VL-\(version)-GGUF-mmproj.gguf"
+                if FileManager.default.fileExists(atPath: model),
+                   FileManager.default.fileExists(atPath: mmproj)
+                {
+                    return (model, mmproj)
+                }
             }
         }
-        for dir in dirs {
-            let model = dir + "/PaddleOCR-VL-1.6-GGUF.gguf"
-            let mmproj = dir + "/PaddleOCR-VL-1.6-GGUF-mmproj.gguf"
-            if FileManager.default.fileExists(atPath: model),
-               FileManager.default.fileExists(atPath: mmproj)
-            {
-                return (model, mmproj)
-            }
-        }
-        throw OcrError.modelMissing("目录 \(dirs[0]) 下缺少 PaddleOCR-VL-1.6-GGUF{,-mmproj}.gguf")
+        let location = dirs.first ?? "未配置模型目录"
+        throw OcrError.modelMissing("目录 \(location) 下缺少 PaddleOCR-VL-1.8-GGUF{,-mmproj}.gguf")
     }
 
     // MARK: - Process

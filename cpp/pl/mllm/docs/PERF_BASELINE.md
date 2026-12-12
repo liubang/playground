@@ -10,9 +10,9 @@
 # 测试图像（确定性生成，依赖 Pillow）
 python3 cpp/pl/mllm/bench/testdata/gen_doc_images.py /tmp
 
-MODELS=<path-to-models>  # machine-local dir holding the PaddleOCR-VL-1.6 GGUF weights
-M=$MODELS/paddleocr-vl-1.6/PaddleOCR-VL-1.6-GGUF.gguf
-MM=$MODELS/paddleocr-vl-1.6/PaddleOCR-VL-1.6-GGUF-mmproj.gguf
+MODELS=<path-to-models>  # machine-local dir holding the PaddleOCR-VL-1.8 GGUF weights
+M=$MODELS/paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF.gguf
+MM=$MODELS/paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF-mmproj.gguf
 CLI=./bazel-bin/cpp/pl/mllm/cli/mllm_cli
 bazel build //cpp/pl/mllm/cli:mllm_cli //cpp/pl/mllm/bench:bench_decode //cpp/pl/mllm/bench:bench_ops --config=release
 ```
@@ -28,7 +28,8 @@ bazel test //cpp/pl/mllm/... --config=release --test_output=errors
 `//cpp/pl/mllm/e2e:e2e_golden_ocr`（manual tag）：用真实 LM + mmproj 跑
 text_short / text_long / ocr_small / ocr_large 四个用例，断言 (a) stdout
 SHA-256 等于冻结的 golden hash，(b) OCR 输出正确转写出测试图像中的已知文字
-（绝对答案，而非仅 backend 间相对一致），并打印性能表：
+（绝对答案，而非仅 backend 间相对一致），并打印性能表。当前默认权重为
+PaddleOCR-VL-1.8：
 
 ```bash
 bazel test //cpp/pl/mllm/e2e:e2e_golden_ocr --config=release --test_output=all \
@@ -71,6 +72,43 @@ $CLI -m $M --mmproj $MM -p "OCR:" --image /tmp/doc_{small,large}.png -n 16 --bac
 ```bash
 LONGP="OCR: The quick brown fox jumps over the lazy dog. Invoices total one thousand dollars. Page one of three report two thousand twenty six. Packing list shipper consignee notify party vessel voyage bill of lading number container seal weight measurement. Description of goods harmonized code quantity unit price amount. Terms and conditions apply to all shipments. Payment due within thirty days of invoice date. Late payments accrue interest at one percent per month."
 ```
+
+---
+
+## 基线 2026-12-12（PaddleOCR-VL-1.8 升级）
+
+**环境**: Apple M4 Pro，macOS 27.2.1，`--config=release`，官方 BF16
+PaddleOCR-VL-1.8 GGUF（主模型与 mmproj 的 SHA-256 均与 Hugging Face
+元数据一致）。识别网络结构与 1.6 相同，本次只升级权重及 AuraShot 的
+模型发现/输出清理逻辑，不改推理算子。
+
+### 正确性
+
+- AuraShot 与 mllm 的 **17/17** 个构建/单元测试目标通过，包括 1.8 优先、
+  1.6 兼容以及 `<fcel>` / `<nl>` 等控制标记清理测试。
+- 直接运行真实权重 Metal 回归：四个 frozen golden 全部匹配，小图和大图的
+  已知文本语义断言均通过。
+- 同一 48-token 小图用例中，1.8 不再出现 1.6 的无关中文前缀，且能识别到
+  `Page 1 of 3 | Report 2026-`；大图的 `Made we` 也未再误识别为 `ìng We're`。
+
+### 性能 — CLI Metal 三轮中位数（48 生成 token）
+
+| 用例 | 版本 | prefill ms | decode ms | tok/s |
+| --- | --- | ---: | ---: | ---: |
+| OCR doc_small (197 tok) | 1.6 | 552.56 | 350.27 | 137.04 |
+| OCR doc_small (197 tok) | 1.8 | 565.75 | 326.49 | 147.02 |
+| OCR doc_large (869 tok) | 1.6 | 2576.79 | 430.73 | 111.44 |
+| OCR doc_large (869 tok) | 1.8 | 2599.14 | 409.25 | 117.29 |
+
+1.8 prefill 变化为 +2.4%（小图）/ +0.9%（大图），decode 分别缩短
+6.8% / 5.0%，decode 吞吐提高 7.3% / 5.2%。每个版本/用例连续运行三次并
+全部计入，以中位数抑制首轮冷 shader 等离群波动。
+
+### 性能 — AuraShot 所用 HTTP 常驻服务
+
+同一 `mllm_server` 进程连续两次识别 doc_small（48 token），结果逐字节一致：
+第一次总耗时 994.22 ms，第二次 **714.98 ms**（prefill 398.80 ms、decode
+316.16 ms、151.82 tok/s）。`/v1/models` 返回 `PaddleOCR-VL-1.8-GGUF`。
 
 ---
 

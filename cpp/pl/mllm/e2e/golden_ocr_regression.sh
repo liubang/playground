@@ -5,7 +5,7 @@
 # you may not use this file except in compliance with the License.
 
 # Real-model golden regression (correctness + perf) for mllm with the
-# PaddleOCR-VL-1.6 GGUF checkpoint (LM + ViT mmproj), complementing
+# PaddleOCR-VL-1.8 GGUF checkpoint (LM + ViT mmproj), complementing
 # parity_vs_llamacpp.sh with multimodal coverage.
 #
 # Correctness is asserted in two layers per case:
@@ -26,8 +26,8 @@
 #   - python3 + Pillow, and the image generator (arg $2, auto-detected in
 #     the repo layout / bazel runfiles otherwise)
 #   - model files under $MLLM_MODELS_DIR (default /tmp/mllm_models):
-#       paddleocr-vl-1.6/PaddleOCR-VL-1.6-GGUF.gguf
-#       paddleocr-vl-1.6/PaddleOCR-VL-1.6-GGUF-mmproj.gguf
+#       paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF.gguf
+#       paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF-mmproj.gguf
 #
 # Usage:
 #   bazel test //cpp/pl/mllm/e2e:e2e_golden_ocr --config=release --test_output=all
@@ -76,23 +76,22 @@ else
 fi
 
 MODELS_DIR="${MLLM_MODELS_DIR:-/tmp/mllm_models}"
-M="$MODELS_DIR/paddleocr-vl-1.6/PaddleOCR-VL-1.6-GGUF.gguf"
-MM="$MODELS_DIR/paddleocr-vl-1.6/PaddleOCR-VL-1.6-GGUF-mmproj.gguf"
+M="$MODELS_DIR/paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF.gguf"
+MM="$MODELS_DIR/paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF-mmproj.gguf"
 if [[ ! -f "$M" || ! -f "$MM" ]]; then
-    echo "SKIP: PaddleOCR-VL-1.6 GGUF weights not found under $MODELS_DIR"
+    echo "SKIP: PaddleOCR-VL-1.8 GGUF weights not found under $MODELS_DIR"
     exit 0
 fi
 
-# --- Frozen goldens (greedy, Metal, recorded 2026-09-12 on commit 979aa3d32)
+# --- Frozen goldens (greedy, Metal, recorded 2026-12-12 with 1.8 weights)
 #
-# text_short is the exception called out in docs/PERF_BASELINE.md: the
-# Metal f16 GEMM path drifts from the CPU fp32 path and the outputs fork
-# after ~24 tokens, so its hash is only enforced on Metal. The other cases
-# are byte-identical across CPU and Metal and their hashes hold on both.
-GOLDEN_TEXT_SHORT="236fbe40911f8449d294cd1d25e949da4fe99c900eae124822ff9245cd555cbe"
-GOLDEN_TEXT_LONG="2692320628d830b856fca2d525d1aad05a60031fc8ddb1b57cc4548c2b02f6ed"
-GOLDEN_OCR_SMALL="c79fca6c6e1c30ee4a288caa1bdc7150e8755bf69b841717da525ef39c66bb0d"
-GOLDEN_OCR_LARGE="fb630ef46b64048f82401299b8f6d64f18f7d7c96010f5c3869d6433379b22c8"
+# text_short retains the historical CPU exemption for f16/fp32 argmax
+# drift (see docs/PERF_BASELINE.md). All other hashes are enforced on both
+# backends; semantic checks run regardless of backend or hash policy.
+GOLDEN_TEXT_SHORT="01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+GOLDEN_TEXT_LONG="e31ebab8b4d3838d51782ebc09df4e98c52cc25325ed31e11f496acb909b59b3"
+GOLDEN_OCR_SMALL="729781b3cc25038a8238d98c92e029b4b44f8a1524d744d1442f55abb2a3be11"
+GOLDEN_OCR_LARGE="a5df8c8849c012482b61835b029312656ac0ab336ae0fd797bc68dc9afab7da3"
 
 LONGP="OCR: The quick brown fox jumps over the lazy dog. Invoices total one thousand dollars. Page one of three report two thousand twenty six. Packing list shipper consignee notify party vessel voyage bill of lading number container seal weight measurement. Description of goods harmonized code quantity unit price amount. Terms and conditions apply to all shipments. Payment due within thirty days of invoice date. Late payments accrue interest at one percent per month."
 
@@ -174,11 +173,14 @@ fi
 # --- Case 4: OCR on doc_large (3456 patches, 869 prompt tokens).
 run_case ocr_large "$GOLDEN_OCR_LARGE" 48 \
     --mmproj "$MM" -p "OCR:" --image "$WORK/doc_large.png"
-if [[ ! -s "$WORK/ocr_large.out" ]] || grep -q "<unk>" "$WORK/ocr_large.out"; then
-    echo "FAIL: ocr_large produced empty or <unk> output"
+if [[ ! -s "$WORK/ocr_large.out" ]] || grep -q "<unk>" "$WORK/ocr_large.out" ||
+    ! grep -q "Made▁we▁just▁as▁this" "$WORK/ocr_large.out" ||
+    ! grep -q "For▁but▁world▁state" "$WORK/ocr_large.out"; then
+    echo "FAIL: ocr_large did not transcribe the known image text"
+    echo "  actual output: $(cat "$WORK/ocr_large.out")"
     failures=$((failures + 1))
 else
-    echo "PASS: ocr_large sanity check (non-empty, no <unk>)"
+    echo "PASS: ocr_large semantic check (known image text transcribed)"
 fi
 
 echo ""

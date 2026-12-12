@@ -82,8 +82,30 @@
             guard controller.search("2026") == 1 else {
                 throw failure("OCR 搜索未命中 2026：\(controller.searchMatchCount)")
             }
+            let initialSearchMatches = controller.searchMatchCount
             controller.selectTextBlock(0)
             guard controller.selectedBlockIndex == 0 else { throw failure("OCR 文本块联动定位失败") }
+
+            let locallyEdited = ([blocks[0].text + " 修正"] + blocks.dropFirst().map(\.text)).joined(separator: "\r\n")
+            controller.editRecognizedText(locallyEdited)
+            guard controller.recognizedText == locallyEdited.replacingOccurrences(of: "\r\n", with: "\n"),
+                  controller.visibleBlocks.count == blocks.count
+            else {
+                throw failure("CRLF 局部编辑后文本或图文块映射异常：\(controller.visibleBlocks.map(\.text))")
+            }
+            controller.selectTextBlock(1)
+            guard controller.selectedBlockIndex == 1,
+                  controller.selectedRecognizedText == blocks[1].text
+            else {
+                throw failure("CRLF 编辑后第二个块选区错误：\(controller.selectedRecognizedText)")
+            }
+            let secondEdit = ([blocks[0].text + " 修正", blocks[1].text + " 二次"] + blocks.dropFirst(2).map(\.text))
+                .joined(separator: "\r\n")
+            controller.editRecognizedText(secondEdit)
+            controller.selectTextBlock(1)
+            guard controller.selectedRecognizedText == blocks[1].text + " 二次" else {
+                throw failure("连续 CRLF 编辑后块范围错位：\(controller.selectedRecognizedText)")
+            }
 
             controller.editRecognizedText("AuraShot 双通道 OCR · 中文编辑验收")
             controller.copyText()
@@ -135,14 +157,14 @@
             guard window.level == .floating else { throw failure("恢复置顶未生效") }
 
             let visibleAfterDeactivation = try await verifyVisibilityAfterDeactivation(window)
-            let longImageBlocks = try await verifyLongImageOcr()
+            let longImage = try await verifyLongImageOcr(controller: controller)
             try save(content, name: "ocr-result.png")
             return [
                 "provider": "vision",
                 "text": text,
                 "blocks": blocks.count,
-                "longImageBlocks": longImageBlocks,
-                "searchMatches": controller.searchMatchCount,
+                "longImage": longImage,
+                "searchMatches": initialSearchMatches,
                 "selectedBlock": controller.selectedBlockIndex ?? -1,
                 "editedClipboard": NSPasteboard.general.string(forType: .string) ?? "",
                 "resultWindowVisible": window.isVisible,
@@ -152,7 +174,7 @@
             ]
         }
 
-        private func verifyLongImageOcr() async throws -> Int {
+        private func verifyLongImageOcr(controller: OcrResultWindowController) async throws -> [String: Any] {
             let image = try makeBitmap(width: 1000, height: 3000) { rect in
                 NSColor.white.setFill()
                 rect.fill()
@@ -173,7 +195,115 @@
                     throw failure("长图 OCR \(expected) 命中次数为 \(count)：\(blocks.map(\.text))")
                 }
             }
-            return blocks.count
+            let refinedBlocks = blocks.map {
+                $0.text.replacingOccurrences(of: "LongMiddle 1500", with: "LongMiddle 1500 修正")
+            }
+            let refinedText = refinedBlocks.joined(separator: "\n")
+            let aligned = MllmOcrEngine.align(visionBlocks: blocks, refinedText: refinedText, image: image)
+            guard aligned.count == blocks.count,
+                  aligned.map(\.text) == refinedBlocks
+            else { throw failure("mllm 修正文本未对齐到正确的 Vision 几何：\(aligned.map(\.text))") }
+            for (original, refined) in zip(blocks, aligned) where original.rect != refined.rect {
+                throw failure("mllm 文本对齐改变了几何框：\(original.rect) -> \(refined.rect)")
+            }
+            guard let correctedTarget = blocks.firstIndex(where: { $0.text.contains("LongMiddle") }) else {
+                throw failure("缺少 mllm 对齐目标块")
+            }
+            let splitRefinedText = refinedText.replacingOccurrences(
+                of: "LongMiddle 1500 修正",
+                with: "LongMiddle\n1500 修正",
+            )
+            let splitAligned = MllmOcrEngine.align(visionBlocks: blocks, refinedText: splitRefinedText, image: image)
+            guard OcrTextMapper.layout(for: splitAligned).text == splitRefinedText,
+                  splitAligned.contains(where: {
+                      $0.text.contains("1500 修正") && $0.rect.intersects(blocks[correctedTarget].rect)
+                  })
+            else { throw failure("mllm 拆行对齐丢失文本或偏离目标几何：\(splitAligned.map(\.text))") }
+
+            controller.present(image: image, scale: 1)
+            for _ in 0 ..< 150 where controller.visibleBlocks.count < 4 {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard controller.visibleBlocks.count >= 4 else {
+                throw failure("长图结果窗未完成识别：\(controller.recognizedText)")
+            }
+            guard let window = NSApp.windows.first(where: { $0.title == "截图识字" }),
+                  let preview = controller.previewDocumentView
+            else { throw failure("长图预览视图不存在") }
+            window.layoutIfNeeded()
+            guard controller.previewMode == .fitWidth,
+                  controller.previewContentSize.height > controller.previewVisibleRect.height
+            else {
+                throw failure("长图未默认适应宽度并产生纵向滚动：mode=\(controller.previewMode), content=\(controller.previewContentSize), visible=\(controller.previewVisibleRect)")
+            }
+
+            controller.setPreviewZoom(.actualSize)
+            guard abs(controller.previewScale - 1) < 0.001 else {
+                throw failure("100% 预览缩放异常：\(controller.previewScale)")
+            }
+            controller.setPreviewZoom(.fitWindow)
+            guard controller.previewScale < 0.5 else {
+                throw failure("长图适应窗口缩放异常：\(controller.previewScale)")
+            }
+            guard let target = controller.visibleBlocks.firstIndex(where: {
+                $0.text.localizedCaseInsensitiveContains("LongMiddle")
+            }) else { throw failure("长图结果窗缺少中间文本块") }
+            controller.setPreviewZoom(.fitWidth)
+            controller.selectTextBlock(0)
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let topVisibleRect = controller.previewVisibleRect
+            controller.selectTextBlock(target)
+            try await Task.sleep(nanoseconds: 150_000_000)
+            var targetRect = controller.previewRectForBlock(target)
+            guard !targetRect.isNull,
+                  controller.previewVisibleRect.intersects(targetRect),
+                  abs(controller.previewVisibleRect.minY - topVisibleRect.minY) > 1
+            else {
+                throw failure("点击文本块后原图未滚动到对应位置：rect=\(targetRect), visible=\(controller.previewVisibleRect)")
+            }
+
+            let windowPoint = preview.convert(CGPoint(x: targetRect.midX, y: targetRect.midY), to: nil)
+            guard let event = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: windowPoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 2,
+                pressure: 1,
+            ) else { throw failure("无法构造长图文本块双击事件") }
+            preview.mouseDown(with: event)
+            try await Task.sleep(nanoseconds: 150_000_000)
+            targetRect = controller.previewRectForBlock(target)
+            guard controller.selectedBlockIndex == target,
+                  controller.previewMode == .custom,
+                  controller.previewScale >= 1,
+                  controller.previewVisibleRect.intersects(targetRect)
+            else {
+                throw failure("双击文本块未放大定位：selected=\(String(describing: controller.selectedBlockIndex)), scale=\(controller.previewScale), rect=\(targetRect), visible=\(controller.previewVisibleRect)")
+            }
+            let doubleClickScale = controller.previewScale
+            controller.present(image: image, scale: 1)
+            guard abs(controller.previewVisibleRect.maxY - controller.previewContentSize.height) < 1.5 else {
+                throw failure("复用窗口展示新长图时未立即回到阅读起点：visible=\(controller.previewVisibleRect), content=\(controller.previewContentSize)")
+            }
+            for _ in 0 ..< 150 where controller.visibleBlocks.count < 4 {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard controller.visibleBlocks.count >= 4 else {
+                throw failure("第二次长图识别未完成：\(controller.recognizedText)")
+            }
+            return [
+                "blocks": blocks.count,
+                "alignedBlocks": aligned.count,
+                "splitAlignedBlocks": splitAligned.count,
+                "defaultMode": "fitWidth",
+                "actualScale": 1,
+                "doubleClickScale": doubleClickScale,
+                "selectedMiddleBlock": target,
+            ]
         }
 
         private func findButton(named title: String, in view: NSView) -> NSButton? {

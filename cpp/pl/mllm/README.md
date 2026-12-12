@@ -103,7 +103,7 @@ $CLI -m <model.gguf> -p "Write a very long story." -n 2000 --ring --ctx 512 \
 
 ```bash
 # --image 会拼接到 prompt 的图像占位符处；prompt 无占位符时自动前置
-$CLI -m paddleocr-vl-1.6.gguf --mmproj paddleocr-vl-1.6-mmproj.gguf \
+$CLI -m paddleocr-vl-1.8.gguf --mmproj paddleocr-vl-1.8-mmproj.gguf \
      -p "OCR:" --image doc.png -n 256 --backend metal
 ```
 

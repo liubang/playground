@@ -233,6 +233,106 @@ final class OcrReadingOrderTests: XCTestCase {
         let truncated = block("190", x: 62, y: 1915, width: 100, height: 50)
         XCTAssertEqual(VisionOcrEngine.stitch([[short], [truncated]], segments: segments, imageHeight: 3000).count, 1)
     }
+
+    func testTextEditRemapPreservesUnchangedNeighborGeometry() {
+        let blocks = [
+            block("Hello", x: 10, y: 10),
+            block("World", x: 20, y: 40),
+        ]
+        let layout = OcrTextMapper.layout(for: blocks)
+        let mapped = OcrTextMapper.remap(
+            blocks: blocks,
+            ranges: layout.ranges,
+            oldText: layout.text,
+            newText: "Hello OCR\nWorld",
+        )
+        XCTAssertEqual(mapped.blocks.map(\.text), ["Hello OCR", "World"])
+        XCTAssertEqual(mapped.blocks[0].rect, blocks[0].rect)
+        XCTAssertEqual(mapped.blocks[1].rect, blocks[1].rect)
+        let text = "Hello OCR\nWorld" as NSString
+        for (index, range) in mapped.ranges.enumerated() {
+            XCTAssertEqual(text.substring(with: range), mapped.blocks[index].text)
+        }
+    }
+
+    func testSplitAndReplacementRemapKeepsValidRanges() {
+        let blocks = [
+            block("Hello", x: 10, y: 10),
+            block("World", x: 20, y: 40),
+        ]
+        let layout = OcrTextMapper.layout(for: blocks)
+        let newText = "Hello\nOCR\nMars"
+        let mapped = OcrTextMapper.remap(
+            blocks: blocks,
+            ranges: layout.ranges,
+            oldText: layout.text,
+            newText: newText,
+        )
+        XCTAssertFalse(mapped.blocks.isEmpty)
+        XCTAssertTrue(mapped.blocks.last?.text.contains("Mars") == true)
+        XCTAssertEqual(OcrTextMapper.layout(for: mapped.blocks).text, newText)
+        let text = newText as NSString
+        for (index, range) in mapped.ranges.enumerated() {
+            XCTAssertGreaterThanOrEqual(range.location, 0)
+            XCTAssertLessThanOrEqual(NSMaxRange(range), text.length)
+            XCTAssertEqual(text.substring(with: range), mapped.blocks[index].text)
+        }
+    }
+
+    func testMllmOutputCleaningRemovesStructuralTokens() {
+        let raw = "<fcel>The▁quick▁brown▁fox<nl><ecel>第二行<xcel><lcel><ucel>"
+        XCTAssertEqual(MllmOcrEngine.cleanRecognizedText(raw), "The quick brown fox\n第二行")
+    }
+
+    func testModelResolutionPrefers18AndSupports16() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aurashot-model-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        for version in ["1.6", "1.8"] {
+            for suffix in ["GGUF.gguf", "GGUF-mmproj.gguf"] {
+                let path = directory.appendingPathComponent("PaddleOCR-VL-\(version)-\(suffix)").path
+                XCTAssertTrue(FileManager.default.createFile(atPath: path, contents: Data()))
+            }
+        }
+
+        var resolved = try MllmOcrEngine.resolveModels(in: [directory.path])
+        XCTAssertTrue(resolved.model.hasSuffix("PaddleOCR-VL-1.8-GGUF.gguf"))
+        XCTAssertTrue(resolved.mmproj.hasSuffix("PaddleOCR-VL-1.8-GGUF-mmproj.gguf"))
+        XCTAssertEqual(Settings.defaultModelDir.lastPathComponent, "paddleocr-vl-1.8")
+
+        for suffix in ["GGUF.gguf", "GGUF-mmproj.gguf"] {
+            try FileManager.default.removeItem(
+                at: directory.appendingPathComponent("PaddleOCR-VL-1.8-\(suffix)"),
+            )
+        }
+        resolved = try MllmOcrEngine.resolveModels(in: [directory.path])
+        XCTAssertTrue(resolved.model.hasSuffix("PaddleOCR-VL-1.6-GGUF.gguf"))
+        XCTAssertTrue(resolved.mmproj.hasSuffix("PaddleOCR-VL-1.6-GGUF-mmproj.gguf"))
+    }
+
+    func testUnicodeAndVeryLongRemapsPreserveFullText() {
+        let blocks = [
+            block("Hello", x: 10, y: 10),
+            block("世界", x: 20, y: 40),
+        ]
+        let layout = OcrTextMapper.layout(for: blocks)
+        for newText in ["Hello😀\n新增\n世界", String(repeating: "长", count: 20001)] {
+            let mapped = OcrTextMapper.remap(
+                blocks: blocks,
+                ranges: layout.ranges,
+                oldText: layout.text,
+                newText: newText,
+            )
+            XCTAssertEqual(OcrTextMapper.layout(for: mapped.blocks).text, newText)
+            let text = newText as NSString
+            for (index, range) in mapped.ranges.enumerated() {
+                XCTAssertLessThanOrEqual(NSMaxRange(range), text.length)
+                XCTAssertEqual(text.substring(with: range), mapped.blocks[index].text)
+            }
+        }
+    }
 }
 
 final class AnnotationEditingGeometryTests: XCTestCase {

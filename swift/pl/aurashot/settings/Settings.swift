@@ -221,7 +221,7 @@ final class Settings {
     nonisolated static var defaultModelDir: URL {
         URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent(
-                "Library/Application Support/AuraShot/models/paddleocr-vl-1.6",
+                "Library/Application Support/AuraShot/models/paddleocr-vl-1.8",
                 isDirectory: true,
             )
     }
@@ -229,7 +229,22 @@ final class Settings {
     /// Legacy default used before the Application Support move.
     nonisolated static var legacyModelDir: URL {
         URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("models/paddleocr-vl-1.6", isDirectory: true)
+            .appendingPathComponent("models/paddleocr-vl-1.8", isDirectory: true)
+    }
+
+    /// Previous 1.6 locations, probed only when the user has not chosen a
+    /// directory. This keeps an existing installation usable until 1.8 is
+    /// downloaded, while the new 1.8 locations always take precedence.
+    nonisolated static var previousModelDirs: [URL] {
+        [
+            URL(fileURLWithPath: NSHomeDirectory())
+                .appendingPathComponent(
+                    "Library/Application Support/AuraShot/models/paddleocr-vl-1.6",
+                    isDirectory: true,
+                ),
+            URL(fileURLWithPath: NSHomeDirectory())
+                .appendingPathComponent("models/paddleocr-vl-1.6", isDirectory: true),
+        ]
     }
 
     /// Whether the user has explicitly chosen a model directory.
@@ -243,7 +258,7 @@ final class Settings {
         a.keyCode == b.keyCode && a.carbonModifiers == b.carbonModifiers
     }
 
-    /// Directory holding PaddleOCR-VL-1.6-GGUF{,-mmproj}.gguf.
+    /// Directory holding PaddleOCR-VL-1.8-GGUF{,-mmproj}.gguf.
     nonisolated var ocrModelDir: URL {
         get {
             if let path = UserDefaults.standard.string(forKey: Key.ocrModelDir), !path.isEmpty {
