@@ -1,8 +1,8 @@
 import AppKit
 
 /// The floating toolbar shown below the selection once it is placed:
-/// white capsule, gray glyphs, thin separators, a red ✗ for cancel
-/// and a copy icon for done.
+/// a white capsule with monoline gray glyphs, quiet separators and
+/// a single blue confirmation button. Cancel turns red only on hover.
 final class ToolStripView: NSView {
     enum Action {
         case tool(AnnotationTool)
@@ -22,6 +22,9 @@ final class ToolStripView: NSView {
 
     /// Same frame blue as the selection chrome.
     private static let selectionBlue = NSColor(red: 0.04, green: 0.52, blue: 1.0, alpha: 1)
+    private static let iconTint = NSColor(srgbRed: 0.078, green: 0.098, blue: 0.137, alpha: 1)
+    private static let secondaryIconTint = NSColor(srgbRed: 0.318, green: 0.357, blue: 0.427, alpha: 1)
+    private static let primaryButtonWidth: CGFloat = 64
 
     private enum Item {
         case button(symbol: String, tip: String, action: Action)
@@ -32,30 +35,30 @@ final class ToolStripView: NSView {
         .button(symbol: "square", tip: "矩形", action: .tool(.rectangle)),
         .button(symbol: "circle", tip: "椭圆", action: .tool(.ellipse)),
         .button(symbol: "line.diagonal", tip: "直线", action: .tool(.line)),
-        .button(symbol: "arrow.up.left", tip: "箭头", action: .tool(.arrow)),
+        .button(symbol: "arrow.up.right", tip: "箭头", action: .tool(.arrow)),
         .button(symbol: "pencil", tip: "手绘", action: .tool(.freehand)),
-        .button(symbol: "square.grid.3x3", tip: "马赛克", action: .tool(.mosaic)),
+        .button(symbol: "checkerboard.rectangle", tip: "马赛克", action: .tool(.mosaic)),
         // NB: NOT SF Symbols' "character" — that glyph is locale
         // aware and renders as 字 on Chinese systems. "A" is special
         // cased in buildButtons() to a hand-drawn Latin letter.
         .button(symbol: "A", tip: "文字", action: .tool(.text)),
-        .button(symbol: "1.circle.fill", tip: "序号", action: .tool(.step)),
+        .button(symbol: "1.circle", tip: "序号", action: .tool(.step)),
         .separator,
         .button(symbol: "arrow.uturn.backward", tip: "撤销 (⌘Z)", action: .undo),
         .button(symbol: "arrow.uturn.forward", tip: "重做 (⇧⌘Z)", action: .redo),
         .button(symbol: "trash", tip: "清空标注", action: .clearAll),
         .separator,
         .button(symbol: "xmark", tip: "取消 (Esc)", action: .cancel),
-        .button(symbol: "arrow.down.to.line", tip: "滚动截图", action: .scrolling),
+        .button(symbol: "rectangle.expand.vertical", tip: "滚动截图", action: .scrolling),
         .button(symbol: "text.viewfinder", tip: "识别文字 (OCR)", action: .ocr),
-        .button(symbol: "square.and.arrow.down", tip: "保存 (⌘S)", action: .save),
+        .button(symbol: "square.and.arrow.down", tip: "保存到文件 (⌘S)", action: .save),
         .button(symbol: "pin", tip: "贴图 (⌘P)", action: .pin),
-        .button(symbol: "doc.on.doc", tip: "复制到剪贴板 (⏎)", action: .done),
+        .button(symbol: "checkmark", tip: "复制到剪贴板并关闭 (⏎)", action: .done),
     ]
 
     private let buttonSize = CGSize(width: 34, height: 34)
-    private let spacing: CGFloat = 6
-    private let padding: CGFloat = 16
+    private let spacing: CGFloat = 4
+    private let padding: CGFloat = 12
     private let stripHeight: CGFloat = 46
     private var buttons: [Int: NSButton] = [:]
     private var hoveredButton: NSButton?
@@ -64,7 +67,12 @@ final class ToolStripView: NSView {
         var width = padding * 2
         for item in items {
             switch item {
-            case .button: width += buttonSize.width + spacing
+            case let .button(_, _, action):
+                if case .done = action {
+                    width += Self.primaryButtonWidth + spacing
+                } else {
+                    width += buttonSize.width + spacing
+                }
             case .separator: width += 10 + spacing
             }
         }
@@ -96,12 +104,11 @@ final class ToolStripView: NSView {
         for (index, item) in items.enumerated() {
             guard case .button(_, _, .done) = item,
                   let button = buttons[index] else { continue }
-            let tip = scrolling ? "开始滚动截图 (⏎)" : "复制到剪贴板 (⏎)"
-            button.image = NSImage(
-                systemSymbolName: scrolling ? "arrow.down.to.line" : "doc.on.doc",
-                accessibilityDescription: tip,
-            )?.withSymbolConfiguration(.init(pointSize: 19, weight: .medium))
+            let tip = scrolling ? "开始滚动截图 (⏎)" : "复制到剪贴板并关闭 (⏎)"
+            button.image = Self.symbolImage(scrolling ? "play" : "checkmark", description: tip)
+            button.attributedTitle = Self.primaryTitle(scrolling ? "开始" : "复制")
             button.toolTip = tip
+            button.setAccessibilityLabel(tip)
         }
     }
 
@@ -122,39 +129,49 @@ final class ToolStripView: NSView {
         let y = (stripHeight - buttonSize.height) / 2
         for (index, item) in items.enumerated() {
             switch item {
-            case let .button(symbol, tip, _):
-                let button = NSButton(
-                    frame: CGRect(origin: CGPoint(x: x, y: y), size: buttonSize),
-                )
+            case let .button(symbol, tip, action):
+                let isPrimary = if case .done = action {
+                    true
+                } else {
+                    false
+                }
+                let width = isPrimary ? Self.primaryButtonWidth : buttonSize.width
+                let button = NSButton(frame: CGRect(
+                    origin: CGPoint(x: x, y: y),
+                    size: CGSize(width: width, height: buttonSize.height),
+                ))
                 button.isBordered = false
                 button.wantsLayer = true
-                button.layer?.cornerRadius = 8
+                button.layer?.cornerRadius = 7
                 if symbol == "A" {
                     button.image = Self.letterAImage()
                 } else {
-                    button.image = NSImage(
-                        systemSymbolName: symbol,
-                        accessibilityDescription: tip,
-                    )?.withSymbolConfiguration(.init(pointSize: 19, weight: .medium))
+                    button.image = Self.symbolImage(symbol, description: tip)
                 }
-                button.contentTintColor = NSColor(white: 0.22, alpha: 1)
+                if isPrimary {
+                    button.attributedTitle = Self.primaryTitle("复制")
+                    button.imagePosition = .imageLeading
+                    button.imageHugsTitle = true
+                }
+                button.contentTintColor = Self.iconTint
                 button.toolTip = tip
+                button.setAccessibilityLabel(tip)
                 button.target = self
                 button.action = #selector(buttonClicked(_:))
                 button.tag = index
                 addSubview(button)
                 buttons[index] = button
-                x += buttonSize.width + spacing
+                x += width + spacing
             case .separator:
-                // A short, rounded tick — not a hairline: much better
-                // visual weight next to the medium-weight glyphs.
+                // Quiet hairlines divide the groups without competing
+                // with the glyphs or the blue confirmation button.
                 let line = NSView(frame: CGRect(
-                    x: x + (10 - 2.5) / 2, y: (stripHeight - 16) / 2,
-                    width: 2.5, height: 16,
+                    x: x + (10 - 1) / 2, y: (stripHeight - 16) / 2,
+                    width: 1, height: 16,
                 ))
                 line.wantsLayer = true
-                line.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.18).cgColor
-                line.layer?.cornerRadius = 1.25
+                line.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.12).cgColor
+                line.layer?.cornerRadius = 0.5
                 addSubview(line)
                 x += 10 + spacing
             }
@@ -163,13 +180,37 @@ final class ToolStripView: NSView {
         updateHistory(canUndo: false, canRedo: false, hasAnnotations: false)
     }
 
-    /// A hand-drawn Latin "A" in the same optical size/thinness as
-    /// the SF Symbol glyphs around it. Rendered as a template image
-    /// so the button's contentTintColor drives idle/hover/active
-    /// coloring exactly like the symbol-based icons.
+    /// SF Symbols have different amounts of ink at the same nominal
+    /// point size. These small per-glyph corrections keep the row
+    /// optically aligned instead of mechanically identical.
+    private static func symbolImage(_ name: String, description: String) -> NSImage? {
+        let (delta, weight): (CGFloat, NSFont.Weight) = switch name {
+        case "pencil", "arrow.up.right": (1, .semibold)
+        case "xmark": (-0.5, .semibold)
+        case "checkmark", "play": (-3, .semibold)
+        case "text.viewfinder": (1, .medium)
+        case "checkerboard.rectangle", "pin", "square.and.arrow.down": (0.5, .medium)
+        default: name.hasSuffix(".circle") ? (1, .medium) : (0, .medium)
+        }
+        return NSImage(
+            systemSymbolName: name,
+            accessibilityDescription: description,
+        )?.withSymbolConfiguration(.init(pointSize: 18 + delta, weight: weight))
+    }
+
+    private static func primaryTitle(_ title: String) -> NSAttributedString {
+        NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor.white,
+        ])
+    }
+
+    /// A hand-drawn Latin "A" in the same optical size/weight as the
+    /// SF Symbol glyphs around it. Rendered as a template image so the
+    /// button's contentTintColor drives idle/hover/active coloring.
     private static func letterAImage() -> NSImage {
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 19, weight: .regular),
+            .font: NSFont.systemFont(ofSize: 18.5, weight: .semibold),
             .foregroundColor: NSColor.black,
         ]
         let text = "A"
@@ -222,10 +263,18 @@ final class ToolStripView: NSView {
         for (index, button) in buttons {
             guard case let .button(_, _, action) = items[index] else { continue }
 
-            // Accent color: red cancel; everything else stays neutral.
-            var tint = NSColor(white: 0.22, alpha: 1)
-            if case .cancel = action {
-                tint = NSColor(red: 0.85, green: 0.16, blue: 0.18, alpha: 1)
+            // The single filled button is the primary action. Keeping
+            // every other action monoline makes the output hierarchy
+            // readable without relying on tooltips.
+            button.layer?.borderWidth = 0
+            button.layer?.borderColor = nil
+            if case .done = action {
+                let background = button == hoveredButton
+                    ? Self.selectionBlue.blended(withFraction: 0.12, of: .black)
+                    : Self.selectionBlue
+                button.layer?.backgroundColor = background?.cgColor
+                button.contentTintColor = .white
+                continue
             }
 
             var active = false
@@ -234,14 +283,25 @@ final class ToolStripView: NSView {
             }
 
             if active {
-                button.layer?.backgroundColor = Self.selectionBlue.withAlphaComponent(0.14).cgColor
+                button.layer?.backgroundColor = Self.selectionBlue.withAlphaComponent(0.13).cgColor
+                button.layer?.borderWidth = 1
+                button.layer?.borderColor = Self.selectionBlue.withAlphaComponent(0.35).cgColor
                 button.contentTintColor = Self.selectionBlue
             } else if button == hoveredButton {
-                button.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.06).cgColor
-                button.contentTintColor = tint
+                if case .cancel = action {
+                    button.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.09).cgColor
+                    button.contentTintColor = .systemRed
+                } else {
+                    button.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.06).cgColor
+                    button.contentTintColor = Self.iconTint
+                }
             } else {
                 button.layer?.backgroundColor = nil
-                button.contentTintColor = tint
+                if case .cancel = action {
+                    button.contentTintColor = Self.secondaryIconTint
+                } else {
+                    button.contentTintColor = Self.iconTint
+                }
             }
         }
     }
