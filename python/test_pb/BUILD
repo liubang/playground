@@ -27,6 +27,9 @@ python_proto_library(
 
 py_binary(
     name = "sensor_pb",
-    srcs = ["sensor_pb.py"],
+    srcs = [
+        "__init__.py",
+        "sensor_pb.py",
+    ],
     deps = [":py_sensor_proto"],
 )

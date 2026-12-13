@@ -19,5 +19,8 @@ load("@rules_python//python:defs.bzl", "py_test")
 
 py_test(
     name = "test_ut",
-    srcs = ["test_ut.py"],
+    srcs = [
+        "__init__.py",
+        "test_ut.py",
+    ],
 )
