@@ -189,7 +189,7 @@ archive_override(
     urls = ["https://github.com/facebookresearch/faiss/archive/refs/tags/v1.16.1.tar.gz"],
 )
 
-bazel_dep(name = "isa-l", version = "2.31")
+bazel_dep(name = "isa-l", version = "2.32.1")
 bazel_dep(name = "xxhash", version = "0.8.3.bcr.1")
 bazel_dep(name = "magic_enum", version = "0.9.8")
 

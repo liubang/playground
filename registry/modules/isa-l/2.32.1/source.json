@@ -1,0 +1,9 @@
+{
+  "url": "https://github.com/intel/isa-l/archive/refs/tags/v2.32.1.tar.gz",
+  "strip_prefix": "isa-l-2.32.1",
+  "integrity": "sha256-2fcXmrDhSj25thD6wieThUoUNehCPsnOB/TL7cX5L14=",
+  "patch_strip": 1,
+  "patches": {
+    "add-build.patch": "sha256-cR4e+WEjpg9YmRy2chcLcafQjoVcPcfAtpvCRpwPDkU="
+  }
+}
