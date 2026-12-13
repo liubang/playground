@@ -109,6 +109,18 @@ final class SelectionView: NSView {
     private var liveTextDragging = false
     private var liveTextHighlightedBlock: Int?
 
+    private struct InPlaceTranslationState {
+        let baseImage: CGImage
+        let blocks: [OcrBlock]
+        let translatedText: String
+    }
+
+    private var inPlaceTranslationState: InPlaceTranslationState?
+    private var inPlaceTranslationView: InPlaceTranslationOverlayView?
+    private var inPlaceTranslationTask: Task<Void, Never>?
+    private var inPlaceTranslationGeneration = 0
+    private var inPlaceTranslationLoading = false
+
     /// Index of the still-editable mosaic region (dotted outline +
     /// 8 handles). Set when a mosaic drag commits; cleared when the
     /// user clicks elsewhere, switches tools or starts over.
@@ -162,6 +174,26 @@ final class SelectionView: NSView {
 
     var currentLiveTextSelection: OcrLiveTextSelection? {
         liveTextState?.selection
+    }
+
+    var isInPlaceTranslationActive: Bool {
+        inPlaceTranslationView != nil
+    }
+
+    var isTranslatingInPlace: Bool {
+        inPlaceTranslationLoading
+    }
+
+    var currentInPlaceTranslation: String? {
+        inPlaceTranslationState?.translatedText
+    }
+
+    var currentTranslatedImage: CGImage? {
+        inPlaceTranslationView?.translatedImage
+    }
+
+    var currentTranslationOverlay: InPlaceTranslationOverlayView? {
+        inPlaceTranslationView
     }
 
     // MARK: - Subviews
@@ -225,12 +257,14 @@ final class SelectionView: NSView {
 
     deinit {
         liveTextTask?.cancel()
+        inPlaceTranslationTask?.cancel()
     }
 
     /// Switches from frozen to live: installs the captured background,
     /// the suction table and the cross-display canvas.
     func arm(canvas: Canvas, display: DisplayContext, scrollingConfirmation: Bool = false) {
         _ = exitLiveText()
+        _ = exitInPlaceTranslation()
         self.scrollingConfirmation = scrollingConfirmation
         toolbar.setScrollingConfirmation(scrollingConfirmation)
         self.canvas = canvas
@@ -402,9 +436,15 @@ final class SelectionView: NSView {
 
     private func handleToolbar(_ action: ToolStripView.Action) {
         if case .done = action {
-            // The primary action belongs to Live Text while that mode is active.
+            // The primary action belongs to Live Text or in-place translation.
         } else {
             _ = exitLiveText()
+        }
+        switch action {
+        case .done, .save, .pin, .translate:
+            break
+        default:
+            _ = exitInPlaceTranslation()
         }
         switch action {
         case .tool:
@@ -426,8 +466,12 @@ final class SelectionView: NSView {
             if let selection, selection.width >= 3, selection.height >= 3 {
                 onOcr?()
             }
+        case .translate:
+            toggleInPlaceTranslation()
         case .pin:
-            if let selection, selection.width >= 3, selection.height >= 3 {
+            if isInPlaceTranslationActive, currentTranslatedImage == nil {
+                NSSound.beep()
+            } else if let selection, selection.width >= 3, selection.height >= 3 {
                 onPin?()
             }
         case .scrolling:
@@ -437,7 +481,11 @@ final class SelectionView: NSView {
         case .cancel:
             onCancel?()
         case .save:
-            onSave?()
+            if isInPlaceTranslationActive, currentTranslatedImage == nil {
+                NSSound.beep()
+            } else {
+                onSave?()
+            }
         case .done:
             performPrimaryAction()
         }
@@ -452,7 +500,13 @@ final class SelectionView: NSView {
     /// Live Text mode it copies text; everywhere else it keeps the original
     /// copy-image-and-close behavior.
     func performPrimaryAction() {
-        if liveTextMode {
+        if isInPlaceTranslationActive {
+            if currentTranslatedImage != nil {
+                confirmSelection()
+            } else {
+                NSSound.beep()
+            }
+        } else if liveTextMode {
             copyLiveTextSelection()
         } else {
             confirmSelection()
@@ -482,6 +536,215 @@ final class SelectionView: NSView {
             NSCursor.arrow.set()
         }
         return wasActive
+    }
+
+    // MARK: - In-place translation on the capture canvas
+
+    func exitInPlaceTranslation() -> Bool {
+        let wasActive = isInPlaceTranslationActive || inPlaceTranslationTask != nil
+        inPlaceTranslationGeneration &+= 1
+        inPlaceTranslationTask?.cancel()
+        inPlaceTranslationTask = nil
+        inPlaceTranslationLoading = false
+        inPlaceTranslationState = nil
+        inPlaceTranslationView?.removeFromSuperview()
+        inPlaceTranslationView = nil
+        toolbar.setTranslation(active: false)
+        updateToolbarPlacement()
+        if phase == .live {
+            hint.isHidden = true
+        }
+        return wasActive
+    }
+
+    func copyInPlaceTranslationAndFinish() -> Bool {
+        copyInPlaceTranslationText(finish: true)
+    }
+
+    @discardableResult
+    private func copyInPlaceTranslationText(finish: Bool) -> Bool {
+        guard currentTranslatedImage != nil,
+              let text = currentInPlaceTranslation?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty
+        else {
+            NSSound.beep()
+            return false
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        if finish {
+            onCancel?()
+        } else {
+            hint.stringValue = "已复制译文文本 · 点击画面按住可对比原图"
+            hint.isHidden = false
+        }
+        return true
+    }
+
+    func toggleInPlaceTranslation(target: TranslationTarget? = nil) {
+        if target == nil, isInPlaceTranslationActive {
+            _ = exitInPlaceTranslation()
+            return
+        }
+        let provider = Settings.shared.translationProvider
+        if provider == .deepSeek, !Settings.shared.translationCloudConsent {
+            requestTranslationCloudConsent(target: target)
+            return
+        }
+        beginInPlaceTranslation(target: target)
+    }
+
+    private func requestTranslationCloudConsent(target: TranslationTarget?) {
+        let alert = NSAlert()
+        alert.messageText = "允许使用 DeepSeek 云端翻译？"
+        alert.informativeText = "仅发送选区识别出的文本，不发送原始截图。你也可以在设置中改用本地离线翻译。"
+        alert.addButton(withTitle: "继续翻译")
+        alert.addButton(withTitle: "取消")
+        let proceed = { [weak self] in
+            Settings.shared.translationCloudConsent = true
+            self?.beginInPlaceTranslation(target: target)
+        }
+        if let window {
+            alert.beginSheetModal(for: window) { response in
+                guard response == .alertFirstButtonReturn else { return }
+                proceed()
+            }
+        } else if alert.runModal() == .alertFirstButtonReturn {
+            proceed()
+        }
+    }
+
+    private func beginInPlaceTranslation(target: TranslationTarget?) {
+        guard let selection, let display,
+              selection.width >= 3, selection.height >= 3
+        else {
+            NSSound.beep()
+            return
+        }
+        if let target {
+            Settings.shared.translationTarget = target
+        }
+        let target = Settings.shared.translationTarget
+        let provider = Settings.shared.translationProvider
+        let crop = display.cropRectPixels(forSelectionPoints: selection)
+        guard crop.width >= 2, crop.height >= 2,
+              let raw = display.snapshot.image.cropping(to: crop),
+              let base = ImageCompositor.composite(
+                  base: raw,
+                  crop: crop,
+                  imageHeight: display.snapshot.image.height,
+                  scale: display.scale,
+                  annotations: annotations,
+              )
+        else {
+            NSSound.beep()
+            return
+        }
+
+        let cachedBlocks = inPlaceTranslationState?.blocks
+        inPlaceTranslationGeneration &+= 1
+        let generation = inPlaceTranslationGeneration
+        inPlaceTranslationTask?.cancel()
+        inPlaceTranslationLoading = true
+        inPlaceTranslationState = InPlaceTranslationState(
+            baseImage: base,
+            blocks: cachedBlocks ?? [],
+            translatedText: "",
+        )
+        toolbar.setTranslation(active: true)
+        updateToolbarPlacement()
+        hint.stringValue = cachedBlocks == nil ? "正在识别选区文字…" : "正在重新翻译…"
+        hint.isHidden = false
+
+        let overlay = inPlaceTranslationView ?? InPlaceTranslationOverlayView(frame: selection)
+        overlay.frame = selection
+        overlay.baseImage = base
+        overlay.translatedImage = nil
+        overlay.onSwitchTarget = { [weak self] target in
+            self?.toggleInPlaceTranslation(target: target)
+        }
+        overlay.onCopyText = { [weak self] in
+            _ = self?.copyInPlaceTranslationText(finish: false)
+        }
+        overlay.onOpenOcr = { [weak self] in
+            guard let self else { return }
+            _ = exitInPlaceTranslation()
+            onOcr?()
+        }
+        overlay.onExit = { [weak self] in
+            _ = self?.exitInPlaceTranslation()
+        }
+        if overlay.superview == nil {
+            addSubview(overlay, positioned: .below, relativeTo: toolbar)
+        }
+        inPlaceTranslationView = overlay
+
+        inPlaceTranslationTask = Task { @MainActor [weak self, weak overlay] in
+            guard let self, let overlay else { return }
+            do {
+                let blocks: [OcrBlock] = if let cachedBlocks {
+                    cachedBlocks
+                } else {
+                    try await VisionOcrEngine().recognize(base)
+                }
+                try Task.checkCancellation()
+                guard inPlaceTranslationGeneration == generation,
+                      self.selection == selection
+                else { return }
+                guard !blocks.isEmpty else {
+                    _ = exitInPlaceTranslation()
+                    hint.stringValue = "选区内未检测到可翻译的文字"
+                    hint.isHidden = false
+                    return
+                }
+                inPlaceTranslationState = InPlaceTranslationState(
+                    baseImage: base,
+                    blocks: blocks,
+                    translatedText: "",
+                )
+                hint.stringValue = "正在翻译为\(target.displayName)…"
+                let translations = try await TranslationService.translateBlocks(
+                    blocks.map(\.text),
+                    target: target,
+                    provider: provider,
+                )
+                try Task.checkCancellation()
+                let translated = await Task.detached(priority: .userInitiated) {
+                    InPlaceTranslationRenderer.render(
+                        base: base,
+                        blocks: blocks,
+                        translations: translations,
+                    )
+                }.value
+                guard let translated else { throw TranslationError.emptyResult }
+                guard inPlaceTranslationGeneration == generation,
+                      self.selection == selection
+                else { return }
+                let text = translations.joined(separator: "\n")
+                inPlaceTranslationState = InPlaceTranslationState(
+                    baseImage: base,
+                    blocks: blocks,
+                    translatedText: text,
+                )
+                overlay.translatedImage = translated
+                inPlaceTranslationLoading = false
+                inPlaceTranslationTask = nil
+                toolbar.setTranslation(active: true, ready: true)
+                updateToolbarPlacement()
+                hint.stringValue = "已翻译 · 按住对比 · 右键切语言 · ⇧⏎ 复制译文文本"
+                hint.isHidden = false
+            } catch is CancellationError {
+                // Teardown or language switching already restored the state.
+            } catch {
+                guard !Task.isCancelled,
+                      inPlaceTranslationGeneration == generation
+                else { return }
+                _ = exitInPlaceTranslation()
+                hint.stringValue = "翻译失败：\(error.localizedDescription)"
+                hint.isHidden = false
+                NSLog("AuraShot in-place translation failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Live Text on the capture canvas
@@ -964,6 +1227,11 @@ final class SelectionView: NSView {
             endTextEdit(commit: true)
             cursor = p
 
+            if isInPlaceTranslationActive, mode == .editing, let sel = selection,
+               sel.contains(effectivePoint: p)
+            {
+                return
+            }
             if liveTextMode, mode == .editing, let sel = selection,
                sel.contains(effectivePoint: p)
             {
@@ -1191,6 +1459,9 @@ final class SelectionView: NSView {
 
     private func handleUp(at p: CGPoint) {
         guard phase == .live else { return }
+        if isInPlaceTranslationActive, let selection, selection.contains(effectivePoint: p) {
+            return
+        }
         if liveTextMode {
             withDirtyTracking {
                 cursor = p
@@ -1277,6 +1548,10 @@ final class SelectionView: NSView {
             NSCursor.arrow.set()
             return
         }
+        if isInPlaceTranslationActive, let selection, selection.contains(effectivePoint: p) {
+            NSCursor.arrow.set()
+            return
+        }
         withDirtyTracking {
             cursor = p
             if liveTextMode {
@@ -1327,6 +1602,7 @@ final class SelectionView: NSView {
 
     private func beginNewSelection(at p: CGPoint) {
         _ = exitLiveText()
+        _ = exitInPlaceTranslation()
         mode = .dragging
         dragKind = .newSelection(anchor: p)
         // Annotations and the armed tool belong to the old region; a
@@ -1346,6 +1622,7 @@ final class SelectionView: NSView {
 
     func setTool(_ tool: AnnotationTool?) {
         _ = exitLiveText()
+        _ = exitInPlaceTranslation()
         // Clearing activeMosaicIndex drops the dotted chrome → redraw.
         withDirtyTracking {
             activeTool = tool

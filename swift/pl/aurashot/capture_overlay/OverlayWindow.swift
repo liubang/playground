@@ -111,13 +111,23 @@ final class OverlayWindow: NSPanel {
         {
             return
         }
+        if !event.modifierFlags.contains(.command),
+           !event.modifierFlags.contains(.control),
+           !event.modifierFlags.contains(.option),
+           event.charactersIgnoringModifiers?.lowercased() == "y"
+        {
+            selectionView.toggleInPlaceTranslation()
+            return
+        }
         switch event.keyCode {
         case Carbon.KeyCode.escape:
-            if !selectionView.exitLiveText() {
+            if !selectionView.exitInPlaceTranslation(), !selectionView.exitLiveText() {
                 onCancel()
             }
         case Carbon.KeyCode.ansiReturn, Carbon.KeyCode.keypadEnter:
-            if hasConfirmableSelection {
+            if event.modifierFlags.contains(.shift), selectionView.isInPlaceTranslationActive {
+                _ = selectionView.copyInPlaceTranslationAndFinish()
+            } else if hasConfirmableSelection {
                 selectionView.performPrimaryAction()
             } else {
                 NSSound.beep()
@@ -157,13 +167,17 @@ final class OverlayWindow: NSPanel {
                     NSSound.beep()
                 }
             case "s":
-                if hasConfirmableSelection {
+                if selectionView.isInPlaceTranslationActive, selectionView.currentTranslatedImage == nil {
+                    NSSound.beep()
+                } else if hasConfirmableSelection {
                     onSaveKey?()
                 } else {
                     NSSound.beep()
                 }
             case "p":
-                if hasConfirmableSelection {
+                if selectionView.isInPlaceTranslationActive, selectionView.currentTranslatedImage == nil {
+                    NSSound.beep()
+                } else if hasConfirmableSelection {
                     onPin?()
                 } else {
                     NSSound.beep()

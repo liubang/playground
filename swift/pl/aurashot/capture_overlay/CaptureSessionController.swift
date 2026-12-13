@@ -222,14 +222,18 @@ final class CaptureSessionController {
             return
         }
 
+        // In-place translation exports its separately rendered bitmap for
+        // image outputs. Advanced OCR always receives the untouched composite.
+        let content = action == .ocr ? image : view.currentTranslatedImage ?? image
+
         // Output framing (border + drop shadow on
         // transparent padding). OCR keeps the RAW bitmap: the padding
         // is dead pixels for the recognizer and the shadow can only
         // confuse it.
         let output: CGImage = if action == .ocr || !Settings.shared.borderShadow {
-            image
+            content
         } else {
-            FrameDecorator.apply(to: image, scale: display.scale) ?? image
+            FrameDecorator.apply(to: content, scale: display.scale) ?? content
         }
 
         switch action {

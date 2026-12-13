@@ -100,6 +100,12 @@ final class Settings {
         // one-shot CLI fallback and as a sibling hint for mllm_server.
         static let ocrCliPath = "ocr.cliPath"
         static let ocrModelDir = "ocr.modelDir"
+        static let translationProvider = "translation.provider"
+        static let translationTarget = "translation.target"
+        static let translationModelPath = "translation.modelPath"
+        static let deepSeekBaseURL = "translation.deepSeekBaseURL"
+        static let deepSeekModel = "translation.deepSeekModel"
+        static let translationCloudConsent = "translation.cloudConsent"
     }
 
     static let defaultFilenamePattern = "'AuraShot'-yyyyMMdd-HHmmss"
@@ -206,6 +212,44 @@ final class Settings {
     var ocrWindowFrame: String? {
         get { defaults.string(forKey: Key.ocrWindowFrame) }
         set { defaults.set(newValue, forKey: Key.ocrWindowFrame) }
+    }
+
+    // MARK: - Translation
+
+    var translationProvider: TranslationProvider {
+        get {
+            TranslationProvider(rawValue: defaults.string(forKey: Key.translationProvider) ?? "") ?? .local
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.translationProvider) }
+    }
+
+    var translationTarget: TranslationTarget {
+        get {
+            TranslationTarget(rawValue: defaults.string(forKey: Key.translationTarget) ?? "") ?? .automatic
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.translationTarget) }
+    }
+
+    var translationModelPath: String {
+        get { defaults.string(forKey: Key.translationModelPath) ?? "" }
+        set { defaults.set(newValue, forKey: Key.translationModelPath) }
+    }
+
+    var deepSeekBaseURL: String {
+        get { defaults.string(forKey: Key.deepSeekBaseURL) ?? "https://api.deepseek.com" }
+        set { defaults.set(newValue, forKey: Key.deepSeekBaseURL) }
+    }
+
+    var deepSeekModel: String {
+        get { defaults.string(forKey: Key.deepSeekModel) ?? "deepseek-chat" }
+        set { defaults.set(newValue, forKey: Key.deepSeekModel) }
+    }
+
+    /// Explicit, one-time product consent. Local transport failures never
+    /// flip this value or fall through to the cloud backend.
+    var translationCloudConsent: Bool {
+        get { defaults.bool(forKey: Key.translationCloudConsent) }
+        set { defaults.set(newValue, forKey: Key.translationCloudConsent) }
     }
 
     /// Nil means no user-selected divider position yet; the result window

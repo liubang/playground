@@ -22,6 +22,11 @@ final class SettingsWindowController: NSObject {
     private var ocrModelLabel: NSTextField?
     private var ocrServerStatusLabel: NSTextField?
     private var ocrServerRestartButton: NSButton?
+    private var translationProviderPopup: NSPopUpButton?
+    private var translationModelLabel: NSTextField?
+    private var deepSeekAPIKeyField: NSSecureTextField?
+    private var deepSeekBaseURLField: NSTextField?
+    private var deepSeekModelField: NSTextField?
     private var hotkeyWarningLabel: NSTextField?
     private var hotkeyWarningRow: NSGridRow?
 
@@ -201,7 +206,51 @@ final class SettingsWindowController: NSObject {
         serverRow.alignment = .firstBaseline
         serverRow.spacing = 8
 
-        // Form grid, grouped into three sections (截图 / 存储 / OCR).
+        // Translation shares the OpenAI-compatible protocol across local
+        // mllm and DeepSeek. The secret field never displays the saved key.
+        let translationProvider = NSPopUpButton(
+            title: "", target: self, action: #selector(translationProviderChanged(_:)),
+        )
+        translationProvider.addItems(withTitles: TranslationProvider.allCases.map(\.displayName))
+        translationProviderPopup = translationProvider
+
+        let translationModelLabel = NSTextField(labelWithString: "")
+        translationModelLabel.lineBreakMode = .byTruncatingMiddle
+        translationModelLabel.font = .systemFont(ofSize: 12)
+        translationModelLabel.textColor = .secondaryLabelColor
+        self.translationModelLabel = translationModelLabel
+        let translationModelButton = NSButton(
+            title: "选择…", target: self, action: #selector(chooseTranslationModel),
+        )
+        let translationModelRow = NSStackView(views: [translationModelLabel, translationModelButton])
+        translationModelRow.orientation = .horizontal
+        translationModelRow.alignment = .firstBaseline
+        translationModelRow.spacing = 8
+
+        let apiKeyField = NSSecureTextField(string: "")
+        apiKeyField.target = self
+        apiKeyField.action = #selector(saveDeepSeekAPIKey(_:))
+        deepSeekAPIKeyField = apiKeyField
+        let saveKey = NSButton(title: "保存", target: self, action: #selector(saveDeepSeekAPIKey(_:)))
+        let clearKey = NSButton(title: "清除", target: self, action: #selector(clearDeepSeekAPIKey))
+        let apiKeyRow = NSStackView(views: [apiKeyField, saveKey, clearKey])
+        apiKeyRow.orientation = .horizontal
+        apiKeyRow.alignment = .firstBaseline
+        apiKeyRow.spacing = 8
+
+        let deepSeekBaseURL = NSTextField(string: "")
+        deepSeekBaseURL.target = self
+        deepSeekBaseURL.action = #selector(deepSeekConfigurationChanged(_:))
+        deepSeekBaseURLField = deepSeekBaseURL
+        let deepSeekModel = NSTextField(string: "")
+        deepSeekModel.target = self
+        deepSeekModel.action = #selector(deepSeekConfigurationChanged(_:))
+        deepSeekModelField = deepSeekModel
+        let privacy = NSTextField(labelWithString: "云端翻译仅发送识别文本，不发送原始截图；不会自动从本地切换到云端。")
+        privacy.font = .systemFont(ofSize: 11)
+        privacy.textColor = .secondaryLabelColor
+
+        // Form grid, grouped into four sections (截图 / 存储 / OCR / 翻译).
         // Section headers sit in the content column; the label column
         // stays empty for those rows.
         let grid = NSGridView()
@@ -252,6 +301,14 @@ final class SettingsWindowController: NSObject {
         addFillRow([label("mllm 模型目录"), ocrModelRow])
         addFillRow([label("mllm 服务"), serverRow])
 
+        addSection("翻译", topPadding: 10)
+        addRow([label("翻译后端"), translationProvider])
+        addFillRow([label("本地模型"), translationModelRow])
+        addFillRow([label("DeepSeek API Key"), apiKeyRow])
+        addFillRow([label("DeepSeek 地址"), deepSeekBaseURL])
+        addFillRow([label("DeepSeek 模型"), deepSeekModel])
+        addRow([NSGridCell.emptyContentView, privacy])
+
         grid.column(at: 0).xPlacement = .trailing
         grid.column(at: 1).xPlacement = .leading
         self.grid = grid
@@ -294,6 +351,17 @@ final class SettingsWindowController: NSObject {
         borderShadowCheckbox?.state = settings.borderShadow ? .on : .off
         patternField?.stringValue = settings.filenamePattern
         ocrProviderPopup?.selectItem(at: OcrProvider.allCases.firstIndex(of: settings.ocrProvider) ?? 0)
+        translationProviderPopup?.selectItem(
+            at: TranslationProvider.allCases.firstIndex(of: settings.translationProvider) ?? 0,
+        )
+        translationModelLabel?.stringValue = settings.translationModelPath.isEmpty
+            ? (try? MllmTranslationEngine.resolveModel()) ?? "未选择，请点击“选择…”指定 GGUF 模型"
+            : settings.translationModelPath
+        deepSeekBaseURLField?.stringValue = settings.deepSeekBaseURL
+        deepSeekModelField?.stringValue = settings.deepSeekModel
+        deepSeekAPIKeyField?.stringValue = ""
+        deepSeekAPIKeyField?.placeholderString = DeepSeekAPIKeyStore.load() == nil
+            ? "输入 API Key" : "已保存（输入以替换）"
         updatePatternPreview()
         updateOcrStatus()
         // Pick up crashed children / external servers asynchronously.
@@ -488,6 +556,67 @@ final class SettingsWindowController: NSObject {
             guard response == .OK, let url = panel.url else { return }
             Settings.shared.ocrModelDir = url
             self?.updateOcrStatus()
+        }
+    }
+
+    @objc private func translationProviderChanged(_ sender: NSPopUpButton) {
+        guard TranslationProvider.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        Settings.shared.translationProvider = TranslationProvider.allCases[sender.indexOfSelectedItem]
+    }
+
+    @objc private func chooseTranslationModel() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory())
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Settings.shared.translationModelPath = url.path
+            self?.translationModelLabel?.stringValue = url.path
+        }
+    }
+
+    @objc private func saveDeepSeekAPIKey(_: NSControl) {
+        let key = deepSeekAPIKeyField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // The secure field is intentionally empty after a successful save.
+        // An empty action (Return/focus loss) must not erase the stored secret;
+        // deletion is owned exclusively by the explicit Clear button.
+        guard !key.isEmpty else { return }
+        do {
+            try DeepSeekAPIKeyStore.save(key)
+            deepSeekAPIKeyField?.stringValue = ""
+            deepSeekAPIKeyField?.placeholderString = "已保存（输入以替换）"
+        } catch {
+            showError(error)
+        }
+    }
+
+    @objc private func clearDeepSeekAPIKey() {
+        do {
+            try DeepSeekAPIKeyStore.save("")
+            deepSeekAPIKeyField?.stringValue = ""
+            deepSeekAPIKeyField?.placeholderString = "输入 API Key"
+        } catch {
+            showError(error)
+        }
+    }
+
+    @objc private func deepSeekConfigurationChanged(_: NSTextField) {
+        let baseURL = deepSeekBaseURLField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let model = deepSeekModelField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        Settings.shared.deepSeekBaseURL = baseURL.isEmpty ? "https://api.deepseek.com" : baseURL
+        Settings.shared.deepSeekModel = model.isEmpty ? "deepseek-chat" : model
+    }
+
+    private func showError(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = "翻译设置保存失败"
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        if let window {
+            alert.beginSheetModal(for: window)
         }
     }
 

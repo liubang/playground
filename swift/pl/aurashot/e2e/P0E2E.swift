@@ -36,6 +36,8 @@
                 report["annotation"] = annotation
                 let canvasLiveText = try await verifyCanvasLiveText()
                 report["canvasLiveText"] = canvasLiveText
+                let toolbarTranslation = try await verifyToolbarTranslation()
+                report["toolbarTranslation"] = toolbarTranslation
                 let ocr = try await verifyOcrPipeline()
                 report["ocr"] = ocr
                 let structuredOcr = try await verifyStructuredOcrPipeline()
@@ -185,6 +187,174 @@
                 "escapeConsumedOnce": true,
                 "advancedOcrEntry": true,
             ]
+        }
+
+        private func verifyToolbarTranslation() async throws -> [String: Any] {
+            guard let screen = NSScreen.main else { throw failure("没有主屏幕") }
+            let settings = Settings.shared
+            let oldProvider = settings.translationProvider
+            let oldTarget = settings.translationTarget
+            let oldModelPath = settings.translationModelPath
+            defer {
+                settings.translationProvider = oldProvider
+                settings.translationTarget = oldTarget
+                settings.translationModelPath = oldModelPath
+            }
+            settings.translationProvider = .local
+            settings.translationTarget = .english
+            settings.translationModelPath = try argument(named: "p0-translation-model")
+                ?? MllmTranslationEngine.resolveModel()
+
+            let size = NSSize(width: 600, height: 200)
+            let image = try makeOcrFixture()
+            let snapshot = ScreenSnapshot(
+                image: image,
+                displayID: 1,
+                frameCG: CGRect(origin: .zero, size: size),
+                scale: 2,
+            )
+            let display = DisplayContext(
+                screen: screen,
+                frameNS: NSRect(origin: .zero, size: size),
+                snapshot: snapshot,
+            )
+            let selection = SelectionView(frame: NSRect(origin: .zero, size: size))
+            let window = P0AnnotationWindow(
+                contentRect: NSRect(x: -10000, y: -10000, width: size.width, height: size.height),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false,
+            )
+            window.contentView = selection
+            annotationWindow = window
+            window.makeKeyAndOrderFront(nil)
+            selection.arm(canvas: Canvas(displays: [display], windowCandidates: []), display: display)
+            drag(selection, in: window, from: CGPoint(x: 20, y: 20), to: CGPoint(x: 580, y: 180))
+            let selectedRect = CGRect(x: 20, y: 20, width: 560, height: 160)
+            let expectedCrop = display.cropRectPixels(forSelectionPoints: selectedRect)
+            guard selection.currentSelection == selectedRect,
+                  let toolbar = selection.subviews.compactMap({ $0 as? ToolStripView }).first,
+                  let translateButton = findButton(
+                      toolTip: "原位翻译 (Y) · 右键画面切换语言",
+                      in: toolbar,
+                  )
+            else { throw failure("截图工具栏缺少原位翻译入口") }
+            guard !NSApp.windows.contains(where: { $0.title == "截图识字" }) else {
+                throw failure("工具栏翻译验收开始前已存在 OCR 窗口")
+            }
+
+            translateButton.sendAction(translateButton.action, to: translateButton.target)
+            try await waitForInPlaceTranslation(selection)
+            guard let english = selection.currentInPlaceTranslation,
+                  let englishImage = selection.currentTranslatedImage,
+                  let overlay = selection.currentTranslationOverlay,
+                  let originalBytes = overlay.baseImage?.dataProvider?.data as Data?
+            else { throw failure("工具栏翻译结果或原图快照为空") }
+            guard selection.isInPlaceTranslationActive,
+                  !selection.isTranslatingInPlace,
+                  english.contains("2026"),
+                  english.range(of: "[A-Za-z]", options: .regularExpression) != nil,
+                  !english.contains("[[AT"),
+                  englishImage.width == Int(expectedCrop.width),
+                  englishImage.height == Int(expectedCrop.height),
+                  !NSApp.windows.contains(where: { $0.title == "截图识字" })
+            else {
+                let windows = NSApp.windows.map(\.title).filter { !$0.isEmpty }
+                throw failure(
+                    "工具栏英文原位翻译或未开窗约束失败：\(english)；译图 \(englishImage.width)x\(englishImage.height)，预期 \(Int(expectedCrop.width))x\(Int(expectedCrop.height))；窗口 \(windows)",
+                )
+            }
+            guard let primary = toolbar.subviews.compactMap({ $0 as? NSButton }).first(where: {
+                $0.attributedTitle.string == "复制译图"
+            }) else { throw failure("翻译完成后主按钮未切换为复制译图") }
+            try save(englishImage, name: "toolbar-translation-english.png")
+            try save(selection, name: "toolbar-translation-overlay.png")
+
+            let mouse = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1,
+            )!
+            overlay.mouseDown(with: mouse)
+            guard overlay.comparingOriginal else { throw failure("按住译文未进入原图对比") }
+            overlay.mouseUp(with: mouse)
+            guard !overlay.comparingOriginal else { throw failure("松开鼠标后未恢复译文") }
+
+            let rightClick = NSEvent.mouseEvent(
+                with: .rightMouseDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1,
+            )!
+            guard let menu = overlay.menu(for: rightClick),
+                  let chinese = menu.items.first(where: {
+                      $0.title == TranslationTarget.chinese.displayName
+                  })
+            else { throw failure("原位翻译右键菜单缺少中文入口") }
+            _ = chinese.target?.perform(chinese.action, with: chinese)
+            try await waitForInPlaceTranslation(selection)
+            guard let chineseText = selection.currentInPlaceTranslation else {
+                throw failure("右键中文重译结果为空")
+            }
+            guard settings.translationTarget == .chinese,
+                  chineseText.contains("2026"),
+                  chineseText.range(of: "[\u{4e00}-\u{9fff}]", options: .regularExpression) != nil,
+                  selection.currentTranslatedImage != nil,
+                  overlay.baseImage?.dataProvider?.data as Data? == originalBytes,
+                  !NSApp.windows.contains(where: { $0.title == "截图识字" })
+            else { throw failure("右键重译中文或原图保护失败：\(chineseText)") }
+            try save(selection.currentTranslatedImage!, name: "toolbar-translation-chinese.png")
+
+            var cancelled = false
+            selection.onCancel = { cancelled = true }
+            NSPasteboard.general.clearContents()
+            guard selection.copyInPlaceTranslationAndFinish(),
+                  cancelled,
+                  NSPasteboard.general.string(forType: .string) == chineseText,
+                  overlay.baseImage?.dataProvider?.data as Data? == originalBytes
+            else { throw failure("⇧回车译文文本复制链路失败") }
+            guard selection.exitInPlaceTranslation(),
+                  !selection.isInPlaceTranslationActive,
+                  primary.attributedTitle.string == "复制"
+            else { throw failure("退出原位翻译后截图主按钮未恢复") }
+            return [
+                "provider": TranslationProvider.local.displayName,
+                "english": english,
+                "chinese": chineseText,
+                "clipboard": chineseText,
+                "translatedImageSize": "\(englishImage.width)x\(englishImage.height)",
+                "originalPreserved": true,
+                "resultWindowOpened": false,
+                "compareAndTargetMenu": true,
+            ]
+        }
+
+        private func waitForInPlaceTranslation(_ selection: SelectionView) async throws {
+            for _ in 0 ..< 3600 where selection.currentTranslatedImage == nil {
+                if !selection.isInPlaceTranslationActive, !selection.isTranslatingInPlace {
+                    break
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard selection.isInPlaceTranslationActive,
+                  !selection.isTranslatingInPlace,
+                  selection.currentTranslatedImage != nil,
+                  !(selection.currentInPlaceTranslation ?? "").isEmpty
+            else {
+                let status = selection.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+                throw failure("工具栏原位翻译超时或失败：\(status)")
+            }
         }
 
         private func verifyOcrPipeline() async throws -> [String: Any] {
@@ -395,6 +565,12 @@
             window.layoutIfNeeded()
             content.layoutSubtreeIfNeeded()
             try save(content, name: "ocr-table-result.png")
+            let translation = try await verifyTranslationPipeline(
+                controller: controller,
+                content: content,
+                markdown: markdown,
+                copyButton: copyButton,
+            )
 
             Settings.shared.ocrProvider = .vision
             Settings.shared.ocrTask = .text
@@ -464,6 +640,7 @@
                     "copyButton": "复制 Markdown",
                     "markdown": markdown,
                     "clipboard": tableClipboard,
+                    "translation": translation,
                 ],
                 "formula": [
                     "copyButton": "复制 LaTeX",
@@ -476,6 +653,150 @@
                     "clipboard": plainClipboard,
                 ],
             ]
+        }
+
+        private func verifyTranslationPipeline(
+            controller: OcrResultWindowController,
+            content: NSView,
+            markdown: String,
+            copyButton: NSButton,
+        ) async throws -> [String: Any] {
+            let settings = Settings.shared
+            let oldProvider = settings.translationProvider
+            let oldTarget = settings.translationTarget
+            let oldModelPath = settings.translationModelPath
+            defer {
+                settings.translationProvider = oldProvider
+                settings.translationTarget = oldTarget
+                settings.translationModelPath = oldModelPath
+            }
+            let modelPath = try argument(named: "p0-translation-model") ?? MllmTranslationEngine.resolveModel()
+            guard let targetPopup = findPopup(titles: TranslationTarget.allCases.map(\.displayName), in: content),
+                  let translateButton = findButton(toolTip: "翻译选中文本；未选中时翻译全文。公式不翻译", in: content),
+                  let mode = findSegmentedControl(labels: ["原文", "译文"], in: content),
+                  let textView = findTextView(in: content)
+            else { throw failure("翻译窗口控件不完整") }
+            settings.translationProvider = .local
+            settings.translationTarget = .english
+            settings.translationModelPath = modelPath
+            targetPopup.selectItem(withTitle: TranslationTarget.english.displayName)
+            targetPopup.sendAction(targetPopup.action, to: targetPopup.target)
+            translateButton.sendAction(translateButton.action, to: translateButton.target)
+            try await waitForTranslation(
+                stage: "本地表格全文", controller: controller,
+                translateButton: translateButton, content: content,
+            )
+            let tableTranslation = controller.translationText
+            let originalBlocks = controller.visibleBlocks
+            guard controller.showingTranslation,
+                  controller.displayedText == tableTranslation,
+                  controller.recognizedText == markdown,
+                  controller.visibleBlocks.map(\.text) == originalBlocks.map(\.text),
+                  controller.visibleBlocks.map(\.rect) == originalBlocks.map(\.rect),
+                  !textView.isEditable,
+                  tableTranslation.range(of: "[A-Za-z]", options: .regularExpression) != nil,
+                  !tableTranslation.contains("[[AT"),
+                  TranslationProtection.make(markdown, kind: .markdownTable)
+                  .hasSameStructure(as: tableTranslation)
+            else { throw failure("本地表格翻译或原文保护失败：\(tableTranslation)") }
+            NSPasteboard.general.clearContents()
+            copyButton.sendAction(copyButton.action, to: copyButton.target)
+            let tableClipboard = NSPasteboard.general.string(forType: .string) ?? ""
+            guard copyButton.title == "复制译文", tableClipboard == tableTranslation else {
+                throw failure("表格全文译文复制不完整：\(tableClipboard)")
+            }
+            windowScreenshot(content, name: "ocr-table-translation.png")
+
+            mode.selectedSegment = 0
+            mode.sendAction(mode.action, to: mode.target)
+            guard !controller.showingTranslation,
+                  controller.displayedText == markdown,
+                  controller.recognizedText == markdown,
+                  textView.isEditable,
+                  textView.selectedRange().length == 0
+            else { throw failure("译文切回原文后状态或选区错误") }
+            mode.selectedSegment = 1
+            mode.sendAction(mode.action, to: mode.target)
+            guard controller.showingTranslation, controller.displayedText == tableTranslation else {
+                throw failure("原文切回译文后内容错误")
+            }
+            mode.selectedSegment = 0
+            mode.sendAction(mode.action, to: mode.target)
+
+            let selection = (markdown as NSString).range(of: "松林入口")
+            guard selection.location != NSNotFound else { throw failure("选区翻译源文本不存在") }
+            textView.setSelectedRange(selection)
+            translateButton.sendAction(translateButton.action, to: translateButton.target)
+            try await waitForTranslation(
+                stage: "本地表格选区", controller: controller,
+                translateButton: translateButton, content: content,
+            )
+            let selectionTranslation = controller.translationText
+            guard selectionTranslation != tableTranslation,
+                  selectionTranslation.lowercased().contains("pine")
+                  || selectionTranslation.lowercased().contains("forest")
+                  || selectionTranslation.lowercased().contains("entrance"),
+                  controller.recognizedText == markdown,
+                  controller.visibleBlocks.map(\.text) == originalBlocks.map(\.text),
+                  controller.visibleBlocks.map(\.rect) == originalBlocks.map(\.rect),
+                  textView.selectedRange().length == 0
+            else { throw failure("表格选区翻译错误：\(selectionTranslation)") }
+            NSPasteboard.general.clearContents()
+            copyButton.sendAction(copyButton.action, to: copyButton.target)
+            let selectionClipboard = NSPasteboard.general.string(forType: .string) ?? ""
+            guard selectionClipboard == selectionTranslation else {
+                throw failure("选区译文复制不完整：\(selectionClipboard)")
+            }
+
+            let compatibleTranslation = try await OpenAICompatibleTranslationClient(
+                baseURL: URL(string: "http://127.0.0.1:8311/v1")!,
+                model: "local-translation",
+                apiKey: "e2e-not-a-secret",
+                timeout: 120,
+            ).translate(
+                text: "AuraShot protects privacy.",
+                target: .chinese,
+                protected: false,
+            )
+            guard compatibleTranslation.range(
+                of: "[\u{4e00}-\u{9fff}]",
+                options: .regularExpression,
+            ) != nil else { throw failure("OpenAI 兼容链路英译中失败：\(compatibleTranslation)") }
+            return [
+                "provider": TranslationProvider.local.displayName,
+                "model": URL(fileURLWithPath: modelPath).lastPathComponent,
+                "table": tableTranslation,
+                "tableClipboard": tableClipboard,
+                "selectionSource": "松林入口",
+                "selection": selectionTranslation,
+                "selectionClipboard": selectionClipboard,
+                "originalPreserved": controller.recognizedText == markdown,
+                "openAICompatibleChinese": compatibleTranslation,
+            ]
+        }
+
+        private func waitForTranslation(
+            stage: String,
+            controller: OcrResultWindowController,
+            translateButton: NSButton,
+            content: NSView,
+        ) async throws {
+            for _ in 0 ..< 3600 where !controller.showingTranslation {
+                if translateButton.title == "翻译" {
+                    break
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard controller.showingTranslation, !controller.translationText.isEmpty else {
+                let status = labels(in: content).joined(separator: " | ")
+                try? save(content, name: "ocr-translation-failure.png")
+                throw failure("\(stage) 翻译超时或失败：\(status)")
+            }
+        }
+
+        private func windowScreenshot(_ content: NSView, name: String) {
+            content.layoutSubtreeIfNeeded()
+            try? save(content, name: name)
         }
 
         private func waitForOcr(
@@ -721,6 +1042,32 @@
             }
             for child in view.subviews {
                 if let match = findPopup(titles: titles, in: child) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        private func findSegmentedControl(labels: [String], in view: NSView) -> NSSegmentedControl? {
+            if let control = view as? NSSegmentedControl,
+               (0 ..< control.segmentCount).map({ control.label(forSegment: $0) ?? "" }) == labels
+            {
+                return control
+            }
+            for child in view.subviews {
+                if let match = findSegmentedControl(labels: labels, in: child) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        private func findTextView(in view: NSView) -> NSTextView? {
+            if let textView = view as? NSTextView {
+                return textView
+            }
+            for child in view.subviews {
+                if let match = findTextView(in: child) {
                     return match
                 }
             }

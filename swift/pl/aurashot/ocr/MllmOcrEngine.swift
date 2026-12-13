@@ -36,6 +36,7 @@ enum OcrError: LocalizedError {
 /// sessions, and the settings window shows/controls the same server.
 final class MllmServerClient: @unchecked Sendable {
     static let shared = MllmServerClient()
+    static let translation = MllmServerClient(port: 8311, logName: "mllm_translation_server")
 
     /// Snapshot for the settings UI (lock-protected reads).
     struct Status {
@@ -53,6 +54,8 @@ final class MllmServerClient: @unchecked Sendable {
         var healthyExternal = false
         /// Binary we booted (or are booting) from.
         var binary: String?
+        /// Model loaded by our child; nil for external servers.
+        var model: String?
         /// Failure detail / informational note.
         var detail = ""
     }
@@ -82,7 +85,9 @@ final class MllmServerClient: @unchecked Sendable {
         lock.unlock()
     }
 
-    private let baseURL = URL(string: "http://127.0.0.1:8310")!
+    private let baseURL: URL
+    private let port: Int
+    private let logName: String
     private let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 300
@@ -90,7 +95,10 @@ final class MllmServerClient: @unchecked Sendable {
         return URLSession(configuration: config)
     }()
 
-    init() {
+    init(port: Int = 8310, logName: String = "mllm_server") {
+        self.port = port
+        self.logName = logName
+        baseURL = URL(string: "http://127.0.0.1:\(port)")!
         // Don't orphan the daemon when the app quits.
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -108,6 +116,7 @@ final class MllmServerClient: @unchecked Sendable {
         let boot = bootTask
         bootTask = nil
         _status.phase = .stopped
+        _status.model = nil
         _status.detail = ""
         // The cached health answer must die with the child: trusting it
         // for its remaining 5s would send the next request to a dead
@@ -241,7 +250,7 @@ final class MllmServerClient: @unchecked Sendable {
             lock.unlock()
             return bootTask
         }
-        _status = Status(phase: .booting, binary: binary)
+        _status = Status(phase: .booting, binary: binary, model: model)
         // The boot-wait loop polls isHealthy(); a stale cached answer
         // (restart() runs terminate()→start() back to back) would
         // declare the server ready before it ever opened the port.
@@ -279,9 +288,9 @@ final class MllmServerClient: @unchecked Sendable {
         // messages and such) — sharing one path from two independent
         // writers without O_APPEND would corrupt the log.
         let logURL = URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/Application Support/AuraShot/mllm_server.log")
+            .appendingPathComponent("Library/Application Support/AuraShot/\(logName).log")
         let errURL = logURL.deletingLastPathComponent()
-            .appendingPathComponent("mllm_server.err.log")
+            .appendingPathComponent("\(logName).err.log")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binary)
         proc.arguments = [
@@ -290,7 +299,7 @@ final class MllmServerClient: @unchecked Sendable {
             "--backend", "metal",
             "--ctx", "8192",
             "--listen", "127.0.0.1",
-            "--port", "8310",
+            "--port", String(port),
             "--log_file", logURL.path,
         ]
         FileManager.default.createFile(atPath: errURL.path, contents: nil)
@@ -322,7 +331,7 @@ final class MllmServerClient: @unchecked Sendable {
                     process = nil
                 }
                 lock.unlock()
-                return fail("进程提前退出（日志见 ~/Library/Application Support/AuraShot/mllm_server.log）")
+                return fail("进程提前退出（日志见 ~/Library/Application Support/AuraShot/\(logName).log）")
             }
             if await isHealthy() {
                 setStatus { $0.phase = .running; $0.detail = "" }
@@ -336,7 +345,7 @@ final class MllmServerClient: @unchecked Sendable {
             process = nil
         }
         lock.unlock()
-        return fail("等待就绪超时（180s，日志见 ~/Library/Application Support/AuraShot/mllm_server.log）")
+        return fail("等待就绪超时（180s，日志见 ~/Library/Application Support/AuraShot/\(logName).log）")
     }
 
     /// Manual restart from the settings UI: kills our child (if any) and

@@ -661,3 +661,273 @@ final class AnnotationEditingGeometryTests: XCTestCase {
         XCTAssertEqual(bottom.selectionRect.maxY, source.maxY, accuracy: 0.001)
     }
 }
+
+final class TranslationEngineTests: XCTestCase {
+    private func response(_ status: Int) -> URLResponse {
+        HTTPURLResponse(
+            url: URL(string: "https://api.deepseek.com/v1/chat/completions")!,
+            statusCode: status,
+            httpVersion: nil,
+            headerFields: nil,
+        )!
+    }
+
+    private func jsonData(_ json: String) -> Data {
+        Data(json.utf8)
+    }
+
+    func testMarkdownTableProtectionRestoresAllStructuralSyntax() throws {
+        let source = "| Name | Role | Note |\r\n| --- | --- | --- |\r\n| Alice | Eng\\|Core | First<br>Second |"
+        let protection = TranslationProtection.make(source, kind: .markdownTable)
+        XCTAssertFalse(protection.payload.contains("|"))
+        XCTAssertFalse(protection.payload.contains("<br>"))
+        XCTAssertFalse(protection.payload.contains("---"))
+        XCTAssertFalse(protection.payload.contains("\r"))
+
+        let translated = protection.payload
+            .replacingOccurrences(of: "Name", with: "姓名")
+            .replacingOccurrences(of: "Role", with: "角色")
+            .replacingOccurrences(of: "Note", with: "备注")
+            .replacingOccurrences(of: "Alice", with: "爱丽丝")
+            .replacingOccurrences(of: "First", with: "第一")
+            .replacingOccurrences(of: "Second", with: "第二")
+        let expected = "| 姓名 | 角色 | 备注 |\r\n| --- | --- | --- |\r\n| 爱丽丝 | Eng\\|Core | 第一<br>第二 |"
+        XCTAssertEqual(try protection.restore(translated), expected)
+
+        let individualTranslations = protection.sourceSegments.map { text in
+            text.replacingOccurrences(of: "Name", with: "姓名")
+                .replacingOccurrences(of: "Role", with: "角色")
+                .replacingOccurrences(of: "Note", with: "备注")
+                .replacingOccurrences(of: "Alice", with: "爱丽丝")
+                .replacingOccurrences(of: "First", with: "第一")
+                .replacingOccurrences(of: "Second", with: "第二")
+        }
+        XCTAssertEqual(try protection.restoreSegments(individualTranslations), expected)
+    }
+
+    func testMarkdownTableProtectionRejectsInvalidJSONAndStructuralChanges() throws {
+        let protection = TranslationProtection.make(
+            "| Name | Value |\n| --- | --- |\n| Alice | 42 |",
+            kind: .markdownTable,
+        )
+        let validItems = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(protection.payload.utf8)) as? [[String: Any]],
+        )
+        func encode(_ items: [[String: Any]]) -> String {
+            String(data: try! JSONSerialization.data(withJSONObject: items), encoding: .utf8)!
+        }
+
+        var missing = validItems
+        missing.removeFirst()
+        var duplicated = validItems
+        duplicated[1]["index"] = 0
+        var reordered = validItems
+        reordered.swapAt(0, 1)
+        var extra = validItems
+        extra.append(["index": validItems.count, "text": "Extra"])
+        var injectedStructure = validItems
+        injectedStructure[0]["text"] = "Bad\n| --- |"
+        let invalidResults = [
+            encode(missing),
+            encode(duplicated),
+            encode(reordered),
+            encode(extra),
+            encode(injectedStructure),
+            "not json",
+        ]
+        for result in invalidResults {
+            XCTAssertThrowsError(try protection.restore(result)) { error in
+                guard case TranslationError.formatProtectionFailed = error else {
+                    return XCTFail("unexpected error: \(error)")
+                }
+            }
+        }
+    }
+
+    func testOpenAICompatibleEndpointAcceptsBaseAndCompletionURLs() throws {
+        let cases = [
+            "https://api.deepseek.com": "https://api.deepseek.com/v1/chat/completions",
+            "https://api.deepseek.com/v1": "https://api.deepseek.com/v1/chat/completions",
+            "https://api.deepseek.com/v1/chat/completions": "https://api.deepseek.com/v1/chat/completions",
+            "https://gateway.example.com/v1/openai/native/chat/completions": "https://gateway.example.com/v1/openai/native/chat/completions",
+        ]
+        for (input, expected) in cases {
+            let baseURL = try XCTUnwrap(URL(string: input))
+            XCTAssertEqual(OpenAICompatibleTranslationClient.endpoint(for: baseURL).absoluteString, expected)
+        }
+    }
+
+    func testOpenAICompatibleResponseParsingCleansModelWrappers() throws {
+        let think = jsonData(#"{"choices":[{"message":{"content":"<think>private reasoning</think>\n 你好，世界 "}}]}"#)
+        XCTAssertEqual(
+            try OpenAICompatibleTranslationClient.parse(data: think, response: response(200)),
+            "你好，世界",
+        )
+
+        let fence = jsonData(#"{"choices":[{"message":{"content":"```text\nHello, world\n```"}}]}"#)
+        XCTAssertEqual(
+            try OpenAICompatibleTranslationClient.parse(data: fence, response: response(200)),
+            "Hello, world",
+        )
+    }
+
+    func testOpenAICompatibleResponseParsingRejectsHTTPMalformedAndEmptyResults() {
+        let httpError = jsonData(#"{"error":{"message":"invalid api key"}}"#)
+        XCTAssertThrowsError(
+            try OpenAICompatibleTranslationClient.parse(data: httpError, response: response(401)),
+        ) { error in
+            guard case let TranslationError.httpError(status, message) = error else {
+                return XCTFail("unexpected error: \(error)")
+            }
+            XCTAssertEqual(status, 401)
+            XCTAssertEqual(message, "invalid api key")
+        }
+
+        XCTAssertThrowsError(
+            try OpenAICompatibleTranslationClient.parse(
+                data: jsonData(#"{"choices":[]}"#),
+                response: response(200),
+            ),
+        ) { error in
+            guard case TranslationError.malformedResponse = error else {
+                return XCTFail("unexpected error: \(error)")
+            }
+        }
+
+        XCTAssertThrowsError(
+            try OpenAICompatibleTranslationClient.parse(
+                data: jsonData(#"{"choices":[{"message":{"content":"  \n"}}]}"#),
+                response: response(200),
+            ),
+        ) { error in
+            guard case TranslationError.emptyResult = error else {
+                return XCTFail("unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testInPlaceRendererKeepsSourceBitmapImmutable() throws {
+        let context = CGContext(
+            data: nil,
+            width: 240,
+            height: 80,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
+        )
+        let base = try XCTUnwrap(context)
+        base.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        base.fill(CGRect(x: 0, y: 0, width: 240, height: 80))
+        base.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+        base.fill(CGRect(x: 24, y: 25, width: 140, height: 18))
+        let image = try XCTUnwrap(base.makeImage())
+        let originalBytes = try XCTUnwrap(image.dataProvider?.data as Data?)
+        let block = OcrBlock(
+            rect: CGRect(x: 20, y: 15, width: 190, height: 38),
+            text: "Release 42",
+            kind: .text,
+            confidence: 1,
+        )
+        let rendered = try XCTUnwrap(InPlaceTranslationRenderer.render(
+            base: image,
+            blocks: [block],
+            translations: ["发布 42"],
+        ))
+        XCTAssertEqual(rendered.width, image.width)
+        XCTAssertEqual(rendered.height, image.height)
+        XCTAssertEqual(image.dataProvider?.data as Data?, originalBytes)
+        XCTAssertNotEqual(rendered.dataProvider?.data as Data?, originalBytes)
+        XCTAssertNil(InPlaceTranslationRenderer.render(
+            base: image,
+            blocks: [block],
+            translations: [],
+        ))
+    }
+
+    @MainActor
+    func testInPlaceOverlayMenuRoutesLanguageCopyAndExit() throws {
+        let overlay = InPlaceTranslationOverlayView(frame: NSRect(x: 0, y: 0, width: 200, height: 60))
+        let originalTarget = Settings.shared.translationTarget
+        defer { Settings.shared.translationTarget = originalTarget }
+        Settings.shared.translationTarget = .automatic
+        var selectedTarget: TranslationTarget?
+        var copied = false
+        var exited = false
+        overlay.onSwitchTarget = { selectedTarget = $0 }
+        overlay.onCopyText = { copied = true }
+        overlay.onExit = { exited = true }
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1,
+        ))
+        let menu = try XCTUnwrap(overlay.menu(for: event))
+        let japanese = try XCTUnwrap(menu.items.first(where: { $0.title == TranslationTarget.japanese.displayName }))
+        _ = japanese.target?.perform(japanese.action, with: japanese)
+        XCTAssertEqual(selectedTarget, .japanese)
+        let copy = try XCTUnwrap(menu.items.first(where: { $0.title == "复制译文文本" }))
+        _ = copy.target?.perform(copy.action, with: copy)
+        XCTAssertTrue(copied)
+        let exit = try XCTUnwrap(menu.items.first(where: { $0.title == "退出原位翻译" }))
+        _ = exit.target?.perform(exit.action, with: exit)
+        XCTAssertTrue(exited)
+    }
+
+    func testToolbarTranslationUsesIndependentActionAndRestorePrimaryCopy() throws {
+        let toolbar = ToolStripView(frame: .zero)
+        let translate = try XCTUnwrap(toolbar.subviews.compactMap { $0 as? NSButton }.first(where: {
+            $0.toolTip == "原位翻译 (Y) · 右键画面切换语言"
+        }))
+        var received = false
+        toolbar.onAction = { action in
+            if case .translate = action {
+                received = true
+            }
+        }
+        translate.sendAction(translate.action, to: translate.target)
+        XCTAssertTrue(received)
+        let primary = try XCTUnwrap(toolbar.subviews.compactMap { $0 as? NSButton }.first(where: {
+            $0.attributedTitle.string == "复制"
+        }))
+        let defaultWidth = primary.frame.width
+        let defaultStripWidth = toolbar.intrinsicContentSize.width
+        toolbar.setTranslation(active: true, ready: true)
+        XCTAssertEqual(primary.attributedTitle.string, "复制译图")
+        XCTAssertTrue(primary.toolTip?.contains("⇧⏎") == true)
+        XCTAssertGreaterThan(primary.frame.width, defaultWidth)
+        XCTAssertEqual(
+            toolbar.intrinsicContentSize.width,
+            defaultStripWidth + primary.frame.width - defaultWidth,
+        )
+        toolbar.setTranslation(active: false)
+        XCTAssertEqual(primary.attributedTitle.string, "复制")
+        XCTAssertEqual(primary.frame.width, defaultWidth)
+        XCTAssertEqual(toolbar.intrinsicContentSize.width, defaultStripWidth)
+        XCTAssertEqual(primary.toolTip, "复制图片到剪贴板并关闭 (⏎)")
+    }
+
+    func testDeepSeekAPIKeyStoreUsesIsolatedKeychainItem() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["TEST_SRCDIR"] != nil,
+            "Run this Keychain test in the host environment, not the Bazel sandbox",
+        )
+        let service = "cc.liubang.aurashot.translation.tests.\(UUID().uuidString)"
+        let account = "deepseek.apiKey"
+        defer { try? DeepSeekAPIKeyStore.save("", service: service, account: account) }
+
+        XCTAssertNil(DeepSeekAPIKeyStore.load(service: service, account: account))
+        try DeepSeekAPIKeyStore.save("  test-secret\n", service: service, account: account)
+        XCTAssertEqual(DeepSeekAPIKeyStore.load(service: service, account: account), "test-secret")
+        try DeepSeekAPIKeyStore.save("replacement", service: service, account: account)
+        XCTAssertEqual(DeepSeekAPIKeyStore.load(service: service, account: account), "replacement")
+        try DeepSeekAPIKeyStore.save("", service: service, account: account)
+        XCTAssertNil(DeepSeekAPIKeyStore.load(service: service, account: account))
+    }
+}

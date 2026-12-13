@@ -10,6 +10,7 @@ final class ToolStripView: NSView {
         case redo
         case clearAll
         case ocr
+        case translate
         case scrolling
         case cancel
         case save
@@ -25,6 +26,11 @@ final class ToolStripView: NSView {
     private static let iconTint = NSColor(srgbRed: 0.078, green: 0.098, blue: 0.137, alpha: 1)
     private static let secondaryIconTint = NSColor(srgbRed: 0.318, green: 0.357, blue: 0.427, alpha: 1)
     private static let primaryButtonWidth: CGFloat = 64
+    private static let translatedPrimaryButtonWidth: CGFloat = 88
+
+    private var currentPrimaryButtonWidth: CGFloat {
+        translationReady ? Self.translatedPrimaryButtonWidth : Self.primaryButtonWidth
+    }
 
     private enum Item {
         case button(symbol: String, tip: String, action: Action)
@@ -50,6 +56,7 @@ final class ToolStripView: NSView {
         .separator,
         .button(symbol: "xmark", tip: "取消 (Esc)", action: .cancel),
         .button(symbol: "rectangle.expand.vertical", tip: "滚动截图", action: .scrolling),
+        .button(symbol: "translate", tip: "原位翻译 (Y) · 右键画面切换语言", action: .translate),
         .button(symbol: "text.viewfinder", tip: "高级文字校对 (OCR)", action: .ocr),
         .button(symbol: "square.and.arrow.down", tip: "保存到文件 (⌘S)", action: .save),
         .button(symbol: "pin", tip: "贴图 (⌘P)", action: .pin),
@@ -64,6 +71,8 @@ final class ToolStripView: NSView {
     private var hoveredButton: NSButton?
     private var scrollingConfirmation = false
     private var liveTextConfirmation = false
+    private var translationActive = false
+    private var translationReady = false
 
     override var intrinsicContentSize: CGSize {
         var width = padding * 2
@@ -71,7 +80,7 @@ final class ToolStripView: NSView {
             switch item {
             case let .button(_, _, action):
                 if case .done = action {
-                    width += Self.primaryButtonWidth + spacing
+                    width += currentPrimaryButtonWidth + spacing
                 } else {
                     width += buttonSize.width + spacing
                 }
@@ -113,6 +122,13 @@ final class ToolStripView: NSView {
         updatePrimaryButton()
     }
 
+    func setTranslation(active: Bool, ready: Bool = false) {
+        translationActive = active
+        translationReady = active && ready
+        updatePrimaryButton()
+        updateButtonStyles()
+    }
+
     private func updatePrimaryButton() {
         for (index, item) in items.enumerated() {
             guard case .button(_, _, .done) = item,
@@ -120,7 +136,11 @@ final class ToolStripView: NSView {
             let tip: String
             let title: String
             let symbol: String
-            if liveTextConfirmation {
+            if translationReady {
+                tip = "复制翻译图片并关闭 (⏎) · ⇧⏎ 复制译文文本"
+                title = "复制译图"
+                symbol = "checkmark"
+            } else if liveTextConfirmation {
                 tip = "复制所选文字并关闭 (⏎)"
                 title = "复制"
                 symbol = "checkmark"
@@ -133,11 +153,13 @@ final class ToolStripView: NSView {
                 title = "复制"
                 symbol = "checkmark"
             }
+            button.frame.size.width = currentPrimaryButtonWidth
             button.image = Self.symbolImage(symbol, description: tip)
             button.attributedTitle = Self.primaryTitle(title)
             button.toolTip = tip
             button.setAccessibilityLabel(tip)
         }
+        invalidateIntrinsicContentSize()
     }
 
     func updateHistory(canUndo: Bool, canRedo: Bool, hasAnnotations: Bool) {
@@ -163,7 +185,7 @@ final class ToolStripView: NSView {
                 } else {
                     false
                 }
-                let width = isPrimary ? Self.primaryButtonWidth : buttonSize.width
+                let width = isPrimary ? currentPrimaryButtonWidth : buttonSize.width
                 let button = NSButton(frame: CGRect(
                     origin: CGPoint(x: x, y: y),
                     size: CGSize(width: width, height: buttonSize.height),
@@ -172,7 +194,7 @@ final class ToolStripView: NSView {
                 button.wantsLayer = true
                 button.layer?.cornerRadius = 7
                 if symbol == "A" {
-                    button.image = Self.letterAImage()
+                    button.image = Self.letterImage(symbol)
                 } else {
                     button.image = Self.symbolImage(symbol, description: tip)
                 }
@@ -180,6 +202,7 @@ final class ToolStripView: NSView {
                     button.attributedTitle = Self.primaryTitle("复制")
                     button.imagePosition = .imageLeading
                     button.imageHugsTitle = true
+                    button.cell?.lineBreakMode = .byClipping
                 }
                 button.contentTintColor = Self.iconTint
                 button.toolTip = tip
@@ -236,12 +259,11 @@ final class ToolStripView: NSView {
     /// A hand-drawn Latin "A" in the same optical size/weight as the
     /// SF Symbol glyphs around it. Rendered as a template image so the
     /// button's contentTintColor drives idle/hover/active coloring.
-    private static func letterAImage() -> NSImage {
+    private static func letterImage(_ text: String) -> NSImage {
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 18.5, weight: .semibold),
             .foregroundColor: NSColor.black,
         ]
-        let text = "A"
         let size = text.size(withAttributes: attrs)
         let image = NSImage(size: size, flipped: false) { rect in
             text.draw(at: rect.origin, withAttributes: attrs)
@@ -307,6 +329,8 @@ final class ToolStripView: NSView {
 
             var active = false
             if case let .tool(t) = action, t == activeTool {
+                active = true
+            } else if case .translate = action, translationActive {
                 active = true
             }
 

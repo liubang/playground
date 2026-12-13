@@ -30,6 +30,7 @@ swift_library(
         "ocr/*.swift",
         "output/*.swift",
         "settings/*.swift",
+        "translation/*.swift",
     ]),
     module_name = "AuraShot",
     target_compatible_with = ["@platforms//os:macos"],
@@ -51,6 +52,7 @@ filegroup(
             "ocr/*.swift",
             "output/*.swift",
             "settings/*.swift",
+            "translation/*.swift",
         ],
         exclude = ["app/AuraShotApp.swift"],
     ),
@@ -102,6 +104,7 @@ swift_library(
         "ocr/*.swift",
         "output/*.swift",
         "settings/*.swift",
+        "translation/*.swift",
     ]),
     copts = ["-DAURASHOT_E2E"],
     # Keep the debug module output distinct from aurashot_lib when both

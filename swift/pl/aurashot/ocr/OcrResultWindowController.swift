@@ -325,6 +325,9 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     private var zoomPopup: NSPopUpButton?
     private var spinner: NSProgressIndicator?
     private var copyButton: NSButton?
+    private var resultModeSegment: NSSegmentedControl?
+    private var translationTargetPopup: NSPopUpButton?
+    private var translateButton: NSButton?
     private var searchField: NSSearchField?
     private var searchStatsLabel: NSTextField?
     private var topButton: NSButton?
@@ -334,6 +337,11 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     /// `.automatic` so the user's mode selection is not silently rewritten.
     private var resolvedTask: OcrTask = .text
     private var recognitionTask: Task<Void, Never>?
+    private var translationTask: Task<Void, Never>?
+    private var translationGeneration: UInt64 = 0
+    private var isTranslating = false
+    private(set) var translationText = ""
+    private(set) var showingTranslation = false
     private var generation: UInt64 = 0
     private var blockRanges: [NSRange] = []
     private var mappedText = ""
@@ -348,6 +356,10 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     }
 
     var recognizedText: String {
+        mappedText
+    }
+
+    var displayedText: String {
         textView?.string ?? ""
     }
 
@@ -395,6 +407,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     }
 
     func editRecognizedText(_ text: String) {
+        showOriginalText()
         textView?.string = text
         handleTextEdit()
     }
@@ -441,6 +454,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
 
     private func startRecognition(provider: OcrProvider, task: OcrTask) {
         guard let image = sourceImage else { return }
+        resetTranslation()
         recognitionTask?.cancel()
         generation &+= 1
         let generation = generation
@@ -510,11 +524,163 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         }
     }
 
+    private func resetTranslation() {
+        translationTask?.cancel()
+        translationTask = nil
+        translationGeneration &+= 1
+        isTranslating = false
+        showOriginalText()
+        translationText = ""
+        resultModeSegment?.setEnabled(false, forSegment: 1)
+        translateButton?.title = "翻译"
+    }
+
+    private func showOriginalText() {
+        guard showingTranslation else { return }
+        showingTranslation = false
+        resultModeSegment?.selectedSegment = 0
+        updateDisplayedText()
+    }
+
+    private func updateDisplayedText() {
+        guard let textView else { return }
+        isNormalizingText = true
+        textView.string = showingTranslation ? translationText : mappedText
+        textView.isEditable = !showingTranslation
+        isNormalizingText = false
+        if showingTranslation {
+            blockRanges = []
+            previewView?.highlightedBlock = nil
+        } else {
+            rebuildBlockRanges()
+        }
+        resultModeSegment?.selectedSegment = showingTranslation ? 1 : 0
+        resultModeSegment?.setEnabled(!translationText.isEmpty, forSegment: 1)
+        copyButton?.isEnabled = !textView.string.isEmpty
+        copyButton?.title = showingTranslation ? "复制译文" : "复制 \(resolvedTask.outputName)"
+        updateStats()
+        updateSearch(selectFirst: false)
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        textView.scrollToBeginningOfDocument(nil)
+    }
+
+    @objc private func resultModeChanged(_ sender: NSSegmentedControl) {
+        let showTranslation = sender.selectedSegment == 1 && !translationText.isEmpty
+        showingTranslation = showTranslation
+        updateDisplayedText()
+    }
+
+    @objc private func translationTargetChanged(_ sender: NSPopUpButton) {
+        guard TranslationTarget.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        Settings.shared.translationTarget = TranslationTarget.allCases[sender.indexOfSelectedItem]
+        translationTask?.cancel()
+        translationGeneration &+= 1
+        isTranslating = false
+        translationText = ""
+        showingTranslation = false
+        updateDisplayedText()
+        setBusy(false, text: "目标语言已更改，请重新翻译")
+        copyButton?.isEnabled = !mappedText.isEmpty
+    }
+
+    @objc private func translateTapped() {
+        if isTranslating {
+            cancelTranslation()
+            return
+        }
+        guard !mappedText.isEmpty, resolvedTask != .formula else { return }
+        let provider = Settings.shared.translationProvider
+        if provider == .deepSeek, !Settings.shared.translationCloudConsent {
+            requestCloudConsent()
+            return
+        }
+        startTranslation(provider: provider)
+    }
+
+    private func requestCloudConsent() {
+        let alert = NSAlert()
+        alert.messageText = "允许使用 DeepSeek 云端翻译？"
+        alert.informativeText = "仅发送当前识别文本，不发送原始截图。API Key 保存在系统钥匙串中；你也可以在设置中改用本地离线翻译。"
+        alert.addButton(withTitle: "继续翻译")
+        alert.addButton(withTitle: "取消")
+        let begin = {
+            if Settings.shared.translationCloudConsent {
+                self.startTranslation(provider: .deepSeek)
+            }
+        }
+        if let window {
+            alert.beginSheetModal(for: window) { response in
+                guard response == .alertFirstButtonReturn else { return }
+                Settings.shared.translationCloudConsent = true
+                begin()
+            }
+        } else if alert.runModal() == .alertFirstButtonReturn {
+            Settings.shared.translationCloudConsent = true
+            begin()
+        }
+    }
+
+    private func startTranslation(provider: TranslationProvider) {
+        let range = textView?.selectedRange() ?? NSRange(location: 0, length: 0)
+        let original = mappedText as NSString
+        let useSelection = !showingTranslation && range.length > 0 && NSMaxRange(range) <= original.length
+        let source = useSelection ? original.substring(with: range) : mappedText
+        let kind: TranslationContentKind = resolvedTask == .table && !useSelection ? .markdownTable : .plainText
+        let target = Settings.shared.translationTarget
+        let generation = generation
+        translationGeneration &+= 1
+        let requestGeneration = translationGeneration
+        translationTask?.cancel()
+        isTranslating = true
+        copyButton?.isEnabled = false
+        setBusy(true, text: provider == .local ? "正在加载本地模型并翻译（首次较慢）…" : "正在使用 DeepSeek 翻译…")
+        translationTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let translated = try await TranslationService.translate(
+                    source,
+                    target: target,
+                    kind: kind,
+                    provider: provider,
+                )
+                try Task.checkCancellation()
+                guard self.generation == generation, translationGeneration == requestGeneration else { return }
+                translationText = translated
+                isTranslating = false
+                showingTranslation = true
+                updateDisplayedText()
+                setBusy(false, text: "\(provider.displayName) · \(target.displayName) · 翻译完成")
+                copyButton?.isEnabled = !translated.isEmpty
+                translationTask = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.generation == generation, translationGeneration == requestGeneration else { return }
+                isTranslating = false
+                showingTranslation = false
+                updateDisplayedText()
+                setBusy(false, text: "翻译失败：\(error.localizedDescription)", failed: true)
+                copyButton?.isEnabled = !mappedText.isEmpty
+                translationTask = nil
+            }
+        }
+    }
+
+    private func cancelTranslation() {
+        translationTask?.cancel()
+        translationTask = nil
+        translationGeneration &+= 1
+        isTranslating = false
+        setBusy(false, text: "已取消翻译")
+        copyButton?.isEnabled = !displayedText.isEmpty
+    }
+
     private func rebuildBlockRanges() {
         blockRanges = OcrTextMapper.layout(for: visibleBlocks).ranges
     }
 
     func selectTextBlock(_ index: Int, magnifyPreview: Bool = false) {
+        showOriginalText()
         guard blockRanges.indices.contains(index), let textView else { return }
         previewView?.liveTextSelection = nil
         previewView?.highlightedBlock = index
@@ -529,6 +695,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     }
 
     private func selectLiveText(_ selection: OcrLiveTextSelection) {
+        showOriginalText()
         guard let textView, visibleBlocks.count == blockRanges.count,
               selection.textRange.location >= 0,
               NSMaxRange(selection.textRange) <= (textView.string as NSString).length
@@ -541,7 +708,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     }
 
     func textViewDidChangeSelection(_: Notification) {
-        guard !isApplyingPreviewSelection, let textView, !blockRanges.isEmpty else { return }
+        guard !showingTranslation, !isApplyingPreviewSelection, let textView, !blockRanges.isEmpty else { return }
         previewView?.liveTextSelection = nil
         let location = textView.selectedRange().location
         let index = blockRanges.firstIndex {
@@ -630,6 +797,11 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         statusLabel?.toolTip = text
         providerPopup?.isEnabled = !busy
         taskPopup?.isEnabled = !busy
+        translationTargetPopup?.isEnabled = !busy
+        resultModeSegment?.isEnabled = !busy
+        translateButton?.title = isTranslating ? "取消" : "翻译"
+        translateButton?.isEnabled = isTranslating
+            || !busy && !mappedText.isEmpty && resolvedTask != .formula
         if busy {
             spinner?.startAnimation(nil)
         } else {
@@ -644,7 +816,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     }
 
     private func handleTextEdit() {
-        guard !isNormalizingText else { return }
+        guard !isNormalizingText, !showingTranslation else { return }
         let rawText = textView?.string ?? ""
         let newText = OcrTextMapper.normalizeLineEndings(rawText)
         if rawText != newText {
@@ -681,6 +853,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         persistWindowFrame()
         recognitionTask?.cancel()
         recognitionTask = nil
+        resetTranslation()
         generation &+= 1
         sourceImage = nil
         visibleBlocks = []
@@ -750,7 +923,8 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
-        statusLabel?.stringValue = "已复制\(range.length > 0 ? "选中内容" : resolvedTask.outputName)（\(text.count) 字）"
+        let outputName = showingTranslation ? "译文" : resolvedTask.outputName
+        statusLabel?.stringValue = "已复制\(range.length > 0 ? "选中内容" : outputName)（\(text.count) 字）"
         statusLabel?.textColor = .systemGreen
     }
 
@@ -860,7 +1034,30 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         text.delegate = self
         scroll.documentView = text
         textView = text
-        let textPane = labeledPane(title: "可编辑结果（文本 / Markdown / LaTeX）", body: scroll)
+        let resultMode = NSSegmentedControl(
+            labels: ["原文", "译文"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(resultModeChanged(_:)),
+        )
+        resultMode.selectedSegment = 0
+        resultMode.setEnabled(false, forSegment: 1)
+        resultModeSegment = resultMode
+        let targetMenu = NSPopUpButton(title: "", target: self, action: #selector(translationTargetChanged(_:)))
+        targetMenu.addItems(withTitles: TranslationTarget.allCases.map(\.displayName))
+        targetMenu.selectItem(at: TranslationTarget.allCases.firstIndex(of: Settings.shared.translationTarget) ?? 0)
+        targetMenu.toolTip = "目标语言；中英互译会按源文本自动选择中文或英文"
+        translationTargetPopup = targetMenu
+        let translate = NSButton(title: "翻译", target: self, action: #selector(translateTapped))
+        translate.bezelStyle = .rounded
+        translate.toolTip = "翻译选中文本；未选中时翻译全文。公式不翻译"
+        translate.isEnabled = false
+        translateButton = translate
+        let resultHeader = NSStackView(views: [resultMode, NSView(), targetMenu, translate])
+        resultHeader.orientation = .horizontal
+        resultHeader.alignment = .centerY
+        resultHeader.spacing = 8
+        let textPane = pane(header: resultHeader, body: scroll)
 
         let split = NSSplitView()
         split.isVertical = true
@@ -945,15 +1142,20 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: 11, weight: .semibold)
         label.textColor = .secondaryLabelColor
+        return pane(header: label, body: body)
+    }
+
+    private func pane(header: NSView, body: NSView) -> NSView {
         let container = NSView()
-        for view in [label, body] {
+        for view in [header, body] {
             view.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(view)
         }
         NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: container.topAnchor),
-            label.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            body.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 6),
+            header.topAnchor.constraint(equalTo: container.topAnchor),
+            header.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            body.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
             body.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             body.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             body.bottomAnchor.constraint(equalTo: container.bottomAnchor),
