@@ -141,7 +141,9 @@ bazel_dep(name = "curl", version = "8.23.0")
 bazel_dep(name = "onetbb", version = "2023.2.0")
 bazel_dep(name = "crc32c", version = "1.1.2")
 bazel_dep(name = "snappy", version = "1.2.2.bcr.3")
-bazel_dep(name = "lemon", version = "3.42.0")
+
+# BCR does not publish a lemon module; this version is served by the local registry.
+bazel_dep(name = "lemon", version = "3.54.1")
 bazel_dep(name = "sqlite3", version = "3.54.1")
 bazel_dep(name = "simdjson", version = "5.4.0")
 bazel_dep(name = "simdutf", version = "9.4.0")
@@ -177,6 +179,7 @@ archive_override(
 )
 
 # Facebook AI Similarity Search (CPU-only)
+# BCR currently stops at 1.14.1; consume the newer upstream release directly.
 bazel_dep(name = "faiss", version = "1.16.1")
 archive_override(
     module_name = "faiss",
@@ -249,7 +252,9 @@ bazel_dep(name = "boost.mysql", version = "1.92.0")
 bazel_dep(name = "catch2", version = "3.16.1", dev_dependency = True)
 bazel_dep(name = "googletest", version = "1.18.0.bcr.1", dev_dependency = True)
 bazel_dep(name = "google_benchmark", version = "1.10.0", dev_dependency = True)
-bazel_dep(name = "nanobench", version = "4.3.11", dev_dependency = True)
+
+# BCR does not publish a nanobench module; this version is served by the local registry.
+bazel_dep(name = "nanobench", version = "4.6.0", dev_dependency = True)
 
 # bison and flex
 bazel_dep(name = "rules_m4", version = "0.3.bcr.1")

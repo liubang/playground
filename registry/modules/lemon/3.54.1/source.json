@@ -1,0 +1,9 @@
+{
+  "url": "https://sqlite.org/2026/sqlite-src-3540100.zip",
+  "strip_prefix": "sqlite-src-3540100",
+  "integrity": "sha256-OH5/bK1Hl7F4SMB9RT3GYGkXuzVqbP5aOrr9OMJAxxs=",
+  "patch_strip": 1,
+  "patches": {
+    "add-build.patch": "sha256-enr7IEXtQsqu3THzG0x/TsRtstIq5sfAaYUYrDmZDUM="
+  }
+}

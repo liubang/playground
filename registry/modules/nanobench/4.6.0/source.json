@@ -1,0 +1,9 @@
+{
+  "url": "https://github.com/martinus/nanobench/archive/refs/tags/v4.6.0.tar.gz",
+  "strip_prefix": "nanobench-4.6.0",
+  "integrity": "sha256-gP4INehdpqzFcoU1TYaxfV0dxxgkMqXq6jsgmKF9TCY=",
+  "patch_strip": 1,
+  "patches": {
+    "add-build.patch": "sha256-EtHE51Gel4iHnMCcNijeLXHl2aGFBSVi3YJznjgwBNQ="
+  }
+}
