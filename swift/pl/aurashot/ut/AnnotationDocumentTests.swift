@@ -395,6 +395,129 @@ final class OcrReadingOrderTests: XCTestCase {
         XCTAssertEqual(MllmOcrEngine.cleanRecognizedText(raw), "The quick brown fox\n第二行")
     }
 
+    func testStructuredOcrTasksUsePaddleNativePrompts() {
+        XCTAssertEqual(OcrTask.automatic.prompt, "OCR:")
+        XCTAssertEqual(OcrTask.text.prompt, "OCR:")
+        XCTAssertEqual(OcrTask.table.prompt, "Table Recognition:")
+        XCTAssertEqual(OcrTask.formula.prompt, "Formula Recognition:")
+        XCTAssertTrue(OcrTask.automatic.requiresMllm)
+        XCTAssertTrue(OcrTask.table.requiresMllm)
+        XCTAssertTrue(OcrTask.formula.requiresMllm)
+        XCTAssertFalse(OcrTask.text.requiresMllm)
+    }
+
+    func testAutomaticOcrDetectsWholeFormulaWithoutPromotingQuotedProse() {
+        let raw = #"\(\sigma(\mathbf{z})_i = \frac{e^{z_i}}{\sum_{j=1}^K e^{z_j}}\)"#
+        XCTAssertEqual(
+            MllmOcrEngine.automaticFormula(from: raw),
+            #"\sigma(\mathbf{z})_i = \frac{e^{z_i}}{\sum_{j=1}^K e^{z_j}}"#,
+        )
+        XCTAssertEqual(
+            MllmOcrEngine.automaticFormula(from: #"\frac{a}{b} = c"#),
+            #"\frac{a}{b} = c"#,
+        )
+        XCTAssertEqual(MllmOcrEngine.automaticFormula(from: #"$$E = mc^2$$"#), "E = mc^2")
+        XCTAssertEqual(MllmOcrEngine.automaticFormula(from: #"\(x_1 + x_2\)"#), "x_1 + x_2")
+        XCTAssertNil(MllmOcrEngine.automaticFormula(from: #"公式为 \(\frac{a}{b}\)，其中 a 和 b 为常数。"#))
+        XCTAssertNil(MllmOcrEngine.automaticFormula(from: "AuraShot 支持普通文本识别。"))
+    }
+
+    func testAutomaticOcrOnlyPromotesTwoDimensionalTables() throws {
+        let table = "<fcel>Name<fcel>Score<nl><fcel>Alice<fcel>98<nl><fcel>Bob<fcel>95<nl>"
+        let markdown = try MllmOcrEngine.markdownTable(from: table)
+        XCTAssertEqual(MllmOcrEngine.automaticMarkdownTable(from: table), markdown)
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(
+            from: "<fcel>AuraShot OCR 2026 中文识别<nl>",
+        ))
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(
+            from: "<fcel>第一行<nl><fcel>第二行<nl>",
+        ))
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(from: "普通文本，没有表格结构"))
+    }
+
+    func testManualTableAcceptsSingleRowCellMarkers() throws {
+        let raw = "<fcel>Name<fcel>Score<nl>"
+        let expected = """
+        | Name | Score |
+        | --- | --- |
+        """
+        XCTAssertEqual(try MllmOcrEngine.markdownTable(from: raw), expected)
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(from: raw))
+    }
+
+    func testFormulaCleaningReturnsRawLatexWithoutFencesOrDelimiters() {
+        let raw = #"""
+        ```latex
+        \[
+        \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
+        \]
+        ```
+        """#
+        XCTAssertEqual(MllmOcrEngine.cleanFormula(raw), #"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}"#)
+        XCTAssertEqual(MllmOcrEngine.cleanFormula(#"$$x_1^2 + y_1^2$$"#), #"x_1^2 + y_1^2"#)
+        XCTAssertEqual(MllmOcrEngine.cleanFormula(#"\(E = mc^2\)"#), #"E = mc^2"#)
+    }
+
+    func testTableHTMLConvertsToEscapedMarkdown() throws {
+        let raw = #"""
+        ```html
+        表格如下：
+        <table>
+          <tr><th>Name</th><th>Role</th><th>Score</th></tr>
+          <tr><td>Alice</td><td>Eng|Core</td><td>98</td></tr>
+          <tr><td>Bob</td><td>First<br>Second</td><td>95&nbsp;pts</td></tr>
+        </table>
+        ```
+        """#
+        let expected = #"""
+        | Name | Role | Score |
+        | --- | --- | --- |
+        | Alice | Eng\|Core | 98 |
+        | Bob | First<br>Second | 95 pts |
+        """#
+        XCTAssertEqual(try MllmOcrEngine.markdownTable(from: raw), expected)
+    }
+
+    func testPaddleNativeCellMarkersConvertToMarkdown() throws {
+        let raw = "<fcel>观测站点<fcel>海拔<fcel>里程<nl>"
+            + "<fcel>松林入口<fcel>420▁m<fcel>0.0▁km<nl>"
+            + "<fcel>北岭垭口<fcel>1380▁m<fcel>8.2▁km<nl>"
+            + "<fcel>山脊终点<fcel>1640▁m<fcel>12.8▁km<nl>"
+        let expected = """
+        | 观测站点 | 海拔 | 里程 |
+        | --- | --- | --- |
+        | 松林入口 | 420 m | 0.0 km |
+        | 北岭垭口 | 1380 m | 8.2 km |
+        | 山脊终点 | 1640 m | 12.8 km |
+        """
+        XCTAssertEqual(try MllmOcrEngine.markdownTable(from: raw), expected)
+    }
+
+    func testTableHTMLExpandsRowAndColumnSpansWithoutShiftingCells() throws {
+        let raw = #"""
+        <table>
+          <tr><th>Name</th><th colspan="2">Result</th></tr>
+          <tr><td rowspan="2">Orchid</td><td>Qty</td><td>3</td></tr>
+          <tr><td>Total</td><td>42</td></tr>
+        </table>
+        """#
+        let expected = #"""
+        | Name | Result |  |
+        | --- | --- | --- |
+        | Orchid | Qty | 3 |
+        |  | Total | 42 |
+        """#
+        XCTAssertEqual(try MllmOcrEngine.markdownTable(from: raw), expected)
+    }
+
+    func testTableConversionRejectsNonTableModelOutput() {
+        XCTAssertThrowsError(try MllmOcrEngine.markdownTable(from: "not a table")) { error in
+            guard case OcrError.invalidStructuredResult = error else {
+                return XCTFail("unexpected error: \(error)")
+            }
+        }
+    }
+
     func testModelResolutionPrefers18AndSupports16() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("aurashot-model-test-\(UUID().uuidString)", isDirectory: true)

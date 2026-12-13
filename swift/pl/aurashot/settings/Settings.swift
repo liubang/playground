@@ -90,6 +90,8 @@ final class Settings {
         static let borderShadow = "output.borderShadow"
         static let filenamePattern = "save.filenamePattern"
         static let ocrProvider = "ocr.provider"
+        static let ocrTask = "ocr.task"
+        static let ocrTaskAutomaticMigration = "ocr.task.automaticMigration.v1"
         static let ocrWindowFrame = "ocr.windowFrame"
         static let ocrSplitRatio = "ocr.splitRatio"
         static let ocrAlwaysOnTop = "ocr.alwaysOnTop"
@@ -104,7 +106,16 @@ final class Settings {
 
     private let defaults = UserDefaults.standard
 
-    private init() {}
+    private init() {
+        // Structured OCR used to require choosing text/table/formula for every
+        // kind of capture. Move existing users to automatic mode once; later
+        // manual choices remain persistent and are never overwritten again.
+        guard !defaults.bool(forKey: Key.ocrTaskAutomaticMigration) else { return }
+        defaults.set(true, forKey: Key.ocrTaskAutomaticMigration)
+        if defaults.string(forKey: Key.ocrTask) != nil {
+            defaults.set(OcrTask.automatic.rawValue, forKey: Key.ocrTask)
+        }
+    }
 
     // MARK: - Hotkeys
 
@@ -176,13 +187,20 @@ final class Settings {
 
     // MARK: - OCR engine
 
-    /// Apple Vision is the zero-setup default. Selecting mllm is an
-    /// explicit opt-in to loading the larger local model.
+    /// Apple Vision remains available for zero-setup plain-text OCR.
+    /// Automatic and structured tasks select the larger local model.
     var ocrProvider: OcrProvider {
         get {
             OcrProvider(rawValue: defaults.string(forKey: Key.ocrProvider) ?? "") ?? .vision
         }
         set { defaults.set(newValue.rawValue, forKey: Key.ocrProvider) }
+    }
+
+    var ocrTask: OcrTask {
+        get {
+            OcrTask(rawValue: defaults.string(forKey: Key.ocrTask) ?? "") ?? .automatic
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.ocrTask) }
     }
 
     var ocrWindowFrame: String? {

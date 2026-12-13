@@ -1,5 +1,6 @@
 #if AURASHOT_E2E
     import AppKit
+    import ImageIO
     import Vision
 
     /// LaunchServices-owned P0 acceptance probe. It uses the production
@@ -37,6 +38,8 @@
                 report["canvasLiveText"] = canvasLiveText
                 let ocr = try await verifyOcrPipeline()
                 report["ocr"] = ocr
+                let structuredOcr = try await verifyStructuredOcrPipeline()
+                report["structuredOcr"] = structuredOcr
                 report["success"] = true
                 try write(report, name: "status.json")
                 NSApp.terminate(nil)
@@ -189,16 +192,19 @@
             let oldRatio = Settings.shared.ocrSplitRatio
             let oldTop = Settings.shared.ocrAlwaysOnTop
             let oldProvider = Settings.shared.ocrProvider
+            let oldTask = Settings.shared.ocrTask
             defer {
                 Settings.shared.ocrWindowFrame = oldFrame
                 Settings.shared.ocrSplitRatio = oldRatio
                 Settings.shared.ocrAlwaysOnTop = oldTop
                 Settings.shared.ocrProvider = oldProvider
+                Settings.shared.ocrTask = oldTask
             }
             Settings.shared.ocrWindowFrame = nil
             Settings.shared.ocrSplitRatio = nil
             Settings.shared.ocrAlwaysOnTop = true
             Settings.shared.ocrProvider = .vision
+            Settings.shared.ocrTask = .text
 
             let image = try makeOcrFixture()
             try save(image, name: "ocr-input.png")
@@ -310,6 +316,203 @@
                 "imagePane": NSStringFromRect(imagePane),
                 "textPane": NSStringFromRect(textPane),
             ]
+        }
+
+        /// Optional real-model acceptance. The regular P0 suite stays lightweight;
+        /// passing --p0-table-image and --p0-formula-image additionally exercises
+        /// the production task popup, PaddleOCR-VL server, result mapping and the
+        /// actual copy button. Fixtures are caller-supplied screenshots, not mocks.
+        private func verifyStructuredOcrPipeline() async throws -> [String: Any] {
+            let tablePath = argument(named: "p0-table-image")
+            let formulaPath = argument(named: "p0-formula-image")
+            guard tablePath != nil || formulaPath != nil else {
+                return ["status": "skipped: structured OCR fixtures not supplied"]
+            }
+            guard let tablePath, let formulaPath else {
+                throw failure("表格和公式 E2E 图片必须同时提供")
+            }
+            let oldProvider = Settings.shared.ocrProvider
+            let oldTask = Settings.shared.ocrTask
+            let oldEnginePath = Settings.shared.ocrEnginePath
+            defer {
+                Settings.shared.ocrProvider = oldProvider
+                Settings.shared.ocrTask = oldTask
+                Settings.shared.ocrEnginePath = oldEnginePath
+            }
+            guard let bundledServer = Bundle.main.path(forResource: "mllm_server", ofType: nil) else {
+                throw failure("Debug bundle 缺少 mllm_server")
+            }
+            Settings.shared.ocrEnginePath = bundledServer
+            Settings.shared.ocrProvider = .vision
+            Settings.shared.ocrTask = .text
+
+            let tableImage = try loadImage(path: tablePath)
+            let formulaImage = try loadImage(path: formulaPath)
+            try save(tableImage, name: "ocr-table-input.png")
+            try save(formulaImage, name: "ocr-formula-input.png")
+            let controller = OcrResultWindowController.shared
+            controller.present(image: tableImage, scale: 1)
+            guard let window = NSApp.windows.first(where: { $0.title == "截图识字" }),
+                  let content = window.contentView,
+                  let taskPopup = findPopup(titles: OcrTask.allCases.map(\.displayName), in: content),
+                  let providerPopup = findPopup(titles: OcrProvider.allCases.map(\.displayName), in: content),
+                  let copyButton = findButton(toolTip: "⌘↩ 复制 · Esc 关闭", in: content)
+            else { throw failure("结构化 OCR 窗口控件不完整") }
+            try await waitForOcr(
+                stage: "表格初始 Vision", controller: controller,
+                taskPopup: taskPopup, copyButton: copyButton, content: content,
+            )
+            taskPopup.selectItem(withTitle: OcrTask.automatic.displayName)
+            taskPopup.sendAction(taskPopup.action, to: taskPopup.target)
+            guard Settings.shared.ocrTask == .automatic, !taskPopup.isEnabled else {
+                throw failure("表格自动任务下拉框动作未生效")
+            }
+            try await waitForOcr(
+                stage: "自动表格 Markdown", controller: controller,
+                taskPopup: taskPopup, copyButton: copyButton, content: content,
+            )
+            let markdown = controller.recognizedText
+            let markdownLines = markdown.components(separatedBy: "\n")
+            guard Settings.shared.ocrTask == .automatic,
+                  Settings.shared.ocrProvider == .mllm,
+                  providerPopup.selectedItem?.title == OcrProvider.mllm.displayName,
+                  copyButton.title == "复制 Markdown",
+                  controller.visibleBlocks.count == 1,
+                  controller.visibleBlocks[0].kind == .table,
+                  markdownLines.count == 5,
+                  markdownLines.allSatisfy({ $0.hasPrefix("| ") && $0.hasSuffix(" |") }),
+                  markdownLines[1].contains("---"),
+                  ["观测站点", "松林入口", "北岭垭口", "山脊终点", "1380 m", "12.8 km"]
+                  .allSatisfy({ markdown.contains($0) }),
+                  !markdown.contains("<fcel>"), !markdown.contains("<nl>"), !markdown.contains("▁")
+            else { throw failure("表格自动识别 UI/模型/Markdown 验收失败：\(markdown)") }
+            NSPasteboard.general.clearContents()
+            copyButton.sendAction(copyButton.action, to: copyButton.target)
+            let tableClipboard = NSPasteboard.general.string(forType: .string) ?? ""
+            guard tableClipboard == markdown else {
+                throw failure("复制 Markdown 按钮与结果不一致：\(tableClipboard)")
+            }
+            window.layoutIfNeeded()
+            content.layoutSubtreeIfNeeded()
+            try save(content, name: "ocr-table-result.png")
+
+            Settings.shared.ocrProvider = .vision
+            Settings.shared.ocrTask = .text
+            controller.present(image: formulaImage, scale: 1)
+            try await waitForOcr(
+                stage: "公式初始 Vision", controller: controller,
+                taskPopup: taskPopup, copyButton: copyButton, content: content,
+            )
+            taskPopup.selectItem(withTitle: OcrTask.automatic.displayName)
+            taskPopup.sendAction(taskPopup.action, to: taskPopup.target)
+            guard Settings.shared.ocrTask == .automatic, !taskPopup.isEnabled else {
+                throw failure("公式自动任务下拉框动作未生效")
+            }
+            try await waitForOcr(
+                stage: "自动公式 LaTeX", controller: controller,
+                taskPopup: taskPopup, copyButton: copyButton, content: content,
+            )
+            let latex = controller.recognizedText
+            window.layoutIfNeeded()
+            content.layoutSubtreeIfNeeded()
+            try save(content, name: "ocr-formula-result.png")
+            guard Settings.shared.ocrTask == .automatic,
+                  Settings.shared.ocrProvider == .mllm,
+                  providerPopup.selectedItem?.title == OcrProvider.mllm.displayName,
+                  copyButton.title == "复制 LaTeX",
+                  controller.visibleBlocks.count == 1,
+                  controller.visibleBlocks[0].kind == .formula,
+                  ["\\sigma", "\\frac", "\\sum"].allSatisfy({ latex.contains($0) }),
+                  latex.contains("z_i") || latex.contains("z_{i}"),
+                  latex.contains("z_j") || latex.contains("z_{j}"),
+                  !latex.hasPrefix("$$"), !latex.hasPrefix("\\["), !latex.hasPrefix("\\("),
+                  !latex.contains("```"), !latex.contains("<nl>"), !latex.contains("▁")
+            else { throw failure("公式自动识别 UI/模型/LaTeX 验收失败：\(latex)") }
+            NSPasteboard.general.clearContents()
+            copyButton.sendAction(copyButton.action, to: copyButton.target)
+            let formulaClipboard = NSPasteboard.general.string(forType: .string) ?? ""
+            guard formulaClipboard == latex else {
+                throw failure("复制 LaTeX 按钮与结果不一致：\(formulaClipboard)")
+            }
+            window.layoutIfNeeded()
+            content.layoutSubtreeIfNeeded()
+            try save(content, name: "ocr-formula-result.png")
+
+            Settings.shared.ocrTask = .automatic
+            try controller.present(image: makeOcrFixture(), scale: 1)
+            try await waitForOcr(
+                stage: "自动普通文本", controller: controller,
+                taskPopup: taskPopup, copyButton: copyButton, content: content,
+            )
+            let plainText = controller.recognizedText
+            guard Settings.shared.ocrTask == .automatic,
+                  copyButton.title == "复制文本" || copyButton.title == "复制 文本",
+                  controller.visibleBlocks.allSatisfy({ $0.kind == .text }),
+                  plainText.contains("AuraShot"), plainText.contains("OCR"),
+                  !plainText.hasPrefix("|")
+            else { throw failure("普通文本被自动模式误判：\(plainText)") }
+            NSPasteboard.general.clearContents()
+            copyButton.sendAction(copyButton.action, to: copyButton.target)
+            let plainClipboard = NSPasteboard.general.string(forType: .string) ?? ""
+            guard plainClipboard == plainText else {
+                throw failure("自动普通文本复制结果不一致：\(plainClipboard)")
+            }
+            return [
+                "status": "passed",
+                "table": [
+                    "provider": providerPopup.selectedItem?.title ?? "",
+                    "copyButton": "复制 Markdown",
+                    "markdown": markdown,
+                    "clipboard": tableClipboard,
+                ],
+                "formula": [
+                    "copyButton": "复制 LaTeX",
+                    "latex": latex,
+                    "clipboard": formulaClipboard,
+                ],
+                "plainText": [
+                    "copyButton": copyButton.title,
+                    "text": plainText,
+                    "clipboard": plainClipboard,
+                ],
+            ]
+        }
+
+        private func waitForOcr(
+            stage: String,
+            controller: OcrResultWindowController,
+            taskPopup: NSPopUpButton,
+            copyButton: NSButton,
+            content: NSView,
+        ) async throws {
+            for _ in 0 ..< 2400 where !taskPopup.isEnabled {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard taskPopup.isEnabled, copyButton.isEnabled, !controller.recognizedText.isEmpty else {
+                let status = labels(in: content).joined(separator: " | ")
+                try? save(content, name: "ocr-structured-failure.png")
+                throw failure("\(stage) 识别超时或失败：\(status)；结果：\(controller.recognizedText)")
+            }
+        }
+
+        private func labels(in view: NSView) -> [String] {
+            let own = (view as? NSTextField)?.stringValue
+            return (own.map { [$0] } ?? []) + view.subviews.flatMap(labels(in:))
+        }
+
+        private func argument(named name: String) -> String? {
+            let prefix = "--\(name)="
+            return CommandLine.arguments.first(where: { $0.hasPrefix(prefix) }).map {
+                String($0.dropFirst(prefix.count))
+            }
+        }
+
+        private func loadImage(path: String) throws -> CGImage {
+            let url = URL(fileURLWithPath: path)
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            else { throw failure("无法读取 E2E 图片：\(path)") }
+            return image
         }
 
         private func verifyLongImageOcr(controller: OcrResultWindowController) async throws -> [String: Any] {
@@ -494,6 +697,30 @@
             }
             for child in view.subviews {
                 if let match = findButton(named: title, in: child) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        private func findButton(toolTip: String, in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.toolTip == toolTip {
+                return button
+            }
+            for child in view.subviews {
+                if let match = findButton(toolTip: toolTip, in: child) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        private func findPopup(titles: [String], in view: NSView) -> NSPopUpButton? {
+            if let popup = view as? NSPopUpButton, popup.itemTitles == titles {
+                return popup
+            }
+            for child in view.subviews {
+                if let match = findPopup(titles: titles, in: child) {
                     return match
                 }
             }

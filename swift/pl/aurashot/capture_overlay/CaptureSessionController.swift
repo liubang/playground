@@ -56,7 +56,7 @@ final class CaptureSessionController {
         // tens-of-seconds model load. Start it NOW so the user's
         // selection drag runs in parallel with the boot; recognize()
         // joins the in-flight boot rather than booting twice.
-        if mode == .ocr, Settings.shared.ocrProvider == .mllm {
+        if mode == .ocr, Settings.shared.ocrProvider == .mllm || Settings.shared.ocrTask.requiresMllm {
             ocrEngine.prewarm()
         }
 

@@ -321,6 +321,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     private var statusLabel: NSTextField?
     private var statsLabel: NSTextField?
     private var providerPopup: NSPopUpButton?
+    private var taskPopup: NSPopUpButton?
     private var zoomPopup: NSPopUpButton?
     private var spinner: NSProgressIndicator?
     private var copyButton: NSButton?
@@ -328,6 +329,10 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     private var searchStatsLabel: NSTextField?
     private var topButton: NSButton?
     private var sourceImage: CGImage?
+    private var currentTask: OcrTask = .automatic
+    /// The concrete result kind in automatic mode; currentTask remains
+    /// `.automatic` so the user's mode selection is not silently rewritten.
+    private var resolvedTask: OcrTask = .text
     private var recognitionTask: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var blockRanges: [NSRange] = []
@@ -396,6 +401,11 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
 
     func present(image: CGImage, scale _: CGFloat) {
         sourceImage = image
+        currentTask = Settings.shared.ocrTask
+        resolvedTask = currentTask
+        if currentTask.requiresMllm, Settings.shared.ocrProvider != .mllm {
+            Settings.shared.ocrProvider = .mllm
+        }
         ensureWindow()
         guard let window else { return }
         previewView?.image = image
@@ -403,6 +413,8 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         previewView?.highlightedBlock = nil
         mappedText = ""
         providerPopup?.selectItem(at: OcrProvider.allCases.firstIndex(of: Settings.shared.ocrProvider) ?? 0)
+        taskPopup?.selectItem(at: OcrTask.allCases.firstIndex(of: currentTask) ?? 0)
+        copyButton?.title = "复制 \(currentTask.outputName)"
         textView?.string = ""
         blockRanges = []
         searchMatches = []
@@ -424,24 +436,27 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         }
         setPreviewZoom(image.height > image.width * 3 / 2 ? .fitWidth : .fitWindow)
         previewView?.scrollToBeginning()
-        startRecognition(provider: Settings.shared.ocrProvider)
+        startRecognition(provider: Settings.shared.ocrProvider, task: currentTask)
     }
 
-    private func startRecognition(provider: OcrProvider) {
+    private func startRecognition(provider: OcrProvider, task: OcrTask) {
         guard let image = sourceImage else { return }
         recognitionTask?.cancel()
         generation &+= 1
         let generation = generation
-        setBusy(true, text: provider == .vision ? "正在使用 Apple Vision 离线识别…" : "正在加载模型并识别（首次较慢）…")
+        setBusy(true, text: provider == .vision ? "正在使用 Apple Vision 离线识别…" : task.busyMessage)
         copyButton?.isEnabled = false
         recognitionTask = Task { [weak self] in
             do {
-                let engine: any OcrEngine = provider == .vision ? VisionOcrEngine() : MllmOcrEngine()
-                let result = try await engine.recognize(image)
+                let result: [OcrBlock] = if provider == .vision {
+                    try await VisionOcrEngine().recognize(image)
+                } else {
+                    try await MllmOcrEngine().recognize(image, task: task)
+                }
                 try Task.checkCancellation()
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == generation else { return }
-                    apply(result: result, provider: provider)
+                    apply(result: result, provider: provider, task: task)
                 }
             } catch is CancellationError {
                 return
@@ -455,18 +470,35 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         }
     }
 
-    private func apply(result: [OcrBlock], provider: OcrProvider) {
+    private func apply(result: [OcrBlock], provider: OcrProvider, task: OcrTask) {
         let layout = OcrTextMapper.layout(for: result)
         let text = layout.text
+        if task == .automatic {
+            if result.count == 1 {
+                switch result[0].kind {
+                case .table: resolvedTask = .table
+                case .formula: resolvedTask = .formula
+                case .text, .title, .figure: resolvedTask = .text
+                }
+            } else {
+                resolvedTask = .text
+            }
+        } else {
+            resolvedTask = task
+        }
+        let taskDescription = task == .automatic
+            ? "\(task.displayName) · \(resolvedTask.displayName)"
+            : task.displayName
         mappedText = text
         textView?.string = text
         visibleBlocks = result
         previewView?.blocks = result
         rebuildBlockRanges()
         setBusy(false, text: text.isEmpty
-            ? "\(provider.displayName) · 未识别到文字"
-            : "\(provider.displayName) · \(result.count) 个文本块")
+            ? "\(provider.displayName) · 未识别到内容"
+            : "\(provider.displayName) · \(taskDescription) · \(result.count) 个内容块")
         copyButton?.isEnabled = !text.isEmpty
+        copyButton?.title = "复制 \(resolvedTask.outputName)"
         updateStats()
         updateSearch(selectFirst: false)
         if Settings.shared.ocrSplitRatio == nil, text.count > 4000 {
@@ -597,6 +629,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         statusLabel?.textColor = failed ? .systemRed : .secondaryLabelColor
         statusLabel?.toolTip = text
         providerPopup?.isEnabled = !busy
+        taskPopup?.isEnabled = !busy
         if busy {
             spinner?.startAnimation(nil)
         } else {
@@ -674,8 +707,26 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     @objc private func providerChanged(_ sender: NSPopUpButton) {
         guard OcrProvider.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
         let provider = OcrProvider.allCases[sender.indexOfSelectedItem]
+        if provider == .vision, currentTask.requiresMllm {
+            currentTask = .text
+            resolvedTask = .text
+            Settings.shared.ocrTask = .text
+            taskPopup?.selectItem(at: OcrTask.allCases.firstIndex(of: .text) ?? 0)
+        }
         Settings.shared.ocrProvider = provider
-        startRecognition(provider: provider)
+        startRecognition(provider: provider, task: currentTask)
+    }
+
+    @objc private func taskChanged(_ sender: NSPopUpButton) {
+        guard OcrTask.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        currentTask = OcrTask.allCases[sender.indexOfSelectedItem]
+        resolvedTask = currentTask
+        Settings.shared.ocrTask = currentTask
+        if currentTask.requiresMllm {
+            Settings.shared.ocrProvider = .mllm
+            providerPopup?.selectItem(at: OcrProvider.allCases.firstIndex(of: .mllm) ?? 0)
+        }
+        startRecognition(provider: Settings.shared.ocrProvider, task: currentTask)
     }
 
     @objc private func topChanged(_ sender: NSButton) {
@@ -699,7 +750,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
-        statusLabel?.stringValue = "已复制\(range.length > 0 ? "选中文本" : "全文")（\(text.count) 字）"
+        statusLabel?.stringValue = "已复制\(range.length > 0 ? "选中内容" : resolvedTask.outputName)（\(text.count) 字）"
         statusLabel?.textColor = .systemGreen
     }
 
@@ -736,6 +787,10 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         spinner.controlSize = .small
         self.spinner = spinner
 
+        let taskMenu = NSPopUpButton(title: "", target: self, action: #selector(taskChanged(_:)))
+        taskMenu.addItems(withTitles: OcrTask.allCases.map(\.displayName))
+        taskMenu.toolTip = "自动判断普通文本、表格和公式；也可以手动指定类型"
+        taskPopup = taskMenu
         let popup = NSPopUpButton(title: "", target: self, action: #selector(providerChanged(_:)))
         popup.addItems(withTitles: OcrProvider.allCases.map(\.displayName))
         providerPopup = popup
@@ -746,7 +801,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         let top = NSButton(checkboxWithTitle: "置顶", target: self, action: #selector(topChanged(_:)))
         top.font = .systemFont(ofSize: 12)
         topButton = top
-        let topLine = NSStackView(views: [title, status, spinner, NSView(), zoom, top, popup])
+        let topLine = NSStackView(views: [title, status, spinner, NSView(), zoom, top, taskMenu, popup])
         topLine.orientation = .horizontal
         topLine.alignment = .centerY
         topLine.distribution = .fill
@@ -805,7 +860,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         text.delegate = self
         scroll.documentView = text
         textView = text
-        let textPane = labeledPane(title: "可编辑文本", body: scroll)
+        let textPane = labeledPane(title: "可编辑结果（文本 / Markdown / LaTeX）", body: scroll)
 
         let split = NSSplitView()
         split.isVertical = true
@@ -834,7 +889,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         previous.toolTip = "上一个匹配"
         let next = NSButton(title: "↓", target: self, action: #selector(nextMatch(_:)))
         next.toolTip = "下一个匹配"
-        let copy = NSButton(title: "复制文本", target: self, action: #selector(copyText))
+        let copy = NSButton(title: "复制 \(currentTask.outputName)", target: self, action: #selector(copyText))
         copy.bezelStyle = .rounded
         copy.font = .systemFont(ofSize: 13, weight: .semibold)
         copy.toolTip = "⌘↩ 复制 · Esc 关闭"

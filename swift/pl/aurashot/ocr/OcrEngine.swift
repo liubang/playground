@@ -4,6 +4,71 @@ import Foundation
 /// One recognized block of content. `rect` is always in image pixel
 /// coordinates (CGImage space), device-independent — the output layer
 /// converts to points via the screen's backingScaleFactor.
+/// Recognition task selected in the result window. Structured tasks always
+/// use PaddleOCR-VL: Apple Vision supplies text geometry, but cannot recover
+/// table cells or mathematical notation faithfully.
+enum OcrTask: String, CaseIterable, Sendable {
+    case automatic
+    case text
+    case table
+    case formula
+
+    var displayName: String {
+        switch self {
+        case .automatic: "自动识别"
+        case .text: "普通文本"
+        case .table: "表格 → Markdown"
+        case .formula: "公式 → LaTeX"
+        }
+    }
+
+    /// Task prefixes are part of PaddleOCR-VL's training contract.
+    var prompt: String {
+        switch self {
+        case .automatic, .text: "OCR:"
+        case .table: "Table Recognition:"
+        case .formula: "Formula Recognition:"
+        }
+    }
+
+    var maxTokens: Int {
+        switch self {
+        case .automatic, .text, .formula: 2048
+        case .table: 4096
+        }
+    }
+
+    var requiresMllm: Bool {
+        self != .text
+    }
+
+    var outputName: String {
+        switch self {
+        case .automatic: "结果"
+        case .text: "文本"
+        case .table: "Markdown"
+        case .formula: "LaTeX"
+        }
+    }
+
+    var blockKind: OcrBlock.Kind {
+        switch self {
+        case .automatic, .text: .text
+        case .table: .table
+        case .formula: .formula
+        }
+    }
+
+    var busyMessage: String {
+        switch self {
+        case .automatic: "正在自动判断文本、表格或公式（首次较慢）…"
+        case .text: "正在加载模型并识别（首次较慢）…"
+        case .table: "正在识别表格并生成 Markdown（首次较慢）…"
+        case .formula: "正在识别公式并生成 LaTeX（首次较慢）…"
+        }
+    }
+}
+
 struct OcrBlock: Sendable {
     enum Kind: Sendable {
         case text
