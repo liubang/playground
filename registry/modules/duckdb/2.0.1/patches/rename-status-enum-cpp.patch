@@ -1,0 +1,6 @@
+diff --git a/src/main/http/http_retry_budget.cpp b/src/main/http/http_retry_budget.cpp
+--- a/src/main/http/http_retry_budget.cpp
++++ b/src/main/http/http_retry_budget.cpp
+@@ -172,1 +172,1 @@
+-	if (owner != HTTPRetryOutcomeOwner::STATUS) {
++	if (owner != HTTPRetryOutcomeOwner::HTTP_STATUS) {

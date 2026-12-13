@@ -1,0 +1,6 @@
+diff --git a/test/common/test_http_retry_budget.cpp b/test/common/test_http_retry_budget.cpp
+--- a/test/common/test_http_retry_budget.cpp
++++ b/test/common/test_http_retry_budget.cpp
+@@ -508,1 +508,1 @@
+-		                       explicit_protocol ? HTTPRetryOutcomeOwner::COORDINATOR : HTTPRetryOutcomeOwner::STATUS);
++		                       explicit_protocol ? HTTPRetryOutcomeOwner::COORDINATOR : HTTPRetryOutcomeOwner::HTTP_STATUS);

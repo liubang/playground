@@ -1,0 +1,16 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -21,4 +21,8 @@
+-DUCKDB_SYSTEM_COPTS = select({
+-    "@platforms//os:linux": ["-pthread"],
+-    "//conditions:default": [],
+-})
++# Bazel fastbuild does not define NDEBUG. Without it, DuckDB falls back to
++# <cassert>, but the assertion-only helpers are gated on D_ASSERT_IS_ENABLED,
++# causing GCC to compile references to functions that were not declared.
++# Match upstream release builds by disabling those assertions explicitly.
++DUCKDB_SYSTEM_COPTS = select({
++    "@platforms//os:linux": ["-DNDEBUG", "-pthread"],
++    "//conditions:default": ["-DNDEBUG"],
++})

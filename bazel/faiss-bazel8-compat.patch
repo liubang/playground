@@ -80,7 +80,7 @@ diff --git a/faiss/BUILD.bazel b/faiss/BUILD.bazel
 new file mode 100644
 --- /dev/null
 +++ b/faiss/BUILD.bazel
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,244 @@
 +load("@rules_cc//cc:defs.bzl", "cc_library")
 +
 +package(default_visibility = ["//visibility:public"])
@@ -200,6 +200,7 @@ new file mode 100644
 +        "-mfma",
 +        "-mf16c",
 +        "-mpopcnt",
++        "-mbmi2",
 +        "-DCOMPILE_SIMD_AVX2",
 +    ],
 +    includes = [".."],
@@ -223,6 +224,7 @@ new file mode 100644
 +        "-mfma",
 +        "-mf16c",
 +        "-mpopcnt",
++        "-mbmi2",
 +        "-DCOMPILE_SIMD_AVX2",
 +        "-DCOMPILE_SIMD_AVX512",
 +    ],
@@ -253,6 +255,7 @@ new file mode 100644
 +        "-mavx512fp16",
 +        "-mavx512bf16",
 +        "-mpopcnt",
++        "-mbmi2",
 +        "-DCOMPILE_SIMD_AVX2",
 +        "-DCOMPILE_SIMD_AVX512",
 +        "-DCOMPILE_SIMD_AVX512_VPOPCNT",

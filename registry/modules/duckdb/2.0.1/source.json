@@ -4,6 +4,11 @@
   "integrity": "sha256-Herp1JF70GnEbCXG3b5Rou8GzHwS5qEBMq9PoPuDShQ=",
   "patch_strip": 1,
   "patches": {
-    "add-build.patch": "sha256-8wclxJPDqQ+vc7KyGGvF2XM2fQDkiOk7OPpuPu224eM="
+    "add-build.patch": "sha256-8wclxJPDqQ+vc7KyGGvF2XM2fQDkiOk7OPpuPu224eM=",
+    "disable-fastbuild-asserts.patch": "sha256-ILRSqxQrzydx9tDA8edhusBqJagckza4krfFo2K28DU=",
+    "rename-status-enum-header.patch": "sha256-kAoG48jMpiukuhWIFL9Aw43vAZ52r4+jn11q52HsuQY=",
+    "rename-status-enum-cpp.patch": "sha256-++g5cpQ8ppMB8yDkz7TjezbQHsPElinQ1Y8qPrkLniI=",
+    "rename-status-enum-util.patch": "sha256-LstZpKKD0jZI3MQ8aJ5xhYBqOFDtoEUR77kM3Z9y5So=",
+    "rename-status-enum-test.patch": "sha256-jem8iqssu7w/8N8uBm+J3ZJ5EyVO8HMrSnIV+BHG5fg="
   }
 }

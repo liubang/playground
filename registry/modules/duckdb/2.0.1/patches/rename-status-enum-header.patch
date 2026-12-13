@@ -1,0 +1,9 @@
+diff --git a/src/include/duckdb/main/http/http_retry_budget.hpp b/src/include/duckdb/main/http/http_retry_budget.hpp
+--- a/src/include/duckdb/main/http/http_retry_budget.hpp
++++ b/src/include/duckdb/main/http/http_retry_budget.hpp
+@@ -105,1 +105,1 @@
+-	STATUS,
++	HTTP_STATUS,
+@@ -139,1 +139,1 @@
+-	                                    HTTPRetryOutcomeOwner owner = HTTPRetryOutcomeOwner::STATUS);
++	                                    HTTPRetryOutcomeOwner owner = HTTPRetryOutcomeOwner::HTTP_STATUS);

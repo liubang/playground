@@ -1,0 +1,6 @@
+diff --git a/src/common/enum_util.cpp b/src/common/enum_util.cpp
+--- a/src/common/enum_util.cpp
++++ b/src/common/enum_util.cpp
+@@ -3050,1 +3050,1 @@
+-		{ static_cast<uint32_t>(HTTPRetryOutcomeOwner::STATUS), "STATUS" },
++		{ static_cast<uint32_t>(HTTPRetryOutcomeOwner::HTTP_STATUS), "STATUS" },
