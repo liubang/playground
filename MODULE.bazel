@@ -22,8 +22,8 @@ module(
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_license", version = "1.0.0")
-bazel_dep(name = "rules_shell", version = "0.8.0")
-bazel_dep(name = "rules_pkg", version = "1.1.0")
+bazel_dep(name = "rules_shell", version = "0.10.0")
+bazel_dep(name = "rules_pkg", version = "1.4.0")
 
 # Hedron's Compile Commands Extractor for Bazel
 # https://github.com/hedronvision/bazel-compile-commands-extractor
@@ -40,8 +40,8 @@ git_override(
 
 # apple support
 bazel_dep(name = "apple_support", version = "2.13.0", repo_name = "build_bazel_apple_support")
-bazel_dep(name = "rules_swift", version = "4.1.0")
-bazel_dep(name = "rules_apple", version = "5.1.0")
+bazel_dep(name = "rules_swift", version = "4.4.0")
+bazel_dep(name = "rules_apple", version = "5.5.0")
 
 # highlight.js (common-languages bundle) for //swift/pl/loom's code-block
 # syntax highlighting — the same engine and version the WebUI uses
@@ -57,8 +57,8 @@ highlight_js(
 )
 
 # foreign cc
-bazel_dep(name = "rules_cc", version = "0.2.28")
-bazel_dep(name = "rules_foreign_cc", version = "0.15.1")
+bazel_dep(name = "rules_cc", version = "0.2.30")
+bazel_dep(name = "rules_foreign_cc", version = "0.17.0")
 
 # deps for c/cpp
 bazel_dep(name = "abseil-cpp", version = "20260817.0")
@@ -82,8 +82,14 @@ bazel_dep(name = "rules_proto_grpc_python", version = "5.8.0")
 bazel_dep(name = "rules_proto_grpc_java", version = "5.8.0")
 bazel_dep(name = "rules_proto_grpc_go", version = "5.8.0")
 bazel_dep(name = "grpc-java", version = "1.84.0")
+
+# Keep protobuf at 35.1 until brpc supports the newer internal protobuf API.
+# brpc's NonreflectableMessage constructs ClassDataFull directly; protobuf 36.2
+# exposes incompatible ClassDataFull layouts across fastbuild targets. C++ tests
+# pass on 36.2 but `bazel build //...` fails when building brpc binaries.
+# grpc 1.86.0 and the rest of the module graph are compatible with 35.1.
 bazel_dep(name = "protobuf", version = "35.1")
-bazel_dep(name = "grpc", version = "1.85.4")
+bazel_dep(name = "grpc", version = "1.86.0")
 bazel_dep(name = "envoy_api", version = "0.0.0-20261109-0a161d3")
 
 # Keep googleapis on the release expected by grpc/envoy while pinning envoy_api
@@ -125,23 +131,23 @@ override_repo(
 
 ## math
 bazel_dep(name = "openblas", version = "0.3.28")
-bazel_dep(name = "eigen", version = "5.0.1.bcr.1")
-bazel_dep(name = "openssl", version = "3.5.5.bcr.0")
-bazel_dep(name = "fmt", version = "12.1.0")
-bazel_dep(name = "bzip2", version = "1.0.8.bcr.3")
-bazel_dep(name = "zlib", version = "1.3.2")
-bazel_dep(name = "zstd", version = "1.5.7")
-bazel_dep(name = "curl", version = "8.11.0.bcr.5")
-bazel_dep(name = "onetbb", version = "2022.3.0")
+bazel_dep(name = "eigen", version = "5.0.1.bcr.5")
+bazel_dep(name = "openssl", version = "4.1.1.bcr.1")
+bazel_dep(name = "fmt", version = "12.2.1")
+bazel_dep(name = "bzip2", version = "1.0.8.bcr.5")
+bazel_dep(name = "zlib", version = "1.4")
+bazel_dep(name = "zstd", version = "1.6.0")
+bazel_dep(name = "curl", version = "8.23.0")
+bazel_dep(name = "onetbb", version = "2023.2.0")
 bazel_dep(name = "crc32c", version = "1.1.2")
 bazel_dep(name = "snappy", version = "1.2.2.bcr.3")
 bazel_dep(name = "lemon", version = "3.42.0")
-bazel_dep(name = "sqlite3", version = "3.51.2.bcr.1")
-bazel_dep(name = "simdjson", version = "4.6.0")
+bazel_dep(name = "sqlite3", version = "3.54.1")
+bazel_dep(name = "simdjson", version = "5.4.0")
 bazel_dep(name = "simdutf", version = "9.4.0")
 bazel_dep(name = "duckdb", version = "2.0.1")
 bazel_dep(name = "spdlog", version = "1.17.0")
-bazel_dep(name = "gflags", version = "2.2.2.bcr.1")
+bazel_dep(name = "gflags", version = "2.3.1.bcr.1")
 bazel_dep(name = "glog", version = "0.7.1.bcr.2")
 
 # Apache bRPC
@@ -171,21 +177,21 @@ archive_override(
 )
 
 # Facebook AI Similarity Search (CPU-only)
-bazel_dep(name = "faiss", version = "1.14.1")
+bazel_dep(name = "faiss", version = "1.16.1")
 archive_override(
     module_name = "faiss",
-    integrity = "sha256-AhbTjYxcRgQzgVty083mcl6qXVdwV2J3oqvAH/xBTSA=",
+    integrity = "sha256-pSt2smSMEpwNdx7CgdXjyey46R6ie0Fp7GhF50hVfW0=",
     patch_strip = 1,
     patches = [
         "//bazel:faiss-bazel8-compat.patch",
     ],
-    strip_prefix = "faiss-1.14.1",
-    urls = ["https://github.com/facebookresearch/faiss/archive/refs/tags/v1.14.1.tar.gz"],
+    strip_prefix = "faiss-1.16.1",
+    urls = ["https://github.com/facebookresearch/faiss/archive/refs/tags/v1.16.1.tar.gz"],
 )
 
 bazel_dep(name = "isa-l", version = "2.31")
 bazel_dep(name = "xxhash", version = "0.8.3.bcr.1")
-bazel_dep(name = "magic_enum", version = "0.9.7")
+bazel_dep(name = "magic_enum", version = "0.9.8")
 
 # Roaring bitmaps (C library + C++ headers). Upstream ships no Bazel support,
 # so the local registry provides the module plus a BUILD file patch — see
@@ -196,8 +202,8 @@ bazel_dep(name = "croaring", version = "5.2.2")
 # the original yanyiwu/cpp-jieba repository was deleted — cpp/pl/minisearch/DESIGN.md §15-4).
 # Served by the local registry together with its darts-clone dependency.
 bazel_dep(name = "jieba_cpp", version = "0.1.0")
-bazel_dep(name = "proxygen", version = "2025.02.10.00.bcr.1")
-bazel_dep(name = "folly", version = "2025.01.13.00.bcr.6")
+bazel_dep(name = "proxygen", version = "2026.08.31.00")
+bazel_dep(name = "folly", version = "2026.08.31.00")
 bazel_dep(name = "double-conversion", version = "3.4.0")
 bazel_dep(name = "fast_float", version = "8.2.4")
 
@@ -209,45 +215,45 @@ single_version_override(
     version = "0.3.113.bcr.1",
 )
 
-bazel_dep(name = "pybind11_bazel", version = "3.0.1")
+bazel_dep(name = "pybind11_bazel", version = "3.0.3")
 
 # boost
 
-bazel_dep(name = "boost.crc", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.scope", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.date_time", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.mpl", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.parameter", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.utility", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.algorithm", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.container", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.conversion", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.filesystem", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.thread", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.variant", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.lexical_cast", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.optional", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.bind", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.assert", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.config", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.core", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.detail", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.function", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.integer", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.iterator", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.iostreams", version = "1.90.0.bcr.2")
-bazel_dep(name = "boost.asio", version = "1.90.0.bcr.1")
-bazel_dep(name = "boost.mysql", version = "1.90.0.bcr.1")
+bazel_dep(name = "boost.crc", version = "1.92.0")
+bazel_dep(name = "boost.scope", version = "1.92.0")
+bazel_dep(name = "boost.date_time", version = "1.92.0")
+bazel_dep(name = "boost.mpl", version = "1.92.0")
+bazel_dep(name = "boost.parameter", version = "1.92.0")
+bazel_dep(name = "boost.utility", version = "1.92.0")
+bazel_dep(name = "boost.algorithm", version = "1.92.0")
+bazel_dep(name = "boost.container", version = "1.92.0.bcr.1")
+bazel_dep(name = "boost.conversion", version = "1.92.0")
+bazel_dep(name = "boost.filesystem", version = "1.92.0")
+bazel_dep(name = "boost.thread", version = "1.92.0")
+bazel_dep(name = "boost.variant", version = "1.92.0")
+bazel_dep(name = "boost.lexical_cast", version = "1.92.0")
+bazel_dep(name = "boost.optional", version = "1.92.0")
+bazel_dep(name = "boost.bind", version = "1.92.0")
+bazel_dep(name = "boost.assert", version = "1.92.0")
+bazel_dep(name = "boost.config", version = "1.92.0")
+bazel_dep(name = "boost.core", version = "1.92.0")
+bazel_dep(name = "boost.detail", version = "1.92.0")
+bazel_dep(name = "boost.function", version = "1.92.0")
+bazel_dep(name = "boost.integer", version = "1.92.0")
+bazel_dep(name = "boost.iterator", version = "1.92.0")
+bazel_dep(name = "boost.iostreams", version = "1.92.0")
+bazel_dep(name = "boost.asio", version = "1.92.0")
+bazel_dep(name = "boost.mysql", version = "1.92.0")
 
 # for test
-bazel_dep(name = "catch2", version = "3.13.0", dev_dependency = True)
-bazel_dep(name = "googletest", version = "1.18.0", dev_dependency = True)
-bazel_dep(name = "google_benchmark", version = "1.9.5", dev_dependency = True)
+bazel_dep(name = "catch2", version = "3.16.1", dev_dependency = True)
+bazel_dep(name = "googletest", version = "1.18.0.bcr.1", dev_dependency = True)
+bazel_dep(name = "google_benchmark", version = "1.10.0", dev_dependency = True)
 bazel_dep(name = "nanobench", version = "4.3.11", dev_dependency = True)
 
 # bison and flex
 bazel_dep(name = "rules_m4", version = "0.3.bcr.1")
-bazel_dep(name = "rules_bison", version = "0.4.bcr.1")
+bazel_dep(name = "rules_bison", version = "0.4.bcr.2")
 bazel_dep(name = "rules_flex", version = "0.4.1")
 
 bison = use_extension(
@@ -285,7 +291,7 @@ bazel_dep(name = "ragel", version = "7.0.1")
 ###################################################################################################
 bazel_dep(name = "rules_java", version = "9.9.0")
 bazel_dep(name = "rules_jvm_external", version = "7.2")
-bazel_dep(name = "contrib_rules_jvm", version = "0.33.0")
+bazel_dep(name = "contrib_rules_jvm", version = "0.35.0")
 
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
 maven.install(
@@ -328,8 +334,8 @@ use_repo(maven, "maven")
 ###################################################################################################
 # for go
 ###################################################################################################
-bazel_dep(name = "rules_go", version = "0.63.0")
-bazel_dep(name = "gazelle", version = "0.54.0")
+bazel_dep(name = "rules_go", version = "0.66.0")
+bazel_dep(name = "gazelle", version = "0.55.0")
 
 go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
 go_sdk.download(version = "1.27.1")
@@ -385,7 +391,7 @@ use_repo(
 ###################################################################################################
 #  python
 ###################################################################################################
-bazel_dep(name = "rules_python", version = "2.4.5")
+bazel_dep(name = "rules_python", version = "2.5.2")
 
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
 python.toolchain(
@@ -427,10 +433,10 @@ use_repo(pip, "pip")
 # 不影响编译）；JS/CSS/HTML 用 nodejs+prettier（multitool 锁定版本）；
 # Java 用 maven 的 google-java-format；Starlark 用 buildifier_prebuilt。
 ###################################################################################################
-bazel_dep(name = "aspect_rules_lint", version = "2.7.2", dev_dependency = True)
+bazel_dep(name = "aspect_rules_lint", version = "2.9.1", dev_dependency = True)
 bazel_dep(name = "rules_multitool", version = "1.11.1", dev_dependency = True)
-bazel_dep(name = "buildifier_prebuilt", version = "8.5.1.3", dev_dependency = True)
-bazel_dep(name = "toolchains_llvm", version = "1.8.0", dev_dependency = True)
+bazel_dep(name = "buildifier_prebuilt", version = "10.3.0.1", dev_dependency = True)
+bazel_dep(name = "toolchains_llvm", version = "1.14.0", dev_dependency = True)
 
 multitool = use_extension("@rules_multitool//multitool:extension.bzl", "multitool")
 multitool.hub(lockfile = "//tools/format:multitool.lock.json")

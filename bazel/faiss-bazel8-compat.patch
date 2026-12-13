@@ -5,7 +5,7 @@ new file mode 100644
 @@ -0,0 +1,9 @@
 +module(
 +    name = "faiss",
-+    version = "1.14.1",
++    version = "1.16.1",
 +    compatibility_level = 1,
 +)
 +
@@ -29,7 +29,7 @@ diff --git a/bazel/omp_stub/omp.h b/bazel/omp_stub/omp.h
 new file mode 100644
 --- /dev/null
 +++ b/bazel/omp_stub/omp.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,31 @@
 +// OpenMP stub for platforms without native OpenMP support (e.g. Apple Clang).
 +// Provides no-op implementations so faiss compiles in single-threaded mode.
 +#ifndef OMP_STUB_H_
@@ -52,6 +52,7 @@ new file mode 100644
 +typedef int omp_lock_t;
 +static inline void omp_init_lock(omp_lock_t* l) { (void)l; }
 +static inline void omp_set_lock(omp_lock_t* l) { (void)l; }
++static inline int omp_test_lock(omp_lock_t* l) { (void)l; return 1; }
 +static inline void omp_unset_lock(omp_lock_t* l) { (void)l; }
 +static inline void omp_destroy_lock(omp_lock_t* l) { (void)l; }
 +
@@ -79,7 +80,7 @@ diff --git a/faiss/BUILD.bazel b/faiss/BUILD.bazel
 new file mode 100644
 --- /dev/null
 +++ b/faiss/BUILD.bazel
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,241 @@
 +load("@rules_cc//cc:defs.bzl", "cc_library")
 +
 +package(default_visibility = ["//visibility:public"])
@@ -87,137 +88,74 @@ new file mode 100644
 +# =========================================================================
 +# 通用源文件 (不含 SIMD 特化)
 +# =========================================================================
-+FAISS_SRCS = [
-+    "AutoTune.cpp",
-+    "Clustering.cpp",
-+    "IVFlib.cpp",
-+    "Index.cpp",
-+    "Index2Layer.cpp",
-+    "IndexAdditiveQuantizer.cpp",
-+    "IndexBinary.cpp",
-+    "IndexBinaryFlat.cpp",
-+    "IndexBinaryFromFloat.cpp",
-+    "IndexBinaryHNSW.cpp",
-+    "IndexBinaryHash.cpp",
-+    "IndexBinaryIVF.cpp",
-+    "IndexFlat.cpp",
-+    "IndexFlatCodes.cpp",
-+    "IndexHNSW.cpp",
-+    "IndexIDMap.cpp",
-+    "IndexIVF.cpp",
-+    "IndexIVFAdditiveQuantizer.cpp",
-+    "IndexIVFFlat.cpp",
-+    "IndexIVFFlatPanorama.cpp",
-+    "IndexIVFPQ.cpp",
-+    "IndexIVFFastScan.cpp",
-+    "IndexIVFAdditiveQuantizerFastScan.cpp",
-+    "IndexIVFPQFastScan.cpp",
-+    "IndexIVFPQR.cpp",
-+    "IndexIVFRaBitQ.cpp",
-+    "IndexIVFRaBitQFastScan.cpp",
-+    "IndexIVFSpectralHash.cpp",
-+    "IndexLSH.cpp",
-+    "IndexNNDescent.cpp",
-+    "IndexLattice.cpp",
-+    "IndexNSG.cpp",
-+    "IndexPQ.cpp",
-+    "IndexFastScan.cpp",
-+    "IndexAdditiveQuantizerFastScan.cpp",
-+    "IndexIVFIndependentQuantizer.cpp",
-+    "IndexPQFastScan.cpp",
-+    "IndexPreTransform.cpp",
-+    "IndexRaBitQ.cpp",
-+    "IndexRaBitQFastScan.cpp",
-+    "IndexRefine.cpp",
-+    "IndexReplicas.cpp",
-+    "IndexRowwiseMinMax.cpp",
-+    "IndexScalarQuantizer.cpp",
-+    "IndexShards.cpp",
-+    "IndexShardsIVF.cpp",
-+    "IndexNeuralNetCodec.cpp",
-+    "MatrixStats.cpp",
-+    "MetaIndexes.cpp",
-+    "VectorTransform.cpp",
-+    "clone_index.cpp",
-+    "index_factory.cpp",
-+    "factory_tools.cpp",
-+    "impl/AuxIndexStructures.cpp",
-+    "impl/VisitedTable.cpp",
-+    "impl/ClusteringInitialization.cpp",
-+    "impl/CodePacker.cpp",
-+    "impl/CodePackerRaBitQ.cpp",
-+    "impl/IDSelector.cpp",
-+    "impl/FaissException.cpp",
-+    "impl/HNSW.cpp",
-+    "impl/NSG.cpp",
-+    "impl/PolysemousTraining.cpp",
-+    "impl/ProductQuantizer.cpp",
-+    "impl/pq_code_distance/pq_code_distance-generic.cpp",
-+    "impl/AdditiveQuantizer.cpp",
-+    "impl/RaBitQuantizer.cpp",
-+    "impl/RaBitQuantizerMultiBit.cpp",
-+    "impl/RaBitQStats.cpp",
-+    "impl/RaBitQUtils.cpp",
-+    "impl/ResidualQuantizer.cpp",
-+    "impl/LocalSearchQuantizer.cpp",
-+    "impl/ProductAdditiveQuantizer.cpp",
-+    "impl/ScalarQuantizer.cpp",
-+    "impl/scalar_quantizer/training.cpp",
-+    "impl/index_read.cpp",
-+    "impl/index_write.cpp",
-+    "impl/io.cpp",
-+    "impl/kmeans1d.cpp",
-+    "impl/lattice_Zn.cpp",
-+    "impl/mapped_io.cpp",
-+    "impl/pq4_fast_scan.cpp",
-+    "impl/pq4_fast_scan_search_1.cpp",
-+    "impl/pq4_fast_scan_search_qbs.cpp",
-+    "impl/residual_quantizer_encode_steps.cpp",
-+    "impl/zerocopy_io.cpp",
-+    "impl/NNDescent.cpp",
-+    "impl/Panorama.cpp",
-+    "impl/PanoramaStats.cpp",
-+    "invlists/BlockInvertedLists.cpp",
-+    "invlists/DirectMap.cpp",
-+    "invlists/InvertedLists.cpp",
-+    "invlists/InvertedListsIOHook.cpp",
-+    "invlists/OnDiskInvertedLists.cpp",
-+    "utils/Heap.cpp",
-+    "utils/NeuralNet.cpp",
-+    "utils/WorkerThread.cpp",
-+    "utils/distances.cpp",
-+    "utils/distances_simd.cpp",
-+    "utils/extra_distances.cpp",
-+    "utils/hamming.cpp",
-+    "utils/partitioning.cpp",
-+    "utils/quantize_lut.cpp",
-+    "utils/random.cpp",
-+    "utils/sorting.cpp",
-+    "utils/utils.cpp",
-+    "utils/simd_levels.cpp",
-+    "utils/distances_fused/avx512.cpp",
-+    "utils/distances_fused/distances_fused.cpp",
-+    "utils/distances_fused/simdlib_based.cpp",
++FAISS_ARCH_EXCLUDES = [
++    "**/*avx2*.cpp",
++    "**/*avx512*.cpp",
++    "**/*neon*.cpp",
++    "**/*sve*.cpp",
++    "**/*rvv*.cpp",
++    "**/*riscv*.cpp",
 +]
 +
-+FAISS_HEADERS = glob(
++FAISS_SRCS = glob(
 +    [
-+        "*.h",
-+        "impl/*.h",
-+        "impl/pq_code_distance/*.h",
-+        "impl/scalar_quantizer/*.h",
-+        "invlists/*.h",
-+        "utils/*.h",
-+        "utils/approx_topk/*.h",
-+        "utils/approx_topk_hamming/*.h",
-+        "utils/distances_fused/*.h",
-+        "utils/hamming_distance/*.h",
-+        "utils/simd_impl/*.h",
-+        "utils/transpose/*.h",
++        "*.cpp",
++        "cppcontrib/**/*.cpp",
++        "impl/**/*.cpp",
++        "invlists/*.cpp",
++        "utils/**/*.cpp",
++    ],
++    exclude = FAISS_ARCH_EXCLUDES + [
++        "gpu/**",
++        "gpu_metal/**",
++        "python/**",
++        "svs/**",
++        "IndexIVFRaBitQSSD.cpp",
++        "utils/distances_fused/simdlib_based.cpp",
++        "utils/simd_impl/distances_aarch64.cpp",
++        "invlists/DiskIOBackend.cpp",
++        "invlists/RaBitQSSDInvertedLists.cpp",
++    ],
++)
++
++FAISS_AVX2_SRCS = glob([
++    "impl/**/*avx2*.cpp",
++    "utils/**/*avx2*.cpp",
++])
++
++FAISS_AVX512_SRCS = glob(
++    [
++        "impl/**/*avx512*.cpp",
++        "utils/**/*avx512*.cpp",
 +    ],
 +    exclude = [
++        "**/*vpopcnt*.cpp",
++        "**/*spr*.cpp",
++    ],
++)
++FAISS_AVX512_VPOPCNT_SRCS = glob(["**/*avx512*vpopcnt*.cpp"])
++FAISS_AVX512_SPR_SRCS = glob(["**/*avx512*spr*.cpp"])
++FAISS_NEON_SRCS = glob([
++    "impl/**/*neon*.cpp",
++    "utils/**/*neon*.cpp",
++]) + ["utils/simd_impl/distances_aarch64.cpp"]
++FAISS_SVE_SRCS = glob([
++    "impl/**/*sve*.cpp",
++    "utils/**/*sve*.cpp",
++])
++FAISS_RVV_SRCS = glob([
++    "impl/**/*rvv*.cpp",
++    "impl/fast_scan/impl-riscv.cpp",
++    "utils/**/*rvv*.cpp",
++])
++
++FAISS_HEADERS = glob(
++    ["**/*.h"],
++    exclude = [
 +        "gpu/**",
++        "gpu_metal/**",
 +        "python/**",
++        "svs/**",
 +    ],
 +)
 +
@@ -226,10 +164,7 @@ new file mode 100644
 +# =========================================================================
 +cc_library(
 +    name = "faiss_simd_neon",
-+    srcs = [
-+        "impl/scalar_quantizer/sq-neon.cpp",
-+        "utils/simd_impl/distances_aarch64.cpp",
-+    ],
++    srcs = FAISS_NEON_SRCS,
 +    hdrs = FAISS_HEADERS,
 +    copts = ["-DCOMPILE_SIMD_ARM_NEON"],
 +    includes = [".."],
@@ -242,10 +177,7 @@ new file mode 100644
 +# =========================================================================
 +cc_library(
 +    name = "faiss_simd_sve",
-+    srcs = [
-+        "impl/pq_code_distance/pq_code_distance-sve.cpp",
-+        "utils/simd_impl/distances_arm_sve.cpp",
-+    ],
++    srcs = FAISS_SVE_SRCS,
 +    hdrs = FAISS_HEADERS,
 +    copts = [
 +        "-march=armv8.2-a+sve",
@@ -261,11 +193,7 @@ new file mode 100644
 +# =========================================================================
 +cc_library(
 +    name = "faiss_simd_avx2",
-+    srcs = [
-+        "impl/pq_code_distance/pq_code_distance-avx2.cpp",
-+        "impl/scalar_quantizer/sq-avx2.cpp",
-+        "utils/simd_impl/distances_avx2.cpp",
-+    ],
++    srcs = FAISS_AVX2_SRCS,
 +    hdrs = FAISS_HEADERS,
 +    copts = [
 +        "-mavx2",
@@ -284,11 +212,7 @@ new file mode 100644
 +# =========================================================================
 +cc_library(
 +    name = "faiss_simd_avx512",
-+    srcs = [
-+        "impl/pq_code_distance/pq_code_distance-avx512.cpp",
-+        "impl/scalar_quantizer/sq-avx512.cpp",
-+        "utils/simd_impl/distances_avx512.cpp",
-+    ],
++    srcs = FAISS_AVX512_SRCS,
 +    hdrs = FAISS_HEADERS,
 +    copts = [
 +        "-mavx512f",
@@ -305,6 +229,54 @@ new file mode 100644
 +    includes = [".."],
 +    deps = ["//bazel/omp_stub"],
 +    target_compatible_with = ["@platforms//cpu:x86_64"],
++)
++
++# =========================================================================
++# x86_64 AVX512 VPOPCNT / Sapphire Rapids SIMD
++# =========================================================================
++cc_library(
++    name = "faiss_simd_avx512_spr",
++    srcs = FAISS_AVX512_VPOPCNT_SRCS + FAISS_AVX512_SPR_SRCS,
++    hdrs = FAISS_HEADERS,
++    copts = [
++        "-mavx2",
++        "-mfma",
++        "-mf16c",
++        "-mavx512f",
++        "-mavx512cd",
++        "-mavx512vl",
++        "-mavx512dq",
++        "-mavx512bw",
++        "-mavx512vnni",
++        "-mavx512vpopcntdq",
++        "-mavx512bitalg",
++        "-mavx512fp16",
++        "-mavx512bf16",
++        "-mpopcnt",
++        "-DCOMPILE_SIMD_AVX2",
++        "-DCOMPILE_SIMD_AVX512",
++        "-DCOMPILE_SIMD_AVX512_VPOPCNT",
++        "-DCOMPILE_SIMD_AVX512_SPR",
++    ],
++    includes = [".."],
++    deps = ["//bazel/omp_stub"],
++    target_compatible_with = ["@platforms//cpu:x86_64"],
++)
++
++# =========================================================================
++# RISC-V RVV SIMD
++# =========================================================================
++cc_library(
++    name = "faiss_simd_rvv",
++    srcs = FAISS_RVV_SRCS,
++    hdrs = FAISS_HEADERS,
++    copts = [
++        "-march=rv64gcv",
++        "-DCOMPILE_SIMD_RISCV_RVV",
++    ],
++    includes = [".."],
++    deps = ["//bazel/omp_stub"],
++    target_compatible_with = ["@platforms//cpu:riscv64"],
 +)
 +
 +# =========================================================================
@@ -344,7 +316,9 @@ new file mode 100644
 +        "@platforms//cpu:x86_64": [
 +            ":faiss_simd_avx2",
 +            ":faiss_simd_avx512",
++            ":faiss_simd_avx512_spr",
 +        ],
++        "@platforms//cpu:riscv64": [":faiss_simd_rvv"],
 +        "//conditions:default": [],
 +    }),
 +)
