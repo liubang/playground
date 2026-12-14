@@ -92,6 +92,10 @@ build:macos --cxxopt=-Wno-error=unused-but-set-parameter
 # loom-desktop's info_plist), which is always desired.
 build --@rules_go//go/config:tags=production
 build --stamp
+# Require explicit __init__.py files for every module, including external
+# dependency targets such as rules_apple's Python tools. The module extension
+# in MODULE.bazel only covers targets owned by this module.
+build --incompatible_default_to_explicit_init_py=true
 
 # Legacy alias for CI/scripts written against the old flag layout — the
 # two settings above are already global; this config is a no-op keepalive
