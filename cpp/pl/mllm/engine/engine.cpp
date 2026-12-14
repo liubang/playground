@@ -50,6 +50,11 @@ struct Engine::Impl {
     std::unique_ptr<KVCache> cache;
     std::unique_ptr<ScratchArena> arena;
 
+    // Prompt whose K/V prefix is still present in `cache` after the previous
+    // text-only generation. Decode only appends K/V, so truncating back to a
+    // common token prefix is safe. Multimodal and ring requests invalidate it.
+    std::vector<int32_t> previous_prompt_tokens;
+
     // Ring (sliding-window) cache mode — mirrors Engine::Options.ring.
     bool ring = false;
 
@@ -390,7 +395,7 @@ bool Engine::has_vision() const noexcept {
     return impl_->vision_tower != nullptr;
 }
 
-Result<TensorView> Engine::RunPrefill(std::span<const int32_t> tokens) {
+Result<TensorView> Engine::RunPrefill(std::span<const int32_t> tokens, int64_t start_pos) {
     auto& impl = *impl_;
     const int32_t hidden = impl.config.hidden_size;
 
@@ -430,16 +435,17 @@ Result<TensorView> Engine::RunPrefill(std::span<const int32_t> tokens) {
             return s;
         }
 
+        const int64_t absolute_start = start_pos + chunk_start;
         // Ring mode + device KV: make room in the device window for this
         // chunk before the model appends (host caches compact themselves).
         if (impl.ring && impl.backend->HasDeviceKV()) {
-            if (auto s = EnsureDeviceKvRoom(impl, chunk_start, n); !s.ok()) {
+            if (auto s = EnsureDeviceKvRoom(impl, absolute_start, n); !s.ok()) {
                 return s;
             }
         }
 
         if (auto s =
-                impl.model->Prefill(batch, chunk_start, *impl.cache, *impl.backend, *impl.arena);
+                impl.model->Prefill(batch, absolute_start, *impl.cache, *impl.backend, *impl.arena);
             !s.ok()) {
             return s;
         }
@@ -721,6 +727,7 @@ Status Engine::GenerateStream(std::string_view prompt,
         return enc_result.status();
     }
     auto prompt_tokens = enc_result.value();
+    perf_ = PerfStats{};
 
     // Ring mode allows sequences longer than the cache: overflow is handled
     // by dropping the oldest tokens (sliding window). Strict mode rejects
@@ -731,18 +738,54 @@ Status Engine::GenerateStream(std::string_view prompt,
                              "prompt + max_tokens exceeds cache capacity");
     }
 
-    // Start from an empty cache (an Engine may be reused across calls).
-    impl.cache->Clear();
-
     auto t_start = Clock::now();
 
-    // Prefill. The returned hidden state belongs to the last prompt token
-    // and is used directly to sample the first generated token — the last
-    // prompt token must NOT be re-forwarded during decode.
+    // Reuse only the longest exact token prefix from the previous text-only
+    // prompt. Always leave at least the final prompt token for prefill: its
+    // hidden state is needed to sample the first output token, and retaining
+    // this invariant avoids storing hidden states across requests.
+    size_t cached_tokens = 0;
+    if (!impl.ring && prompt_tokens.size() > 1 && !impl.previous_prompt_tokens.empty()) {
+        const auto mismatch = std::mismatch(impl.previous_prompt_tokens.begin(),
+                                            impl.previous_prompt_tokens.end(),
+                                            prompt_tokens.begin(),
+                                            prompt_tokens.end());
+        cached_tokens =
+            std::min(static_cast<size_t>(mismatch.first - impl.previous_prompt_tokens.begin()),
+                     prompt_tokens.size() - 1);
+        // A low-overlap suffix still needs most of the prefill work. On Metal its
+        // different GEMM batch shape can also change greedy rounding, so keep
+        // low-reuse requests (notably translation-target switches) on the same
+        // full-prefill path as a fresh engine.
+        if (cached_tokens * 2 < prompt_tokens.size()) {
+            cached_tokens = 0;
+        }
+    }
+    if (cached_tokens > 0) {
+        if (auto s = impl.cache->Truncate(static_cast<int32_t>(cached_tokens)); !s.ok()) {
+            return s;
+        }
+    } else {
+        impl.previous_prompt_tokens.clear();
+        impl.cache->Clear();
+    }
+    perf_.cached_prompt_tokens = static_cast<int32_t>(cached_tokens);
+
+    // Prefill only the suffix after the reusable prefix. The returned hidden
+    // state belongs to the last prompt token and is used directly to sample
+    // the first generated token — it must NOT be re-forwarded during decode.
     auto prefill_start = Clock::now();
-    auto prefill_result = RunPrefill(prompt_tokens);
+    auto prefill_result =
+        RunPrefill(std::span<const int32_t>(prompt_tokens).subspan(cached_tokens), cached_tokens);
     if (!prefill_result.ok()) {
+        // A partial prefill may have overwritten only some layers. Never let a
+        // later request mistake that incomplete state for a valid prefix.
+        impl.previous_prompt_tokens.clear();
+        impl.cache->Clear();
         return prefill_result.status();
+    }
+    if (!impl.ring) {
+        impl.previous_prompt_tokens = prompt_tokens;
     }
     auto prefill_end = Clock::now();
     perf_.prefill_ms = elapsed_ms(prefill_start, prefill_end);
@@ -771,6 +814,7 @@ Status Engine::GenerateStream(const GenerateInput& input,
         return enc_result.status();
     }
     auto prompt_tokens = enc_result.value();
+    perf_ = PerfStats{};
 
     // Capacity estimate in physical rows: text tokens (minus placeholders)
     // plus the per-image merged-token counts.
@@ -789,6 +833,9 @@ Status Engine::GenerateStream(const GenerateInput& input,
                              "prompt (with images) + max_tokens exceeds cache capacity");
     }
 
+    // Visual embeddings and MRoPE positions are incompatible with the text
+    // prefix cache, even when the textual token sequences happen to match.
+    impl.previous_prompt_tokens.clear();
     impl.cache->Clear();
 
     auto t_start = Clock::now();

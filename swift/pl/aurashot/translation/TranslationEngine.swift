@@ -491,15 +491,119 @@ final class OpenAICompatibleTranslationEngine: TranslationEngine {
 @MainActor
 final class MllmTranslationEngine: TranslationEngine {
     static let shared = MllmTranslationEngine()
+    /// Translation prompts are bounded to small OCR chunks. Keeping the OCR
+    /// server's 8192-token reservation here would waste 288 MiB of FP32 KV
+    /// cache for Qwen2.5-3B before the first request. Plain-text chunks are
+    /// capped separately so prompt + max_tokens stays within this budget.
+    nonisolated static let serverContextSize = 4096
+
     private let server = MllmServerClient.translation
     private var idleTask: Task<Void, Never>?
+    private var prewarmTask: Task<Void, Never>?
+    private var warmedModel: String?
+    private var warmedTarget: TranslationTarget?
+    private var activeRequestCount = 0
+    private var memoryPressurePending = false
+    private var memoryPressureSource: (any DispatchSourceMemoryPressure)?
+
+    private init() {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .main,
+        )
+        source.setEventHandler { [weak self] in
+            Task { @MainActor in
+                self?.handleMemoryPressure()
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    nonisolated static func shouldPrewarm(provider: TranslationProvider, task: OcrTask, text: String) -> Bool {
+        provider == .local && task != .formula
+            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Starts loading while the user reads the OCR result, then performs one
+    /// tiny completion to materialize Metal kernels and the FP16 prefill cache.
+    /// A real translation joining an in-flight boot suppresses the extra warm-up
+    /// request, so an early click never pays for two completions.
+    func prewarm() {
+        guard prewarmTask == nil else { return }
+        idleTask?.cancel()
+        idleTask = nil
+        prewarmTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.prewarmTask = nil
+                self.scheduleIdleShutdown()
+            }
+            do {
+                try Task.checkCancellation()
+                let model = try Self.resolveModel()
+                let target = Settings.shared.translationTarget
+                if warmedModel == model, warmedTarget == target, await server.isHealthy() {
+                    return
+                }
+                guard !Task.isCancelled, activeRequestCount == 0 else { return }
+                try await ensureServer(model: model)
+                guard !Task.isCancelled, activeRequestCount == 0 else { return }
+                activeRequestCount += 1
+                defer { requestDidFinish() }
+                _ = try await client().translate(
+                    text: "Hello",
+                    target: target,
+                    protected: false,
+                    disableThinking: Self.disablesThinking(model: model),
+                )
+                warmedModel = model
+                warmedTarget = target
+            } catch {
+                // Prewarming is opportunistic. The real translation path keeps
+                // the existing user-visible model/server error handling.
+            }
+        }
+    }
+
+    /// Cancels an obsolete warm-up when the target changes. An in-flight HTTP
+    /// request is disconnected, which also stops server-side generation.
+    func cancelPrewarm() {
+        let wasPrewarming = prewarmTask != nil
+        prewarmTask?.cancel()
+        warmedTarget = nil
+        guard wasPrewarming, activeRequestCount == 0 else { return }
+        idleTask?.cancel()
+        idleTask = nil
+        server.terminate()
+    }
 
     func translate(text: String, target: TranslationTarget, protected: Bool) async throws -> String {
         idleTask?.cancel()
         idleTask = nil
+        // A real request has priority over the opportunistic tiny completion;
+        // otherwise an early click can queue behind up to 128 warm-up tokens.
+        prewarmTask?.cancel()
+        activeRequestCount += 1
+        defer { requestDidFinish() }
         let model = try Self.resolveModel()
+        try await ensureServer(model: model)
+        let translated = try await client().translate(
+            text: text,
+            target: target,
+            protected: protected,
+            disableThinking: Self.disablesThinking(model: model),
+        )
+        warmedModel = model
+        warmedTarget = target
+        return translated
+    }
+
+    private func ensureServer(model: String) async throws {
         let status = server.status
         if status.model != nil, status.model != model {
+            warmedModel = nil
+            warmedTarget = nil
             server.terminate()
         }
         if await !server.isHealthy() {
@@ -509,19 +613,19 @@ final class MllmTranslationEngine: TranslationEngine {
                 throw TranslationError.serverStartFailed(server.status.detail.isEmpty ? "未知错误" : server.status.detail)
             }
         }
-        defer { scheduleIdleShutdown() }
-        return try await OpenAICompatibleTranslationClient(
+    }
+
+    private func client() -> OpenAICompatibleTranslationClient {
+        OpenAICompatibleTranslationClient(
             baseURL: URL(string: "http://127.0.0.1:8311")!,
             model: "local-translation",
             apiKey: "",
             timeout: 300,
-        ).translate(
-            text: text,
-            target: target,
-            protected: protected,
-            disableThinking: URL(fileURLWithPath: model).lastPathComponent
-                .localizedCaseInsensitiveContains("qwen3"),
         )
+    }
+
+    private static func disablesThinking(model: String) -> Bool {
+        URL(fileURLWithPath: model).lastPathComponent.localizedCaseInsensitiveContains("qwen3")
     }
 
     static func resolveModel() throws -> String {
@@ -556,11 +660,41 @@ final class MllmTranslationEngine: TranslationEngine {
     }
 
     private func scheduleIdleShutdown() {
+        guard activeRequestCount == 0 else { return }
+        idleTask?.cancel()
         idleTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000_000)
             guard !Task.isCancelled else { return }
+            self?.warmedModel = nil
+            self?.warmedTarget = nil
             self?.server.terminate()
+            self?.idleTask = nil
         }
+    }
+
+    private func requestDidFinish() {
+        activeRequestCount -= 1
+        if activeRequestCount == 0, memoryPressurePending {
+            handleMemoryPressure()
+        } else {
+            scheduleIdleShutdown()
+        }
+    }
+
+    private func handleMemoryPressure() {
+        prewarmTask?.cancel()
+        guard activeRequestCount == 0 else {
+            memoryPressurePending = true
+            return
+        }
+        memoryPressurePending = false
+        // Keep the cancelled task's identity until its defer clears it. A new
+        // prewarm must not start before the old task has finished unwinding.
+        idleTask?.cancel()
+        idleTask = nil
+        warmedModel = nil
+        warmedTarget = nil
+        server.terminate()
     }
 }
 
@@ -591,54 +725,142 @@ enum TranslationService {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TranslationError.emptyInput
         }
-        let chunks = kind == .plainText ? plainChunks(text, limit: 2400) : [text]
-        var output = ""
-        for chunk in chunks {
+        if kind == .plainText {
+            var output = ""
+            for chunk in contextBoundedChunks(text) {
+                try Task.checkCancellation()
+                output += try await translatePlainChunk(chunk, target: target, engine: engine)
+            }
+            return output
+        }
+
+        // Keep the complete structural template local. Batch only extracted
+        // text segments, sizing each request from its actual JSON payload so
+        // index/escaping overhead cannot exceed the local context budget.
+        let protection = TranslationProtection.make(text, kind: kind)
+        guard protection.hasTranslatableSegments else { return text }
+        var translations: [String] = []
+        var group: [String] = []
+        for source in protection.sourceSegments {
             try Task.checkCancellation()
-            let protection = TranslationProtection.make(chunk, kind: kind)
-            if kind == .markdownTable, !protection.hasTranslatableSegments {
-                output += chunk
+            let single = TranslationProtection.make(source, kind: .markdownTable)
+            guard requestFitsContext(single.payload) else {
+                if !group.isEmpty {
+                    translations += try await translateTableGroup(group, target: target, engine: engine)
+                    group = []
+                }
+                var translated = ""
+                for chunk in contextBoundedChunks(source) {
+                    translated += try await translatePlainChunk(chunk, target: target, engine: engine)
+                }
+                translations.append(translated)
                 continue
             }
-            let translated = try await engine.translate(
-                text: protection.payload,
-                target: target,
-                protected: !protection.payload.isEmpty && kind == .markdownTable,
-            )
-            do {
-                output += try protection.restore(translated)
-            } catch TranslationError.formatProtectionFailed where kind == .markdownTable {
-                // Recover in bounded groups rather than issuing one full model
-                // request per cell. A 20-cell table needs at most four requests
-                // here (initial + three groups), versus 21 with cell fallback.
-                // Every group still goes through the same strict restoration.
-                let sources = protection.sourceSegments
-                let groupSize = 8
-                var translations: [String] = []
-                translations.reserveCapacity(sources.count)
-                for start in stride(from: 0, to: sources.count, by: groupSize) {
-                    try Task.checkCancellation()
-                    let group = Array(sources[start ..< min(start + groupSize, sources.count)])
-                    let recovery = TranslationProtection.make(
-                        group.joined(separator: "\n"),
-                        kind: .markdownTable,
-                    )
-                    let translatedGroup = try await engine.translate(
-                        text: recovery.payload,
-                        target: target,
-                        protected: true,
-                    )
-                    let restored = try recovery.restore(translatedGroup)
-                    let lines = restored.components(separatedBy: "\n")
-                    guard lines.count == group.count else {
-                        throw TranslationError.formatProtectionFailed
-                    }
-                    translations.append(contentsOf: lines)
-                }
-                output += try protection.restoreSegments(translations)
+            let candidate = group + [source]
+            let payload = TranslationProtection.make(
+                candidate.joined(separator: "\n"),
+                kind: .markdownTable,
+            ).payload
+            if !group.isEmpty, !requestFitsContext(payload) {
+                translations += try await translateTableGroup(group, target: target, engine: engine)
+                group = [source]
+            } else {
+                group = candidate
             }
         }
-        return output
+        if !group.isEmpty {
+            translations += try await translateTableGroup(group, target: target, engine: engine)
+        }
+        return try protection.restoreSegments(translations)
+    }
+
+    private static func translatePlainChunk(
+        _ chunk: String,
+        target: TranslationTarget,
+        engine: any TranslationEngine,
+    ) async throws -> String {
+        let leading = chunk.prefix(while: { $0.isWhitespace })
+        let trailing = chunk.reversed().prefix(while: { $0.isWhitespace })
+        let core = chunk.dropFirst(leading.count).dropLast(trailing.count)
+        guard !core.isEmpty else { return chunk }
+        let translated = try await engine.translate(
+            text: String(core),
+            target: target,
+            protected: false,
+        )
+        return String(leading) + translated + String(trailing.reversed())
+    }
+
+    private static func translateTableGroup(
+        _ group: [String],
+        target: TranslationTarget,
+        engine: any TranslationEngine,
+    ) async throws -> [String] {
+        let recovery = TranslationProtection.make(
+            group.joined(separator: "\n"),
+            kind: .markdownTable,
+        )
+        do {
+            let translated = try await engine.translate(
+                text: recovery.payload,
+                target: target,
+                protected: true,
+            )
+            let lines = try recovery.restore(translated).components(separatedBy: "\n")
+            guard lines.count == group.count else { throw TranslationError.formatProtectionFailed }
+            return lines
+        } catch TranslationError.formatProtectionFailed where group.count > 1 {
+            // Recover in bounded groups rather than one request per cell.
+            var translations: [String] = []
+            let subgroupSize = group.count > 8 ? 8 : max(1, group.count / 2)
+            for start in stride(from: 0, to: group.count, by: subgroupSize) {
+                try Task.checkCancellation()
+                let subgroup = Array(group[start ..< min(start + subgroupSize, group.count)])
+                translations += try await translateTableGroup(subgroup, target: target, engine: engine)
+            }
+            return translations
+        }
+    }
+
+    static func requestFitsContext(_ payload: String) -> Bool {
+        // Keep ordinary Latin/CJK chunks large. Complex grapheme clusters can
+        // contain many independently tokenized scalars, so use their UTF-8
+        // byte count as a conservative upper bound instead of Character.count.
+        let promptBudget = payload.unicodeScalars.count == payload.count
+            ? payload.count : payload.utf8.count
+        return promptBudget + OpenAICompatibleTranslationClient.maxTokens(for: payload) + 256
+            <= MllmTranslationEngine.serverContextSize
+    }
+
+    private static func contextBoundedChunks(_ text: String) -> [String] {
+        let initial = boundedChunks(text, limit: 1200)
+        var result: [String] = []
+        for chunk in initial {
+            var rest = chunk[...]
+            while !rest.isEmpty {
+                if requestFitsContext(String(rest)) {
+                    result.append(String(rest))
+                    break
+                }
+                var low = 1
+                var high = rest.count - 1
+                var best = 1
+                while low <= high {
+                    let middle = (low + high) / 2
+                    let end = rest.index(rest.startIndex, offsetBy: middle)
+                    if requestFitsContext(String(rest[..<end])) {
+                        best = middle
+                        low = middle + 1
+                    } else {
+                        high = middle - 1
+                    }
+                }
+                let end = rest.index(rest.startIndex, offsetBy: best)
+                result.append(String(rest[..<end]))
+                rest = rest[end...]
+            }
+        }
+        return result
     }
 
     /// Translates Vision blocks as one indexed batch. Newlines and numeric
@@ -668,7 +890,7 @@ enum TranslationService {
         }
     }
 
-    private static func plainChunks(_ text: String, limit: Int) -> [String] {
+    private static func boundedChunks(_ text: String, limit: Int) -> [String] {
         guard text.count > limit else { return [text] }
         var chunks: [String] = []
         var current = ""

@@ -522,6 +522,13 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         if !result.isEmpty {
             previewView?.revealBlock(0)
         }
+        if MllmTranslationEngine.shouldPrewarm(
+            provider: Settings.shared.translationProvider,
+            task: resolvedTask,
+            text: text,
+        ) {
+            MllmTranslationEngine.shared.prewarm()
+        }
     }
 
     private func resetTranslation() {
@@ -573,6 +580,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     @objc private func translationTargetChanged(_ sender: NSPopUpButton) {
         guard TranslationTarget.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
         Settings.shared.translationTarget = TranslationTarget.allCases[sender.indexOfSelectedItem]
+        MllmTranslationEngine.shared.cancelPrewarm()
         translationTask?.cancel()
         translationGeneration &+= 1
         isTranslating = false

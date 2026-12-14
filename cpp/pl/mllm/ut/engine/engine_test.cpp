@@ -350,6 +350,48 @@ TEST(EngineE2ETest, GreedyGenerateDeterministic) {
     EXPECT_EQ(generated, generated2);
 }
 
+TEST(EngineE2ETest, PromptPrefixReuseMatchesFullRecompute) {
+    auto w = make_tiny_model_writer();
+    TempFile tmp(w.build(32));
+
+    Engine::Options opts;
+    opts.model_path = tmp.path();
+    opts.backend = BackendKind::kCpu;
+    auto cached_result = Engine::Create(opts);
+    ASSERT_TRUE(cached_result.ok()) << cached_result.status().message;
+    auto cached_engine = std::move(cached_result).value();
+
+    GenerateParams gp;
+    gp.max_tokens = 8;
+    gp.temperature = 0.0f;
+    const std::vector<std::string> prompts = {"ab", "ac", "ab", "c", "a", "cab", "cab"};
+    const std::vector<int32_t> expected_cached = {0, 2, 2, 1, 1, 0, 3};
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        std::vector<int32_t> cached_tokens;
+        auto status =
+            cached_engine->GenerateStream(prompts[i], gp, [&](std::string_view, int32_t tok) {
+                cached_tokens.push_back(tok);
+                return true;
+            });
+        ASSERT_TRUE(status.ok()) << status.message;
+        EXPECT_EQ(cached_engine->last_perf_stats().cached_prompt_tokens, expected_cached[i])
+            << "prompt index " << i;
+
+        auto reference_result = Engine::Create(opts);
+        ASSERT_TRUE(reference_result.ok()) << reference_result.status().message;
+        auto reference_engine = std::move(reference_result).value();
+        std::vector<int32_t> reference_tokens;
+        status =
+            reference_engine->GenerateStream(prompts[i], gp, [&](std::string_view, int32_t tok) {
+                reference_tokens.push_back(tok);
+                return true;
+            });
+        ASSERT_TRUE(status.ok()) << status.message;
+        EXPECT_EQ(reference_engine->last_perf_stats().cached_prompt_tokens, 0);
+        EXPECT_EQ(cached_tokens, reference_tokens) << "prompt index " << i;
+    }
+}
+
 TEST(EngineE2ETest, PerfStatsPopulatedAfterGenerate) {
     auto w = make_tiny_model_writer();
     TempFile tmp(w.build(32));
@@ -382,6 +424,45 @@ TEST(EngineE2ETest, PerfStatsPopulatedAfterGenerate) {
 // the Metal backend is unavailable elsewhere and `bazel test` on those
 // platforms must not fail.
 #if defined(__APPLE__)
+TEST(EngineE2ETest, MetalPromptPrefixReuseMatchesCpu) {
+    auto w = make_tiny_model_writer();
+    TempFile tmp(w.build(32));
+    Engine::Options opts;
+    opts.model_path = tmp.path();
+    opts.backend = BackendKind::kMetal;
+    auto metal_result = Engine::Create(opts);
+    ASSERT_TRUE(metal_result.ok()) << metal_result.status().message;
+    auto metal_engine = std::move(metal_result).value();
+
+    GenerateParams gp;
+    gp.max_tokens = 8;
+    gp.temperature = 0.0f;
+    const std::vector<std::string> prompts = {"ab", "ac", "ab", "cab", "cab"};
+    const std::vector<int32_t> expected_cached = {0, 2, 2, 0, 3};
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        std::vector<int32_t> metal_tokens;
+        auto status =
+            metal_engine->GenerateStream(prompts[i], gp, [&](std::string_view, int32_t tok) {
+                metal_tokens.push_back(tok);
+                return true;
+            });
+        ASSERT_TRUE(status.ok()) << status.message;
+        EXPECT_EQ(metal_engine->last_perf_stats().cached_prompt_tokens, expected_cached[i]);
+
+        opts.backend = BackendKind::kCpu;
+        auto cpu_result = Engine::Create(opts);
+        ASSERT_TRUE(cpu_result.ok()) << cpu_result.status().message;
+        auto cpu_engine = std::move(cpu_result).value();
+        std::vector<int32_t> cpu_tokens;
+        status = cpu_engine->GenerateStream(prompts[i], gp, [&](std::string_view, int32_t tok) {
+            cpu_tokens.push_back(tok);
+            return true;
+        });
+        ASSERT_TRUE(status.ok()) << status.message;
+        EXPECT_EQ(metal_tokens, cpu_tokens) << "prompt index " << i;
+    }
+}
+
 TEST(EngineE2ETest, MetalGenerateMatchesCpu) {
     auto w = make_tiny_model_writer();
     TempFile tmp(w.build(32));
@@ -639,6 +720,7 @@ TEST(EngineE2ETest, RingAllowsGenerationBeyondWindow) {
     auto status2 = run(generated2);
     ASSERT_TRUE(status2.ok()) << status2.message;
     EXPECT_EQ(generated, generated2);
+    EXPECT_EQ(engine->last_perf_stats().cached_prompt_tokens, 0);
 }
 
 TEST(EngineE2ETest, RingStrictRejectsBeyondWindow) {

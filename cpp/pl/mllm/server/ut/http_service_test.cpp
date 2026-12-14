@@ -575,15 +575,23 @@ TEST_F(HttpServiceTest, UsageBelongsToOwnRequest) {
     EXPECT_EQ(total1, prompt1 + completion1);
 
     int64_t completion2 = -1, prompt2 = -1, total2 = -1;
+    int64_t cached1 = -1, cached2 = -1;
     ASSERT_EQ(root2["usage"]["completion_tokens"].get(completion2), simdjson::SUCCESS);
     ASSERT_EQ(root2["usage"]["prompt_tokens"].get(prompt2), simdjson::SUCCESS);
     ASSERT_EQ(root2["usage"]["total_tokens"].get(total2), simdjson::SUCCESS);
+    ASSERT_EQ(root1["perf"]["cached_prompt_tokens"].get(cached1), simdjson::SUCCESS);
+    ASSERT_EQ(root2["perf"]["cached_prompt_tokens"].get(cached2), simdjson::SUCCESS);
     EXPECT_GE(completion2, 1);
     EXPECT_LE(completion2, 3);
     EXPECT_EQ(total2, prompt2 + completion2);
 
-    // Same prompt in both requests -> identical prompt accounting.
+    // Same prompt in both requests -> identical prompt accounting. Earlier
+    // test cases may leave a reusable prefix for r1, while r2 always reuses
+    // all but r1's final prompt token (recomputed to produce sampling hidden
+    // state).
     EXPECT_EQ(prompt1, prompt2);
+    EXPECT_GE(cached1, 0);
+    EXPECT_EQ(cached2, prompt2 - 1);
 }
 
 TEST_F(HttpServiceTest, ChatDefaultMaxTokens) {

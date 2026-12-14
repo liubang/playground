@@ -753,6 +753,73 @@ final class TranslationEngineTests: XCTestCase {
         XCTAssertEqual(OpenAICompatibleTranslationClient.userContent("Hello", disableThinking: true), "/no_think\nHello")
     }
 
+    func testTranslationPrewarmPolicyAndContextBudget() {
+        XCTAssertTrue(MllmTranslationEngine.shouldPrewarm(provider: .local, task: .text, text: "Hello"))
+        XCTAssertTrue(MllmTranslationEngine.shouldPrewarm(provider: .local, task: .table, text: "| A |"))
+        XCTAssertFalse(MllmTranslationEngine.shouldPrewarm(provider: .local, task: .formula, text: "x^2"))
+        XCTAssertFalse(MllmTranslationEngine.shouldPrewarm(provider: .local, task: .text, text: " \n"))
+        XCTAssertFalse(MllmTranslationEngine.shouldPrewarm(
+            provider: .openAICompatible,
+            task: .text,
+            text: "Hello",
+        ))
+        XCTAssertEqual(MllmTranslationEngine.serverContextSize, 4096)
+        XCTAssertEqual(MllmServerClient.translation.contextSize, 4096)
+        XCTAssertEqual(MllmServerClient.shared.contextSize, 8192)
+    }
+
+    func testRealLocalTranslationPipeline() async throws {
+        guard let value = ProcessInfo.processInfo.environment["AURASHOT_TEST_TRANSLATION_URL"],
+              let baseURL = URL(string: value)
+        else {
+            throw XCTSkip("Set AURASHOT_TEST_TRANSLATION_URL to run against a real mllm server")
+        }
+        let client = OpenAICompatibleTranslationClient(
+            baseURL: baseURL,
+            model: "local-translation",
+            apiKey: "e2e-not-a-secret",
+            timeout: 120,
+        )
+        let plain = try await client.translate(
+            text: "本地推理引擎需要降低内存带宽开销，并避免每个令牌都同步 GPU。",
+            target: .english,
+            protected: false,
+        )
+        XCTAssertTrue(plain.range(of: "memory", options: .caseInsensitive) != nil, plain)
+        XCTAssertTrue(plain.contains("GPU"), plain)
+
+        let markdown = "| 名称 | 值 | 链接 |\n| --- | --- | --- |\n| 本地推理 | 42 | https://example.com/a?x=1 |"
+        let protection = TranslationProtection.make(markdown, kind: .markdownTable)
+        XCTAssertFalse(protection.payload.contains("https://"))
+        let response = try await client.translate(
+            text: protection.payload,
+            target: .english,
+            protected: true,
+        )
+        let table = try protection.restore(response)
+        XCTAssertTrue(TranslationProtection.make(markdown, kind: .markdownTable).hasSameStructure(as: table), table)
+        XCTAssertTrue(table.contains("https://example.com/a?x=1"), table)
+        XCTAssertTrue(table.contains("42"), table)
+        XCTAssertFalse(table.contains("[[AT"), table)
+
+        let chinese = try await client.translate(
+            text: "AuraShot protects privacy.",
+            target: .chinese,
+            protected: false,
+        )
+        XCTAssertTrue(chinese.range(of: "[\u{4e00}-\u{9fff}]", options: .regularExpression) != nil, chinese)
+
+        // A maximal production chunk must not trip the engine's strict
+        // prompt + max_tokens context check (unlike the abandoned 2048 budget).
+        let longChunk = String(repeating: "汉", count: 1200)
+        let longTranslation = try await client.translate(
+            text: longChunk,
+            target: .english,
+            protected: false,
+        )
+        XCTAssertFalse(longTranslation.isEmpty)
+    }
+
     @MainActor
     private final class StubTranslationEngine: TranslationEngine {
         private(set) var requests: [(text: String, protected: Bool)] = []
@@ -797,6 +864,39 @@ final class TranslationEngineTests: XCTestCase {
     }
 
     @MainActor
+    func testLongPlainTextUsesContextBoundedChunks() async throws {
+        let source = String(repeating: "汉", count: 2401)
+        let engine = StubTranslationEngine { text, _ in text }
+        let translated = try await TranslationService.translate(
+            source,
+            target: .english,
+            kind: .plainText,
+            engine: engine,
+        )
+        XCTAssertEqual(engine.requests.map(\.text.count), [1200, 1200, 1])
+        XCTAssertTrue(engine.requests.allSatisfy {
+            $0.text.count + OpenAICompatibleTranslationClient.maxTokens(for: $0.text) + 256
+                <= MllmTranslationEngine.serverContextSize
+        })
+        XCTAssertEqual(translated, source)
+    }
+
+    @MainActor
+    func testLongPlainTextPreservesLineBreaksAcrossChunks() async throws {
+        let source = String(repeating: "汉", count: 1199) + "\n\n"
+            + String(repeating: "字", count: 1201) + "\n尾"
+        let engine = StubTranslationEngine { text, _ in text }
+        let translated = try await TranslationService.translate(
+            source,
+            target: .english,
+            kind: .plainText,
+            engine: engine,
+        )
+        XCTAssertGreaterThan(engine.requests.count, 1)
+        XCTAssertEqual(translated, source)
+    }
+
+    @MainActor
     func testValidTableUsesOneRequest() async throws {
         let engine = StubTranslationEngine { text, _ in
             text.replacingOccurrences(of: "Source", with: "Translated")
@@ -809,6 +909,72 @@ final class TranslationEngineTests: XCTestCase {
         )
         XCTAssertEqual(engine.requests.count, 1)
         XCTAssertEqual(translated, "| Translated |\n| --- |")
+    }
+
+    @MainActor
+    func testWideTableBatchesByProtectedPayloadBudget() async throws {
+        let header = "| " + (0 ..< 100).map { "Name\($0)" }.joined(separator: " | ") + " |"
+        let separator = "| " + Array(repeating: "---", count: 100).joined(separator: " | ") + " |"
+        let row = "| " + (0 ..< 100).map { "Value\($0)" }.joined(separator: " | ") + " |"
+        let source = [header, separator, row, row].joined(separator: "\n")
+        let engine = StubTranslationEngine { text, _ in text }
+        let translated = try await TranslationService.translate(
+            source,
+            target: .english,
+            kind: .markdownTable,
+            engine: engine,
+        )
+        XCTAssertGreaterThan(engine.requests.count, 1)
+        XCTAssertTrue(engine.requests.allSatisfy { TranslationService.requestFitsContext($0.text) })
+        XCTAssertEqual(translated, source)
+    }
+
+    @MainActor
+    func testLongTableRowKeepsStructuralTokensIntact() async throws {
+        let source = "| \(String(repeating: "文", count: 1400)) https://example.com/a?x=1 |"
+        let engine = StubTranslationEngine { text, _ in text }
+        let translated = try await TranslationService.translate(
+            source,
+            target: .english,
+            kind: .markdownTable,
+            engine: engine,
+        )
+        XCTAssertEqual(translated, source)
+        XCTAssertTrue(engine.requests.allSatisfy { TranslationService.requestFitsContext($0.text) })
+    }
+
+    @MainActor
+    func testPersistentInvalidTableResponseHasBoundedRecovery() async throws {
+        let engine = StubTranslationEngine { _, _ in "not json" }
+        do {
+            _ = try await TranslationService.translate(
+                "| A | B |\n| --- | --- |",
+                target: .english,
+                kind: .markdownTable,
+                engine: engine,
+            )
+            XCTFail("Expected format protection failure")
+        } catch {
+            guard case TranslationError.formatProtectionFailed = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertEqual(engine.requests.count, 2)
+    }
+
+    @MainActor
+    func testComplexUnicodeUsesContextBoundedChunks() async throws {
+        let source = String(repeating: "👨‍👩‍👧‍👦", count: 1200)
+        let engine = StubTranslationEngine { text, _ in text }
+        let translated = try await TranslationService.translate(
+            source,
+            target: .english,
+            kind: .plainText,
+            engine: engine,
+        )
+        XCTAssertGreaterThan(engine.requests.count, 1)
+        XCTAssertTrue(engine.requests.allSatisfy { TranslationService.requestFitsContext($0.text) })
+        XCTAssertEqual(translated, source)
     }
 
     func testTranslationProviderDecodesLegacyCloudBackend() {

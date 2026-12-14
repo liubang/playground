@@ -62,6 +62,9 @@ struct GenerateInput {
 // Performance statistics for a single Generate call.
 struct PerfStats {
     int32_t prompt_tokens = 0;
+    // Prompt prefix tokens whose K/V were reused from the preceding text-only
+    // request. Always zero for multimodal and ring-mode generation.
+    int32_t cached_prompt_tokens = 0;
     int32_t generated_tokens = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
@@ -149,7 +152,9 @@ private:
     // chunks. Returns the final hidden state (a view into an engine-owned
     // buffer, valid until the next RunPrefill) so the caller can sample the
     // first generated token without re-forwarding the last prompt token.
-    [[nodiscard]] Result<TensorView> RunPrefill(std::span<const int32_t> tokens);
+    // `start_pos` is the absolute KV/RoPE position of tokens.front(). It is
+    // nonzero when a strict-cache prompt suffix follows a reused prefix.
+    [[nodiscard]] Result<TensorView> RunPrefill(std::span<const int32_t> tokens, int64_t start_pos);
 
     // Multimodal prefill: Encode()s every image, splices the visual
     // embeddings into the prompt rows at the placeholder positions, builds

@@ -135,6 +135,17 @@ Status KVCache::WindowShift(int64_t drop) {
     return {};
 }
 
+Status KVCache::Truncate(int32_t new_length) {
+    if (ring()) {
+        return Status::Error(ErrorCode::kUnsupported, "KVCache: truncate is strict-mode only");
+    }
+    if (new_length < 0 || new_length > length_) {
+        return Status::Error(ErrorCode::kInvalidArgument, "KVCache: truncate out of range");
+    }
+    length_ = new_length;
+    return {};
+}
+
 Status KVCache::Append(int32_t layer, TensorView key, TensorView value) {
     if (layer < 0 || layer >= num_layers_) {
         return Status::Error(ErrorCode::kInvalidArgument, "KVCache: layer out of range");

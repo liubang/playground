@@ -194,6 +194,8 @@ void AppendPerf(JsonBuilder* sb, const PerfStats& perf) {
     sb->start_object();
     sb->append_key_value("prefill_ms", perf.prefill_ms);
     sb->append_comma();
+    sb->append_key_value("cached_prompt_tokens", perf.cached_prompt_tokens);
+    sb->append_comma();
     sb->append_key_value("decode_ms", perf.decode_ms);
     sb->append_comma();
     sb->append_key_value("total_ms", perf.total_ms);

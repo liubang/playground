@@ -170,6 +170,49 @@ TensorView row_view(TensorView t, int32_t i) {
 
 } // namespace
 
+TEST(KvCacheTest, TruncatePreservesPrefixAndOverwritesSuffix) {
+    auto config = make_test_config();
+    auto cache_result = KVCache::Create(config, 8, DType::kF32);
+    ASSERT_TRUE(cache_result.ok());
+    auto cache = std::move(cache_result).value();
+
+    std::vector<float> k(3 * 16);
+    std::vector<float> v(3 * 16);
+    TensorView keys(k.data(), DType::kF32, {3, 2, 8});
+    TensorView values(v.data(), DType::kF32, {3, 2, 8});
+    for (int32_t token = 1; token <= 3; ++token) {
+        fill_token_kv(token, row_view(keys, token - 1), row_view(values, token - 1));
+    }
+    ASSERT_TRUE(cache.AppendBatch(0, keys, values).ok());
+    cache.Advance(3);
+    ASSERT_TRUE(cache.Truncate(2).ok());
+    EXPECT_EQ(cache.length(), 2);
+
+    std::vector<float> new_k(16);
+    std::vector<float> new_v(16);
+    TensorView new_key(new_k.data(), DType::kF32, {1, 2, 8});
+    TensorView new_value(new_v.data(), DType::kF32, {1, 2, 8});
+    fill_token_kv(9, new_key, new_value);
+    ASSERT_TRUE(cache.Append(0, new_key, new_value).ok());
+    cache.Advance();
+
+    const auto view = cache.View(0);
+    ASSERT_EQ(view.seq_len, 3);
+    const auto* kp = static_cast<const float*>(view.keys);
+    const auto* vp = static_cast<const float*>(view.values);
+    EXPECT_FLOAT_EQ(kp[0], token_k_value(1, 0));
+    EXPECT_FLOAT_EQ(vp[15], 100.0f + 15.0f);
+    EXPECT_FLOAT_EQ(kp[16], token_k_value(2, 0));
+    EXPECT_FLOAT_EQ(kp[32], token_k_value(9, 0));
+    EXPECT_FLOAT_EQ(vp[47], 900.0f + 15.0f);
+    EXPECT_FALSE(cache.Truncate(4).ok());
+
+    auto ring_result = KVCache::Create(config, 8, DType::kF32, KVCacheMode::kRing);
+    ASSERT_TRUE(ring_result.ok());
+    auto ring = std::move(ring_result).value();
+    EXPECT_EQ(ring.Truncate(0).code, ErrorCode::kUnsupported);
+}
+
 // Ring mode: appends beyond the window never fail; the oldest tokens are
 // dropped in ceil(capacity/2) chunks and the window origin advances, so physical
 // slot i always holds absolute position origin + i.

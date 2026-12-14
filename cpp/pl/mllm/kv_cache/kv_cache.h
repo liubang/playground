@@ -103,6 +103,12 @@ public:
     // is only valid for shells (a strict host cache never drops).
     Status WindowShift(int64_t drop);
 
+    // Keep the first `new_length` tokens and logically discard the suffix.
+    // K/V bytes are intentionally retained: a subsequent append overwrites the
+    // discarded suffix, while the preserved prefix remains reusable. Strict
+    // mode only — ring slots are relative to window_origin(), not token zero.
+    Status Truncate(int32_t new_length);
+
     void Clear() noexcept {
         length_ = 0;
         origin_ = 0;

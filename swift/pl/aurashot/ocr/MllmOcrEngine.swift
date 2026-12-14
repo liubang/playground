@@ -36,7 +36,11 @@ enum OcrError: LocalizedError {
 /// sessions, and the settings window shows/controls the same server.
 final class MllmServerClient: @unchecked Sendable {
     static let shared = MllmServerClient()
-    static let translation = MllmServerClient(port: 8311, logName: "mllm_translation_server")
+    static let translation = MllmServerClient(
+        port: 8311,
+        logName: "mllm_translation_server",
+        contextSize: MllmTranslationEngine.serverContextSize,
+    )
 
     /// Snapshot for the settings UI (lock-protected reads).
     struct Status {
@@ -88,6 +92,7 @@ final class MllmServerClient: @unchecked Sendable {
     private let baseURL: URL
     private let port: Int
     private let logName: String
+    let contextSize: Int
     private let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 300
@@ -95,9 +100,10 @@ final class MllmServerClient: @unchecked Sendable {
         return URLSession(configuration: config)
     }()
 
-    init(port: Int = 8310, logName: String = "mllm_server") {
+    init(port: Int = 8310, logName: String = "mllm_server", contextSize: Int = 8192) {
         self.port = port
         self.logName = logName
+        self.contextSize = contextSize
         baseURL = URL(string: "http://127.0.0.1:\(port)")!
         // Don't orphan the daemon when the app quits.
         NotificationCenter.default.addObserver(
@@ -297,7 +303,7 @@ final class MllmServerClient: @unchecked Sendable {
             "--model", model,
             "--mmproj", mmproj,
             "--backend", "metal",
-            "--ctx", "8192",
+            "--ctx", String(contextSize),
             "--listen", "127.0.0.1",
             "--port", String(port),
             "--log_file", logURL.path,
