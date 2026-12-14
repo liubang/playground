@@ -605,6 +605,11 @@ private struct CalendarTab: View {
                         .tint(theme.accent)
                 }
             }
+            if let holidaySync = AppRegistry.holidaySync {
+                SettingsSection(title: "节假日数据") {
+                    HolidaySyncSettings(sync: holidaySync)
+                }
+            }
         }
     }
 
@@ -620,6 +625,143 @@ private struct CalendarTab: View {
             get: { AppRegistry.clock?.secondTimeZone.rawValue ?? "" },
             set: { AppRegistry.clock?.secondTimeZone = SecondTimeZone(rawValue: $0) ?? .off },
         )
+    }
+}
+
+// MARK: - 节假日同步
+
+private struct HolidaySyncSettings: View {
+    @ObservedObject var sync: HolidaySync
+    @Environment(\.theme) private var theme
+    /// Local state flips synchronously inside the button action, before
+    /// the network task gets its first main-actor turn. This guarantees
+    /// visible feedback even when a request completes very quickly.
+    @State private var manualSyncInFlight = false
+    @State private var showManualResult = false
+
+    private var isSyncing: Bool {
+        if manualSyncInFlight { return true }
+        if case .syncing = sync.status { return true }
+        return false
+    }
+
+    private var statusText: String {
+        if isSyncing { return "正在同步今年及明年…" }
+        return switch sync.status {
+        case .idle: sync.remoteYears.isEmpty ? "尚未同步" : "已加载缓存"
+        case .syncing: "正在同步今年及明年…"
+        case .success: showManualResult ? "本次同步成功" : "同步成功"
+        case .partialSuccess: showManualResult ? "本次部分同步成功" : "部分同步成功"
+        case .failure: showManualResult ? "本次同步失败" : "同步失败"
+        }
+    }
+
+    private var statusColor: Color {
+        if isSyncing { return theme.accent }
+        return switch sync.status {
+        case .idle: theme.textSecondary
+        case .syncing: theme.accent
+        case .success: theme.ok
+        case .partialSuccess: theme.warning
+        case .failure: theme.rest
+        }
+    }
+
+    private var errorMessage: String? {
+        switch sync.status {
+        case .partialSuccess(let message), .failure(let message): message
+        default: nil
+        }
+    }
+
+    private var errorColor: Color {
+        if case .failure = sync.status { return theme.rest }
+        return theme.warning
+    }
+
+    private var yearsText: String {
+        sync.remoteYears.isEmpty
+            ? "仅内置数据"
+            : sync.remoteYears.map(String.init).joined(separator: "、")
+    }
+
+    var body: some View {
+        SettingsRow(icon: "arrow.triangle.2.circlepath", color: theme.accent, label: "远程数据") {
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    if isSyncing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 10, height: 10)
+                    } else {
+                        Circle().fill(statusColor).frame(width: 6, height: 6)
+                    }
+                    Text(statusText)
+                }
+                .font(.caption)
+                .foregroundStyle(statusColor)
+                Button(isSyncing ? "同步中…" : "立即同步", action: startManualSync)
+                    .font(.callout)
+                    .buttonStyle(.hoverablePlain)
+                    .foregroundStyle(theme.accent)
+                    .opacity(isSyncing ? 0.55 : 1)
+                    .disabled(isSyncing)
+            }
+        }
+        if isSyncing {
+            Text("正在请求今年和明年的节假日数据，请稍候。")
+                .font(.caption)
+                .foregroundStyle(theme.textSecondary)
+                .padding(.leading, SettingsMetrics.rowIndent)
+                .padding(.bottom, 7)
+        } else if let errorMessage {
+            Text(errorMessage)
+                .font(.caption)
+                .foregroundStyle(errorColor)
+                .textSelection(.enabled)
+                .padding(.leading, SettingsMetrics.rowIndent)
+                .padding(.bottom, 7)
+        } else if showManualResult, sync.status == .success {
+            Label("本次操作已完成，节假日数据已更新。", systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(theme.ok)
+                .padding(.leading, SettingsMetrics.rowIndent)
+                .padding(.bottom, 7)
+        }
+        RowDivider()
+        SettingsRow(icon: "link", color: theme.aqua, label: "数据源") {
+            Link("NateScarlet/holiday-cn", destination: HolidaySync.sourceURL)
+                .font(.callout)
+                .foregroundStyle(theme.accent)
+        }
+        RowDivider()
+        SettingsRow(icon: "calendar", color: theme.orange, label: "远程数据年份") {
+            Text(yearsText)
+                .font(.callout)
+                .foregroundStyle(theme.textSecondary)
+        }
+        RowDivider()
+        SettingsRow(icon: "clock", color: theme.ok, label: "最近同步") {
+            Text(sync.lastSyncAt?.formatted(date: .abbreviated, time: .standard) ?? "尚未同步")
+                .font(.callout)
+                .foregroundStyle(theme.textSecondary)
+        }
+        Text("启动时自动同步今年及明年的数据；同步失败时继续使用缓存和内置数据。")
+            .font(.caption)
+            .foregroundStyle(theme.textSecondary)
+            .padding(.leading, SettingsMetrics.rowIndent)
+            .padding(.vertical, 7)
+    }
+
+    private func startManualSync() {
+        guard !isSyncing else { return }
+        manualSyncInFlight = true
+        showManualResult = false
+        Task {
+            await sync.refreshNow()
+            manualSyncInFlight = false
+            showManualResult = true
+        }
     }
 }
 

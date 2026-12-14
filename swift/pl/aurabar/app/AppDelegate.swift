@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppRegistry.clock = clock
         let eventStore = EventStore()
         let holidaySync = HolidaySync()
+        AppRegistry.holidaySync = holidaySync
         let calendar = StatusItemController(
             autosaveName: calendarModuleAutosaveName,
             visibilityKey: ModuleVisibility.calendarKey,

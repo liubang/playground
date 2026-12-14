@@ -173,3 +173,224 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(EventStore.daysSpanned(from: start, to: end), [date(2026, 9, 6), date(2026, 9, 7)])
     }
 }
+
+private final class HolidayURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with _: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@MainActor
+final class HolidaySyncTests: XCTestCase {
+    private var defaults: UserDefaults!
+    private var suiteName: String!
+    private let syncedAt = CalendarModel.calendar.date(
+        from: DateComponents(year: 2026, month: 12, day: 14, hour: 12),
+    )!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "HolidaySyncTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)
+        Holidays.installRemote([:])
+    }
+
+    override func tearDown() {
+        HolidayURLProtocol.handler = nil
+        Holidays.installRemote([:])
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults = nil
+        suiteName = nil
+        super.tearDown()
+    }
+
+    func testRefreshNowInstallsCurrentAndNextYear() async throws {
+        HolidayURLProtocol.handler = { request in
+            let year = request.url!.lastPathComponent == "2026.json" ? 2026 : 2027
+            return try Self.response(url: request.url!, year: year)
+        }
+        let sync = makeSync()
+
+        await sync.refreshNow()
+
+        XCTAssertEqual(sync.status, .success)
+        XCTAssertEqual(sync.remoteYears, [2026, 2027])
+        XCTAssertEqual(sync.lastSyncAt, syncedAt)
+        XCTAssertEqual(
+            Holidays.entry(for: CalendarModel.date(forDayKey: 20_270_101)!),
+            Holidays.Entry(name: "元旦", kind: .rest),
+        )
+        XCTAssertNotNil(defaults.data(forKey: "AuraBar.calendar.holidayCache"))
+    }
+
+    func testRefreshNowKeepsPartialDataAndReportsFailure() async throws {
+        HolidayURLProtocol.handler = { request in
+            if request.url!.lastPathComponent == "2026.json" {
+                return try Self.response(url: request.url!, year: 2026)
+            }
+            return (
+                HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!,
+                Data(),
+            )
+        }
+        let sync = makeSync()
+
+        await sync.refreshNow()
+
+        guard case .partialSuccess(let message) = sync.status else {
+            return XCTFail("expected partial success, got \(sync.status)")
+        }
+        XCTAssertTrue(message.contains("2027"))
+        XCTAssertTrue(message.contains("404"))
+        XCTAssertEqual(sync.remoteYears, [2026])
+        XCTAssertEqual(sync.lastSyncAt, syncedAt)
+        XCTAssertNil(Holidays.entry(for: CalendarModel.date(forDayKey: 20_270_101)!))
+    }
+
+    func testPartialRefreshRetainsCachedFailedYear() async throws {
+        let cachedJSON = """
+        [
+          {"name":"元旦","date":"2026-01-01","isOffDay":true},
+          {"name":"春节","date":"2027-02-06","isOffDay":true}
+        ]
+        """
+        defaults.set(Data(cachedJSON.utf8), forKey: "AuraBar.calendar.holidayCache")
+        HolidayURLProtocol.handler = { request in
+            if request.url!.lastPathComponent == "2026.json" {
+                return try Self.response(url: request.url!, year: 2026)
+            }
+            return (
+                HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                Data(#"{"days":[]}"#.utf8),
+            )
+        }
+        let sync = makeSync()
+
+        await sync.refreshNow()
+
+        guard case .partialSuccess(let message) = sync.status else {
+            return XCTFail("expected partial success, got \(sync.status)")
+        }
+        XCTAssertTrue(message.contains("2027"))
+        XCTAssertTrue(message.contains("空数据"))
+        XCTAssertEqual(sync.remoteYears, [2026, 2027])
+        XCTAssertEqual(
+            Holidays.entry(for: CalendarModel.date(forDayKey: 20_270_206)!),
+            Holidays.Entry(name: "春节", kind: .rest),
+        )
+
+        // The retained year must survive in UserDefaults too, not just in
+        // the in-memory merged table.
+        let restored = HolidaySync(defaults: defaults, automaticallyRefresh: false)
+        XCTAssertEqual(restored.remoteYears, [2026, 2027])
+        XCTAssertEqual(
+            Holidays.entry(for: CalendarModel.date(forDayKey: 20_270_206)!),
+            Holidays.Entry(name: "春节", kind: .rest),
+        )
+    }
+
+    func testRefreshNowPublishesSyncingBeforeCompleting() async {
+        let responseGate = DispatchSemaphore(value: 0)
+        HolidayURLProtocol.handler = { request in
+            if request.url!.lastPathComponent == "2026.json" {
+                responseGate.wait()
+            }
+            let year = request.url!.lastPathComponent == "2026.json" ? 2026 : 2027
+            return try Self.response(url: request.url!, year: year)
+        }
+        let sync = makeSync()
+
+        let refresh = Task { await sync.refreshNow() }
+        for _ in 0..<100 {
+            if case .syncing = sync.status { break }
+            await Task.yield()
+        }
+        guard case .syncing = sync.status else {
+            responseGate.signal()
+            await refresh.value
+            return XCTFail("expected an observable syncing state, got \(sync.status)")
+        }
+        XCTAssertNil(sync.lastSyncAt)
+
+        responseGate.signal()
+        await refresh.value
+        XCTAssertEqual(sync.status, .success)
+        XCTAssertEqual(sync.lastSyncAt, syncedAt)
+    }
+
+    func testRefreshNowFailureRetainsEmbeddedFallback() async {
+        HolidayURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        let sync = makeSync()
+
+        await sync.refreshNow()
+
+        guard case .failure = sync.status else {
+            return XCTFail("expected failure, got \(sync.status)")
+        }
+        XCTAssertTrue(sync.remoteYears.isEmpty)
+        XCTAssertNil(sync.lastSyncAt)
+        XCTAssertEqual(
+            Holidays.entry(for: CalendarModel.date(forDayKey: 20_260_101)!),
+            Holidays.Entry(name: "元旦", kind: .rest),
+        )
+    }
+
+    func testCachedDataRestoresYearsAndTimestamp() throws {
+        let json = """
+        [
+          {"name":"元旦","date":"2026-01-01","isOffDay":true},
+          {"name":"元旦","date":"2027-01-01","isOffDay":true}
+        ]
+        """
+        defaults.set(Data(json.utf8), forKey: "AuraBar.calendar.holidayCache")
+        defaults.set(syncedAt, forKey: "AuraBar.calendar.holidaySyncAt")
+
+        let sync = HolidaySync(defaults: defaults, automaticallyRefresh: false)
+
+        XCTAssertEqual(sync.status, .idle)
+        XCTAssertEqual(sync.remoteYears, [2026, 2027])
+        XCTAssertEqual(sync.lastSyncAt, syncedAt)
+        XCTAssertEqual(sync.revision, 1)
+        XCTAssertEqual(HolidaySync.sourceURL.host, "github.com")
+        XCTAssertEqual(HolidaySync.dataURL(for: 2027).lastPathComponent, "2027.json")
+    }
+
+    private func makeSync() -> HolidaySync {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HolidayURLProtocol.self]
+        return HolidaySync(
+            session: URLSession(configuration: config),
+            defaults: defaults,
+            now: { self.syncedAt },
+            automaticallyRefresh: false,
+        )
+    }
+
+    private static func response(url: URL, year: Int) throws -> (HTTPURLResponse, Data) {
+        let json = """
+        {"days":[{"name":"元旦","date":"\(year)-01-01","isOffDay":true}]}
+        """
+        return (
+            HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+            Data(json.utf8),
+        )
+    }
+}
