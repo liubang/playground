@@ -4,6 +4,6 @@
   "integrity": "sha256-gP4INehdpqzFcoU1TYaxfV0dxxgkMqXq6jsgmKF9TCY=",
   "patch_strip": 1,
   "patches": {
-    "add-build.patch": "sha256-EtHE51Gel4iHnMCcNijeLXHl2aGFBSVi3YJznjgwBNQ="
+    "add-build.patch": "sha256-PW4pOETgs164l1GA5n6K10ZOLp+R5j5Kphb8qSOqDVA="
   }
 }
