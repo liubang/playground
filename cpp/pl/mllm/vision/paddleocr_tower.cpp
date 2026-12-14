@@ -669,6 +669,7 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
                 !s.ok()) {
                 return s;
             }
+            prof.mark(backend, "blk_ln1");
             TensorView qv = view2d(q, n, heads * hd);
             TensorView kv = view2d(kbuf, n, heads * hd);
             TensorView vv = view2d(vbuf, n, heads * hd);
@@ -681,6 +682,7 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
                     return s;
                 }
             }
+            prof.mark(backend, "blk_qkv_gemm");
             if (auto s = backend.AddBiasInPlace(qv, lw.q_b); !s.ok()) {
                 return s;
             }
@@ -690,13 +692,14 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
             if (auto s = backend.AddBiasInPlace(vv, lw.v_b); !s.ok()) {
                 return s;
             }
+            prof.mark(backend, "blk_qkv_bias");
             TensorView q3 = view3d(q, n, heads, hd);
             TensorView k3 = view3d(kbuf, n, heads, hd);
             TensorView v3 = view3d(vbuf, n, heads, hd);
             if (auto s = backend.RopeApply(q3, k3, cos_v, sin_v); !s.ok()) {
                 return s;
             }
-            prof.mark(backend, "blk_qkv");
+            prof.mark(backend, "blk_qkv_rope");
             TensorView av = view2d(attn, n, heads * hd);
             AttentionConfig acfg{
                 .num_heads = heads,
@@ -712,13 +715,14 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
             if (auto s = backend.MatMul(pv, av, lw.o_w); !s.ok()) {
                 return s;
             }
+            prof.mark(backend, "blk_oproj_gemm");
             if (auto s = backend.AddBiasInPlace(pv, lw.o_b); !s.ok()) {
                 return s;
             }
             if (auto s = backend.AddInPlace(xv, pv); !s.ok()) {
                 return s;
             }
-            prof.mark(backend, "blk_oproj");
+            prof.mark(backend, "blk_oproj_bias_resid");
         }
         // ln2 -> up (+bias) -> gelu -> down (+bias) -> residual
         {
@@ -727,27 +731,31 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
                 !s.ok()) {
                 return s;
             }
+            prof.mark(backend, "blk_ln2");
             TensorView fv = view2d(fbuf, n, inter);
             if (auto s = backend.MatMul(fv, hv, lw.up_w); !s.ok()) {
                 return s;
             }
+            prof.mark(backend, "blk_mlp_up");
             if (auto s = backend.AddBiasInPlace(fv, lw.up_b); !s.ok()) {
                 return s;
             }
             if (auto s = backend.GeluInPlace(fv, cfg.gelu_tanh); !s.ok()) {
                 return s;
             }
+            prof.mark(backend, "blk_mlp_bias_gelu");
             TensorView ov = view2d(fout, n, hidden);
             if (auto s = backend.MatMul(ov, fv, lw.down_w); !s.ok()) {
                 return s;
             }
+            prof.mark(backend, "blk_mlp_down");
             if (auto s = backend.AddBiasInPlace(ov, lw.down_b); !s.ok()) {
                 return s;
             }
             if (auto s = backend.AddInPlace(xv, ov); !s.ok()) {
                 return s;
             }
-            prof.mark(backend, "blk_mlp");
+            prof.mark(backend, "blk_mlp_bias_resid");
         }
     }
 

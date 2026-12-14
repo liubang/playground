@@ -186,6 +186,9 @@ PaddleOCR-VL-1.8 GGUF。改动明细与逐项验收见
   ≈ 186 GB → 0.68 s @ 273 GB/s，与实测 `blk_attn` 685 ms 吻合。
   提高每 simdgroup 的 query 行数已实测失败（寄存器压力，慢 3 倍），
   唯一剩下的杠杆是降低每元素字节数 —— 已通过 K 存 f16 拿到 1.30–1.46x。
+  > **已被后续判界实验修正**：K 转 f16 之后再减半 V 的字节数只快 2.9%，
+  > 说明当前 kernel 是算力/指令数受限而非带宽受限，详见下文
+  > 「视觉塔细粒度 profile + attention 判界」。
   V **不能**跟着降：MSL 的 `simdgroup_multiply_accumulate` 没有 half 操作数
   + float 累加器的重载，而 `O += P V` 要在 3456 项上累加，half 的随机游走
   误差约 1.8%。
@@ -320,6 +323,84 @@ threadgroup 内存（量化 kernel 早就是这个几何，现在四条路径一
 （每行 4 线程 + barrier），改成 simdgroup-per-row 后 decode 直接 +26~35%。
 也就是说 decode 侧「GEMV 字节效率」和「dispatch 几何」是**两个独立的杠杆**，
 前者已接近上限，后者此前还有很大空间。
+
+---
+
+## 视觉塔细粒度 profile + attention 判界（2026-12-14）
+
+### 块内细分（doc_large，n=3456，**同进程第二张图**，27 层合计）
+
+`VisionProfiler` 在 ViT block 内补了细粒度打点（`blk_qkv` / `blk_oproj` /
+`blk_mlp` 拆成 GEMM 与逐元素两段）：
+
+| 阶段 | ms | 性质 |
+| --- | ---: | --- |
+| blk_ln1 | 7.92 | 逐元素 |
+| **blk_qkv_gemm** | **144.36** | MPS f16 GEMM ×3（~5.2 TFLOP/s） |
+| blk_qkv_bias | 15.39 | 逐元素 ×3 |
+| blk_qkv_rope | 12.54 | 逐元素 |
+| **blk_attn** | **519.26** | fused flash（~2.9 TFLOP/s） |
+| **blk_oproj_gemm** | **52.91** | MPS f16 GEMM（~4.7 TFLOP/s） |
+| blk_oproj_bias_resid | 11.87 | 逐元素 |
+| blk_ln2 | 7.34 | 逐元素 |
+| **blk_mlp_up** | **163.81** | MPS f16 GEMM（~5.7 TFLOP/s） |
+| blk_mlp_bias_gelu | 32.37 | 逐元素 |
+| **blk_mlp_down** | **165.50** | MPS f16 GEMM（~5.6 TFLOP/s） |
+| blk_mlp_bias_resid | 11.84 | 逐元素 |
+| patch_embed / projector / 其余 | ~30 | 混合 |
+| **合计** | **~1188** | GEMM 527（44%）/ attention 519（44%）/ 逐元素 99（8%） |
+
+结论：
+- **GEMM 已在 MPS 的合理区间**（4.7–5.7 TFLOP/s），不是洼地。
+- **逐元素算子合计只有 99 ms（8%）**，把 LN/bias/GELU/RoPE 融合成更少的
+  dispatch 最多省一半，约 50 ms（4%）——远低于「融合 QKV 可省 92 ms」这类
+  基于旧 profile 的估计。
+- 视觉塔唯一的大洼地仍是 attention（44%，~2.9 TFLOP/s）。
+
+### attention 判界实验（否决「K/V 带宽瓶颈」）
+
+此前的瓶颈定位写的是「视觉塔 attention 是 K/V 带宽瓶颈」（doc_large 理论
+K/V 读取 ≈186 GB → 0.68 s @ 273 GB/s）。用探针直接验证：把
+`mllm_attention_full_fused_f16k` 里 V 的读取行号减半（**字节数减半、load
+指令数不变**，结果故意算错，仅用于计时），跑 `bench_ops`：
+
+| n=3456, h=16, hd=72 | ms | TFLOP/s |
+| --- | ---: | ---: |
+| 正常 | 18.510 | 2.97 |
+| V 字节减半（探针） | **17.970** | 3.06 |
+
+**只快 2.9%** ⇒ 当前 kernel **不是 V 带宽受限**。旁证：K 已是 f16、V 仍是
+f32，理论 DRAM 流量约 140 GB / 18.5 ms ≈ 7.5 TB/s，远超 273 GB/s，说明绝大
+部分 K/V 读取由 GPU cache 命中，DRAM 根本不是瓶颈。
+
+修正后的判断：**视觉 attention 是算力/指令数受限**（~3 TFLOP/s vs f32 峰值
+~9.2）。剩余杠杆是 kernel 的指令效率（每 32-key block 里 36 次 f16 matmul +
+36 次 f32 matmul + 8 行 × (simd_max + 2×exp + simd_sum) + 4–5 次
+`simdgroup_barrier`），而不是每元素字节数。之前「提高每 simdgroup 的 query
+行数会因寄存器压力慢 3 倍」的负结果仍然成立。
+
+### half P·V 尝试（负结果，2026-12-14）
+
+既然是算力受限，把剩下的一半 matmul（`O += P V`）也搬上 half fragment 是最
+直接的想法。四个变体，全部在 `bench_ops` 的 `attn_full n=3456 h=16 hd=72`
+上测（基线 18.21 ms / 3.02 TFLOP/s）：
+
+| 变体 | ms | 结论 |
+| --- | ---: | --- |
+| 基线（当前 kernel：K f16，P·V f32） | 18.21 | — |
+| V 字节减半探针 | 17.97 | −2.9%，非带宽受限 |
+| 全 half P·V + 全 half 累加 + 去掉 rescale | **13.64** | 数字最好，但结果不可用（half 累加 3456 项） |
+| V 经 threadgroup staging 共享 + half P·V | 56.60 | 慢 3.1x：每 block 2 次 `threadgroup_barrier` + staging 远超收益 |
+| 设备端 f16 V + 分块 half 累加 + f32 flush | 28.43 | 慢 1.6x |
+
+根因：**MSL 没有 fragment 加法**。要把 half 的分块累加结果并回 f32 累加器，
+只能 `simdgroup_store` → 标量 half→float → `simdgroup_load` → 乘 ones 矩阵
+再 `multiply_accumulate`，每个输出 fragment 每个 block 一次，代价约 10 ms。
+而直接全程 half 累加又会把 3456 项的累加误差放大到 ~1.8%。
+
+结论：**保持现有 kernel**（K f16 + P·V f32）。想再快只能改 tile 几何
+（每 simdgroup 2 个 query fragment 以摊薄 load），而这条路已有「寄存器压力
+慢 3 倍」的负结果，需要换 fragment 精度配置重新评估。
 
 ---
 
