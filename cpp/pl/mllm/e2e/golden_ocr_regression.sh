@@ -91,10 +91,25 @@ fi
 # text_short retains the historical CPU exemption for f16/fp32 argmax
 # drift (see docs/PERF_BASELINE.md). All other hashes are enforced on both
 # backends; semantic checks run regardless of backend or hash policy.
+#
+# text_long was re-frozen on 2026-12-14 after the SentencePiece whitespace fix
+# (docs/REVIEW_2026-12-14.md §2.1). The prompt is unchanged but now encodes to
+# 93 tokens instead of ~175: previously every space became a <0x20> byte
+# token, now it merges into the following word's ▁-prefixed piece.
 GOLDEN_TEXT_SHORT="01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
-GOLDEN_TEXT_LONG="e31ebab8b4d3838d51782ebc09df4e98c52cc25325ed31e11f496acb909b59b3"
+GOLDEN_TEXT_LONG="caab559ff1c39f65ee7e8dec9ad78e4decd9a6b43ffb7ffa362f29e3642a00bb"
 GOLDEN_OCR_SMALL="729781b3cc25038a8238d98c92e029b4b44f8a1524d744d1442f55abb2a3be11"
 GOLDEN_OCR_LARGE="a5df8c8849c012482b61835b029312656ac0ab336ae0fd797bc68dc9afab7da3"
+
+# Expected prompt token counts. These are part of the contract: a tokenizer
+# regression (e.g. losing SPM ▁ escaping, or an accidental BOS) changes the
+# count even when the greedy continuation happens to hash the same — which is
+# exactly what text_short does today (it emits EOS immediately, so its stdout
+# hash cannot detect a prompt change on its own).
+EXPECT_PROMPT_TOKENS_text_short=4
+EXPECT_PROMPT_TOKENS_text_long=93
+EXPECT_PROMPT_TOKENS_ocr_small=197
+EXPECT_PROMPT_TOKENS_ocr_large=869
 
 LONGP="OCR: The quick brown fox jumps over the lazy dog. Invoices total one thousand dollars. Page one of three report two thousand twenty six. Packing list shipper consignee notify party vessel voyage bill of lading number container seal weight measurement. Description of goods harmonized code quantity unit price amount. Terms and conditions apply to all shipments. Payment due within thirty days of invoice date. Late payments accrue interest at one percent per month."
 
@@ -154,6 +169,16 @@ run_case() {
     toks=$(awk -F': *' '/^tok\/s/{print $2}' "$perf")
     local row="| $name | $BACKEND | $ptok | $gen | $prefill | $decode | $toks |"
     PERF_ROWS+=("$row")
+
+    # Prompt-token contract (see EXPECT_PROMPT_TOKENS_* above).
+    local expect_var="EXPECT_PROMPT_TOKENS_${name}"
+    local expect="${!expect_var:-}"
+    if [[ -n "$expect" && "$ptok" != "$expect" ]]; then
+        echo "FAIL: $name prompt tokenized to $ptok tokens, expected $expect"
+        failures=$((failures + 1))
+    elif [[ -n "$expect" ]]; then
+        echo "PASS: $name prompt token count ($ptok)"
+    fi
 }
 
 PERF_ROWS=()
@@ -161,8 +186,15 @@ PERF_ROWS=()
 # --- Case 1: plain-text short prompt (LM only)
 run_case text_short "$GOLDEN_TEXT_SHORT" 32 -p "OCR Recognition:"
 
-# --- Case 2: plain-text long prompt, ~175 tokens (LM only)
+# --- Case 2: plain-text long prompt, 93 tokens (LM only)
 run_case text_long "$GOLDEN_TEXT_LONG" 32 -p "$LONGP"
+if ! grep -q "The▁following" "$WORK/text_long.out"; then
+    echo "FAIL: text_long did not produce the expected continuation"
+    echo "  actual output: $(cat "$WORK/text_long.out")"
+    failures=$((failures + 1))
+else
+    echo "PASS: text_long semantic check (SPM-formatted continuation)"
+fi
 
 # --- Case 3: OCR on doc_small (768 patches). The image text is rendered by
 # gen_doc_images.py and known exactly, so assert the transcription itself.

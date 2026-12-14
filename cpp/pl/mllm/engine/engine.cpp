@@ -39,6 +39,22 @@
 
 namespace pl::mllm {
 
+int32_t Engine::PrefillChunk() noexcept {
+    static const int32_t chunk = [] {
+        const char* e = std::getenv("MLLM_PREFILL_CHUNK");
+        if (e == nullptr) {
+            return kPrefillChunk;
+        }
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (end == e || v <= 0) {
+            return kPrefillChunk;
+        }
+        return static_cast<int32_t>(std::min<long>(v, 4096));
+    }();
+    return chunk;
+}
+
 // Pimpl: holds all engine-owned resources
 
 struct Engine::Impl {
@@ -342,7 +358,7 @@ Result<std::unique_ptr<Engine>> Engine::Create(Options options) {
                                      config.num_attention_heads * config.effective_head_dim())) *
         10 * 4;
     const size_t arena_bytes = std::max(per_layer_bytes * static_cast<size_t>(config.num_layers),
-                                        per_layer_bytes * static_cast<size_t>(kPrefillChunk)) *
+                                        per_layer_bytes * static_cast<size_t>(PrefillChunk())) *
                                    2 +
                                65536;
     auto arena_result = ScratchArena::Create(arena_bytes);
@@ -366,7 +382,7 @@ Result<std::unique_ptr<Engine>> Engine::Create(Options options) {
     auto engine = std::unique_ptr<Engine>(new Engine());
     engine->impl_ = std::make_unique<Impl>();
     auto prefill_buf =
-        OwnedBuffer::AllocateCpu(static_cast<size_t>(engine->kPrefillChunk) *
+        OwnedBuffer::AllocateCpu(static_cast<size_t>(PrefillChunk()) *
                                      static_cast<size_t>(config.hidden_size) * sizeof(float),
                                  64);
     if (!prefill_buf.ok()) {
@@ -408,7 +424,7 @@ Result<TensorView> Engine::RunPrefill(std::span<const int32_t> tokens, int64_t s
     // masking by giving query row i exactly the [0, chunk_start + i] prefix.
     // In ring mode a chunk must fit the window, so cap it at the cache
     // capacity (ring allows prompts longer than the window).
-    const int32_t chunk_max = std::min<int32_t>(kPrefillChunk, impl.cache->capacity());
+    const int32_t chunk_max = std::min<int32_t>(PrefillChunk(), impl.cache->capacity());
     auto* dst = static_cast<float*>(impl.prefill_hidden.data());
     int64_t row_of_last = 0;
     for (int64_t chunk_start = 0; chunk_start < static_cast<int64_t>(tokens.size());
@@ -449,12 +465,22 @@ Result<TensorView> Engine::RunPrefill(std::span<const int32_t> tokens, int64_t s
             !s.ok()) {
             return s;
         }
-        // Bring the transformed chunk back to host memory. The caller holds
-        // only row VIEWs of prefill_hidden afterwards; backends with device
-        // residency would otherwise serve stale host data when the logits
-        // path uploads the last row (the row pointer has no shadow entry).
-        if (auto s = impl.backend->SyncToHost(batch); !s.ok()) {
-            return s;
+        // Bring the transformed chunk back to host memory — but ONLY for the
+        // final chunk. Intermediate chunks are discarded: the next iteration
+        // rewrites the same buffer from host embeddings and calls
+        // NotifyHostWrite, which drops the device shadow entry, and the K/V
+        // produced here already lives in the device-resident KV cache. The
+        // sync used to run per chunk, and because it flushes the deferred
+        // command buffer and waits, it stalled the GPU pipeline once per
+        // kPrefillChunk tokens (15 stalls for a 3821-token prompt).
+        //
+        // The final chunk does need it: the caller gets a row VIEW of
+        // prefill_hidden, and that row pointer has no shadow entry, so the
+        // logits path would re-upload stale host data.
+        if (chunk_start + n >= static_cast<int64_t>(tokens.size())) {
+            if (auto s = impl.backend->SyncToHost(batch); !s.ok()) {
+                return s;
+            }
         }
         row_of_last = n - 1;
     }
@@ -561,7 +587,7 @@ Result<Engine::MultimodalPrefill> Engine::RunPrefillMultimodal(
     // RunPrefill: the residual stream lives in prefill_hidden; K/V offsets
     // are physical sequence indices (chunk_start), rope angles come from
     // the tables.
-    const int32_t chunk_max = std::min<int32_t>(kPrefillChunk, impl.cache->capacity());
+    const int32_t chunk_max = std::min<int32_t>(PrefillChunk(), impl.cache->capacity());
     auto* dst = static_cast<float*>(impl.prefill_hidden.data());
     const int64_t total = static_cast<int64_t>(rows.size());
     int64_t row_of_last = 0;
@@ -604,8 +630,17 @@ Result<Engine::MultimodalPrefill> Engine::RunPrefillMultimodal(
             !s.ok()) {
             return s;
         }
-        if (auto s = impl.backend->SyncToHost(batch); !s.ok()) {
-            return s;
+        // Same discipline as RunPrefill: only the FINAL chunk is pulled back
+        // to host memory. Intermediate chunks are discarded — the next
+        // iteration rewrites the same buffer from host embeddings/image rows
+        // and calls NotifyHostWrite (dropping the device shadow entry), and
+        // the K/V produced here already lives in the device-resident KV
+        // cache. The per-chunk sync used to stall the GPU pipeline once per
+        // kPrefillChunk tokens; a 1233-token Retina screenshot pays 4 of them.
+        if (chunk_start + n >= total) {
+            if (auto s = impl.backend->SyncToHost(batch); !s.ok()) {
+                return s;
+            }
         }
         row_of_last = n - 1;
     }
@@ -620,6 +655,10 @@ Result<Engine::MultimodalPrefill> Engine::RunPrefillMultimodal(
 
 bool Engine::has_chat_template() const noexcept {
     return !impl_->chat_template.empty();
+}
+
+Result<std::vector<int32_t>> Engine::EncodePrompt(std::string_view prompt) const {
+    return impl_->tokenizer.Encode(prompt, /*add_bos=*/true);
 }
 
 // Minimal chat-template renderer. Full jinja is out of scope; instead we

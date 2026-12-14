@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -140,6 +141,7 @@ struct MetalBackend::Impl {
     id<MTLComputePipelineState> rope_apply_ps = nil;       // table-driven rope (vision/mrope)
     id<MTLComputePipelineState> attention_full_ps = nil;   // bidirectional vision attention
     id<MTLComputePipelineState> kv_transpose_ps = nil;     // [n,h,hd] -> [h,n,hd] for fused attention
+    id<MTLComputePipelineState> kv_transpose_f16_ps = nil; // same, destination f16 (f16-K attention)
     id<MTLComputePipelineState> gemm_f32_ps = nil;         // MPS-unfriendly batched GEMM fallback
     id<MTLComputePipelineState> gemm_f16_ps = nil;
     id<MTLComputePipelineState> row_softmax_ps = nil;      // pitched row softmax (MPS-tiled attention)
@@ -206,6 +208,58 @@ struct MetalBackend::Impl {
     // Created lazily; a nil entry after a failed compile just means the
     // caller uses the tiled/legacy fallback instead.
     std::array<id<MTLComputePipelineState>, 11> attn_full_fused_ps_{};
+
+    // Same, but with an f16 K operand (S^T in half, O += P V still f32).
+    // Same kt range as the f32 variant.
+    std::array<id<MTLComputePipelineState>, 11> attn_full_fused_f16k_ps_{};
+
+    id<MTLComputePipelineState> attn_full_fused_f16k_ps(int32_t kt) {
+        if (kt < 1 || kt > 10) {
+            return nil;
+        }
+        if (attn_full_fused_f16k_ps_[static_cast<size_t>(kt)] != nil) {
+            return attn_full_fused_f16k_ps_[static_cast<size_t>(kt)];
+        }
+        MTLFunctionConstantValues* fc = [[MTLFunctionConstantValues alloc] init];
+        uint32_t v = static_cast<uint32_t>(kt);
+        [fc setConstantValue:&v type:MTLDataTypeUInt atIndex:2];
+        NSError* err = nil;
+        id<MTLFunction> fn = [library newFunctionWithName:@"mllm_attention_full_fused_f16k"
+                                           constantValues:fc
+                                                    error:&err];
+        id<MTLComputePipelineState> ps = nil;
+        if (fn != nil) {
+            ps = [device newComputePipelineStateWithFunction:fn error:&err];
+        }
+        attn_full_fused_f16k_ps_[static_cast<size_t>(kt)] = ps;
+        return ps;
+    }
+
+    // Same idea for the fused CAUSAL prefill attention (head_dim up to 128,
+    // i.e. kt up to 16).
+    std::array<id<MTLComputePipelineState>, 17> attn_causal_fused_ps_{};
+
+    id<MTLComputePipelineState> attn_causal_fused_ps(int32_t kt) {
+        if (kt < 1 || kt > 16) {
+            return nil;
+        }
+        if (attn_causal_fused_ps_[static_cast<size_t>(kt)] != nil) {
+            return attn_causal_fused_ps_[static_cast<size_t>(kt)];
+        }
+        MTLFunctionConstantValues* fc = [[MTLFunctionConstantValues alloc] init];
+        uint32_t v = static_cast<uint32_t>(kt);
+        [fc setConstantValue:&v type:MTLDataTypeUInt atIndex:1];
+        NSError* err = nil;
+        id<MTLFunction> fn = [library newFunctionWithName:@"mllm_attention_causal_fused"
+                                           constantValues:fc
+                                                    error:&err];
+        id<MTLComputePipelineState> ps = nil;
+        if (fn != nil) {
+            ps = [device newComputePipelineStateWithFunction:fn error:&err];
+        }
+        attn_causal_fused_ps_[static_cast<size_t>(kt)] = ps;
+        return ps;
+    }
 
     id<MTLComputePipelineState> attn_full_fused_ps(int32_t kt) {
         if (kt < 1 || kt > 10) {
@@ -376,6 +430,7 @@ private:
         rope_apply_ps = make_ps("mllm_rope_apply");
         attention_full_ps = make_ps("mllm_attention_full");
         kv_transpose_ps = make_ps("mllm_kv_transpose");
+        kv_transpose_f16_ps = make_ps("mllm_kv_transpose_f16");
         gemm_f32_ps = make_ps("mllm_gemm_f32");
         gemm_f16_ps = make_ps("mllm_gemm_f16");
         row_softmax_ps = make_ps("mllm_row_softmax");
@@ -1702,6 +1757,83 @@ Status MetalBackend::AttentionFull(
     // with simdgroup matrix fragments. Same f32 math as the tiled path up
     // to accumulation order; replaces the per-(head, tile) MPS GEMM churn.
     if ((head_dim % 8) == 0 && head_dim <= 80 && n >= 8) {
+        // MLLM_DISABLE_VISION_F16K=1 forces the f32 fused kernel so the two
+        // can be A/B'd on the same build.
+        static const bool disable_f16k = [] {
+            const char* e = std::getenv("MLLM_DISABLE_VISION_F16K");
+            return e != nullptr && e[0] == '1';
+        }();
+
+        // --- f16-K variant ---------------------------------------------------
+        // Vision attention is K/V-bandwidth bound: the loads are
+        // (n / 8) * heads * n * head_dim * 8 B per layer, ~186 GB over the
+        // tower for doc_large, which matches the measured blk_attn time. The
+        // only lever left (raising the query rows per simdgroup was already
+        // measured 3x slower) is fewer bytes per element. Here K is narrowed
+        // to f16 and S^T = K Q^T runs on half fragments; P and V stay f32 so
+        // the long O accumulation keeps full precision.
+        //
+        // Needs the pre-transposed plane, so it shares the n >= 1024 gate.
+        if (!disable_f16k && n >= 1024 && impl_->kv_transpose_ps != nil &&
+            impl_->kv_transpose_f16_ps != nil) {
+            id<MTLComputePipelineState> ps16 = impl_->attn_full_fused_f16k_ps(head_dim / 8);
+            const size_t plane = static_cast<size_t>(n) * static_cast<size_t>(num_heads) *
+                                 static_cast<size_t>(head_dim);
+            if (ps16 != nil) {
+                impl_->attn_kv_scratch_ =
+                    impl_->ensure_scratch(plane * sizeof(uint16_t) + plane * sizeof(float),
+                                          impl_->attn_kv_scratch_, impl_->attn_kv_scratch_bytes_);
+            }
+            if (ps16 != nil && impl_->attn_kv_scratch_ != nil) {
+                const NSUInteger total = static_cast<NSUInteger>(plane);
+                const uint32_t nh = static_cast<uint32_t>(num_heads);
+                const uint32_t hd = static_cast<uint32_t>(head_dim);
+                const uint32_t sl = static_cast<uint32_t>(n);
+                const NSUInteger v_off = plane * sizeof(uint16_t);
+
+                id<MTLComputeCommandEncoder> tenc = impl_->encoder();
+                [tenc setComputePipelineState:impl_->kv_transpose_f16_ps];
+                [tenc setBuffer:impl_->attn_kv_scratch_ offset:0 atIndex:0];
+                [tenc setBuffer:kbuf offset:0 atIndex:1];
+                [tenc setBytes:&nh length:sizeof(nh) atIndex:2];
+                [tenc setBytes:&hd length:sizeof(hd) atIndex:3];
+                [tenc setBytes:&sl length:sizeof(sl) atIndex:4];
+                [tenc dispatchThreads:MTLSizeMake(total, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                tenc = impl_->encoder();
+                [tenc setComputePipelineState:impl_->kv_transpose_ps];
+                [tenc setBuffer:impl_->attn_kv_scratch_ offset:v_off atIndex:0];
+                [tenc setBuffer:vbuf offset:0 atIndex:1];
+                [tenc setBytes:&nh length:sizeof(nh) atIndex:2];
+                [tenc setBytes:&hd length:sizeof(hd) atIndex:3];
+                [tenc setBytes:&sl length:sizeof(sl) atIndex:4];
+                [tenc dispatchThreads:MTLSizeMake(total, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                const NSUInteger hd_ns = static_cast<NSUInteger>(head_dim);
+                const NSUInteger sg_h = 8 * hd_ns > 288 ? 8 * hd_ns : 288;
+                const NSUInteger sg_f = 8 * hd_ns > 256 ? 8 * hd_ns : 256;
+                id<MTLComputeCommandEncoder> enc = impl_->encoder();
+                [enc setComputePipelineState:ps16];
+                [enc setBuffer:obuf offset:0 atIndex:0];
+                [enc setBuffer:qbuf offset:0 atIndex:1];
+                [enc setBuffer:impl_->attn_kv_scratch_ offset:0 atIndex:2];
+                [enc setBuffer:impl_->attn_kv_scratch_ offset:v_off atIndex:3];
+                [enc setBytes:&nh length:sizeof(nh) atIndex:4];
+                [enc setBytes:&hd length:sizeof(hd) atIndex:5];
+                [enc setBytes:&sl length:sizeof(sl) atIndex:6];
+                [enc setBytes:&scale length:sizeof(scale) atIndex:7];
+                [enc setThreadgroupMemoryLength:2 * sg_h * sizeof(uint16_t) atIndex:0];
+                [enc setThreadgroupMemoryLength:2 * sg_f * sizeof(float) atIndex:1];
+                [enc setThreadgroupMemoryLength:2 * 88 * sizeof(float) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((n + 15) / 16),
+                                                      static_cast<NSUInteger>(num_heads), 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                return {};
+            }
+        }
+
         id<MTLComputePipelineState> ps = impl_->attn_full_fused_ps(head_dim / 8);
         if (ps != nil) {
             // Per simdgroup the score buffer doubles as the Q^T staging
@@ -2386,6 +2518,59 @@ Status MetalBackend::AttentionPrefillKV(TensorView out, TensorView q, int32_t la
                            * static_cast<uint64_t>(num_kv_heads)
                            * static_cast<uint64_t>(head_dim);
     const float sc = scale;
+
+    // --- Fused causal flash kernel ------------------------------------------
+    // One threadgroup per (16-row query tile, head): S^T = K Q^T, the online
+    // softmax and O += P V all run on simdgroup 8x8 f32 matrix fragments.
+    // The legacy kernel below spends one threadgroup per (head, row) with a
+    // scalar V accumulation and 4 barriers per 128-key block, which profiles
+    // to ~44% of LM prefill on an 869-token prompt.
+    //
+    // MLLM_DISABLE_CAUSAL_FUSED=1 forces the legacy path so the two can be
+    // A/B'd on the same build.
+    static const bool disable_fused = [] {
+        const char* e = std::getenv("MLLM_DISABLE_CAUSAL_FUSED");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (!disable_fused && (head_dim % 8) == 0 && head_dim <= 128 && n >= 8 && kv.capacity >= 8) {
+        id<MTLComputePipelineState> ps = impl_->attn_causal_fused_ps(head_dim / 8);
+        if (ps != nil) {
+            // Per simdgroup the score buffer doubles as the Q^T staging area
+            // ([head_dim][8]) and then holds the 32x8 score tile (key-major
+            // stride 9 / query-major 32x8); the stride is the larger of the
+            // two. The stat buffer packs [8 m][8 l][8 corr][64 diag] per
+            // simdgroup.
+            const NSUInteger hd_ns = static_cast<NSUInteger>(head_dim);
+            const NSUInteger sg_stride = 8 * hd_ns > 288 ? 8 * hd_ns : 288;
+            const NSUInteger tg_s_bytes = 2 * sg_stride * sizeof(float);
+            const NSUInteger tg_stat_bytes = 2 * 88 * sizeof(float);
+            const uint32_t nrows = static_cast<uint32_t>(n);
+            const uint32_t cap = static_cast<uint32_t>(kv.capacity);
+
+            id<MTLComputeCommandEncoder> enc = impl_->encoder();
+            [enc setComputePipelineState:ps];
+            [enc setBuffer:obuf offset:0 atIndex:0];
+            [enc setBuffer:qbuf offset:0 atIndex:1];
+            [enc setBuffer:kv.keys offset:0 atIndex:2];
+            [enc setBuffer:kv.values offset:0 atIndex:3];
+            [enc setBytes:&nh length:sizeof(nh) atIndex:4];
+            [enc setBytes:&nkh length:sizeof(nkh) atIndex:5];
+            [enc setBytes:&hd length:sizeof(hd) atIndex:6];
+            [enc setBytes:&nrows length:sizeof(nrows) atIndex:7];
+            [enc setBytes:&sb length:sizeof(sb) atIndex:8];
+            [enc setBytes:&sc length:sizeof(sc) atIndex:9];
+            [enc setBytes:&kv_base length:sizeof(kv_base) atIndex:10];
+            [enc setBytes:&cap length:sizeof(cap) atIndex:11];
+            [enc setThreadgroupMemoryLength:tg_s_bytes atIndex:0];
+            [enc setThreadgroupMemoryLength:tg_stat_bytes atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((n + 15) / 16),
+                                                  static_cast<NSUInteger>(num_heads), 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            // Deferred.
+            return {};
+        }
+    }
+
     const uint32_t attn_tsize = 128; // matches BLOCK in the flash kernel
     const NSUInteger tg_q_bytes = static_cast<NSUInteger>(head_dim) * sizeof(float);
     const NSUInteger tg_sc_bytes = 128 * sizeof(float);

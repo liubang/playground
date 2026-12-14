@@ -18,9 +18,88 @@
 #include "cpp/pl/mllm/model/transformer_layer.h"
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace pl::mllm {
+
+namespace {
+
+// Optional per-stage profiler (MLLM_LAYER_PROFILE=1), mirroring the vision
+// profiler in vision/paddleocr_tower.cpp. When enabled, every mark() flushes
+// the backend (commit + wait) and attributes the elapsed wall time to the
+// named stage; when disabled, mark() is a single predictable branch.
+//
+// Why it exists: docs/SPEC.md only permits introducing a more complex kernel
+// once a profiler proves a module exceeds 10% of total time. The LM prefill
+// path had no such profiler, so the review had to guess at the breakdown.
+//
+// Accumulation is global (all layers, all prefill chunks) and the summary
+// prints at process exit. Only the batched prefill path (ForwardBatch) is
+// instrumented — that is where the review needed a breakdown; stage names are
+// prefixed "p:" to leave room for a decode path later.
+class LayerProfiler {
+public:
+    LayerProfiler() {
+        const char* e = std::getenv("MLLM_LAYER_PROFILE");
+        on_ = (e != nullptr && e[0] == '1');
+        last_ = std::chrono::steady_clock::now();
+    }
+
+    ~LayerProfiler() {
+        if (!on_ || order_.empty()) {
+            return;
+        }
+        double total = 0.0;
+        for (const auto& name : order_) {
+            total += acc_[name];
+        }
+        std::fprintf(stderr, "[layer-profile] total %.2f ms\n", total);
+        for (const auto& name : order_) {
+            const double ms = acc_[name];
+            std::fprintf(stderr,
+                         "[layer-profile] %-20s %10.2f ms  %5.1f%%\n",
+                         name.c_str(),
+                         ms,
+                         total > 0.0 ? 100.0 * ms / total : 0.0);
+        }
+    }
+
+    void mark(Backend& backend, const char* stage) {
+        if (!on_) {
+            return;
+        }
+        (void)backend.Synchronize();
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - last_).count();
+        last_ = now;
+        const auto it = acc_.find(stage);
+        if (it == acc_.end()) {
+            order_.emplace_back(stage);
+            acc_.emplace(stage, ms);
+        } else {
+            it->second += ms;
+        }
+    }
+
+private:
+    bool on_ = false;
+    std::chrono::steady_clock::time_point last_;
+    std::vector<std::string> order_;
+    std::unordered_map<std::string, double> acc_;
+};
+
+LayerProfiler& layer_profiler() {
+    static LayerProfiler profiler;
+    return profiler;
+}
+
+} // namespace
 
 Status TransformerLayer::Forward(TensorView hidden,
                                  int64_t position,
@@ -275,6 +354,8 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
     }
 
     // 1. Attention RMSNorm [n, hidden]
+    auto& prof = layer_profiler();
+    prof.mark(backend, "p:pre-layer");
     auto norm_out = scratch.AllocateTensor({n, hidden_size}, DType::kF32);
     if (!norm_out.ok())
         return norm_out.status();
@@ -284,6 +365,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
         !s.ok()) {
         return s;
     }
+    prof.mark(backend, "p:attn_norm");
 
     // 2. Q/K/V projections — MatMulFused falls back to per-matrix batches
     //    when the backend's fused kernel only supports GEMV.
@@ -307,6 +389,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
         if (auto s = backend.MatMulFused(fused_outs, attn_out, fused_names); !s.ok())
             return s;
     }
+    prof.mark(backend, "p:qkv");
 
     // 3a. Optional Q/K/V bias (Qwen2)
     if (weights_.q_bias.valid()) {
@@ -321,6 +404,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
         if (auto s = backend.AddBiasInPlace(v, weights_.v_bias); !s.ok())
             return s;
     }
+    prof.mark(backend, "p:qkv_bias");
 
     // 3b. Optional per-head Q/K RMSNorm (Qwen3): [n, heads*hd] ->
     // [n*heads, hd] so every (token, head) row is normalized independently.
@@ -344,6 +428,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
             return s;
         }
     }
+    prof.mark(backend, "p:qk_norm");
 
     // 4. RoPE with per-row positions (row b -> start_pos + b).
     auto q_reshaped = q.reshape({n, num_heads, head_dim});
@@ -373,6 +458,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
             return s;
         }
     }
+    prof.mark(backend, "p:rope");
 
     // 5/6. Append K/V and run causal attention. The GEMMs above are batched;
     // attention runs per query row (each row attends to exactly the prefix
@@ -401,6 +487,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
             !s.ok()) {
             return s;
         }
+        prof.mark(backend, "p:append_kv");
         if (auto s = backend.AttentionPrefillKV(
                 attn_ctx, q_reshaped.value(), layer_index_, start_pos + 1 - origin, attn_cfg);
             !s.ok()) {
@@ -427,6 +514,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
             }
         }
     }
+    prof.mark(backend, "p:attention");
 
     // 7. Output projection
     auto proj_out = scratch.AllocateTensor({n, hidden_size}, DType::kF32);
@@ -437,6 +525,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
     if (auto s = backend.MatMul(proj, attn_ctx, weights_.o_weight_name); !s.ok()) {
         return s;
     }
+    prof.mark(backend, "p:o_proj");
     // Optional attention output bias (ERNIE 4.5).
     if (weights_.o_bias.valid()) {
         if (auto s = backend.AddBiasInPlace(proj, weights_.o_bias); !s.ok()) {
@@ -447,6 +536,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
     // 8. Residual add
     if (auto s = backend.AddInPlace(hidden, proj); !s.ok())
         return s;
+    prof.mark(backend, "p:resid_add1");
 
     // 9. MLP RMSNorm
     auto mlp_norm_out = scratch.AllocateTensor({n, hidden_size}, DType::kF32);
@@ -458,6 +548,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
         !s.ok()) {
         return s;
     }
+    prof.mark(backend, "p:mlp_norm");
 
     // 10. Gate / Up projections
     const int32_t inter = config.intermediate_size;
@@ -477,6 +568,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
         if (auto s = backend.MatMulFused(fused_outs, mlp_out, fused_names); !s.ok())
             return s;
     }
+    prof.mark(backend, "p:gate_up");
 
     // 11. SwiGLU
     auto act_out = scratch.AllocateTensor({n, inter}, DType::kF32);
@@ -486,6 +578,7 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
 
     if (auto s = backend.SwiGLU(act, gate, up); !s.ok())
         return s;
+    prof.mark(backend, "p:swiglu");
 
     // 12. Down projection
     auto down_out = scratch.AllocateTensor({n, hidden_size}, DType::kF32);
@@ -496,10 +589,12 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
     if (auto s = backend.MatMul(down, act, weights_.down_weight_name); !s.ok()) {
         return s;
     }
+    prof.mark(backend, "p:down_proj");
 
     // 13. Residual add
     if (auto s = backend.AddInPlace(hidden, down); !s.ok())
         return s;
+    prof.mark(backend, "p:resid_add2");
 
     return {};
 }

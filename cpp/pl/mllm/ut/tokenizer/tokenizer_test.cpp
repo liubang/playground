@@ -392,34 +392,75 @@ TEST(TokenizerTest, Gpt2ContractionRoundTrip) {
 }
 
 // ---------------------------------------------------------------------------
-// LLaMA BPE test fixtures
+// SentencePiece (tokenizer.ggml.model == "llama") test fixtures
 // ---------------------------------------------------------------------------
 
-// Build a minimal LLaMA-style tokenizer with byte fallback.
-// Vocab:
-//   0: "<s>"           (BOS)
-//   1: "</s>"          (EOS)
+// U+2581 LOWER ONE EIGHTH BLOCK — the SentencePiece whitespace marker.
+constexpr const char* kSpm = "\xe2\x96\x81";
+
+// A realistic SPM vocab: word pieces carry the U+2581 marker and there is NO
+// literal ASCII space piece, so an unescaped space would degrade to the
+// <0x20> byte token. Scores are higher-is-better (llama.cpp convention).
+//
+//   0: "<s>"      BOS
+//   1: "</s>"     EOS
 //   2: "a"
 //   3: "b"
 //   4: "c"
-//   5: "ab"             (merge of "a"+"b")
-//   6: " "              (space, as a token piece)
-//   7: " a"             (space + a)
-//   8: "<0x80>"         (byte fallback for 0x80)
+//   5: "ab"       score 5
+//   6: "bc"       score 10  <- best; deliberately beats the leftmost "ab"
+//   7: "▁"        (U+2581)
+//   8: "▁a"       score 3
+//   9: "▁ab"      score 4
+//  10: "▁b"       score 2
+//  11: "<0x0A>"   newline byte fallback
+//  12: "<0x20>"   space byte fallback (must NEVER be produced from a real space)
+//  13: "<0xC3>"   byte fallback (lead byte of U+00E9)
+//  14: "<0xA9>"   byte fallback (continuation byte of U+00E9)
+//  15: "<|sep|>"  CONTROL special token
 //
-// Scores: higher score = higher merge priority.
-// scores[5] (for "ab") = 1.0 (highest)
-// scores[7] (for " a") = 0.5
-// scores[2..4] = -1.0, 0.0, 0.5 (lower priority)
-
-td::GgufWriter make_llama_writer() {
+// There is deliberately no "abc" piece: it keeps the score-order test below
+// discriminating (the merge must stop at ["a", "bc"]).
+td::GgufWriter make_spm_writer(bool add_space_prefix) {
     td::GgufWriter w("llama");
-    // No tokenizer.ggml.model -> defaults to kLlama path.
+    // No tokenizer.ggml.model -> defaults to the SPM (kLlama) path.
     w.meta_str_array("tokenizer.ggml.tokens",
-                     {"<s>", "</s>", "a", "b", "c", "ab", " ", " a", "<0x80>"});
+                     {"<s>",
+                      "</s>",
+                      "a",
+                      "b",
+                      "c",
+                      "ab",
+                      "bc",
+                      kSpm,
+                      std::string(kSpm) + "a",
+                      std::string(kSpm) + "ab",
+                      std::string(kSpm) + "b",
+                      "<0x0A>",
+                      "<0x20>",
+                      "<0xC3>",
+                      "<0xA9>",
+                      "<|sep|>"});
     w.meta_f32_array("tokenizer.ggml.scores",
-                     {0.0f, 0.0f, -1.0f, 0.0f, 0.5f, 1.0f, -0.5f, 0.5f, -2.0f});
-    w.meta_bool("tokenizer.ggml.add_bos_token", true);
+                     {0.0f,   // <s>
+                      0.0f,   // </s>
+                      -5.0f,  // a
+                      -5.0f,  // b
+                      -5.0f,  // c
+                      5.0f,   // ab
+                      10.0f,  // bc   <- best
+                      -8.0f,  // ▁
+                      3.0f,   // ▁a
+                      4.0f,   // ▁ab
+                      2.0f,   // ▁b
+                      0.0f,   // <0x0A>
+                      0.0f,   // <0x20>
+                      0.0f,   // <0xC3>
+                      0.0f,   // <0xA9>
+                      0.0f}); // <|sep|>
+    w.meta_i32_array("tokenizer.ggml.token_type", {3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 6, 6, 6, 6, 3});
+    w.meta_bool("tokenizer.ggml.add_bos_token", false);
+    w.meta_bool("tokenizer.ggml.add_space_prefix", add_space_prefix);
     w.meta_u32("tokenizer.ggml.bos_token_id", 0);
     w.meta_u32("tokenizer.ggml.eos_token_id", 1);
 
@@ -431,92 +472,225 @@ td::GgufWriter make_llama_writer() {
     w.meta_u32("llama.attention.head_count_kv", 1);
     w.meta_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
 
-    std::vector<uint8_t> emb(8 * 9 * 4, 0); // [8, 9] ggml order
-    w.tensor({"token_embd.weight", {8, 9}, td::GgufType::kF32, emb});
+    std::vector<uint8_t> emb(8 * 16 * 4, 0); // [8, 16] ggml order
+    w.tensor({"token_embd.weight", {8, 16}, td::GgufType::kF32, emb});
 
     return w;
 }
 
-TEST(TokenizerTest, LlamaEncodeSimpleWord) {
-    auto w = make_llama_writer();
+Tokenizer load_spm(bool add_space_prefix) {
+    auto w = make_spm_writer(add_space_prefix);
     TempFile tmp(w.build(32));
     auto file = GGUFFile::Open(tmp.path());
-    ASSERT_TRUE(file.ok()) << file.status().message;
+    EXPECT_TRUE(file.ok()) << file.status().message;
     auto tok = Tokenizer::FromGGUF(*file.value());
-    ASSERT_TRUE(tok.ok()) << tok.status().message;
-
-    // "ab" -> pre-tokenized as ["ab"], BPE should merge "a"+"b" -> "ab"(5)
-    auto ids = tok.value().Encode("ab", true);
-    ASSERT_TRUE(ids.ok()) << ids.status().message;
-    // BOS(0) + "ab"(5)
-    ASSERT_EQ(ids.value().size(), 2u);
-    EXPECT_EQ(ids.value()[0], 0); // BOS
-    EXPECT_EQ(ids.value()[1], 5); // "ab"
+    EXPECT_TRUE(tok.ok()) << tok.status().message;
+    return std::move(tok).value();
 }
 
-TEST(TokenizerTest, LlamaEncodeWithSpace) {
-    auto w = make_llama_writer();
-    TempFile tmp(w.build(32));
-    auto file = GGUFFile::Open(tmp.path());
-    ASSERT_TRUE(file.ok()) << file.status().message;
-    auto tok = Tokenizer::FromGGUF(*file.value());
-    ASSERT_TRUE(tok.ok()) << tok.status().message;
+// The core regression: an ASCII space must become U+2581 and merge with the
+// following word, never degrade to the <0x20> byte-fallback token. Verified
+// against llama-tokenize on the real PaddleOCR-VL GGUF, where
+// "OCR Recognition:" yields [O, CR, ▁Recognition, :] (4 tokens).
+TEST(TokenizerTest, SpmEscapesSpaceIntoMarker) {
+    const Tokenizer tok = load_spm(/*add_space_prefix=*/false);
+    auto ids = tok.Encode("a b", false);
+    ASSERT_TRUE(ids.ok()) << ids.status().message;
+    // "a▁b": "▁b"(10) wins because "a▁b" is not a vocab piece.
+    ASSERT_EQ(ids.value().size(), 2u);
+    EXPECT_EQ(ids.value()[0], 2);  // "a"
+    EXPECT_EQ(ids.value()[1], 10); // "▁b"
+}
 
-    // " ab" -> pre-tokenized as [" ab"]
-    // Seed: " "(6) + "a"(2) + "b"(3)
-    // BPE merge[best]: "a"+"b" -> "ab"(5) (score 1.0 > score 0.5 for " a")
-    // Then " "+"ab" -> " ab" not in vocab, merge stops.
-    // Result: BOS(0) + " "(6) + "ab"(5)
-    auto ids = tok.value().Encode(" ab", true);
+TEST(TokenizerTest, SpmNeverEmitsSpaceByteFallback) {
+    const Tokenizer tok = load_spm(/*add_space_prefix=*/false);
+    for (const char* input : {"a b", " ab", "ab ", "  a", "a  b"}) {
+        auto ids = tok.Encode(input, false);
+        ASSERT_TRUE(ids.ok()) << ids.status().message;
+        for (const int32_t id : ids.value()) {
+            EXPECT_NE(id, 12) << "input " << input << " produced <0x20>";
+        }
+    }
+}
+
+// A leading space merges with the following word into a single ▁-prefixed
+// piece — the behaviour the old whitespace pre-tokenizer made impossible.
+TEST(TokenizerTest, SpmSpaceMergesWithFollowingWord) {
+    const Tokenizer tok = load_spm(/*add_space_prefix=*/false);
+    auto ids = tok.Encode(" ab", false);
+    ASSERT_TRUE(ids.ok()) << ids.status().message;
+    ASSERT_EQ(ids.value().size(), 1u);
+    EXPECT_EQ(ids.value()[0], 9); // "▁ab"
+}
+
+// Only ' ' is escaped. Newlines stay raw and become byte-fallback tokens,
+// exactly as llama.cpp does (llama-tokenize: "\n" -> [<0x0A>]).
+TEST(TokenizerTest, SpmDoesNotEscapeNewline) {
+    const Tokenizer tok = load_spm(/*add_space_prefix=*/false);
+    auto ids = tok.Encode("\n", false);
+    ASSERT_TRUE(ids.ok()) << ids.status().message;
+    ASSERT_EQ(ids.value().size(), 1u);
+    EXPECT_EQ(ids.value()[0], 11); // "<0x0A>"
+
+    // A newline does not contribute a ▁ to the following word.
+    ids = tok.Encode("\nab", false);
+    ASSERT_TRUE(ids.ok()) << ids.status().message;
+    ASSERT_EQ(ids.value().size(), 2u);
+    EXPECT_EQ(ids.value()[0], 11); // "<0x0A>"
+    EXPECT_EQ(ids.value()[1], 5);  // "ab"
+}
+
+// Merges are ordered by the score of the token the pair produces, NOT by
+// position. For "abc" the leftmost pair ("a","b") scores 5 while the right
+// pair ("b","c") scores 10, so SPM must merge "bc" first and yield
+// ["a", "bc"] — a leftmost-first implementation would yield ["ab", "c"].
+TEST(TokenizerTest, SpmMergesByScoreNotPosition) {
+    const Tokenizer tok = load_spm(/*add_space_prefix=*/false);
+    auto ids = tok.Encode("abc", false);
+    ASSERT_TRUE(ids.ok()) << ids.status().message;
+    ASSERT_EQ(ids.value().size(), 2u);
+    EXPECT_EQ(ids.value()[0], 2); // "a"
+    EXPECT_EQ(ids.value()[1], 6); // "bc"
+}
+
+TEST(TokenizerTest, SpmByteFallbackForUnknownCodepoint) {
+    const Tokenizer tok = load_spm(/*add_space_prefix=*/false);
+    // U+00E9 ("é") has no vocab piece, so it must degrade to one byte-fallback
+    // token per byte rather than being dropped or merged into a neighbour.
+    auto ids = tok.Encode("\xc3\xa9", false);
+    ASSERT_TRUE(ids.ok()) << ids.status().message;
+    ASSERT_EQ(ids.value().size(), 2u);
+    EXPECT_EQ(ids.value()[0], 13); // "<0xC3>"
+    EXPECT_EQ(ids.value()[1], 14); // "<0xA9>"
+}
+
+// add_space_prefix prepends a dummy space to the WHOLE raw text, before
+// special-token fragmentation (llama.cpp behaviour).
+TEST(TokenizerTest, SpmAddSpacePrefix) {
+    const Tokenizer tok = load_spm(/*add_space_prefix=*/true);
+    auto ids = tok.Encode("ab", false);
+    ASSERT_TRUE(ids.ok()) << ids.status().message;
+    ASSERT_EQ(ids.value().size(), 1u);
+    EXPECT_EQ(ids.value()[0], 9); // "▁ab"
+
+    // With a leading special token the dummy space still lands at the very
+    // front, as its own raw fragment.
+    ids = tok.Encode("<|sep|>ab", false);
     ASSERT_TRUE(ids.ok()) << ids.status().message;
     ASSERT_EQ(ids.value().size(), 3u);
-    EXPECT_EQ(ids.value()[0], 0); // BOS
-    EXPECT_EQ(ids.value()[1], 6); // " "
-    EXPECT_EQ(ids.value()[2], 5); // "ab"
+    EXPECT_EQ(ids.value()[0], 7);  // "▁"  (dummy prefix space)
+    EXPECT_EQ(ids.value()[1], 15); // "<|sep|>"
+    EXPECT_EQ(ids.value()[2], 5);  // "ab"
 }
 
-TEST(TokenizerTest, LlamaDecodeByteFallback) {
-    auto w = make_llama_writer();
-    TempFile tmp(w.build(32));
-    auto file = GGUFFile::Open(tmp.path());
-    ASSERT_TRUE(file.ok()) << file.status().message;
-    auto tok = Tokenizer::FromGGUF(*file.value());
-    ASSERT_TRUE(tok.ok()) << tok.status().message;
+TEST(TokenizerTest, SpmSpecialTokensNotSplit) {
+    const Tokenizer tok = load_spm(/*add_space_prefix=*/false);
+    auto ids = tok.Encode("ab<|sep|>ab", false);
+    ASSERT_TRUE(ids.ok()) << ids.status().message;
+    ASSERT_EQ(ids.value().size(), 3u);
+    EXPECT_EQ(ids.value()[0], 5);  // "ab"
+    EXPECT_EQ(ids.value()[1], 15); // "<|sep|>"
+    EXPECT_EQ(ids.value()[2], 5);  // "ab"
+}
 
-    // Token 8 = "<0x80>" -> should decode to byte 0x80
-    auto s = tok.value().DecodeOne(8);
+TEST(TokenizerTest, SpmVocabSize) {
+    const Tokenizer tok = load_spm(/*add_space_prefix=*/false);
+    EXPECT_EQ(tok.vocab_size(), 16);
+    EXPECT_EQ(tok.bos_id(), 0);
+    EXPECT_EQ(tok.eos_id(), 1);
+}
+
+TEST(TokenizerTest, SpmDecodeByteFallback) {
+    const Tokenizer tok = load_spm(/*add_space_prefix=*/false);
+    auto s = tok.DecodeOne(11);
     ASSERT_TRUE(s.ok()) << s.status().message;
-    EXPECT_EQ(s.value(), std::string(1, '\x80'));
+    EXPECT_EQ(s.value(), std::string(1, '\n'));
 }
 
-TEST(TokenizerTest, LlamaVocabSize) {
-    auto w = make_llama_writer();
+// ---------------------------------------------------------------------------
+// Stale-bigram invalidation regression
+// ---------------------------------------------------------------------------
+
+// A vocab shaped so that the ▁-chain and the letter-chain compete, and where
+// the letter-chain merge wins. This reproduces a real bug found against
+// llama.cpp on PaddleOCR-VL (" iiii" must tokenize to [▁i, iii], not
+// [▁iii, i]):
+//
+//   "▁iiii" seeds as [▁][i][i][i][i]. The best pair is (▁,i) -> "▁i", giving
+//   [▁i][i][i][i] and queuing (▁i,i) -> "▁ii". Next the best pair is (i,i) ->
+//   "ii", giving [▁i][ii][i]. At this point the queued (▁i,i) entry is STALE:
+//   its two nodes are still adjacent and alive, but the right node now spans
+//   "ii" instead of "i", so the entry's recorded priority (score of "▁ii")
+//   belongs to a pair that no longer exists. An adjacency-only validity check
+//   lets that stale entry outrank the real (ii,i) -> "iii" pair and produces
+//   [▁iii, i]. Generation counters on the nodes drop it correctly.
+//
+//   0: "<s>"    1: "</s>"    2: "i"      3: "ii"     4: "iii"
+//   5: "▁"      6: "▁i"      7: "▁ii"    8: "▁iii"
+//   9: "<0x0A>" 10: "<0x20>"
+//
+// Scores, best first: ▁i(10) > ii(6) > ▁ii(5) > iii(4) > ▁iii(3) > i(2) > ▁(1).
+// The ordering "ii" > "▁ii" is what forces the letter chain to merge second;
+// the ordering "▁ii" > "iii" is what makes the stale entry dangerous.
+td::GgufWriter make_spm_stale_writer() {
+    td::GgufWriter w("llama");
+    w.meta_str_array("tokenizer.ggml.tokens",
+                     {"<s>",
+                      "</s>",
+                      "i",
+                      "ii",
+                      "iii",
+                      kSpm,
+                      std::string(kSpm) + "i",
+                      std::string(kSpm) + "ii",
+                      std::string(kSpm) + "iii",
+                      "<0x0A>",
+                      "<0x20>"});
+    w.meta_f32_array("tokenizer.ggml.scores",
+                     {0.0f,   // <s>
+                      0.0f,   // </s>
+                      2.0f,   // i
+                      6.0f,   // ii    <- beats ▁ii, so the letter chain merges 2nd
+                      4.0f,   // iii   <- the merge that must win in the end
+                      1.0f,   // ▁
+                      10.0f,  // ▁i    <- best
+                      5.0f,   // ▁ii   <- stale entry's priority; beats iii
+                      3.0f,   // ▁iii
+                      0.0f,   // <0x0A>
+                      0.0f}); // <0x20>
+    w.meta_i32_array("tokenizer.ggml.token_type", {3, 3, 1, 1, 1, 1, 1, 1, 1, 6, 6});
+    w.meta_bool("tokenizer.ggml.add_bos_token", false);
+    w.meta_bool("tokenizer.ggml.add_space_prefix", false);
+    w.meta_u32("tokenizer.ggml.bos_token_id", 0);
+    w.meta_u32("tokenizer.ggml.eos_token_id", 1);
+
+    w.meta_u32("llama.context_length", 32);
+    w.meta_u32("llama.embedding_length", 8);
+    w.meta_u32("llama.feed_forward_length", 16);
+    w.meta_u32("llama.block_count", 1);
+    w.meta_u32("llama.attention.head_count", 2);
+    w.meta_u32("llama.attention.head_count_kv", 1);
+    w.meta_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+
+    std::vector<uint8_t> emb(8 * 11 * 4, 0); // [8, 11] ggml order
+    w.tensor({"token_embd.weight", {8, 11}, td::GgufType::kF32, emb});
+
+    return w;
+}
+
+TEST(TokenizerTest, SpmDropsStaleBigramAfterNeighbourMerge) {
+    auto w = make_spm_stale_writer();
     TempFile tmp(w.build(32));
     auto file = GGUFFile::Open(tmp.path());
     ASSERT_TRUE(file.ok()) << file.status().message;
     auto tok = Tokenizer::FromGGUF(*file.value());
     ASSERT_TRUE(tok.ok()) << tok.status().message;
-    EXPECT_EQ(tok.value().vocab_size(), 9);
-    EXPECT_EQ(tok.value().bos_id(), 0);
-    EXPECT_EQ(tok.value().eos_id(), 1);
-}
 
-TEST(TokenizerTest, LlamaDecodeRoundTrip) {
-    auto w = make_llama_writer();
-    TempFile tmp(w.build(32));
-    auto file = GGUFFile::Open(tmp.path());
-    ASSERT_TRUE(file.ok()) << file.status().message;
-    auto tok = Tokenizer::FromGGUF(*file.value());
-    ASSERT_TRUE(tok.ok()) << tok.status().message;
-
-    // Encode "ab" (with BOS), then decode (skip BOS).
-    auto ids = tok.value().Encode("ab", true);
+    auto ids = tok.value().Encode(" iiii", false);
     ASSERT_TRUE(ids.ok()) << ids.status().message;
     ASSERT_EQ(ids.value().size(), 2u);
-    // Decode token 5 ("ab") should give "ab".
-    auto decoded = tok.value().DecodeOne(5);
-    ASSERT_TRUE(decoded.ok()) << decoded.status().message;
-    EXPECT_EQ(decoded.value(), "ab");
+    EXPECT_EQ(ids.value()[0], 6); // "▁i"
+    EXPECT_EQ(ids.value()[1], 4); // "iii"
 }
 
 } // namespace

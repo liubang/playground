@@ -1779,6 +1779,246 @@ kernel void mllm_attention_full_fused(
         }
     }
 }
+// =========================================================================
+// Fused causal prefill attention over the device KV cache (flash-style,
+// f32, simdgroup 8x8 matrix fragments) — the LM prefill counterpart of
+// mllm_attention_full_fused.
+//
+// One threadgroup handles a 16-row query tile for one head; the 2 simdgroups
+// each own 8 query rows. K/V stream by in 32-key blocks from the device KV
+// cache ([layer][capacity][num_kv_heads][hd], so the per-head row stride is
+// num_kv_heads * hd). Scores are S^T = K Q^T with simdgroup 8x8 f32 matrix
+// fragments: the K tiles load with the plain (non-transposed) simdgroup_load
+// and Q^T is staged once per threadgroup with scalar code — the transpose
+// variant of simdgroup_load returns SCRAMBLED fragments for f32 on Apple
+// GPUs (verified empirically), so no transpose loads are used anywhere.
+//
+// Causal masking: query row i (within the chunk) attends to exactly the
+// first seq_base + i KV entries. Per-simdgroup the 8 rows have limits that
+// differ by at most 7, so the key loop runs to the LAST row's limit and
+// every lane masks its own (row, key) pair against that row's limit. A key
+// column is also dropped when the block base had to be clamped LEFT to keep
+// the 8-row fragment load inside the KV buffer (the same "fresh column"
+// rule as the vision kernel); those columns carry -inf scores, i.e. zero
+// probability, so they contribute nothing to O regardless of which V row
+// they read.
+//
+// The S^T tile is staged key-major in threadgroup memory with a padded
+// stride (conflict-free strided softmax reads), softmaxed per query row
+// with simd reductions, and written back query-major so O += P V uses plain
+// row-major fragments. The O accumulator lives in REGISTERS as one fragment
+// per 8-wide dim tile; the online-softmax rescale by the per-row corr factor
+// is a layout-safe fragment multiply by a diagonal matrix, skipped while no
+// row max moved.
+//
+// Requires: head_dim % 8 == 0, head_dim <= 128, rows >= 8, capacity >= 8.
+// Grid: (ceil(rows / 16), num_heads); 64 threads per group.
+// q: [rows, num_heads, head_dim]; out: [rows, num_heads * head_dim].
+// The softmax scale is folded into the softmax stage (Q is loaded raw).
+// =========================================================================
+// function_constant(1): index 0 is taken by the vision kernel above, and
+// MSL requires every function constant in a library to have a unique index.
+constant uint mllm_attn_causal_kt [[function_constant(1)]]; // head_dim / 8
+
+kernel void mllm_attention_causal_fused(
+    device float* out            [[buffer(0)]],
+    const device float* q        [[buffer(1)]],
+    const device float* keys     [[buffer(2)]],
+    const device float* values   [[buffer(3)]],
+    constant uint& num_heads     [[buffer(4)]],
+    constant uint& num_kv_heads  [[buffer(5)]],
+    constant uint& head_dim      [[buffer(6)]],
+    constant uint& rows          [[buffer(7)]],  // query rows in this chunk
+    constant uint& seq_base      [[buffer(8)]],  // KV entries visible to row 0
+    constant float& scale        [[buffer(9)]],
+    constant ulong& kv_base      [[buffer(10)]], // layer offset (elements)
+    constant uint& kv_capacity   [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    threadgroup float* tg_s    [[threadgroup(0)]], // per-sg: Q^T staging / scores / epilogue
+    threadgroup float* tg_stat [[threadgroup(1)]]) // per-sg: [8 m][8 l][8 c][64 diag]
+{
+    constexpr uint BM = 16;
+    constexpr uint BN = 32;
+    constexpr uint KT = 16; // max supported head_dim / 8
+    constexpr uint SK = 9;  // padded key-major stride (bank-conflict free)
+
+    const uint n = rows;
+    const uint hd = head_dim;
+    const uint kt = mllm_attn_causal_kt;
+    const uint h = tgid.y;
+    const uint row0 = tgid.x * BM;
+    const uint group = num_heads / num_kv_heads;
+    const uint kv_head = h / group;
+    const size_t kv_stride = (size_t)num_kv_heads * hd;
+    const device float* kb = keys + kv_base + (size_t)kv_head * hd;
+    const device float* vb = values + kv_base + (size_t)kv_head * hd;
+    const uint row_stride = num_heads * hd;
+    const uint max_n8 = n - 8;         // host guarantees n >= 8
+    const uint cap8 = kv_capacity - 8; // host guarantees capacity >= 8
+
+    // Per-simdgroup views; every barrier below is simdgroup-local.
+    const uint sg_base = sg * 8;
+    const uint sg_s_stride = max(8 * hd, (uint)(BN * SK));
+    threadgroup float* my_s = tg_s + sg * sg_s_stride;
+    threadgroup float* my_m = tg_stat + sg * 88;
+    threadgroup float* my_l = my_m + 8;
+    threadgroup float* my_c = my_m + 16;
+    threadgroup float* my_d = my_m + 24; // 8x8 diagonal rescale matrix
+
+    if (lane < 8) {
+        my_m[lane] = -INFINITY;
+        my_l[lane] = 0.0f;
+    }
+    // Zero the diag staging; the O fragments are initialised from it.
+    for (uint e = lane; e < 64; e += 32) my_d[e] = 0.0f;
+
+    // Stage Q^T for this simdgroup's 8 query rows: my_s[d * 8 + i] holds
+    // Q[qr + i][d]. Edge tiles clamp the fragment base row; padded rows
+    // produce garbage that is never stored back.
+    const uint sg_row = row0 + sg_base;
+    const uint qr = min(sg_row, max_n8);
+    const device float* qb = q + (size_t)qr * row_stride + (size_t)h * hd;
+    for (uint e = lane; e < 8 * hd; e += 32) {
+        const uint i = e / hd;
+        const uint d = e - i * hd;
+        my_s[d * 8 + i] = qb[(size_t)i * row_stride + d];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Q^T fragments (dim, query) and zeroed O fragments, all held in
+    // registers for the whole kernel.
+    simdgroup_float8x8 qt[KT];
+    simdgroup_float8x8 of[KT];
+    for (uint kk = 0; kk < kt; ++kk) {
+        simdgroup_load(qt[kk], my_s + kk * 64, 8);
+        simdgroup_load(of[kk], my_d, 8); // zeros
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup); // my_s: now the score tile
+
+    // Exclusive key limit of the LAST fragment row; every earlier row is a
+    // strict subset, so the loop bound is exact for the whole simdgroup.
+    const uint kmax = seq_base + qr + 7;
+
+    for (uint k0 = 0; k0 < kmax; k0 += BN) {
+        // S^T = K Q^T: each fragment holds (key, query). Stored key-major
+        // with the padded stride: my_s[(jj*8 + key) * SK + row].
+        simdgroup_float8x8 st[BN / 8];
+        for (uint jj = 0; jj < BN / 8; ++jj) {
+            const uint kr = min(k0 + jj * 8, cap8);
+            const device float* kp = kb + (size_t)kr * kv_stride;
+            for (uint kk = 0; kk < kt; ++kk) {
+                simdgroup_float8x8 kf;
+                simdgroup_load(kf, kp + kk * 8, kv_stride);
+                if (kk == 0) {
+                    simdgroup_multiply(st[jj], kf, qt[kk]);
+                } else {
+                    simdgroup_multiply_accumulate(st[jj], kf, qt[kk], st[jj]);
+                }
+            }
+            simdgroup_store(st[jj], my_s + jj * 8 * SK, SK);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Online softmax update: lane L owns score column L (key) of each
+        // row; row max / sumexp are simdgroup reductions.
+        const uint lane_jj = lane >> 3;
+        const uint lane_kc = lane & 7;
+        const uint kbase = k0 + lane_jj * 8;
+        const uint kr = min(kbase, cap8);
+        const uint kshift = kbase - kr; // 0 unless the base was clamped LEFT
+        const bool fresh = lane_kc >= kshift;
+        // Key index this column actually read (== k0 + lane when the base
+        // was not clamped). A clamped base rewinds into keys the previous
+        // sub-tile already covered; those columns are masked out by `fresh`,
+        // and the remaining ones land on [kbase, capacity) — inside this
+        // sub-tile's intended range, so no key is skipped or double counted.
+        const uint jkey = kr + lane_kc;
+        // The tile is key-major with stride SK (coprime with 32, so the
+        // strided per-row reads are bank-conflict free). Probs stay in
+        // registers first so the query-major write-back below can
+        // overwrite the key-major scores in place.
+        float probs[8];
+        for (uint r = 0; r < 8; ++r) {
+            const uint limit = seq_base + qr + r; // causal prefix of row qr + r
+            const bool valid = fresh && (jkey < limit);
+            const float srow = valid ? my_s[lane * SK + r] * scale : -INFINITY;
+            const float m_blk = simd_max(srow);
+            const float m_old = my_m[r];
+            const float m_new = max(m_old, m_blk);
+            const float corr = exp(m_old - m_new); // first block: exp(-inf) = 0
+            const float p = exp(srow - m_new);     // exp(-inf) = 0 when masked
+            const float sum = simd_sum(p);
+            probs[r] = p;
+            if (lane == 0) {
+                my_m[r] = m_new;
+                my_l[r] = my_l[r] * corr + sum;
+                my_c[r] = corr;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Write back query-major for the P V matmul: my_s[row * BN + key].
+        // Safe in place: every score read above happened before the barrier.
+        for (uint r = 0; r < 8; ++r) {
+            my_s[r * BN + lane] = probs[r];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Rescale the O fragments by the per-row corr via a diagonal
+        // matrix multiply -- layout-safe, and skipped while no row max
+        // moved (the common steady state).
+        bool rescale = false;
+        for (uint r = 0; r < 8; ++r) rescale = rescale || (my_c[r] != 1.0f);
+        if (rescale) {
+            for (uint e = lane; e < 64; e += 32) {
+                my_d[e] = (e % 9 == 0) ? my_c[e / 9] : 0.0f; // diag: e == 9 * row
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 df;
+            simdgroup_load(df, my_d, 8);
+            for (uint dd = 0; dd < kt; ++dd) {
+                simdgroup_multiply(of[dd], df, of[dd]);
+            }
+        }
+
+        // O += P V. P fragments (query, key) come from the query-major
+        // tile; V fragments (key, dim) stream from device memory.
+        simdgroup_float8x8 pf[BN / 8];
+        for (uint jj = 0; jj < BN / 8; ++jj) {
+            simdgroup_load(pf[jj], my_s + jj * 8, BN);
+        }
+        for (uint dd = 0; dd < kt; ++dd) {
+            for (uint jj = 0; jj < BN / 8; ++jj) {
+                const uint vr = min(k0 + jj * 8, cap8);
+                simdgroup_float8x8 vf;
+                simdgroup_load(vf, vb + (size_t)vr * kv_stride + dd * 8, kv_stride);
+                simdgroup_multiply_accumulate(of[dd], pf[jj], vf, of[dd]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup); // my_s reuse next block
+    }
+
+    // Epilogue: stage O through my_s (dead after the last block), then
+    // write valid rows. Fragment row r holds query row qr + r (clamped
+    // near the tail); write only rows inside this tile's own window
+    // [sg_row, sg_row + 8) so every row is written exactly once.
+    for (uint dd = 0; dd < kt; ++dd) {
+        simdgroup_store(of[dd], my_s + dd * 8, hd);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0; r < 8; ++r) {
+        const uint row = qr + r;
+        if (row >= sg_row && row < n) {
+            const float inv_l = 1.0f / my_l[r];
+            for (uint d = lane; d < hd; d += 32) {
+                out[(size_t)row * row_stride + (size_t)h * hd + d] = my_s[r * hd + d] * inv_l;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // K/V transpose for the fused vision attention: [n, heads, hd] interleaved
 // -> [heads, n, hd] contiguous per-head planes. Pure data movement (no
@@ -1801,6 +2041,208 @@ kernel void mllm_kv_transpose(
     const uint r = t / num_heads;
     dst[((size_t)h * seq_len + r) * head_dim + d] =
         src[((size_t)r * num_heads + h) * head_dim + d];
+}
+
+// ---------------------------------------------------------------------------
+// Same transpose, but the destination is f16. Used by the f16-K attention
+// variant below: K is the only operand that gets narrowed, so this is the
+// only extra pre-pass on top of mllm_kv_transpose.
+// ---------------------------------------------------------------------------
+kernel void mllm_kv_transpose_f16(
+    device half* dst           [[buffer(0)]], // [heads, n, hd]
+    const device float* src    [[buffer(1)]], // [n, heads, hd]
+    constant uint& num_heads   [[buffer(2)]],
+    constant uint& head_dim    [[buffer(3)]],
+    constant uint& seq_len     [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint total = num_heads * head_dim * seq_len;
+    if (gid >= total) return;
+    const uint d = gid % head_dim;
+    const uint t = gid / head_dim;
+    const uint h = t % num_heads;
+    const uint r = t / num_heads;
+    dst[((size_t)h * seq_len + r) * head_dim + d] =
+        half(src[((size_t)r * num_heads + h) * head_dim + d]);
+}
+
+// ===========================================================================
+// Fused bidirectional vision attention with an f16 K operand.
+//
+// Identical structure to mllm_attention_full_fused, with two differences:
+//
+//   1. S^T = K Q^T runs on simdgroup_half8x8 fragments. Q^T is converted to
+//      half once per threadgroup while it is staged; K streams in from a
+//      pre-transposed, pre-narrowed f16 plane. The 72-term score dot product
+//      in half carries a relative error of ~1e-3, which the softmax absorbs.
+//
+//   2. O += P V stays in f32. P is written back to a float threadgroup
+//      buffer and V is still read as f32, so the long (n-term) accumulation
+//      keeps full precision — the part that would actually break in half.
+//
+// Halving the K bytes is the point: the K/V loads are (n / 8) * heads * n *
+// head_dim * 8 bytes per layer, which for doc_large works out to ~186 GB
+// over the tower and matches the measured blk_attn time almost exactly.
+// Requiring the pre-transposed plane means this variant only runs for
+// n >= 1024 (same gate as the transposed f32 path).
+//
+// Requires: head_dim % 8 == 0, head_dim <= 80, n >= 8, kv_stride == hd.
+// Grid: (ceil(n / 16), num_heads); 64 threads per group.
+// ===========================================================================
+constant uint mllm_attn_full_f16k_kt [[function_constant(2)]]; // head_dim / 8
+
+kernel void mllm_attention_full_fused_f16k(
+    device float* out            [[buffer(0)]],
+    const device float* q        [[buffer(1)]], // [n, num_heads, hd] f32
+    const device half* keys      [[buffer(2)]], // [heads, n, hd] f16, transposed
+    const device float* values   [[buffer(3)]], // [heads, n, hd] f32, transposed
+    constant uint& num_heads     [[buffer(4)]],
+    constant uint& head_dim      [[buffer(5)]],
+    constant uint& seq_len       [[buffer(6)]],
+    constant float& scale        [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    threadgroup half* tg_h   [[threadgroup(0)]], // per-sg: Q^T staging / S^T tile
+    threadgroup float* tg_f  [[threadgroup(1)]], // per-sg: P tile / O epilogue
+    threadgroup float* tg_stat [[threadgroup(2)]]) // per-sg: [8 m][8 l][8 c][64 diag]
+{
+    constexpr uint BM = 16;
+    constexpr uint BN = 32;
+    constexpr uint KT = 10;
+    constexpr uint SK = 9;
+
+    const uint n = seq_len;
+    const uint hd = head_dim;
+    const uint kt = mllm_attn_full_f16k_kt;
+    const uint h = tgid.y;
+    const uint row0 = tgid.x * BM;
+    const uint row_stride = num_heads * hd;
+    const uint max_n8 = n - 8;
+
+    const uint sg_base = sg * 8;
+    const uint sg_h_stride = max(8 * hd, (uint)(BN * SK));
+    threadgroup half* my_h = tg_h + sg * sg_h_stride;
+    threadgroup float* my_s = tg_f + sg * max(8 * hd, (uint)(BN * 8));
+    threadgroup float* my_m = tg_stat + sg * 88;
+    threadgroup float* my_l = my_m + 8;
+    threadgroup float* my_c = my_m + 16;
+    threadgroup float* my_d = my_m + 24;
+
+    if (lane < 8) {
+        my_m[lane] = -INFINITY;
+        my_l[lane] = 0.0f;
+    }
+    for (uint e = lane; e < 64; e += 32) my_d[e] = 0.0f;
+
+    // Stage Q^T as half: my_h[d * 8 + i] = half(Q[qr + i][d]).
+    const uint sg_row = row0 + sg_base;
+    const uint qr = min(sg_row, max_n8);
+    const device float* qb = q + (size_t)qr * row_stride + (size_t)h * hd;
+    for (uint e = lane; e < 8 * hd; e += 32) {
+        const uint i = e / hd;
+        const uint d = e - i * hd;
+        my_h[d * 8 + i] = half(qb[(size_t)i * row_stride + d]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_half8x8 qt[KT];
+    simdgroup_float8x8 of[KT];
+    for (uint kk = 0; kk < kt; ++kk) {
+        simdgroup_load(qt[kk], my_h + kk * 64, 8);
+        simdgroup_load(of[kk], my_d, 8); // zeros
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup); // my_h: now the S^T tile
+
+    for (uint k0 = 0; k0 < n; k0 += BN) {
+        simdgroup_half8x8 st[BN / 8];
+        for (uint jj = 0; jj < BN / 8; ++jj) {
+            const uint kr = min(k0 + jj * 8, max_n8);
+            const device half* kb = keys + ((size_t)h * n + kr) * hd;
+            for (uint kk = 0; kk < kt; ++kk) {
+                simdgroup_half8x8 kf;
+                simdgroup_load(kf, kb + kk * 8, hd);
+                if (kk == 0) {
+                    simdgroup_multiply(st[jj], kf, qt[kk]);
+                } else {
+                    simdgroup_multiply_accumulate(st[jj], kf, qt[kk], st[jj]);
+                }
+            }
+            simdgroup_store(st[jj], my_h + jj * 8 * SK, SK);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint lane_jj = lane >> 3;
+        const uint lane_kc = lane & 7;
+        const uint kbase = k0 + lane_jj * 8;
+        const uint kshift = (kbase > max_n8) ? (kbase - max_n8) : 0;
+        const bool key_valid = lane_kc >= kshift;
+        float probs[8];
+        for (uint r = 0; r < 8; ++r) {
+            const float srow = key_valid ? float(my_h[lane * SK + r]) * scale : -INFINITY;
+            const float m_blk = simd_max(srow);
+            const float m_old = my_m[r];
+            const float m_new = max(m_old, m_blk);
+            const float corr = exp(m_old - m_new);
+            const float p = exp(srow - m_new);
+            const float sum = simd_sum(p);
+            probs[r] = p;
+            if (lane == 0) {
+                my_m[r] = m_new;
+                my_l[r] = my_l[r] * corr + sum;
+                my_c[r] = corr;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // P goes back as FLOAT (my_s), so O += P V keeps f32 precision.
+        for (uint r = 0; r < 8; ++r) {
+            my_s[r * BN + lane] = probs[r];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool rescale = false;
+        for (uint r = 0; r < 8; ++r) rescale = rescale || (my_c[r] != 1.0f);
+        if (rescale) {
+            for (uint e = lane; e < 64; e += 32) {
+                my_d[e] = (e % 9 == 0) ? my_c[e / 9] : 0.0f;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 df;
+            simdgroup_load(df, my_d, 8);
+            for (uint dd = 0; dd < kt; ++dd) {
+                simdgroup_multiply(of[dd], df, of[dd]);
+            }
+        }
+
+        simdgroup_float8x8 pf[BN / 8];
+        for (uint jj = 0; jj < BN / 8; ++jj) {
+            simdgroup_load(pf[jj], my_s + jj * 8, BN);
+        }
+        for (uint dd = 0; dd < kt; ++dd) {
+            for (uint jj = 0; jj < BN / 8; ++jj) {
+                const uint vr = min(k0 + jj * 8, max_n8);
+                simdgroup_float8x8 vf;
+                simdgroup_load(vf, values + ((size_t)h * n + vr) * hd + dd * 8, hd);
+                simdgroup_multiply_accumulate(of[dd], pf[jj], vf, of[dd]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup); // my_s reuse next block
+    }
+
+    for (uint dd = 0; dd < kt; ++dd) {
+        simdgroup_store(of[dd], my_s + dd * 8, hd);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0; r < 8; ++r) {
+        const uint row = qr + r;
+        if (row >= sg_row && row < n) {
+            const float inv_l = 1.0f / my_l[r];
+            for (uint d = lane; d < hd; d += 32) {
+                out[(size_t)row * row_stride + (size_t)h * hd + d] = my_s[r * hd + d] * inv_l;
+            }
+        }
+    }
 }
 )msl";
 

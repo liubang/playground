@@ -140,13 +140,24 @@ public:
     // Whether the model ships a recognized chat template.
     [[nodiscard]] bool has_chat_template() const noexcept;
 
+    // Tokenize a prompt exactly the way generation does (BOS handling
+    // included). Exposed so tokenizer parity against llama.cpp can be verified
+    // end to end without running inference.
+    [[nodiscard]] Result<std::vector<int32_t>> EncodePrompt(std::string_view prompt) const;
+
 private:
     Engine() = default;
 
-    // Prompt tokens processed per batched-prefill forward pass. Larger
-    // chunks amortize weight-dequant and dispatch cost but grow the scratch
-    // arena (~per_layer_bytes * chunk * 2).
+    // Default prompt tokens processed per batched-prefill forward pass.
+    // Larger chunks amortize weight-dequant and dispatch cost (and, measured
+    // on M4 Pro, push the MPS f16 GEMMs from ~3.0 to ~5.0 TFLOP/s) but grow
+    // the scratch arena (~per_layer_bytes * chunk * 2). Overridable at runtime
+    // with MLLM_PREFILL_CHUNK for A/B measurement; see PrefillChunk().
     static constexpr int32_t kPrefillChunk = 256;
+
+    // Effective chunk size: kPrefillChunk, or the MLLM_PREFILL_CHUNK
+    // override when it parses to a positive value (clamped to 4096).
+    [[nodiscard]] static int32_t PrefillChunk() noexcept;
 
     // Run prefill: embed each token, forward through model in batched
     // chunks. Returns the final hidden state (a view into an engine-owned

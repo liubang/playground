@@ -1000,6 +1000,136 @@ TEST(MetalParityTest, DeviceKVPrefillAttentionParity) {
     }
 }
 
+// Fused causal prefill attention (simdgroup 8x8 fragments) parity.
+//
+// AttentionPrefillKV takes the fused path when head_dim % 8 == 0,
+// head_dim <= 128, rows >= 8 and capacity >= 8 — the PaddleOCR-VL LM shape
+// (16 heads / 2 KV heads / head_dim 128) is the production case. The fused
+// kernel tiles queries 16 rows at a time and masks per (row, key), so the
+// interesting cases are: a chunk whose row count is NOT a multiple of 16, a
+// non-zero causal prefix (chunk 2+), an MHA (group == 1) config, the minimum
+// admissible chunk, and a KV capacity that is not a multiple of 8 (which
+// forces the sub-tile base to clamp LEFT mid-block).
+void run_causal_fused_parity(int num_heads,
+                             int num_kv_heads,
+                             int head_dim,
+                             int start_pos,
+                             int n,
+                             int capacity,
+                             unsigned seed) {
+    const int hist = start_pos;
+    auto hist_k = HostTensor::alloc({hist > 0 ? hist : 1, num_kv_heads, head_dim}, DType::kF32);
+    auto hist_v = HostTensor::alloc({hist > 0 ? hist : 1, num_kv_heads, head_dim}, DType::kF32);
+    auto k_rows = HostTensor::alloc({n, num_kv_heads, head_dim}, DType::kF32);
+    auto v_rows = HostTensor::alloc({n, num_kv_heads, head_dim}, DType::kF32);
+    auto q_rows = HostTensor::alloc({n, num_heads, head_dim}, DType::kF32);
+    auto out_gpu = HostTensor::alloc({n, num_heads * head_dim}, DType::kF32);
+    if (hist > 0) {
+        fill_random(hist_k.view.data_as<float>(),
+                    static_cast<size_t>(hist) * num_kv_heads * head_dim,
+                    seed + 1);
+        fill_random(hist_v.view.data_as<float>(),
+                    static_cast<size_t>(hist) * num_kv_heads * head_dim,
+                    seed + 2);
+    }
+    fill_random(k_rows.view.data_as<float>(), static_cast<size_t>(n) * num_kv_heads * head_dim,
+                seed + 3);
+    fill_random(v_rows.view.data_as<float>(), static_cast<size_t>(n) * num_kv_heads * head_dim,
+                seed + 4);
+    fill_random(q_rows.view.data_as<float>(), static_cast<size_t>(n) * num_heads * head_dim,
+                seed + 5);
+
+    const int total = start_pos + n;
+    const size_t row_elems = static_cast<size_t>(num_kv_heads) * head_dim;
+    std::vector<float> all_k(static_cast<size_t>(total) * row_elems);
+    std::vector<float> all_v(static_cast<size_t>(total) * row_elems);
+    if (hist > 0) {
+        std::memcpy(all_k.data(), hist_k.view.data(), static_cast<size_t>(hist) * row_elems * 4);
+        std::memcpy(all_v.data(), hist_v.view.data(), static_cast<size_t>(hist) * row_elems * 4);
+    }
+    std::memcpy(all_k.data() + static_cast<size_t>(hist) * row_elems, k_rows.view.data(),
+                static_cast<size_t>(n) * row_elems * 4);
+    std::memcpy(all_v.data() + static_cast<size_t>(hist) * row_elems, v_rows.view.data(),
+                static_cast<size_t>(n) * row_elems * 4);
+
+    AttentionConfig cfg{
+        .num_heads = num_heads,
+        .num_kv_heads = num_kv_heads,
+        .head_dim = head_dim,
+        .scale = 1.0f / std::sqrt(static_cast<float>(head_dim)),
+    };
+
+    MetalBackend gpu;
+    ASSERT_TRUE(gpu.ConfigureDeviceKV(1, num_kv_heads, head_dim, capacity).ok());
+    if (hist > 0) {
+        TensorView hk(hist_k.view.data(), DType::kF32,
+                      Shape({hist, num_kv_heads, head_dim}));
+        TensorView hv(hist_v.view.data(), DType::kF32,
+                      Shape({hist, num_kv_heads, head_dim}));
+        ASSERT_TRUE(gpu.AppendKV(0, hk, hv, 0).ok());
+    }
+    ASSERT_TRUE(gpu.AppendKV(0, k_rows.view, v_rows.view, start_pos).ok());
+    ASSERT_TRUE(gpu.AttentionPrefillKV(out_gpu.view, q_rows.view, 0, start_pos + 1, cfg).ok());
+    ASSERT_TRUE(gpu.SyncToHost(out_gpu.view).ok());
+
+    CpuBackend cpu;
+    for (int i = 0; i < n; ++i) {
+        const int row_seq = start_pos + i + 1;
+        KVCacheView kv_host{
+            .keys = all_k.data(),
+            .values = all_v.data(),
+            .seq_len = row_seq,
+            .num_kv_heads = num_kv_heads,
+            .head_dim = head_dim,
+            .dtype = DType::kF32,
+        };
+        TensorView q_row(static_cast<char*>(q_rows.view.data()) +
+                             static_cast<size_t>(i) * num_heads * head_dim * sizeof(float),
+                         DType::kF32,
+                         Shape({1, num_heads, head_dim}));
+        auto out_ref = HostTensor::alloc({1, num_heads * head_dim}, DType::kF32);
+        ASSERT_TRUE(cpu.Attention(out_ref.view, q_row, kv_host, cfg).ok());
+        TensorView gpu_row(static_cast<char*>(out_gpu.view.data()) +
+                               static_cast<size_t>(i) * num_heads * head_dim * sizeof(float),
+                           DType::kF32,
+                           Shape({1, num_heads * head_dim}));
+        SCOPED_TRACE("row " + std::to_string(i) + " (seq=" + std::to_string(row_seq) + ")");
+        expect_close(out_ref.view, gpu_row, 2e-5f, 2e-5f);
+    }
+}
+
+TEST(MetalParityTest, CausalFusedPrefillAttentionPaddleOcrDims) {
+    REQUIRE_METAL();
+    // Production LM shape: 16 heads / 2 KV heads / head_dim 128 (GQA group 8,
+    // kt = 16 dim tiles), chunk 2 of a prompt (start_pos 256), ragged tail.
+    run_causal_fused_parity(/*num_heads=*/16, /*num_kv_heads=*/2, /*head_dim=*/128,
+                            /*start_pos=*/5, /*n=*/37, /*capacity=*/64, /*seed=*/100);
+}
+
+TEST(MetalParityTest, CausalFusedPrefillAttentionExactTile) {
+    REQUIRE_METAL();
+    // n == 16 (exactly one query tile), no prefix, MHA (group == 1).
+    run_causal_fused_parity(/*num_heads=*/8, /*num_kv_heads=*/8, /*head_dim=*/64,
+                            /*start_pos=*/0, /*n=*/16, /*capacity=*/32, /*seed=*/200);
+}
+
+TEST(MetalParityTest, CausalFusedPrefillAttentionMinRows) {
+    REQUIRE_METAL();
+    // n == 8: the minimum the fused kernel admits (the Q^T fragment load
+    // always reads 8 rows), so every tile is fully clamped at the tail.
+    run_causal_fused_parity(/*num_heads=*/4, /*num_kv_heads=*/2, /*head_dim=*/32,
+                            /*start_pos=*/0, /*n=*/8, /*capacity=*/16, /*seed=*/300);
+}
+
+TEST(MetalParityTest, CausalFusedPrefillAttentionOddCapacity) {
+    REQUIRE_METAL();
+    // capacity is not a multiple of 8, so a sub-tile base clamps LEFT by a
+    // partial amount and the "fresh column" mask has to drop exactly the
+    // already-covered keys — no double counting, no skipped keys.
+    run_causal_fused_parity(/*num_heads=*/4, /*num_kv_heads=*/2, /*head_dim=*/32,
+                            /*start_pos=*/3, /*n=*/42, /*capacity=*/45, /*seed=*/400);
+}
+
 // Ring-mode device-KV shift parity: AppendKV writes 8 distinct positions,
 // ShiftKV(3) compacts them (memmove semantics), and the attention result over
 // the remaining physical range must equal CPU attention over the retained
@@ -1298,6 +1428,41 @@ TEST(MetalParityTest, AttentionFullParityPaddleOcrDims) {
     ASSERT_TRUE(gpu.SyncToHost(out_gpu.view).ok());
 
     expect_close(out_cpu.view, out_gpu.view, 1e-4f, 1e-3f);
+}
+
+// Same, but large enough (n >= 1024) to select the f16-K fused variant:
+// K is narrowed to f16 and S^T = K Q^T accumulates on half fragments, so the
+// scores carry ~1e-3 relative error before the softmax. P and V stay f32, so
+// the tolerance is dominated by the score rounding, not by the long O sum —
+// hence 1e-3 / 1e-2 rather than the 1e-4 / 1e-3 the f32 variants hold.
+// Set MLLM_DISABLE_VISION_F16K=1 to check the f32 path at the same size.
+TEST(MetalParityTest, AttentionFullParityF16KDims) {
+    REQUIRE_METAL();
+    const int n = 1200, num_heads = 16, head_dim = 72;
+    auto q = HostTensor::alloc({n, num_heads, head_dim}, DType::kF32);
+    auto k = HostTensor::alloc({n, num_heads, head_dim}, DType::kF32);
+    auto v = HostTensor::alloc({n, num_heads, head_dim}, DType::kF32);
+    auto out_cpu = HostTensor::alloc({n, num_heads * head_dim}, DType::kF32);
+    auto out_gpu = HostTensor::alloc({n, num_heads * head_dim}, DType::kF32);
+    fill_random(q.view.data_as<float>(), n * num_heads * head_dim, 261);
+    fill_random(k.view.data_as<float>(), n * num_heads * head_dim, 262);
+    fill_random(v.view.data_as<float>(), n * num_heads * head_dim, 263);
+
+    AttentionConfig cfg{
+        .num_heads = num_heads,
+        .num_kv_heads = num_heads,
+        .head_dim = head_dim,
+        .scale = 1.0f / std::sqrt(static_cast<float>(head_dim)),
+    };
+
+    CpuBackend cpu;
+    ASSERT_TRUE(cpu.AttentionFull(out_cpu.view, q.view, k.view, v.view, cfg).ok());
+
+    MetalBackend gpu;
+    ASSERT_TRUE(gpu.AttentionFull(out_gpu.view, q.view, k.view, v.view, cfg).ok());
+    ASSERT_TRUE(gpu.SyncToHost(out_gpu.view).ok());
+
+    expect_close(out_cpu.view, out_gpu.view, 1e-3f, 1e-2f);
 }
 
 // bf16 weight import: converted to f16 on the GPU; runs the decode GEMV and

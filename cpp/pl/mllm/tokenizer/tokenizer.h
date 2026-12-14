@@ -67,10 +67,13 @@ private:
     void build_gpt2_merge_table(const GGUFFile& file);
     void build_bytes_map();
 
-    [[nodiscard]] std::vector<std::string> pre_tokenize(std::string_view text) const;
     [[nodiscard]] static std::vector<std::string> pre_tokenize_gpt2(std::string_view text);
-    [[nodiscard]] std::vector<int32_t> bpe_apply(const std::vector<std::string>& pieces) const;
     [[nodiscard]] std::vector<int32_t> bpe_merge_gpt2(const std::vector<std::string>& pieces) const;
+    // SentencePiece (tokenizer.ggml.model == "llama") encode of one raw text
+    // fragment: escape whitespace, seed one token per UTF-8 codepoint, then
+    // repeatedly merge the adjacent pair whose concatenation has the best
+    // token rank. Mirrors llama.cpp's llm_tokenizer_spm_session.
+    void spm_tokenize(std::string_view fragment, std::vector<int32_t>& out) const;
     [[nodiscard]] int32_t id_for_piece(const std::string& piece) const;
 
     // Special GGUF tokens (any type other than NORMAL or BYTE: CONTROL such
@@ -83,13 +86,21 @@ private:
 
     std::vector<std::string> tokens_;
     std::unordered_map<std::string, int32_t> piece_to_id_;
-    std::unordered_map<uint64_t, int32_t> merge_rank_; // (left<<32 | right) -> rank
+    // GPT-2 only: (left<<32 | right) -> merge rank, from tokenizer.ggml.merges.
+    std::unordered_map<uint64_t, int32_t> merge_rank_;
+    // token id -> position in score-descending order (0 = best). Used as the
+    // SPM merge priority: llama.cpp merges the pair whose concatenation has the
+    // highest token score, which is exactly "lowest token_rank_".
+    std::vector<int32_t> token_rank_;
     // (text, id) pairs of GGUF special tokens, sorted by text length
     // descending so a greedy longest match during Encode is correct.
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
     int32_t bos_id_ = 1;
     int32_t eos_id_ = 2;
     bool add_bos_ = false;
+    // tokenizer.ggml.add_space_prefix (llama.cpp default: true). Only consulted
+    // on the SPM path; the GPT-2 path never prepends a dummy space.
+    bool add_space_prefix_ = true;
     ModelType model_type_ = ModelType::kLlama;
     // byte -> token id for 256 possible byte values (llama byte fallback)
     std::vector<int32_t> byte_to_id_;

@@ -26,6 +26,35 @@ sh_test(
     tags = ["manual"],
 )
 
+# Token-id parity against llama.cpp's tokenizer on real GGUF checkpoints.
+# This is the gate that catches tokenizer-level semantic bugs (e.g. missing
+# SentencePiece whitespace escaping) which neither golden-output hashes nor
+# generation parity can see. Tagged "manual": requires llama-tokenize in PATH
+# and the GGUF weights.
+#   bazel test //cpp/pl/mllm/e2e:e2e_tokenizer_parity --config=release \
+#       --test_output=all --test_env=MLLM_MODELS_DIR=/path/to/models
+sh_test(
+    name = "e2e_tokenizer_parity",
+    srcs = ["tokenizer_parity.sh"],
+    args = ["$(rootpath //cpp/pl/mllm/cli:mllm_cli)"],
+    data = ["//cpp/pl/mllm/cli:mllm_cli"],
+    tags = ["manual"],
+)
+
+# LM prefill / decode throughput benchmark. Acceptance gate for the perf work
+# in docs/REVIEW_2026-12-14.md: reports best-of-N at several prompt lengths so
+# a 1.2x change is attributable rather than lost in +/-15% run-to-run noise.
+# Tagged "manual": requires the GGUF weights.
+#   bazel test //cpp/pl/mllm/e2e:e2e_perf_bench --config=release \
+#       --test_output=all --test_env=MLLM_MODELS_DIR=/path/to/models
+sh_test(
+    name = "e2e_perf_bench",
+    srcs = ["perf_bench.sh"],
+    args = ["$(rootpath //cpp/pl/mllm/cli:mllm_cli)"],
+    data = ["//cpp/pl/mllm/cli:mllm_cli"],
+    tags = ["manual"],
+)
+
 # Real-model golden regression (PaddleOCR-VL LM + mmproj): frozen stdout
 # hashes plus known-image-text assertions, with perf timings printed as a
 # markdown table. Tagged "manual": requires the GGUF weights (see the

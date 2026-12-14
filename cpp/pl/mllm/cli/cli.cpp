@@ -34,7 +34,7 @@ static void usage(const char* prog) {
                  "[-s seed] [--backend cpu|metal] [--ring] [--ctx <n>] [--chat] "
                  "[--system <msg>] [--repeat-penalty <f>] [--top-k <k>] [--top-p <p>]\n"
                  "                 [--mmproj <mmproj.gguf>] [--image <file>...] "
-                 "[--image-token <piece>] [--mrope-section a,b,c]\n"
+                 "[--image-token <piece>] [--mrope-section a,b,c] [--tokens]\n"
                  "  --ring   sliding-window (ring) KV cache: once the context \n"
                  "           outgrows the cache, the oldest tokens are dropped\n"
                  "           instead of failing, so arbitrarily long prompts /\n"
@@ -43,7 +43,10 @@ static void usage(const char* prog) {
                  "           ring mode this is the sliding-window size\n"
                  "  --mmproj  vision tower weights (mmproj GGUF, e.g. PaddleOCR-VL)\n"
                  "  --image   image file to splice at the prompt's image placeholder\n"
-                 "            (repeatable; auto-prepended when the prompt has none)\n",
+                 "            (repeatable; auto-prepended when the prompt has none)\n"
+                 "  --tokens  print the prompt's token ids as `[id, id, ...]` on\n"
+                 "            stdout and exit without running inference (used by\n"
+                 "            the llama.cpp tokenizer parity e2e)\n",
                  prog);
 }
 
@@ -65,6 +68,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> image_paths;
     std::string image_placeholder = "<|IMAGE_PLACEHOLDER|>";
     std::array<int32_t, 3> mrope_section{0, 0, 0};
+    bool tokens_only = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
@@ -110,6 +114,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "error: --mrope-section expects a,b,c\n");
                 return 1;
             }
+        } else if (std::strcmp(argv[i], "--tokens") == 0) {
+            tokens_only = true;
         } else if (std::strcmp(argv[i], "-h") == 0) {
             usage(argv[0]);
             return 0;
@@ -140,6 +146,23 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto engine = std::move(engine_result).value();
+
+    if (tokens_only) {
+        // Mirror llama.cpp's `llama-tokenize --ids` output shape so the two
+        // can be diffed directly.
+        auto enc = engine->EncodePrompt(prompt);
+        if (!enc.ok()) {
+            std::fprintf(stderr, "error: %s\n", enc.status().message.c_str());
+            return 1;
+        }
+        std::printf("[");
+        const auto& ids = enc.value();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            std::printf("%s%d", i == 0 ? "" : ", ", ids[i]);
+        }
+        std::printf("]\n");
+        return 0;
+    }
 
     GenerateParams gp;
     gp.max_tokens = max_tokens;

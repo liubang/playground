@@ -22,11 +22,36 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <queue>
 #include <utility>
+#include <vector>
 
 namespace pl::mllm {
 
 namespace {
+
+// SentencePiece whitespace marker: U+2581 LOWER ONE EIGHTH BLOCK, UTF-8
+// encoded. Real SPM vocabs (PaddleOCR-VL, LLaMA) store word pieces with this
+// prefix and do NOT contain a literal ASCII space piece — a space that is not
+// escaped therefore falls back to the <0x20> byte token, which is a token the
+// model never saw in that position during training.
+constexpr std::string_view kSpmSpace = "\xe2\x96\x81";
+
+// llama.cpp `llama_escape_whitespace`: every ASCII space becomes U+2581.
+// Only ' ' is escaped — tabs and newlines stay raw and end up as byte-fallback
+// tokens, matching llama.cpp.
+[[nodiscard]] std::string spm_escape_whitespace(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 16);
+    for (const char c : text) {
+        if (c == ' ') {
+            out.append(kSpmSpace);
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
 
 // Decode a single token piece into raw UTF-8 bytes, applying llama.cpp-style
 // byte fallback: pieces of the form "<0xAB>" map to that single byte.
@@ -51,62 +76,6 @@ namespace {
         return false;
     out = static_cast<uint8_t>((hi << 4) | lo);
     return true;
-}
-
-// Pretokenizer rules for LLaMA BPE: split on whitespace, keep leading space
-// attached to the following piece. This is a faithful, compact implementation;
-// it covers the common real-world prompts used for parity verification.
-[[nodiscard]] std::vector<std::string> pre_tokenize_llama(std::string_view text) {
-    std::vector<std::string> pieces;
-    size_t i = 0;
-    const auto flush = [&](size_t begin, size_t end) {
-        if (end > begin)
-            pieces.emplace_back(text.substr(begin, end - begin));
-    };
-    size_t word_begin = 0;
-    while (i < text.size()) {
-        const unsigned char c = static_cast<unsigned char>(text[i]);
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            // collapse consecutive spaces into the following word's prefix
-            flush(word_begin, i);
-            size_t sp = i;
-            while (sp < text.size()) {
-                const unsigned char s = static_cast<unsigned char>(text[sp]);
-                if (s == ' ' || s == '\t' || s == '\n' || s == '\r') {
-                    ++sp;
-                } else {
-                    break;
-                }
-            }
-            // attach a single leading space + the rest of the word as one piece
-            if (sp < text.size()) {
-                size_t we = sp;
-                while (we < text.size()) {
-                    const unsigned char w = static_cast<unsigned char>(text[we]);
-                    if (w == ' ' || w == '\t' || w == '\n' || w == '\r')
-                        break;
-                    ++we;
-                }
-                std::string piece;
-                piece.push_back(' ');
-                piece.append(text, sp, we - sp);
-                pieces.push_back(std::move(piece));
-                i = we;
-                word_begin = we;
-            } else {
-                // trailing whitespace
-                std::string piece;
-                piece.push_back(static_cast<char>(text[i]));
-                pieces.push_back(std::move(piece));
-                i = sp;
-                word_begin = sp;
-            }
-        } else {
-            ++i;
-        }
-    }
-    flush(word_begin, i);
-    return pieces;
 }
 
 // UTF-8 to codepoint decoding (for byte fallback re-encoding is not needed; we
@@ -400,6 +369,10 @@ void Tokenizer::load_vocab(const GGUFFile& file, const std::vector<std::string>&
     if (auto a = file.bool_meta("tokenizer.ggml.add_bos_token"); a.ok()) {
         add_bos_ = a.value();
     }
+    // llama.cpp defaults add_space_prefix to true for SPM vocabs.
+    if (auto sp = file.bool_meta("tokenizer.ggml.add_space_prefix"); sp.ok()) {
+        add_space_prefix_ = sp.value();
+    }
 
     // Collect special tokens (anything that is not a plain NORMAL piece or a
     // byte-fallback piece). This covers CONTROL (<|im_start|>, <|im_end|>,
@@ -425,9 +398,11 @@ void Tokenizer::load_vocab(const GGUFFile& file, const std::vector<std::string>&
 
 void Tokenizer::build_rank_table(const std::vector<std::string>& tokens,
                                  std::span<const float> scores) {
-    // llama.cpp BPE: merge priority = score order (higher score first), stored
-    // as a pair->rank lookup. When scores are absent (count mismatch), fall
-    // back to using token id ordering for stable, deterministic merges.
+    // SPM merge priority is the merged token's OWN score (higher first), which
+    // is what llama.cpp's llm_tokenizer_spm compares — so all we need is an
+    // id -> rank inversion, not a pair -> rank table. When scores are absent
+    // (count mismatch), fall back to token id ordering for stable,
+    // deterministic merges.
     const size_t n = tokens.size();
     std::vector<int32_t> rank(n);
     for (size_t i = 0; i < n; ++i) {
@@ -438,23 +413,9 @@ void Tokenizer::build_rank_table(const std::vector<std::string>& tokens,
             return scores[static_cast<size_t>(a)] > scores[static_cast<size_t>(b)];
         });
     }
-    // Build pair -> rank. A pair (l, r) is mergeable if concatenating tokens[l]
-    // + tokens[r] equals some token. We encode pair as uint64 for fast lookup.
-    for (int32_t r = 0; r < static_cast<int32_t>(n); ++r) {
-        const int32_t tid = rank[static_cast<size_t>(r)];
-        const std::string& piece = tokens[static_cast<size_t>(tid)];
-        // Find a split point k such that piece = left + right and both are ids.
-        for (size_t k = 1; k + 1 <= piece.size(); ++k) {
-            const auto lit = piece_to_id_.find(piece.substr(0, k));
-            if (lit == piece_to_id_.end())
-                continue;
-            const auto rit = piece_to_id_.find(piece.substr(k));
-            if (rit == piece_to_id_.end())
-                continue;
-            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(lit->second)) << 32) |
-                                 static_cast<uint64_t>(static_cast<uint32_t>(rit->second));
-            merge_rank_.emplace(key, r);
-        }
+    token_rank_.assign(n, 0);
+    for (size_t r = 0; r < n; ++r) {
+        token_rank_[static_cast<size_t>(rank[r])] = static_cast<int32_t>(r);
     }
 }
 
@@ -462,7 +423,8 @@ void Tokenizer::build_gpt2_merge_table(const GGUFFile& file) {
     // GPT-2 BPE: merges come from the `tokenizer.ggml.merges` string array.
     // Each entry is "left right" (space-separated). The rank of each merge
     // is its position in the array (lower index = higher priority).
-    // We store pair -> rank in merge_rank_, same as the llama path.
+    // We store pair -> rank in merge_rank_ (GPT-2 only; the SPM path ranks by
+    // token score instead).
     auto merges = file.str_array_meta("tokenizer.ggml.merges");
     if (!merges.ok()) {
         // Some GPT-2 GGUFs store merges as `tokenizer.ggml.bpe_merges`; try
@@ -513,100 +475,152 @@ size_t Tokenizer::match_special(std::string_view text, size_t pos) const noexcep
     return 0;
 }
 
-std::vector<std::string> Tokenizer::pre_tokenize(std::string_view text) const {
-    if (model_type_ == ModelType::kGpt2) {
-        return pre_tokenize_gpt2(text);
-    }
-    return pre_tokenize_llama(text);
-}
-
 std::vector<std::string> Tokenizer::pre_tokenize_gpt2(std::string_view text) {
     return pre_tokenize_gpt2_impl(text);
 }
 
-std::vector<int32_t> Tokenizer::bpe_apply(const std::vector<std::string>& pieces) const {
-    if (model_type_ == ModelType::kGpt2) {
-        return bpe_merge_gpt2(pieces);
+namespace {
+
+// One live surface-form span in the SPM work list. `off`/`len` index into the
+// escaped text, so merging two adjacent nodes is just `len` addition — no
+// string concatenation, matching llama.cpp's (pointer, length) node model.
+struct SpmNode {
+    int32_t id = -1;  // token id; -1 when the codepoint has no byte fallback
+    bool live = true; // false once merged into its left neighbour
+    int prev = -1;
+    int next = -1;
+    size_t off = 0;
+    size_t len = 0;
+    // Bumped every time this node's surface form changes (i.e. on merge).
+    // Adjacency alone is NOT enough to validate a queued bigram: when (a,b)
+    // merges into a and (b,c) merges into b, the pair (a,b) is still adjacent
+    // but now spans "a"+"bc" instead of "a"+"b", so its recorded priority is
+    // stale. Tracking generations lets us drop exactly those entries.
+    uint32_t gen = 0;
+};
+
+// Max-heap entry. llama.cpp orders bigrams by the score of the token their
+// concatenation maps to, and breaks ties by preferring the leftmost pair:
+//   a < b  <=>  a.score < b.score || (a.score == b.score && a.left > b.left)
+// We carry `rank` (0 = best score) instead of the raw score, so "better" means
+// "smaller rank" — hence the inverted comparison below.
+struct SpmBigram {
+    int32_t rank;
+    int left;
+    int right;
+    uint32_t left_gen;
+    uint32_t right_gen;
+
+    bool operator<(const SpmBigram& other) const {
+        if (rank != other.rank) {
+            return rank > other.rank;
+        }
+        return left > other.left;
     }
-    // llama BPE path (original implementation).
-    std::vector<int32_t> out;
-    out.reserve(pieces.size() * 2);
-    for (const auto& word : pieces) {
-        // Seed tokens with byte fallback (llama byte-level).
-        std::vector<int32_t> toks;
-        toks.reserve(word.size());
-        for (size_t i = 0; i < word.size();) {
-            const unsigned char b = static_cast<unsigned char>(word[i]);
-            int n = utf8_len(b);
-            if (i + static_cast<size_t>(n) > word.size()) {
-                n = 1;
+};
+
+} // namespace
+
+void Tokenizer::spm_tokenize(std::string_view fragment, std::vector<int32_t>& out) const {
+    const std::string escaped = spm_escape_whitespace(fragment);
+
+    // --- Seed: one node per UTF-8 codepoint; unknown codepoints fall back to
+    // one node per byte (llama.cpp llm_tokenizer_spm_session::tokenize).
+    std::vector<SpmNode> nodes;
+    nodes.reserve(escaped.size());
+    for (size_t i = 0; i < escaped.size();) {
+        int n = utf8_len(static_cast<unsigned char>(escaped[i]));
+        if (i + static_cast<size_t>(n) > escaped.size()) {
+            n = 1; // truncated trailing sequence; treat the lead byte alone
+        }
+        const int32_t id = id_for_piece(escaped.substr(i, static_cast<size_t>(n)));
+        if (id >= 0) {
+            SpmNode node;
+            node.id = id;
+            node.prev = static_cast<int>(nodes.size()) - 1;
+            node.off = i;
+            node.len = static_cast<size_t>(n);
+            nodes.push_back(node);
+        } else {
+            for (int j = 0; j < n; ++j) {
+                const auto b = static_cast<uint8_t>(escaped[i + static_cast<size_t>(j)]);
+                SpmNode node;
+                node.id = byte_to_id_[b];
+                node.prev = static_cast<int>(nodes.size()) - 1;
+                node.off = i + static_cast<size_t>(j);
+                node.len = 1;
+                nodes.push_back(node);
             }
-            // Try the whole codepoint as a vocab piece first (greedy longest).
-            bool matched = false;
-            for (int k = n; k >= 1; --k) {
-                const std::string sub = word.substr(i, static_cast<size_t>(k));
-                const int32_t id = id_for_piece(sub);
-                if (id >= 0) {
-                    toks.push_back(id);
-                    i += static_cast<size_t>(k);
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) {
-                // byte fallback: emit one byte each via byte_to_id_ table.
-                if (byte_to_id_[b] >= 0) {
-                    toks.push_back(byte_to_id_[b]);
-                }
-                ++i;
-            }
+        }
+        i += static_cast<size_t>(n);
+    }
+    for (size_t i = 0; i + 1 < nodes.size(); ++i) {
+        nodes[i].next = static_cast<int>(i + 1);
+    }
+
+    // --- Merge: repeatedly apply the best-ranked adjacent pair. Entries are
+    // invalidated lazily: a popped bigram is stale when either node died, when
+    // the right node is no longer the left node's successor, or when either
+    // node's surface form changed after the entry was queued.
+    std::priority_queue<SpmBigram> queue;
+    std::string scratch;
+
+    const auto try_add = [&](int left, int right) {
+        if (left < 0 || right < 0) {
+            return;
+        }
+        const SpmNode& ln = nodes[static_cast<size_t>(left)];
+        const SpmNode& rn = nodes[static_cast<size_t>(right)];
+        if (!ln.live || !rn.live || rn.prev != left) {
+            return;
+        }
+        scratch.assign(escaped, ln.off, ln.len + rn.len);
+        const int32_t merged = id_for_piece(scratch);
+        if (merged < 0 || static_cast<size_t>(merged) >= token_rank_.size()) {
+            return;
+        }
+        queue.push(
+            SpmBigram{token_rank_[static_cast<size_t>(merged)], left, right, ln.gen, rn.gen});
+    };
+
+    for (size_t i = 0; i + 1 < nodes.size(); ++i) {
+        try_add(static_cast<int>(i), static_cast<int>(i + 1));
+    }
+
+    while (!queue.empty()) {
+        const SpmBigram bg = queue.top();
+        queue.pop();
+
+        SpmNode& ln = nodes[static_cast<size_t>(bg.left)];
+        SpmNode& rn = nodes[static_cast<size_t>(bg.right)];
+        if (!ln.live || !rn.live || rn.prev != bg.left || ln.gen != bg.left_gen ||
+            rn.gen != bg.right_gen) {
+            continue; // stale entry
+        }
+        scratch.assign(escaped, ln.off, ln.len + rn.len);
+        const int32_t merged = id_for_piece(scratch);
+        if (merged < 0) {
+            continue;
         }
 
-        // Greedy BPE merges: repeatedly apply the best pair.
-        bool changed = true;
-        while (changed && toks.size() > 1) {
-            changed = false;
-            int best_rank = INT32_MAX;
-            size_t best_pos = 0;
-            int32_t best_id = -1;
-            for (size_t p = 0; p + 1 < toks.size(); ++p) {
-                const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(toks[p])) << 32) |
-                                     static_cast<uint64_t>(static_cast<uint32_t>(toks[p + 1]));
-                const auto it = merge_rank_.find(key);
-                if (it == merge_rank_.end())
-                    continue;
-                if (it->second < best_rank) {
-                    best_rank = it->second;
-                    best_pos = p;
-                    // reconstruct the merged token id: concatenation should be
-                    // in vocab; find it lazily.
-                    std::string merged;
-                    merged.reserve(8);
-                    // We do not have direct access to token strings for ids
-                    // here without tokens_; keep a small lookup below.
-                    best_id = -2; // sentinel: resolve after choosing best
-                }
-            }
-            if (best_rank == INT32_MAX)
-                break;
-            // Resolve merged id by concatenating token text.
-            std::string merged;
-            merged.reserve(tokens_[static_cast<size_t>(toks[best_pos])].size() +
-                           tokens_[static_cast<size_t>(toks[best_pos + 1])].size());
-            merged += tokens_[static_cast<size_t>(toks[best_pos])];
-            merged += tokens_[static_cast<size_t>(toks[best_pos + 1])];
-            const int32_t merged_id = id_for_piece(merged);
-            if (merged_id < 0) {
-                break;
-            }
-            toks[best_pos] = merged_id;
-            toks.erase(toks.begin() + static_cast<ptrdiff_t>(best_pos + 1));
-            changed = true;
-            (void)best_id;
+        ln.id = merged;
+        ln.len += rn.len;
+        ln.next = rn.next;
+        ++ln.gen;
+        if (rn.next >= 0) {
+            nodes[static_cast<size_t>(rn.next)].prev = bg.left;
         }
-        out.insert(out.end(), toks.begin(), toks.end());
+        rn.live = false;
+
+        try_add(ln.prev, bg.left);
+        try_add(bg.left, ln.next);
     }
-    return out;
+
+    for (const SpmNode& node : nodes) {
+        if (node.live && node.id >= 0) {
+            out.push_back(node.id);
+        }
+    }
 }
 
 std::vector<int32_t> Tokenizer::bpe_merge_gpt2(const std::vector<std::string>& pieces) const {
@@ -755,23 +769,38 @@ Result<std::vector<int32_t>> Tokenizer::Encode(std::string_view text, bool add_b
         ids.push_back(bos_id_);
     }
 
+    // llama.cpp prepends a dummy space to the WHOLE raw text — before special
+    // token fragmentation — when an SPM vocab asks for it.
+    std::string prefixed;
+    std::string_view raw = text;
+    if (model_type_ == ModelType::kLlama && add_space_prefix_) {
+        prefixed.reserve(text.size() + 1);
+        prefixed.push_back(' ');
+        prefixed.append(text);
+        raw = prefixed;
+    }
+
     // First split the text on special tokens (whole-unit matches). Ordinary
-    // segments go through pre-tokenize + BPE; special tokens map directly to
-    // their vocab id and are never split.
-    const auto append_bpe = [&](std::string_view seg) {
-        const auto body = bpe_apply(pre_tokenize(seg));
-        ids.insert(ids.end(), body.begin(), body.end());
+    // segments go through the family's tokenizer; special tokens map directly
+    // to their vocab id and are never split.
+    const auto append_segment = [&](std::string_view seg) {
+        if (model_type_ == ModelType::kGpt2) {
+            const auto body = bpe_merge_gpt2(pre_tokenize_gpt2(seg));
+            ids.insert(ids.end(), body.begin(), body.end());
+        } else {
+            spm_tokenize(seg, ids);
+        }
     };
 
     size_t i = 0;
     size_t seg_start = 0;
-    while (i < text.size()) {
-        const size_t sp_len = match_special(text, i);
+    while (i < raw.size()) {
+        const size_t sp_len = match_special(raw, i);
         if (sp_len > 0) {
             if (i > seg_start) {
-                append_bpe(text.substr(seg_start, i - seg_start));
+                append_segment(raw.substr(seg_start, i - seg_start));
             }
-            const int32_t id = id_for_piece(std::string(text.substr(i, sp_len)));
+            const int32_t id = id_for_piece(std::string(raw.substr(i, sp_len)));
             if (id >= 0) {
                 ids.push_back(id);
             }
@@ -781,8 +810,8 @@ Result<std::vector<int32_t>> Tokenizer::Encode(std::string_view text, bool add_b
             ++i;
         }
     }
-    if (seg_start < text.size()) {
-        append_bpe(text.substr(seg_start));
+    if (seg_start < raw.size()) {
+        append_segment(raw.substr(seg_start));
     }
 
     if (ids.empty() && !add_bos) {

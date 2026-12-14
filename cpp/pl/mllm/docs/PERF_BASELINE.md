@@ -75,6 +75,125 @@ LONGP="OCR: The quick brown fox jumps over the lazy dog. Invoices total one thou
 
 ---
 
+## 基线 2026-12-14（SPM 编码修复 + prefill 同步消除 + causal attention 2D tile + vision f16-K）
+
+**环境**: Apple M4 Pro，macOS 27.2.1，`--config=release`，官方 BF16
+PaddleOCR-VL-1.8 GGUF。改动明细与逐项验收见
+[REVIEW_2026-12-14.md](REVIEW_2026-12-14.md) 第 6 节。
+
+### 改动
+
+1. **SPM `▁` 编码修复**（正确性）：`tokenizer/` 实现 SentencePiece BPE
+   （空白转 `▁`、逐 codepoint 播种、score 降序合并、`gen` 世代计数器）。
+   与 `llama-tokenize` **27/27 用例逐 token id 一致**。
+2. **prefill 只在末尾 chunk 做 `SyncToHost`**：`engine/engine.cpp`。
+3. **LM prefill causal attention 2D tile kernel**：
+   `mllm_attention_causal_fused`（simdgroup 8x8 f32 fragment）。
+   `MLLM_DISABLE_CAUSAL_FUSED=1` 可 A/B 回退。
+4. **视觉塔 attention K 存 f16**：新增 `mllm_attention_full_fused_f16k`
+   （S^T 走 half fragment，P/V 与 O 累加保持 f32）与 `mllm_kv_transpose_f16`。
+   `MLLM_DISABLE_VISION_F16K=1` 可 A/B 回退。
+5. **`bench_ops` 增加 LM prefill GEMM 形状**（256/1024 batch × LM 维度）。
+6. **`MLLM_PREFILL_CHUNK`** 环境变量可覆盖 prefill chunk 大小（默认 256）。
+
+### 正确性
+
+| 检查 | 结果 |
+| --- | --- |
+| `bazel test //cpp/pl/mllm/...` | **15/15 PASSED**（含新增 `AttentionFullParityF16KDims`） |
+| `e2e_golden_ocr`（4 用例 SHA-256 + 语义断言） | **4/4 PASSED** |
+| `e2e_tokenizer_parity` vs `llama-tokenize` | **27/27 SPM PASSED**（8 个 GPT-2 用例缺权重 SKIP） |
+
+`text_long` 的 golden 因编码回到真实分布（175 → 93 token）重新标定并冻结。
+
+### 性能 — LM prefill / decode（`perf_bench.sh`，best-of-3，按 token 数对齐）
+
+对比基线为 `HEAD 34f03c750e` 的独立 worktree 构建，串行交替测量。
+
+| prompt tok | 基线 prefill ms | 本版 prefill ms | prefill 加速 | 基线 decode tok/s | 本版 decode tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| ~220 | 91.63 | **75.70** | **1.21x** | 164.86 | **175.54** |
+| ~880 | 343.01 | **207.23** | **1.66x** | 129.56 | **140.02** |
+| ~1760 | 1014.73 | **478.48** | **2.12x** | 102.65 | **110.55** |
+| ~3520 | 3695.32 | **1397.01** | **2.65x** | 71.66 | **75.57** |
+| ~5280 | 8258.79 | **3010.15** | **2.74x** | 53.99 | **56.82** |
+
+### 性能 — causal attention kernel A/B（同一构建，1860 token）
+
+| kernel | prefill ms |
+| --- | ---: |
+| `attention_flash_batch`（旧） | 1082 – 1109 |
+| `attention_causal_fused`（新） | **547 – 560** |
+
+### 性能 — op 微基准（`bench_ops`，LM prefill GEMM 形状）
+
+| shape (batch × out × in) | ms | TFLOP/s |
+| --- | ---: | ---: |
+| 256 × 2048 × 1024 | 0.353 | 3.05 |
+| 256 × 256 × 1024 | 0.180 | 0.74 |
+| 256 × 1024 × 2048 | 0.379 | 2.83 |
+| 256 × 3072 × 1024 | 0.436 | 3.70 |
+| 256 × 1024 × 3072 | 0.487 | 3.31 |
+| 1024 × 2048 × 1024 | 0.873 | 4.92 |
+| 1024 × 6144 × 1024 | 2.300 | 5.60 |
+| 1024 × 1024 × 3072 | 1.267 | 5.08 |
+
+（含每次调用的 sync；纯 GEMM 约 4.3–4.8 TFLOP/s。）
+
+### 性能 — vision attention f16-K A/B（`bench_ops`，`attn_full`）
+
+| n | f32 kernel | f16-K kernel | 加速 |
+| ---: | ---: | ---: | ---: |
+| 768（n < 1024，不触发） | 1.530 ms / 1.78 TFLOP/s | 1.555 ms / 1.75 TFLOP/s | — |
+| 3456 | 27.082 ms / 2.03 TFLOP/s | **18.510 ms / 2.97 TFLOP/s** | **1.46x** |
+
+### 性能 — 视觉塔分层 profile（doc_large，n=3456）
+
+| stage | f32 | f16-K |
+| --- | ---: | ---: |
+| `blk_attn` | 663.50 ms | **511.27 ms**（-23%） |
+| `blk_qkv` | 213.49 ms | 232.86 ms |
+| `blk_mlp` | 402.01 ms | 436.79 ms |
+| 合计 | 1394.29 ms | **1345.69 ms** |
+
+### 性能 — OCR 端到端（`golden_ocr_regression.sh`，单次冷进程）
+
+| case | prompt tok | prefill ms | decode ms | tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| text_short | 4 | 64.22 | 27.63 | — |
+| text_long | 93 | 99.46 | 107.61 | 148.68 |
+| ocr_small | 197 | 394.02 | 307.81 | 155.94 |
+| ocr_large | 869 | **1389.36** | 434.91 | 110.37 |
+
+（同一构建上 `MLLM_DISABLE_VISION_F16K=1` 时 `ocr_large` prefill 为
+1614 / 1831 / 1975 ms；开启后为 1479 / 1509 / 1612 ms。）
+
+### 负结果（实测否决）
+
+- **o_proj / down_proj 并入 `MatMulFused`**：`MatMulFused` 是"共享同一输入的
+  N 个 GEMM"，而这两个投影的输入各自只被一个 GEMM 消费，无可共享输入；
+  可省的 f32→f16 中转 ≤2%。
+- **decode greedy GPU argmax**：414 KB logits 回传 + host argmax ≈ 0.1 ms，
+  占 5.6 ms/token 的 ~2%。真正的 decode 开销是每层 ~10 次 dispatch。
+- **增大 prefill chunk**：孤立 GEMM 吞吐随 batch 上升（3.05 → 5.60 TFLOP/s），
+  但 1023 token 端到端完全持平（232–244 ms，chunk 128–2048）。保持 256。
+
+### 瓶颈定位（修正）
+
+- **prefill 是 GPU-bound**：`/usr/bin/time` 显示 8184 token prefill 耗时
+  6416 ms，而全进程 user CPU 只增加 0.23 s（~4%）。
+- **视觉塔 attention 是 K/V 带宽瓶颈**：doc_large 理论 K/V 读取量
+  ≈ 186 GB → 0.68 s @ 273 GB/s，与实测 `blk_attn` 685 ms 吻合。
+  提高每 simdgroup 的 query 行数已实测失败（寄存器压力，慢 3 倍），
+  唯一剩下的杠杆是降低每元素字节数 —— 已通过 K 存 f16 拿到 1.30–1.46x。
+  V **不能**跟着降：MSL 的 `simdgroup_multiply_accumulate` 没有 half 操作数
+  + float 累加器的重载，而 `O += P V` 要在 3456 项上累加，half 的随机游走
+  误差约 1.8%。
+- **视觉塔新的最大头**：`blk_mlp`（437 ms）与 `blk_qkv`（233 ms）之和已超过
+  `blk_attn`（511 ms），下一步应先 profile 这两段。
+
+---
+
 ## 基线 2026-12-12（PaddleOCR-VL-1.8 升级）
 
 **环境**: Apple M4 Pro，macOS 27.2.1，`--config=release`，官方 BF16

@@ -590,6 +590,18 @@ int main(int argc, char** argv) {
                                                                  {768, 4304, 1152}}) {
         bench_gemm_f16(*backend, b, o, i);
     }
+    std::printf("# gemm f16 batched (PaddleOCR-VL LM prefill shapes: qkv / o / gate-up / down)\n");
+    for (auto [b, o, i] : std::vector<std::tuple<int, int, int>>{{256, 2048, 1024},
+                                                                 {256, 256, 1024},
+                                                                 {256, 1024, 2048},
+                                                                 {256, 3072, 1024},
+                                                                 {256, 6144, 1024},
+                                                                 {256, 1024, 3072},
+                                                                 {1024, 2048, 1024},
+                                                                 {1024, 6144, 1024},
+                                                                 {1024, 1024, 3072}}) {
+        bench_gemm_f16(*backend, b, o, i);
+    }
     std::printf("# attention_full vision dims (16 heads, head_dim 72)\n");
     for (int n : {768, 3456}) {
         bench_attention_full(*backend, n, 16, 72);
