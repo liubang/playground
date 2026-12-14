@@ -446,10 +446,10 @@
                 throw failure("OCR 分栏尺寸异常：image=\(imagePane), text=\(textPane)")
             }
             guard abs(bottom.minY - 16) < 1,
-                  abs(bottom.height - 28) < 1,
-                  abs(topLine.height - 28) < 1,
-                  abs(split.frame.minY - bottom.maxY - 14) < 1,
-                  abs(topLine.maxY - content.bounds.maxY + 16) < 1
+                  abs(bottom.height - 32) < 1,
+                  abs(topLine.height - 32) < 1,
+                  abs(split.frame.minY - bottom.maxY - 12) < 1,
+                  abs(topLine.maxY - content.bounds.maxY + 18) < 1
             else { throw failure("OCR 窗口纵向布局异常") }
 
             split.setPosition(340, ofDividerAt: 0)
@@ -470,9 +470,9 @@
             topButton.sendAction(topButton.action, to: topButton.target)
             guard window.level == .floating else { throw failure("恢复置顶未生效") }
 
+            try save(content, name: "ocr-result.png")
             let visibleAfterDeactivation = try await verifyVisibilityAfterDeactivation(window)
             let longImage = try await verifyLongImageOcr(controller: controller)
-            try save(content, name: "ocr-result.png")
             return [
                 "provider": "vision",
                 "text": text,
@@ -1085,13 +1085,18 @@
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
             let deactivated = !NSApp.isActive
-            try await Task.sleep(nanoseconds: 200_000_000)
             defer { NSApp.activate(ignoringOtherApps: true) }
             guard deactivated else {
                 throw failure("Finder 已请求激活，但 AuraShot 未失活，验收无效")
             }
             guard window.isVisible else {
                 throw failure("AuraShot 失活后 OCR 窗口被隐藏（hidesOnDeactivate=\(window.hidesOnDeactivate)）")
+            }
+            // WindowServer publishes occlusion changes asynchronously after the
+            // active application switches. Poll the same visibility requirement
+            // instead of treating a transient stale state as a real occlusion.
+            for _ in 0 ..< 40 where !window.occlusionState.contains(.visible) {
+                try await Task.sleep(nanoseconds: 50_000_000)
             }
             guard window.occlusionState.contains(.visible) else {
                 throw failure("OCR 窗口失活后被遮挡：level=\(window.level.rawValue), frame=\(window.frame), occlusion=\(window.occlusionState.rawValue)")

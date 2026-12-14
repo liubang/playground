@@ -587,7 +587,7 @@ final class SelectionView: NSView {
             return
         }
         let provider = Settings.shared.translationProvider
-        if provider == .deepSeek, !Settings.shared.translationCloudConsent {
+        if provider == .openAICompatible, !Settings.shared.translationCloudConsent {
             requestTranslationCloudConsent(target: target)
             return
         }
@@ -596,7 +596,7 @@ final class SelectionView: NSView {
 
     private func requestTranslationCloudConsent(target: TranslationTarget?) {
         let alert = NSAlert()
-        alert.messageText = "允许使用 DeepSeek 云端翻译？"
+        alert.messageText = "允许使用云端 API 翻译？"
         alert.informativeText = "仅发送选区识别出的文本，不发送原始截图。你也可以在设置中改用本地离线翻译。"
         alert.addButton(withTitle: "继续翻译")
         alert.addButton(withTitle: "取消")

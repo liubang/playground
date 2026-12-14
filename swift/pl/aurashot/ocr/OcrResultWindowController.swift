@@ -427,7 +427,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         mappedText = ""
         providerPopup?.selectItem(at: OcrProvider.allCases.firstIndex(of: Settings.shared.ocrProvider) ?? 0)
         taskPopup?.selectItem(at: OcrTask.allCases.firstIndex(of: currentTask) ?? 0)
-        copyButton?.title = "复制 \(currentTask.outputName)"
+        updateCopyButtonTitle("复制 \(currentTask.outputName)")
         textView?.string = ""
         blockRanges = []
         searchMatches = []
@@ -512,7 +512,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
             ? "\(provider.displayName) · 未识别到内容"
             : "\(provider.displayName) · \(taskDescription) · \(result.count) 个内容块")
         copyButton?.isEnabled = !text.isEmpty
-        copyButton?.title = "复制 \(resolvedTask.outputName)"
+        updateCopyButtonTitle("复制 \(resolvedTask.outputName)")
         updateStats()
         updateSearch(selectFirst: false)
         if Settings.shared.ocrSplitRatio == nil, text.count > 4000 {
@@ -557,7 +557,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         resultModeSegment?.selectedSegment = showingTranslation ? 1 : 0
         resultModeSegment?.setEnabled(!translationText.isEmpty, forSegment: 1)
         copyButton?.isEnabled = !textView.string.isEmpty
-        copyButton?.title = showingTranslation ? "复制译文" : "复制 \(resolvedTask.outputName)"
+        updateCopyButtonTitle(showingTranslation ? "复制译文" : "复制 \(resolvedTask.outputName)")
         updateStats()
         updateSearch(selectFirst: false)
         textView.setSelectedRange(NSRange(location: 0, length: 0))
@@ -590,7 +590,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         }
         guard !mappedText.isEmpty, resolvedTask != .formula else { return }
         let provider = Settings.shared.translationProvider
-        if provider == .deepSeek, !Settings.shared.translationCloudConsent {
+        if provider == .openAICompatible, !Settings.shared.translationCloudConsent {
             requestCloudConsent()
             return
         }
@@ -599,13 +599,13 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
 
     private func requestCloudConsent() {
         let alert = NSAlert()
-        alert.messageText = "允许使用 DeepSeek 云端翻译？"
+        alert.messageText = "允许使用云端 API 翻译？"
         alert.informativeText = "仅发送当前识别文本，不发送原始截图。API Key 保存在系统钥匙串中；你也可以在设置中改用本地离线翻译。"
         alert.addButton(withTitle: "继续翻译")
         alert.addButton(withTitle: "取消")
         let begin = {
             if Settings.shared.translationCloudConsent {
-                self.startTranslation(provider: .deepSeek)
+                self.startTranslation(provider: .openAICompatible)
             }
         }
         if let window {
@@ -633,7 +633,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         translationTask?.cancel()
         isTranslating = true
         copyButton?.isEnabled = false
-        setBusy(true, text: provider == .local ? "正在加载本地模型并翻译（首次较慢）…" : "正在使用 DeepSeek 翻译…")
+        setBusy(true, text: provider == .local ? "正在加载本地模型并翻译（首次较慢）…" : "正在使用云端 API 翻译…")
         translationTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -802,11 +802,19 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         translateButton?.title = isTranslating ? "取消" : "翻译"
         translateButton?.isEnabled = isTranslating
             || !busy && !mappedText.isEmpty && resolvedTask != .formula
+        spinner?.isHidden = !busy
         if busy {
             spinner?.startAnimation(nil)
         } else {
             spinner?.stopAnimation(nil)
         }
+    }
+
+    private func updateCopyButtonTitle(_ title: String) {
+        copyButton?.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: NSColor.white,
+        ])
     }
 
     private func updateStats() {
@@ -931,14 +939,14 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     private func ensureWindow() {
         guard window == nil else { return }
         let panel = OcrResultPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 640),
+            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 680),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false,
         )
         panel.title = "截图识字"
-        panel.backgroundColor = .windowBackgroundColor
-        panel.minSize = NSSize(width: 800, height: 500)
+        panel.backgroundColor = .underPageBackgroundColor
+        panel.minSize = NSSize(width: 860, height: 540)
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.delegate = self
@@ -950,15 +958,17 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         }
 
         let title = NSTextField(labelWithString: "识别结果")
-        title.font = .boldSystemFont(ofSize: 15)
-        let status = NSTextField(labelWithString: "")
-        status.font = .systemFont(ofSize: 11)
+        title.font = .systemFont(ofSize: 17, weight: .semibold)
+        title.textColor = .labelColor
+        let status = NSTextField(labelWithString: "准备识别")
+        status.font = .systemFont(ofSize: 12)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
         statusLabel = status
         let spinner = NSProgressIndicator()
         spinner.style = .spinning
         spinner.controlSize = .small
+        spinner.isHidden = true
         self.spinner = spinner
 
         let taskMenu = NSPopUpButton(title: "", target: self, action: #selector(taskChanged(_:)))
@@ -975,11 +985,11 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         let top = NSButton(checkboxWithTitle: "置顶", target: self, action: #selector(topChanged(_:)))
         top.font = .systemFont(ofSize: 12)
         topButton = top
-        let topLine = NSStackView(views: [title, status, spinner, NSView(), zoom, top, taskMenu, popup])
+        let topLine = NSStackView(views: [title, status, spinner, NSView(), top, taskMenu, popup])
         topLine.orientation = .horizontal
         topLine.alignment = .centerY
         topLine.distribution = .fill
-        topLine.spacing = 10
+        topLine.spacing = 12
         status.setContentHuggingPriority(.defaultLow, for: .horizontal)
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -997,7 +1007,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         imageScroll.autohidesScrollers = true
         imageScroll.borderType = .noBorder
         imageScroll.drawsBackground = true
-        imageScroll.backgroundColor = .underPageBackgroundColor
+        imageScroll.backgroundColor = .controlBackgroundColor
         imageScroll.contentView.postsBoundsChangedNotifications = true
         imageScroll.documentView = preview
         previewScrollView = imageScroll
@@ -1007,16 +1017,22 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
             name: NSView.boundsDidChangeNotification,
             object: imageScroll.contentView,
         )
-        let imagePane = labeledPane(title: "原图（划选文字 · 点击定位 · 双击放大 · 双指缩放）", body: imageScroll)
+        let imageTitle = NSTextField(labelWithString: "原始截图")
+        imageTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        let imageHint = NSTextField(labelWithString: "划选文字 · 点击定位 · 双击放大")
+        imageHint.font = .systemFont(ofSize: 11)
+        imageHint.textColor = .secondaryLabelColor
+        let imageHeader = NSStackView(views: [imageTitle, imageHint, NSView(), zoom])
+        imageHeader.orientation = .horizontal
+        imageHeader.alignment = .centerY
+        imageHeader.spacing = 8
+        let imagePane = pane(header: imageHeader, body: imageScroll)
 
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.borderType = .lineBorder
+        scroll.borderType = .noBorder
         scroll.wantsLayer = true
-        scroll.layer?.cornerRadius = 8
-        scroll.layer?.borderWidth = 1
-        scroll.layer?.borderColor = NSColor.separatorColor.cgColor
         scroll.drawsBackground = true
         scroll.backgroundColor = .textBackgroundColor
         let text = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
@@ -1026,8 +1042,16 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         text.isHorizontallyResizable = false
         text.autoresizingMask = [.width]
         text.textContainer?.widthTracksTextView = true
-        text.textContainerInset = NSSize(width: 8, height: 10)
+        text.textContainerInset = NSSize(width: 16, height: 16)
         text.font = .systemFont(ofSize: 14)
+        text.textColor = .labelColor
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        text.typingAttributes = [
+            .font: NSFont.systemFont(ofSize: 14),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph,
+        ]
         text.isRichText = false
         text.drawsBackground = false
         text.allowsUndo = true
@@ -1061,7 +1085,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
 
         let split = NSSplitView()
         split.isVertical = true
-        split.dividerStyle = .thin
+        split.dividerStyle = .paneSplitter
         split.delegate = self
         split.addSubview(imagePane)
         split.addSubview(textPane)
@@ -1080,17 +1104,30 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         search.target = self
         search.action = #selector(searchChanged(_:))
         search.translatesAutoresizingMaskIntoConstraints = false
-        search.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        search.widthAnchor.constraint(equalToConstant: 220).isActive = true
         searchField = search
-        let previous = NSButton(title: "↑", target: self, action: #selector(previousMatch(_:)))
+        let previous = NSButton(
+            image: NSImage(systemSymbolName: "chevron.up", accessibilityDescription: "上一个匹配")!,
+            target: self,
+            action: #selector(previousMatch(_:)),
+        )
+        previous.bezelStyle = .rounded
         previous.toolTip = "上一个匹配"
-        let next = NSButton(title: "↓", target: self, action: #selector(nextMatch(_:)))
+        let next = NSButton(
+            image: NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "下一个匹配")!,
+            target: self,
+            action: #selector(nextMatch(_:)),
+        )
+        next.bezelStyle = .rounded
         next.toolTip = "下一个匹配"
         let copy = NSButton(title: "复制 \(currentTask.outputName)", target: self, action: #selector(copyText))
         copy.bezelStyle = .rounded
+        copy.bezelColor = .controlAccentColor
+        copy.contentTintColor = .white
         copy.font = .systemFont(ofSize: 13, weight: .semibold)
         copy.toolTip = "⌘↩ 复制 · Esc 关闭"
         copyButton = copy
+        updateCopyButtonTitle(copy.title)
         let bottom = NSStackView(views: [stats, NSView(), searchStats, search, previous, next, copy])
         bottom.orientation = .horizontal
         bottom.alignment = .centerY
@@ -1099,26 +1136,26 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
 
         let content = NSView()
         content.wantsLayer = true
-        content.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        content.layer?.backgroundColor = NSColor.underPageBackgroundColor.cgColor
         for view in [topLine, split, bottom] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
         NSLayoutConstraint.activate([
-            topLine.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+            topLine.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
             topLine.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
             topLine.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            topLine.heightAnchor.constraint(equalToConstant: 28),
+            topLine.heightAnchor.constraint(equalToConstant: 32),
 
-            split.topAnchor.constraint(equalTo: topLine.bottomAnchor, constant: 14),
+            split.topAnchor.constraint(equalTo: topLine.bottomAnchor, constant: 16),
             split.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
             split.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            split.bottomAnchor.constraint(equalTo: bottom.topAnchor, constant: -14),
+            split.bottomAnchor.constraint(equalTo: bottom.topAnchor, constant: -12),
 
             bottom.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
             bottom.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
             bottom.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
-            bottom.heightAnchor.constraint(equalToConstant: 28),
+            bottom.heightAnchor.constraint(equalToConstant: 32),
         ])
         panel.contentView = content
         window = panel
@@ -1138,27 +1175,27 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         previewView?.updateViewport(previewScrollView.contentSize)
     }
 
-    private func labeledPane(title: String, body: NSView) -> NSView {
-        let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 11, weight: .semibold)
-        label.textColor = .secondaryLabelColor
-        return pane(header: label, body: body)
-    }
-
     private func pane(header: NSView, body: NSView) -> NSView {
         let container = NSView()
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        container.layer?.cornerRadius = 12
+        container.layer?.borderWidth = 1
+        container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        container.layer?.masksToBounds = true
         for view in [header, body] {
             view.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(view)
         }
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: container.topAnchor),
-            header.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            header.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            header.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            header.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+            header.heightAnchor.constraint(equalToConstant: 40),
             body.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
-            body.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            body.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            body.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            body.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 1),
+            body.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -1),
+            body.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -1),
             body.heightAnchor.constraint(greaterThanOrEqualToConstant: 280),
         ])
         return container
@@ -1198,7 +1235,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     private func restoreOrPosition(_ window: NSWindow) {
         if let saved = Settings.shared.ocrWindowFrame {
             let frame = NSRectFromString(saved)
-            if frame.width >= 800, frame.height >= 500,
+            if frame.width >= 860, frame.height >= 540,
                NSScreen.screens.contains(where: { $0.visibleFrame.intersects(frame) })
             {
                 window.setFrame(frame, display: true)
@@ -1210,8 +1247,8 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
             return
         }
         let size = NSSize(
-            width: min(1080, screen.visibleFrame.width - 60),
-            height: min(640, screen.visibleFrame.height - 60),
+            width: min(1120, screen.visibleFrame.width - 60),
+            height: min(680, screen.visibleFrame.height - 60),
         )
         window.setFrame(NSRect(
             x: screen.visibleFrame.midX - size.width / 2,

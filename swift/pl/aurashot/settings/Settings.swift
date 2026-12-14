@@ -103,8 +103,11 @@ final class Settings {
         static let translationProvider = "translation.provider"
         static let translationTarget = "translation.target"
         static let translationModelPath = "translation.modelPath"
-        static let deepSeekBaseURL = "translation.deepSeekBaseURL"
-        static let deepSeekModel = "translation.deepSeekModel"
+        static let openAIBaseURL = "translation.openAIBaseURL"
+        static let openAIModel = "translation.openAIModel"
+        // Legacy keys remain read-only fallbacks for existing installations.
+        static let legacyDeepSeekBaseURL = "translation.deepSeekBaseURL"
+        static let legacyDeepSeekModel = "translation.deepSeekModel"
         static let translationCloudConsent = "translation.cloudConsent"
     }
 
@@ -235,14 +238,22 @@ final class Settings {
         set { defaults.set(newValue, forKey: Key.translationModelPath) }
     }
 
-    var deepSeekBaseURL: String {
-        get { defaults.string(forKey: Key.deepSeekBaseURL) ?? "https://api.deepseek.com" }
-        set { defaults.set(newValue, forKey: Key.deepSeekBaseURL) }
+    var openAIBaseURL: String {
+        get {
+            defaults.string(forKey: Key.openAIBaseURL)
+                ?? defaults.string(forKey: Key.legacyDeepSeekBaseURL)
+                ?? "https://api.deepseek.com"
+        }
+        set { defaults.set(newValue, forKey: Key.openAIBaseURL) }
     }
 
-    var deepSeekModel: String {
-        get { defaults.string(forKey: Key.deepSeekModel) ?? "deepseek-chat" }
-        set { defaults.set(newValue, forKey: Key.deepSeekModel) }
+    var openAIModel: String {
+        get {
+            defaults.string(forKey: Key.openAIModel)
+                ?? defaults.string(forKey: Key.legacyDeepSeekModel)
+                ?? "deepseek-chat"
+        }
+        set { defaults.set(newValue, forKey: Key.openAIModel) }
     }
 
     /// Explicit, one-time product consent. Local transport failures never

@@ -744,6 +744,45 @@ final class TranslationEngineTests: XCTestCase {
         }
     }
 
+    func testTranslationProviderDecodesLegacyCloudBackend() {
+        XCTAssertEqual(TranslationProvider(rawValue: "deepSeek"), .openAICompatible)
+        XCTAssertEqual(TranslationProvider(rawValue: "openAICompatible"), .openAICompatible)
+        XCTAssertEqual(TranslationProvider(rawValue: "local"), .local)
+        XCTAssertNil(TranslationProvider(rawValue: "unknown"))
+    }
+
+    @MainActor
+    func testOpenAISettingsReadLegacyValuesAndPreferGenericKeys() {
+        let defaults = UserDefaults.standard
+        let keys = [
+            "translation.openAIBaseURL",
+            "translation.openAIModel",
+            "translation.deepSeekBaseURL",
+            "translation.deepSeekModel",
+        ]
+        let previous = keys.map { ($0, defaults.object(forKey: $0)) }
+        defer {
+            for (key, value) in previous {
+                if let value {
+                    defaults.set(value, forKey: key)
+                } else {
+                    defaults.removeObject(forKey: key)
+                }
+            }
+        }
+        defaults.removeObject(forKey: "translation.openAIBaseURL")
+        defaults.removeObject(forKey: "translation.openAIModel")
+        defaults.set("https://legacy.example.com/v1", forKey: "translation.deepSeekBaseURL")
+        defaults.set("legacy-model", forKey: "translation.deepSeekModel")
+        XCTAssertEqual(Settings.shared.openAIBaseURL, "https://legacy.example.com/v1")
+        XCTAssertEqual(Settings.shared.openAIModel, "legacy-model")
+
+        Settings.shared.openAIBaseURL = "https://generic.example.com/v1"
+        Settings.shared.openAIModel = "generic-model"
+        XCTAssertEqual(Settings.shared.openAIBaseURL, "https://generic.example.com/v1")
+        XCTAssertEqual(Settings.shared.openAIModel, "generic-model")
+    }
+
     func testOpenAICompatibleEndpointAcceptsBaseAndCompletionURLs() throws {
         let cases = [
             "https://api.deepseek.com": "https://api.deepseek.com/v1/chat/completions",
@@ -913,21 +952,29 @@ final class TranslationEngineTests: XCTestCase {
         XCTAssertEqual(primary.toolTip, "复制图片到剪贴板并关闭 (⏎)")
     }
 
-    func testDeepSeekAPIKeyStoreUsesIsolatedKeychainItem() throws {
+    func testTranslationAPIKeyStoreUsesIsolatedKeychainItem() throws {
         try XCTSkipIf(
             ProcessInfo.processInfo.environment["TEST_SRCDIR"] != nil,
             "Run this Keychain test in the host environment, not the Bazel sandbox",
         )
         let service = "cc.liubang.aurashot.translation.tests.\(UUID().uuidString)"
         let account = "deepseek.apiKey"
-        defer { try? DeepSeekAPIKeyStore.save("", service: service, account: account) }
+        defer { try? TranslationAPIKeyStore.save("", service: service, account: account) }
 
-        XCTAssertNil(DeepSeekAPIKeyStore.load(service: service, account: account))
-        try DeepSeekAPIKeyStore.save("  test-secret\n", service: service, account: account)
-        XCTAssertEqual(DeepSeekAPIKeyStore.load(service: service, account: account), "test-secret")
-        try DeepSeekAPIKeyStore.save("replacement", service: service, account: account)
-        XCTAssertEqual(DeepSeekAPIKeyStore.load(service: service, account: account), "replacement")
-        try DeepSeekAPIKeyStore.save("", service: service, account: account)
-        XCTAssertNil(DeepSeekAPIKeyStore.load(service: service, account: account))
+        XCTAssertNil(TranslationAPIKeyStore.load(service: service, account: account))
+        try TranslationAPIKeyStore.save("  test-secret\n", service: service, account: account)
+        XCTAssertEqual(TranslationAPIKeyStore.load(service: service, account: account), "test-secret")
+        try TranslationAPIKeyStore.save("replacement", service: service, account: account)
+        XCTAssertEqual(TranslationAPIKeyStore.load(service: service, account: account), "replacement")
+        try TranslationAPIKeyStore.save("", service: service, account: account)
+        XCTAssertNil(TranslationAPIKeyStore.load(service: service, account: account))
+
+        let legacyService = "cc.liubang.aurashot.translation.tests.\(UUID().uuidString)"
+        defer { try? TranslationAPIKeyStore.save("", service: legacyService) }
+        try TranslationAPIKeyStore.save("legacy-secret", service: legacyService, account: "deepseek.apiKey")
+        XCTAssertEqual(TranslationAPIKeyStore.load(service: legacyService), "legacy-secret")
+        try TranslationAPIKeyStore.save("generic-secret", service: legacyService)
+        XCTAssertEqual(TranslationAPIKeyStore.load(service: legacyService), "generic-secret")
+        XCTAssertNil(TranslationAPIKeyStore.load(service: legacyService, account: "deepseek.apiKey"))
     }
 }

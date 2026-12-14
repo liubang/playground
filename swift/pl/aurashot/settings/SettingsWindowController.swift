@@ -24,9 +24,9 @@ final class SettingsWindowController: NSObject {
     private var ocrServerRestartButton: NSButton?
     private var translationProviderPopup: NSPopUpButton?
     private var translationModelLabel: NSTextField?
-    private var deepSeekAPIKeyField: NSSecureTextField?
-    private var deepSeekBaseURLField: NSTextField?
-    private var deepSeekModelField: NSTextField?
+    private var translationAPIKeyField: NSSecureTextField?
+    private var openAIBaseURLField: NSTextField?
+    private var openAIModelField: NSTextField?
     private var hotkeyWarningLabel: NSTextField?
     private var hotkeyWarningRow: NSGridRow?
 
@@ -207,7 +207,7 @@ final class SettingsWindowController: NSObject {
         serverRow.spacing = 8
 
         // Translation shares the OpenAI-compatible protocol across local
-        // mllm and DeepSeek. The secret field never displays the saved key.
+        // mllm and OpenAI-compatible cloud APIs. The secret field never displays the saved key.
         let translationProvider = NSPopUpButton(
             title: "", target: self, action: #selector(translationProviderChanged(_:)),
         )
@@ -229,24 +229,26 @@ final class SettingsWindowController: NSObject {
 
         let apiKeyField = NSSecureTextField(string: "")
         apiKeyField.target = self
-        apiKeyField.action = #selector(saveDeepSeekAPIKey(_:))
-        deepSeekAPIKeyField = apiKeyField
-        let saveKey = NSButton(title: "保存", target: self, action: #selector(saveDeepSeekAPIKey(_:)))
-        let clearKey = NSButton(title: "清除", target: self, action: #selector(clearDeepSeekAPIKey))
+        apiKeyField.action = #selector(saveTranslationAPIKey(_:))
+        translationAPIKeyField = apiKeyField
+        let saveKey = NSButton(title: "保存", target: self, action: #selector(saveTranslationAPIKey(_:)))
+        let clearKey = NSButton(title: "清除", target: self, action: #selector(clearTranslationAPIKey))
         let apiKeyRow = NSStackView(views: [apiKeyField, saveKey, clearKey])
         apiKeyRow.orientation = .horizontal
         apiKeyRow.alignment = .firstBaseline
         apiKeyRow.spacing = 8
 
-        let deepSeekBaseURL = NSTextField(string: "")
-        deepSeekBaseURL.target = self
-        deepSeekBaseURL.action = #selector(deepSeekConfigurationChanged(_:))
-        deepSeekBaseURLField = deepSeekBaseURL
-        let deepSeekModel = NSTextField(string: "")
-        deepSeekModel.target = self
-        deepSeekModel.action = #selector(deepSeekConfigurationChanged(_:))
-        deepSeekModelField = deepSeekModel
-        let privacy = NSTextField(labelWithString: "云端翻译仅发送识别文本，不发送原始截图；不会自动从本地切换到云端。")
+        let openAIBaseURL = NSTextField(string: "")
+        openAIBaseURL.target = self
+        openAIBaseURL.action = #selector(translationAPIConfigurationChanged(_:))
+        openAIBaseURLField = openAIBaseURL
+        openAIBaseURL.toolTip = "支持服务根地址、/v1 或完整 /chat/completions 地址"
+        let openAIModel = NSTextField(string: "")
+        openAIModel.target = self
+        openAIModel.action = #selector(translationAPIConfigurationChanged(_:))
+        openAIModelField = openAIModel
+        openAIModel.toolTip = "填写服务端接受的模型 ID"
+        let privacy = NSTextField(labelWithString: "支持任意 OpenAI 兼容服务；仅发送识别文本，不发送原始截图。")
         privacy.font = .systemFont(ofSize: 11)
         privacy.textColor = .secondaryLabelColor
 
@@ -304,9 +306,9 @@ final class SettingsWindowController: NSObject {
         addSection("翻译", topPadding: 10)
         addRow([label("翻译后端"), translationProvider])
         addFillRow([label("本地模型"), translationModelRow])
-        addFillRow([label("DeepSeek API Key"), apiKeyRow])
-        addFillRow([label("DeepSeek 地址"), deepSeekBaseURL])
-        addFillRow([label("DeepSeek 模型"), deepSeekModel])
+        addFillRow([label("云端 API Key"), apiKeyRow])
+        addFillRow([label("API 地址"), openAIBaseURL])
+        addFillRow([label("模型名称"), openAIModel])
         addRow([NSGridCell.emptyContentView, privacy])
 
         grid.column(at: 0).xPlacement = .trailing
@@ -357,10 +359,10 @@ final class SettingsWindowController: NSObject {
         translationModelLabel?.stringValue = settings.translationModelPath.isEmpty
             ? (try? MllmTranslationEngine.resolveModel()) ?? "未选择，请点击“选择…”指定 GGUF 模型"
             : settings.translationModelPath
-        deepSeekBaseURLField?.stringValue = settings.deepSeekBaseURL
-        deepSeekModelField?.stringValue = settings.deepSeekModel
-        deepSeekAPIKeyField?.stringValue = ""
-        deepSeekAPIKeyField?.placeholderString = DeepSeekAPIKeyStore.load() == nil
+        openAIBaseURLField?.stringValue = settings.openAIBaseURL
+        openAIModelField?.stringValue = settings.openAIModel
+        translationAPIKeyField?.stringValue = ""
+        translationAPIKeyField?.placeholderString = TranslationAPIKeyStore.load() == nil
             ? "输入 API Key" : "已保存（输入以替换）"
         updatePatternPreview()
         updateOcrStatus()
@@ -578,36 +580,36 @@ final class SettingsWindowController: NSObject {
         }
     }
 
-    @objc private func saveDeepSeekAPIKey(_: NSControl) {
-        let key = deepSeekAPIKeyField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    @objc private func saveTranslationAPIKey(_: NSControl) {
+        let key = translationAPIKeyField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // The secure field is intentionally empty after a successful save.
         // An empty action (Return/focus loss) must not erase the stored secret;
         // deletion is owned exclusively by the explicit Clear button.
         guard !key.isEmpty else { return }
         do {
-            try DeepSeekAPIKeyStore.save(key)
-            deepSeekAPIKeyField?.stringValue = ""
-            deepSeekAPIKeyField?.placeholderString = "已保存（输入以替换）"
+            try TranslationAPIKeyStore.save(key)
+            translationAPIKeyField?.stringValue = ""
+            translationAPIKeyField?.placeholderString = "已保存（输入以替换）"
         } catch {
             showError(error)
         }
     }
 
-    @objc private func clearDeepSeekAPIKey() {
+    @objc private func clearTranslationAPIKey() {
         do {
-            try DeepSeekAPIKeyStore.save("")
-            deepSeekAPIKeyField?.stringValue = ""
-            deepSeekAPIKeyField?.placeholderString = "输入 API Key"
+            try TranslationAPIKeyStore.save("")
+            translationAPIKeyField?.stringValue = ""
+            translationAPIKeyField?.placeholderString = "输入 API Key"
         } catch {
             showError(error)
         }
     }
 
-    @objc private func deepSeekConfigurationChanged(_: NSTextField) {
-        let baseURL = deepSeekBaseURLField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let model = deepSeekModelField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        Settings.shared.deepSeekBaseURL = baseURL.isEmpty ? "https://api.deepseek.com" : baseURL
-        Settings.shared.deepSeekModel = model.isEmpty ? "deepseek-chat" : model
+    @objc private func translationAPIConfigurationChanged(_: NSTextField) {
+        let baseURL = openAIBaseURLField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let model = openAIModelField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        Settings.shared.openAIBaseURL = baseURL.isEmpty ? "https://api.deepseek.com" : baseURL
+        Settings.shared.openAIModel = model.isEmpty ? "deepseek-chat" : model
     }
 
     private func showError(_ error: Error) {

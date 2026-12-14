@@ -5,12 +5,20 @@ import Security
 
 enum TranslationProvider: String, CaseIterable, Sendable {
     case local
-    case deepSeek
+    case openAICompatible
+
+    init?(rawValue: String) {
+        switch rawValue {
+        case "local": self = .local
+        case "openAICompatible", "deepSeek": self = .openAICompatible
+        default: return nil
+        }
+    }
 
     var displayName: String {
         switch self {
         case .local: "本地 mllm（离线）"
-        case .deepSeek: "DeepSeek API（云端）"
+        case .openAICompatible: "OpenAI 兼容 API（云端）"
         }
     }
 }
@@ -77,8 +85,8 @@ enum TranslationError: LocalizedError {
         switch self {
         case .emptyInput: "没有可翻译的内容"
         case .emptyResult: "翻译服务返回了空内容"
-        case .missingAPIKey: "请先在设置中填写 DeepSeek API Key"
-        case .cloudConsentRequired: "请先确认允许将识别文本发送至 DeepSeek"
+        case .missingAPIKey: "请先在设置中填写云端 API Key"
+        case .cloudConsentRequired: "请先确认允许将识别文本发送至云端 API"
         case let .invalidEndpoint(value): "翻译服务地址无效：\(value)"
         case let .missingModel(detail): "未找到本地翻译模型。\(detail)"
         case .missingEngine: "未找到 mllm_server，无法启动本地翻译服务"
@@ -94,28 +102,22 @@ enum TranslationError: LocalizedError {
 
 /// The only secret storage used by the cloud backend. UserDefaults stores
 /// provider/model preferences, never the API key itself.
-enum DeepSeekAPIKeyStore {
+enum TranslationAPIKeyStore {
     private static let defaultService = "cc.liubang.aurashot.translation"
-    private static let defaultAccount = "deepseek.apiKey"
+    private static let defaultAccount = "openai-compatible.apiKey"
+    private static let legacyAccount = "deepseek.apiKey"
 
     static func load(
         service: String = defaultService,
         account: String = defaultAccount,
     ) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let key = String(data: data, encoding: .utf8),
-              !key.isEmpty
-        else { return nil }
-        return key
+        if let key = read(service: service, account: account) {
+            return key
+        }
+        // Existing users keep working without re-entering their secret. The
+        // legacy item is replaced by the generic account on the next save.
+        guard account == defaultAccount else { return nil }
+        return read(service: service, account: legacyAccount)
     }
 
     static func save(
@@ -124,24 +126,50 @@ enum DeepSeekAPIKeyStore {
         account: String = defaultAccount,
     ) throws {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
         if trimmed.isEmpty {
-            let status = SecItemDelete(query as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else {
-                throw TranslationError.keychain(status)
+            try delete(service: service, account: account)
+            if account == defaultAccount {
+                try delete(service: service, account: legacyAccount)
             }
             return
         }
-        SecItemDelete(query as CFDictionary)
-        var attributes = query
+        try delete(service: service, account: account)
+        var attributes = query(service: service, account: account)
         attributes[kSecValueData as String] = Data(trimmed.utf8)
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         let status = SecItemAdd(attributes as CFDictionary, nil)
         guard status == errSecSuccess else { throw TranslationError.keychain(status) }
+        if account == defaultAccount {
+            try? delete(service: service, account: legacyAccount)
+        }
+    }
+
+    private static func read(service: String, account: String) -> String? {
+        var request = Self.query(service: service, account: account)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let key = String(data: data, encoding: .utf8),
+              !key.isEmpty
+        else { return nil }
+        return key
+    }
+
+    private static func delete(service: String, account: String) throws {
+        let status = SecItemDelete(query(service: service, account: account) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw TranslationError.keychain(status)
+        }
+    }
+
+    private static func query(service: String, account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
     }
 }
 
@@ -165,7 +193,7 @@ private enum TranslationPrompt {
     }
 }
 
-/// One OpenAI-compatible implementation serves both DeepSeek and local mllm.
+/// One OpenAI-compatible implementation serves both cloud APIs and local mllm.
 /// No request/response body is ever logged.
 struct OpenAICompatibleTranslationClient: Sendable {
     let baseURL: URL
@@ -411,19 +439,19 @@ protocol TranslationEngine {
 }
 
 @MainActor
-final class DeepSeekTranslationEngine: TranslationEngine {
+final class OpenAICompatibleTranslationEngine: TranslationEngine {
     func translate(text: String, target: TranslationTarget, protected: Bool) async throws -> String {
         let settings = Settings.shared
         guard settings.translationCloudConsent else { throw TranslationError.cloudConsentRequired }
-        guard let key = DeepSeekAPIKeyStore.load(), !key.isEmpty else { throw TranslationError.missingAPIKey }
-        guard let baseURL = URL(string: settings.deepSeekBaseURL),
+        guard let key = TranslationAPIKeyStore.load(), !key.isEmpty else { throw TranslationError.missingAPIKey }
+        guard let baseURL = URL(string: settings.openAIBaseURL),
               let scheme = baseURL.scheme?.lowercased(),
               let host = baseURL.host,
               scheme == "https" || scheme == "http" && ["127.0.0.1", "localhost"].contains(host)
-        else { throw TranslationError.invalidEndpoint(settings.deepSeekBaseURL) }
+        else { throw TranslationError.invalidEndpoint(settings.openAIBaseURL) }
         return try await OpenAICompatibleTranslationClient(
             baseURL: baseURL,
-            model: settings.deepSeekModel,
+            model: settings.openAIModel,
             apiKey: key,
             timeout: 120,
         ).translate(text: text, target: target, protected: protected)
@@ -513,7 +541,7 @@ enum TranslationService {
         }
         let engine: any TranslationEngine = switch provider {
         case .local: MllmTranslationEngine.shared
-        case .deepSeek: DeepSeekTranslationEngine()
+        case .openAICompatible: OpenAICompatibleTranslationEngine()
         }
         let chunks = kind == .plainText ? plainChunks(text, limit: 2400) : [text]
         var output = ""
