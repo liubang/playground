@@ -201,7 +201,31 @@ struct OpenAICompatibleTranslationClient: Sendable {
     let apiKey: String
     let timeout: TimeInterval
 
-    func translate(text: String, target: TranslationTarget, protected: Bool) async throws -> String {
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 300
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
+
+    static func maxTokens(for text: String) -> Int {
+        // A translation normally needs no more tokens than its source has
+        // characters. Keep headroom for language expansion and JSON syntax,
+        // without allowing a short request to generate thousands of tokens.
+        min(4096, max(128, text.count + text.count / 2 + 64))
+    }
+
+    static func userContent(_ text: String, disableThinking: Bool) -> String {
+        disableThinking ? "/no_think\n" + text : text
+    }
+
+    func translate(
+        text: String,
+        target: TranslationTarget,
+        protected: Bool,
+        disableThinking: Bool = false,
+    ) async throws -> String {
         var request = URLRequest(url: endpoint())
         request.httpMethod = "POST"
         request.timeoutInterval = timeout
@@ -214,22 +238,17 @@ struct OpenAICompatibleTranslationClient: Sendable {
             "model": model,
             "messages": [
                 ["role": "system", "content": TranslationPrompt.system(target: target, protected: protected)],
-                ["role": "user", "content": text],
+                ["role": "user", "content": Self.userContent(text, disableThinking: disableThinking)],
             ],
             "temperature": 0,
-            "max_tokens": 4096,
+            "max_tokens": Self.maxTokens(for: text),
             "stream": false,
         ])
 
         let data: Data
         let response: URLResponse
         do {
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = timeout
-            config.timeoutIntervalForResource = timeout
-            config.urlCache = nil
-            config.httpShouldSetCookies = false
-            (data, response) = try await URLSession(configuration: config).data(for: request)
+            (data, response) = try await Self.session.data(for: request)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -296,7 +315,7 @@ private enum TranslationOutput {
 /// template, and numbered JSON items make missing/duplicated/reordered
 /// translations rejectable before the original table is restored.
 struct TranslationProtection {
-    private static let structuralPattern = #"(?i)<br\s*/?>|\\\||\||\r\n|\n|\r|---|\d+(?:[.,]\d+)*"#
+    private static let structuralPattern = #"(?i)https?://[^\s|<]+|<br\s*/?>|\\\||\||\r\n|\n|\r|---|\d+(?:[.,]\d+)*"#
 
     private struct Segment {
         let token: String
@@ -379,7 +398,18 @@ struct TranslationProtection {
             guard !cleaned.isEmpty else { throw TranslationError.emptyResult }
             return cleaned
         }
-        guard let data = cleaned.data(using: .utf8),
+        // Models occasionally surround an otherwise valid array with a short
+        // preface. Extract only the outermost array, then apply the same strict
+        // index/count/schema and Markdown-structure checks as before.
+        let json = if let first = cleaned.firstIndex(of: "["),
+                      let last = cleaned.lastIndex(of: "]"),
+                      first <= last
+        {
+            String(cleaned[first ... last])
+        } else {
+            cleaned
+        }
+        guard let data = json.data(using: .utf8),
               let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
               items.count == segments.count
         else { throw TranslationError.formatProtectionFailed }
@@ -485,7 +515,13 @@ final class MllmTranslationEngine: TranslationEngine {
             model: "local-translation",
             apiKey: "",
             timeout: 300,
-        ).translate(text: text, target: target, protected: protected)
+        ).translate(
+            text: text,
+            target: target,
+            protected: protected,
+            disableThinking: URL(fileURLWithPath: model).lastPathComponent
+                .localizedCaseInsensitiveContains("qwen3"),
+        )
     }
 
     static func resolveModel() throws -> String {
@@ -543,6 +579,18 @@ enum TranslationService {
         case .local: MllmTranslationEngine.shared
         case .openAICompatible: OpenAICompatibleTranslationEngine()
         }
+        return try await translate(text, target: target, kind: kind, engine: engine)
+    }
+
+    static func translate(
+        _ text: String,
+        target: TranslationTarget,
+        kind: TranslationContentKind,
+        engine: any TranslationEngine,
+    ) async throws -> String {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw TranslationError.emptyInput
+        }
         let chunks = kind == .plainText ? plainChunks(text, limit: 2400) : [text]
         var output = ""
         for chunk in chunks {
@@ -560,15 +608,32 @@ enum TranslationService {
             do {
                 output += try protection.restore(translated)
             } catch TranslationError.formatProtectionFailed where kind == .markdownTable {
+                // Recover in bounded groups rather than issuing one full model
+                // request per cell. A 20-cell table needs at most four requests
+                // here (initial + three groups), versus 21 with cell fallback.
+                // Every group still goes through the same strict restoration.
+                let sources = protection.sourceSegments
+                let groupSize = 8
                 var translations: [String] = []
-                for source in protection.sourceSegments {
+                translations.reserveCapacity(sources.count)
+                for start in stride(from: 0, to: sources.count, by: groupSize) {
                     try Task.checkCancellation()
-                    let text = try await engine.translate(
-                        text: source,
-                        target: target,
-                        protected: false,
+                    let group = Array(sources[start ..< min(start + groupSize, sources.count)])
+                    let recovery = TranslationProtection.make(
+                        group.joined(separator: "\n"),
+                        kind: .markdownTable,
                     )
-                    translations.append(text)
+                    let translatedGroup = try await engine.translate(
+                        text: recovery.payload,
+                        target: target,
+                        protected: true,
+                    )
+                    let restored = try recovery.restore(translatedGroup)
+                    let lines = restored.components(separatedBy: "\n")
+                    guard lines.count == group.count else {
+                        throw TranslationError.formatProtectionFailed
+                    }
+                    translations.append(contentsOf: lines)
                 }
                 output += try protection.restoreSegments(translations)
             }

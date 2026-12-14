@@ -494,6 +494,8 @@ void MllmHttpService::HandleChatCompletions(brpc::Controller* cntl) {
     sb.end_array();
     sb.append_comma();
     AppendUsage(&sb, perf);
+    sb.append_comma();
+    AppendPerf(&sb, perf);
     sb.end_object();
     SendBuiltJson(cntl, 200, &sb, pa.get());
 }

@@ -504,6 +504,16 @@ TEST_F(HttpServiceTest, ChatCompletionShapeAndCors) {
     EXPECT_LE(completion_tokens, 4);
     EXPECT_EQ(total_tokens, prompt_tokens + completion_tokens);
 
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    double total_ms = 0.0;
+    ASSERT_EQ(root["perf"]["prefill_ms"].get(prefill_ms), simdjson::SUCCESS);
+    ASSERT_EQ(root["perf"]["decode_ms"].get(decode_ms), simdjson::SUCCESS);
+    ASSERT_EQ(root["perf"]["total_ms"].get(total_ms), simdjson::SUCCESS);
+    EXPECT_GT(prefill_ms, 0.0);
+    EXPECT_GT(decode_ms, 0.0);
+    EXPECT_GE(total_ms, prefill_ms);
+
     // finish_reason must follow OpenAI semantics: "length" iff the token cap
     // was hit (P0 fix — it used to be hardcoded "stop").
     ASSERT_EQ(choice["finish_reason"].get(sv), simdjson::SUCCESS);

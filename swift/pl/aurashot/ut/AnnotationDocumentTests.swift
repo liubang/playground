@@ -677,10 +677,11 @@ final class TranslationEngineTests: XCTestCase {
     }
 
     func testMarkdownTableProtectionRestoresAllStructuralSyntax() throws {
-        let source = "| Name | Role | Note |\r\n| --- | --- | --- |\r\n| Alice | Eng\\|Core | First<br>Second |"
+        let source = "| Name | Role | Note |\r\n| --- | --- | --- |\r\n| Alice | Eng\\|Core | First<br>Second https://example.com/a?x=1 |"
         let protection = TranslationProtection.make(source, kind: .markdownTable)
         XCTAssertFalse(protection.payload.contains("|"))
         XCTAssertFalse(protection.payload.contains("<br>"))
+        XCTAssertFalse(protection.payload.contains("https://"))
         XCTAssertFalse(protection.payload.contains("---"))
         XCTAssertFalse(protection.payload.contains("\r"))
 
@@ -691,8 +692,9 @@ final class TranslationEngineTests: XCTestCase {
             .replacingOccurrences(of: "Alice", with: "爱丽丝")
             .replacingOccurrences(of: "First", with: "第一")
             .replacingOccurrences(of: "Second", with: "第二")
-        let expected = "| 姓名 | 角色 | 备注 |\r\n| --- | --- | --- |\r\n| 爱丽丝 | Eng\\|Core | 第一<br>第二 |"
+        let expected = "| 姓名 | 角色 | 备注 |\r\n| --- | --- | --- |\r\n| 爱丽丝 | Eng\\|Core | 第一<br>第二 https://example.com/a?x=1 |"
         XCTAssertEqual(try protection.restore(translated), expected)
+        XCTAssertEqual(try protection.restore("Here is the array:\n" + translated), expected)
 
         let individualTranslations = protection.sourceSegments.map { text in
             text.replacingOccurrences(of: "Name", with: "姓名")
@@ -742,6 +744,71 @@ final class TranslationEngineTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testTranslationRequestBoundsOutputAndControlsThinking() {
+        XCTAssertEqual(OpenAICompatibleTranslationClient.maxTokens(for: "Hello"), 128)
+        XCTAssertEqual(OpenAICompatibleTranslationClient.maxTokens(for: String(repeating: "x", count: 5000)), 4096)
+        XCTAssertEqual(OpenAICompatibleTranslationClient.userContent("Hello", disableThinking: false), "Hello")
+        XCTAssertEqual(OpenAICompatibleTranslationClient.userContent("Hello", disableThinking: true), "/no_think\nHello")
+    }
+
+    @MainActor
+    private final class StubTranslationEngine: TranslationEngine {
+        private(set) var requests: [(text: String, protected: Bool)] = []
+        private let handler: (String, Bool) throws -> String
+
+        init(handler: @escaping (String, Bool) throws -> String) {
+            self.handler = handler
+        }
+
+        func translate(text: String, target _: TranslationTarget, protected: Bool) async throws -> String {
+            requests.append((text, protected))
+            return try handler(text, protected)
+        }
+    }
+
+    @MainActor
+    func testMalformedTableUsesBoundedGroupsInsteadOfCellRequests() async throws {
+        let source = Array(repeating: "| Source |", count: 20).joined(separator: "\n")
+        var callCount = 0
+        let engine = StubTranslationEngine { text, _ in
+            callCount += 1
+            if callCount == 1 {
+                return "not json"
+            }
+            let items = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]]
+            let translated = try XCTUnwrap(items).map { item in
+                ["index": item["index"] as? Int ?? -1, "text": "Translated"]
+            }
+            return try String(data: JSONSerialization.data(withJSONObject: translated), encoding: .utf8)!
+        }
+
+        let translated = try await TranslationService.translate(
+            source,
+            target: .english,
+            kind: .markdownTable,
+            engine: engine,
+        )
+        XCTAssertEqual(engine.requests.count, 4) // initial + ceil(20 / 8), previously 21
+        XCTAssertTrue(engine.requests.allSatisfy(\.protected))
+        XCTAssertEqual(translated.components(separatedBy: "Translated").count - 1, 20)
+        XCTAssertEqual(translated.components(separatedBy: "\n").count, 20)
+    }
+
+    @MainActor
+    func testValidTableUsesOneRequest() async throws {
+        let engine = StubTranslationEngine { text, _ in
+            text.replacingOccurrences(of: "Source", with: "Translated")
+        }
+        let translated = try await TranslationService.translate(
+            "| Source |\n| --- |",
+            target: .english,
+            kind: .markdownTable,
+            engine: engine,
+        )
+        XCTAssertEqual(engine.requests.count, 1)
+        XCTAssertEqual(translated, "| Translated |\n| --- |")
     }
 
     func testTranslationProviderDecodesLegacyCloudBackend() {
