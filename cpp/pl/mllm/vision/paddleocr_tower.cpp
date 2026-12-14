@@ -338,6 +338,8 @@ struct VisionProfiler {
     std::vector<std::string> order;
     std::unordered_map<std::string, double> acc;
     std::chrono::steady_clock::time_point t0;
+    double host_ms = 0.0;    // stages measured without touching the backend
+    double backend_ms = 0.0; // stages that include backend encode + upload + GPU
 
     VisionProfiler() {
         const char* e = std::getenv("MLLM_VISION_PROFILE");
@@ -346,14 +348,7 @@ struct VisionProfiler {
         last = t0;
     }
 
-    void mark(Backend& backend, const char* stage) {
-        if (!on)
-            return;
-        // Attribute true GPU time: flush the deferred command stream and wait.
-        (void)backend.Synchronize();
-        const auto now = std::chrono::steady_clock::now();
-        const double ms = std::chrono::duration<double, std::milli>(now - last).count();
-        last = now;
+    void add(const char* stage, double ms) {
         auto it = acc.find(stage);
         if (it == acc.end()) {
             order.emplace_back(stage);
@@ -361,6 +356,35 @@ struct VisionProfiler {
         } else {
             it->second += ms;
         }
+    }
+
+    // Backend stage: flush the deferred command stream and wait, so the
+    // elapsed time is true GPU time (plus the host-side encode/upload that
+    // preceded it — those cannot be separated without backend instrumentation).
+    void mark(Backend& backend, const char* stage) {
+        if (!on)
+            return;
+        (void)backend.Synchronize();
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+        last = now;
+        backend_ms += ms;
+        add(stage, ms);
+    }
+
+    // Host-only stage: NO Synchronize, so the elapsed time is pure CPU work
+    // (bicubic resize, normalize, patchify, rope table build, buffer allocs).
+    // Only valid when no deferred GPU work is pending — call it before the
+    // first backend op or right after a mark() (which flushes), otherwise the
+    // pending GPU time would be misattributed to the host stage.
+    void host_mark(const char* stage) {
+        if (!on)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+        last = now;
+        host_ms += ms;
+        add(stage, ms);
     }
 
     ~VisionProfiler() {
@@ -373,6 +397,15 @@ struct VisionProfiler {
         for (const auto& name : order) {
             std::fprintf(stderr, "[vision-profile] %-14s %9.2f ms\n", name.c_str(), acc[name]);
         }
+        // The split that matters when deciding whether to optimize kernels or
+        // host code: host_ms is pure CPU (no GPU in flight), backend_ms is
+        // encode + upload + GPU and is where kernel work shows up.
+        std::fprintf(stderr,
+                     "[vision-profile] host-only %.2f ms (%.1f%%), backend+GPU %.2f ms (%.1f%%)\n",
+                     host_ms,
+                     total > 0.0 ? 100.0 * host_ms / total : 0.0,
+                     backend_ms,
+                     total > 0.0 ? 100.0 * backend_ms / total : 0.0);
     }
 };
 
@@ -583,11 +616,11 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
         return resized.status();
     }
     media::NormalizeInPlace(resized.value(), cfg.image_mean, cfg.image_std);
-    prof.mark(backend, "preprocess");
+    prof.host_mark("preprocess");
 
     // 2. Patchify and embed: x = patches @ Wp^T + bp  (+ interpolated pos emb)
     std::vector<float> patches = patchify(resized.value(), cfg.patch_size);
-    prof.mark(backend, "patchify");
+    prof.host_mark("patchify");
     std::vector<float> x(static_cast<size_t>(n) * static_cast<size_t>(hidden));
     {
         TensorView pv = view2d(patches, n, 3 * cfg.patch_size * cfg.patch_size);
@@ -611,7 +644,7 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
     build_rope2d_tables(cfg, geo.grid_h, geo.grid_w, rope_cos, rope_sin);
     TensorView cos_v = view2d(rope_cos, n, hd);
     TensorView sin_v = view2d(rope_sin, n, hd);
-    prof.mark(backend, "rope_tables");
+    prof.host_mark("rope_tables");
 
     // 4. ViT blocks.
     const auto rows = [](int64_t count, int64_t width) {
@@ -625,6 +658,7 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
     std::vector<float> proj = rows(n, hidden);
     std::vector<float> fbuf = rows(n, inter);
     std::vector<float> fout = rows(n, hidden);
+    prof.host_mark("alloc");
 
     for (const auto& lw : layers_) {
         TensorView xv = view2d(x, n, hidden);

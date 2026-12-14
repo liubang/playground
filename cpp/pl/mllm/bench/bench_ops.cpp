@@ -99,7 +99,7 @@ void bench_rmsnorm(Backend& backend, int hidden) {
         },
         200);
 
-    const double bytes = 2.0 * static_cast<double>(hidden) * 4.0; // read x+w, write out
+    const double bytes = 2.0 * static_cast<double>(hidden) * 4.0; // read x, write out (both f32)
     std::printf("rmsnorm   %6d : %9.3f ms  %8.1f GB/s\n", hidden, ms, bytes / (ms / 1e3) / 1e9);
 }
 
@@ -117,6 +117,34 @@ struct BenchWeight {
 };
 
 } // namespace
+
+// Bytes actually streamed by a decode GEMV. The weight matrix is counted in
+// its NATIVE on-GPU format: MetalBackend::ImportWeights keeps Q8_0/Q4_0 raw
+// and the GEMV kernels read the blocks directly, so a q4_0 matrix costs
+// 18 B / 32 elements, not 4 B / element. Counting quantized weights as f32
+// inflated the reported GB/s by 3.6x (q8_0) / 7.1x (q4_0) — enough to report
+// 983 GB/s on a 273 GB/s machine. The f32 input vector and f32 output row are
+// negligible next to the weights but are counted for completeness.
+static double gemv_bytes(int64_t out_dim, int64_t in_dim, DType wdtype) {
+    double wbytes = 0.0;
+    switch (wdtype) {
+        case DType::kQ8_0:
+            wbytes = static_cast<double>(out_dim) * in_dim / kQ8_0BlockSize *
+                     static_cast<double>(kQ8_0TypeSize);
+            break;
+        case DType::kQ4_0:
+            wbytes = static_cast<double>(out_dim) * in_dim / kQ4_0BlockSize *
+                     static_cast<double>(kQ4_0TypeSize);
+            break;
+        case DType::kF16:
+            wbytes = static_cast<double>(out_dim) * in_dim * 2.0;
+            break;
+        default:
+            wbytes = static_cast<double>(out_dim) * in_dim * 4.0;
+            break;
+    }
+    return wbytes + static_cast<double>(in_dim + out_dim) * 4.0;
+}
 
 void bench_gemv_f32(Backend& backend, int out_dim, int in_dim) {
     static std::vector<BenchWeight> pool;
@@ -143,7 +171,7 @@ void bench_gemv_f32(Backend& backend, int out_dim, int in_dim) {
         },
         50);
 
-    const double bytes = (static_cast<double>(out_dim) * in_dim + in_dim + out_dim) * 4.0;
+    const double bytes = gemv_bytes(out_dim, in_dim, DType::kF32);
     std::printf("gemv f32  %5d x %-6d : %9.3f ms  %8.1f GB/s\n",
                 out_dim,
                 in_dim,
@@ -190,7 +218,7 @@ void bench_gemv_f16(Backend& backend, int out_dim, int in_dim) {
             20) /
         kReps;
 
-    const double bytes = (static_cast<double>(out_dim) * in_dim + in_dim + out_dim) * 2.0;
+    const double bytes = gemv_bytes(out_dim, in_dim, DType::kF16);
     std::printf("gemv f16  %6d x %-6d : %9.3f ms  %8.1f GB/s (chained)\n",
                 out_dim,
                 in_dim,
@@ -246,7 +274,10 @@ void bench_gemv_q8_0(Backend& backend, int out_dim, int in_dim) {
 
     // Batched: encode `kReps` dispatches into one command buffer, sync once.
     // Reveals the true per-kernel cost (kernel + GPU-side dispatch gap) once
-    // the per-op commit+wait round trip is amortized away.
+    // the per-op commit+wait round trip is amortized away. The single-shot
+    // column therefore carries a ~0.12 ms round-trip floor, which is why the
+    // small decode shapes look catastrophically slow there and fine when
+    // chained — only the chained column is meaningful for decode sizing.
     constexpr int kReps = 64;
     const double chain_ms =
         bench_ms(
@@ -261,7 +292,7 @@ void bench_gemv_q8_0(Backend& backend, int out_dim, int in_dim) {
             20) /
         kReps;
 
-    const double bytes = (static_cast<double>(out_dim) * in_dim + in_dim + out_dim) * 4.0;
+    const double bytes = gemv_bytes(out_dim, in_dim, DType::kQ8_0);
     std::printf("gemv q8_0 %5d x %-6d : %9.3f ms  %8.1f GB/s   (chained: %9.3f ms, %8.1f GB/s)\n",
                 out_dim,
                 in_dim,
@@ -333,7 +364,7 @@ void bench_gemv_q4_0(Backend& backend, int out_dim, int in_dim) {
             20) /
         kReps;
 
-    const double bytes = (static_cast<double>(out_dim) * in_dim + in_dim + out_dim) * 4.0;
+    const double bytes = gemv_bytes(out_dim, in_dim, DType::kQ4_0);
     std::printf("gemv q4_0 %5d x %-6d : %9.3f ms  %8.1f GB/s   (chained: %9.3f ms, %8.1f GB/s)\n",
                 out_dim,
                 in_dim,

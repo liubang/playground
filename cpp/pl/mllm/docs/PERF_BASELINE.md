@@ -194,6 +194,80 @@ PaddleOCR-VL-1.8 GGUF。改动明细与逐项验收见
 
 ---
 
+## 度量修正 2026-12-14（bench_ops 字节口径 + 视觉塔 host/GPU 拆分）
+
+本节只修正**度量口径**，不改任何推理逻辑。起因：量化 GEMV 的 GB/s 口径
+把权重按 4 B/元素计（实为 f32），导致历史基线里出现 983 GB/s —— 超过
+M4 Pro 统一内存 273 GB/s 的硬件上限，本身就是口径错误的铁证。
+
+### 修正 1：量化 GEMV 的权重字节数
+
+`MetalBackend::ImportWeights` 对 Q8_0/Q4_0 **保持原始格式**（不反量化成
+f16），`mllm_gemv_q8_0` / `mllm_gemv_q4_0` 直接读块，因此每元素字节数是：
+
+| dtype | 块布局 | B/元素 | 旧口径 | 虚高倍数 |
+| --- | --- | ---: | ---: | ---: |
+| Q8_0 | 2 B scale + 32 × int8 = 34 B / 32 | **1.0625** | 4.0 | 3.76x |
+| Q4_0 | 2 B scale + 16 × nibble = 18 B / 32 | **0.5625** | 4.0 | 7.11x |
+| F16 | 2 B | 2.0 | 2.0 | 1.0x（但 x/out 仍按 2 B 计，偏小） |
+
+`bench_ops` 现在用 `gemv_bytes()` 按权重 dtype 计算。修正后实测（Metal）：
+
+| op | 单次 | chained |
+| --- | ---: | ---: |
+| gemv q8_0 32000×4096 | 1.029 ms / **135.5 GB/s** | 0.634 ms / **219.7 GB/s** |
+| gemv q8_0 151936×1024 | 1.195 ms / **138.9 GB/s** | 0.771 ms / **215.1 GB/s** |
+| gemv q4_0 32000×4096 | 1.068 ms / **69.2 GB/s** | 0.355 ms / **208.2 GB/s** |
+| gemv q4_0 151936×1024 | 1.367 ms / **64.4 GB/s** | 0.408 ms / **215.8 GB/s** |
+| gemv f16 103424×1024 | — | 1.061 ms / **199.9 GB/s** |
+
+读这张表的两个要点：
+
+- **只有 chained 列对 decode 有意义**。单次列含一次 commit+wait 往返
+  （约 0.12 ms 地板），小形状上完全被它支配；chained 把 64 次 dispatch
+  编进一个 command buffer，才是真实的单 kernel 成本。
+- **GEMV 本身已经贴近带宽墙**：chained 稳定在 208–220 GB/s，即 273 GB/s
+  的 **76–81%**。而 decode 端到端折算只有 ~156 GB/s（175 tok/s ×
+  ~892 MB/token）。也就是说 decode 的缺口**不在 GEMV 的字节效率**，而在
+  GEMV 之外（attention / norm / 每层 ~10 次 dispatch 的间隔）。
+  「向量化 GEMV 载入」这类改动的收益上限因此远低于直觉。
+
+> 历史小节（2026-09-12 / 2026-09-18 等）里的量化 GB/s 数字均为旧口径，
+> 已在对应表格处标注；**不要**用它们做跨版本带宽对比。
+
+### 修正 2：视觉塔 host / backend+GPU 拆分
+
+`VisionProfiler` 新增 `host_mark()`（不做 `Synchronize`）与 `mark()`
+（flush + wait）两种打点，并在析构时打印 host-only / backend+GPU 占比。
+doc_large（n=3456）**同一进程内第二次编码**（排除冷启动）的拆分：
+
+| 阶段 | ms | 归属 |
+| --- | ---: | --- |
+| preprocess（bicubic resize + normalize） | 9.92 | host |
+| patchify | 1.40 | host |
+| rope_tables | 0.50 | host |
+| alloc（8 个大 `std::vector` 零初始化） | 18.08 | host |
+| patch_embed | 13.26 | backend+GPU |
+| blk_qkv | 218.80 | backend+GPU |
+| blk_attn | 541.76 | backend+GPU |
+| blk_oproj | 97.61 | backend+GPU |
+| blk_mlp | 386.58 | backend+GPU |
+| post_ln_sync / merge_patches / projector | 3.36 / 2.00 / 16.24 | backend+GPU |
+| **合计** | **1309.76** | host **29.90 ms (2.3%)** / backend+GPU **1279.60 ms (97.7%)** |
+
+结论：
+
+- **host 侧预处理不是瓶颈**（2.3%），GPU 优化不需要为它让路。唯一值得
+  顺手做掉的是 `alloc` 的 ~18 ms（8 个 `std::vector<float>` 的零初始化，
+  约 100 MB），改成一次性 arena 或 `resize` 免零初始化即可省 ~1.4%。
+- **冷启动会污染第一张图的 profile**：单图冷进程里 `patch_embed` 记到
+  578 ms，而同进程第二张图只有 13.26 ms —— 差出的 ~565 ms 是一次性预热
+  （首个 backend 调用触发 pipeline/buffer/MPS 初始化），**不是**每张图的
+  成本。后续所有视觉塔 profile 必须用「同进程第二张图」的数字，否则会把
+  预热误判成 patch embed 的热点。
+
+---
+
 ## 基线 2026-12-12（PaddleOCR-VL-1.8 升级）
 
 **环境**: Apple M4 Pro，macOS 27.2.1，`--config=release`，官方 BF16
@@ -284,6 +358,12 @@ ocr_small / ocr_large 在 CPU 上 hash 同样成立（两后端字节一致）�
 | CPU     | ~20     |
 
 ### 性能 — op 微基准（bench_ops 节选）
+
+> **口径警告**：下表两列量化 GEMV 的 GB/s 均为**错误口径**（权重按 4 B/元素
+> 计，实为 Q8_0 1.0625 / Q4_0 0.5625 B/元素），分别虚高 3.76x / 7.11x。
+> 983 GB/s 超过 273 GB/s 硬件上限即为证据。按正确口径重算的数值与结论见
+> 上文「度量修正 2026-12-14」小节；**不要**用本表的 GB/s 做带宽对比。
+> ms 列不受影响。
 
 | op                    | Metal              | CPU                |
 | --------------------- | ------------------ | ------------------ |
