@@ -922,6 +922,61 @@ TEST(MetalParityTest, DeviceKVAttentionParity) {
     expect_close(out_cpu.view, out_gpu.view, 1e-5f, 1e-5f);
 }
 
+// GQA + sequence-split decode attention parity: AttentionKV routes to
+// mllm_attention_decode_gqa when group = num_heads / num_kv_heads > 1,
+// head_dim % 32 == 0 and seq_len >= 256 (PaddleOCR-VL: 16/2 heads, hd 64).
+// seq_len is deliberately not a multiple of the split size so empty and
+// ragged slices are covered too.
+TEST(MetalParityTest, DeviceKVAttentionGqaSplitParity) {
+    REQUIRE_METAL();
+    const int num_heads = 16, num_kv_heads = 2, head_dim = 64, seq_len = 700;
+    auto q = HostTensor::alloc({1, num_heads, head_dim}, DType::kF32);
+    auto keys = HostTensor::alloc({seq_len, num_kv_heads, head_dim}, DType::kF32);
+    auto values = HostTensor::alloc({seq_len, num_kv_heads, head_dim}, DType::kF32);
+    auto out_cpu = HostTensor::alloc({1, num_heads * head_dim}, DType::kF32);
+    auto out_gpu = HostTensor::alloc({1, num_heads * head_dim}, DType::kF32);
+    fill_random(q.view.data_as<float>(), num_heads * head_dim, 41);
+    fill_random(keys.view.data_as<float>(), seq_len * num_kv_heads * head_dim, 42);
+    fill_random(values.view.data_as<float>(), seq_len * num_kv_heads * head_dim, 43);
+
+    KVCacheView kv_host{
+        .keys = keys.view.data(),
+        .values = values.view.data(),
+        .seq_len = seq_len,
+        .num_kv_heads = num_kv_heads,
+        .head_dim = head_dim,
+        .dtype = DType::kF32,
+    };
+    AttentionConfig cfg{
+        .num_heads = num_heads,
+        .num_kv_heads = num_kv_heads,
+        .head_dim = head_dim,
+        .scale = 1.0f / std::sqrt(static_cast<float>(head_dim)),
+    };
+    CpuBackend cpu;
+    ASSERT_TRUE(cpu.Attention(out_cpu.view, q.view, kv_host, cfg).ok());
+
+    MetalBackend gpu;
+    ASSERT_TRUE(gpu.ConfigureDeviceKV(1, num_kv_heads, head_dim, seq_len).ok());
+    for (int s = 0; s < seq_len; ++s) {
+        TensorView k_slice(
+            static_cast<char*>(keys.view.data()) +
+                static_cast<size_t>(s) * num_kv_heads * head_dim * sizeof(float),
+            DType::kF32,
+            Shape({1, num_kv_heads, head_dim}));
+        TensorView v_slice(
+            static_cast<char*>(values.view.data()) +
+                static_cast<size_t>(s) * num_kv_heads * head_dim * sizeof(float),
+            DType::kF32,
+            Shape({1, num_kv_heads, head_dim}));
+        ASSERT_TRUE(gpu.AppendKV(0, k_slice, v_slice, s).ok());
+    }
+    ASSERT_TRUE(gpu.AttentionKV(out_gpu.view, q.view, 0, seq_len, cfg).ok());
+    ASSERT_TRUE(gpu.SyncToHost(out_gpu.view).ok());
+
+    expect_close(out_cpu.view, out_gpu.view, 1e-4f, 1e-4f);
+}
+
 // Batched prefill attention parity: batched AppendKV + AttentionPrefillKV
 // must equal per-row causal CPU attention, including positions before the
 // batch (causal prefix continuity).

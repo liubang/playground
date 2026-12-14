@@ -446,6 +446,151 @@ out[(size_t)h * head_dim + lane * dpl + i] = face[i] * inv;
 }
 }
 
+// =========================================================================
+// GQA-aware decode attention (single query row), split over the sequence.
+//
+// mllm_attention_decode runs one threadgroup per *query* head, so with
+// num_heads / num_kv_heads = 8 the same KV rows are re-read 8 times. Here one
+// threadgroup covers (KV head, sequence split): every key is read once and
+// scored against all `group` query heads sharing that KV head, which cuts the
+// K/V traffic by `group`. The 8 simdgroups of the group further split the
+// slice and each writes its own partial (no threadgroup memory, no barriers);
+// mllm_attention_decode_gqa_merge reduces the partials.
+//
+// Requires head_dim % 32 == 0, head_dim <= 256, group <= 8.
+// =========================================================================
+kernel void mllm_attention_decode_gqa(
+    device float* partial_acc     [[buffer(0)]], // [kv_head, part, group, head_dim]
+    device float* partial_stat    [[buffer(1)]], // [kv_head, part, group, 2] (m, l)
+    const device float* q         [[buffer(2)]], // [num_heads, head_dim]
+    const device float* keys      [[buffer(3)]],
+    const device float* values    [[buffer(4)]],
+    constant uint& num_heads      [[buffer(5)]],
+    constant uint& num_kv_heads   [[buffer(6)]],
+    constant uint& head_dim       [[buffer(7)]],
+    constant uint& seq_len        [[buffer(8)]],
+    constant float& scale         [[buffer(9)]],
+    constant ulong& kv_base       [[buffer(10)]],
+    constant uint& num_splits     [[buffer(11)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint nsg  [[simdgroups_per_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    constexpr uint GMAX = 8;
+    constexpr uint DMAX = 8; // head_dim / 32
+
+    const uint kv_head = tgid.x;
+    const uint split = tgid.y;
+    const uint group = num_heads / num_kv_heads;
+    if (kv_head >= num_kv_heads || split >= num_splits || group > GMAX) return;
+
+    const size_t kv_stride = (size_t)num_kv_heads * head_dim;
+    const device float* kb = keys + kv_base + (size_t)kv_head * head_dim;
+    const device float* vb = values + kv_base + (size_t)kv_head * head_dim;
+    const device float* qg = q + (size_t)(kv_head * group) * head_dim;
+    const uint dpl = head_dim / 32;
+
+    float qreg[GMAX * DMAX];
+    float acc[GMAX * DMAX];
+    float m_run[GMAX];
+    float l_run[GMAX];
+    for (uint g = 0; g < group; ++g) {
+        const device float* qh = qg + (size_t)g * head_dim;
+        for (uint i = 0; i < dpl; ++i) {
+            qreg[g * DMAX + i] = qh[lane * dpl + i];
+            acc[g * DMAX + i] = 0.0f;
+        }
+        m_run[g] = -INFINITY;
+        l_run[g] = 0.0f;
+    }
+
+    const uint T = (seq_len + num_splits - 1) / num_splits;
+    const uint s_begin = split * T;
+    const uint s_end = min(s_begin + T, seq_len);
+    const uint chunk = (s_end > s_begin) ? (s_end - s_begin + nsg - 1) / nsg : 0;
+    const uint j_begin = s_begin + sg * chunk;
+    const uint j_end = min(j_begin + chunk, s_end);
+
+    for (uint j = j_begin; j < j_end; ++j) {
+        const device float* kj = kb + (size_t)j * kv_stride;
+        const device float* vj = vb + (size_t)j * kv_stride;
+        float kreg[DMAX];
+        float vreg[DMAX];
+        for (uint i = 0; i < dpl; ++i) {
+            kreg[i] = kj[lane * dpl + i];
+            vreg[i] = vj[lane * dpl + i];
+        }
+        for (uint g = 0; g < group; ++g) {
+            float dot = 0.0f;
+            for (uint i = 0; i < dpl; ++i) {
+                dot += qreg[g * DMAX + i] * kreg[i];
+            }
+            const float s = simd_sum(dot) * scale;
+            const float m_new = max(m_run[g], s);
+            const float corr = exp(m_run[g] - m_new);
+            const float w = exp(s - m_new);
+            for (uint i = 0; i < dpl; ++i) {
+                acc[g * DMAX + i] = acc[g * DMAX + i] * corr + w * vreg[i];
+            }
+            l_run[g] = l_run[g] * corr + w;
+            m_run[g] = m_new;
+        }
+    }
+
+    // One partial per (kv_head, part, g); l == 0 marks an empty slice.
+    const uint part = split * nsg + sg;
+    const size_t base = ((size_t)kv_head * num_splits * nsg + part) * group;
+    for (uint g = 0; g < group; ++g) {
+        const size_t o = base + g;
+        for (uint i = 0; i < dpl; ++i) {
+            partial_acc[o * head_dim + lane * dpl + i] = acc[g * DMAX + i];
+        }
+        if (lane == 0) {
+            partial_stat[o * 2] = m_run[g];
+            partial_stat[o * 2 + 1] = (j_end > j_begin) ? l_run[g] : 0.0f;
+        }
+    }
+}
+
+// Merge the (split x simdgroup) partials of mllm_attention_decode_gqa.
+// One thread per (head, dim).
+kernel void mllm_attention_decode_gqa_merge(
+    device float* out             [[buffer(0)]], // [num_heads, head_dim]
+    const device float* partial_acc  [[buffer(1)]],
+    const device float* partial_stat [[buffer(2)]],
+    constant uint& num_heads      [[buffer(3)]],
+    constant uint& num_kv_heads   [[buffer(4)]],
+    constant uint& head_dim       [[buffer(5)]],
+    constant uint& num_parts      [[buffer(6)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    const uint d = tid;
+    const uint h = tgid.y;
+    if (d >= head_dim || h >= num_heads) return;
+    const uint group = num_heads / num_kv_heads;
+    const uint kv_head = h / group;
+    const uint g = h - kv_head * group;
+
+    float face = 0.0f;
+    float M = -INFINITY;
+    float L = 0.0f;
+    for (uint p = 0; p < num_parts; ++p) {
+        const size_t o = ((size_t)kv_head * num_parts + p) * group + g;
+        const float l2 = partial_stat[o * 2 + 1];
+        if (l2 <= 0.0f) continue;
+        const float m2 = partial_stat[o * 2];
+        const float Mn = max(M, m2);
+        const float c1 = exp(M - Mn);
+        const float c2 = exp(m2 - Mn);
+        face = face * c1 + partial_acc[o * head_dim + d] * c2;
+        L = L * c1 + l2 * c2;
+        M = Mn;
+    }
+    out[(size_t)h * head_dim + d] = (L > 0.0f) ? face / L : 0.0f;
+}
+
 // Legacy mllm_attention_kv is replaced by mllm_attention_flash above.
 // Host path and device path both use mllm_attention_flash; the device path
 // passes kv_base = layer * capacity * num_kv_heads * head_dim.

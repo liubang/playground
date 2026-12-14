@@ -404,6 +404,52 @@ f32，理论 DRAM 流量约 140 GB / 18.5 ms ≈ 7.5 TB/s，远超 273 GB/s，�
 
 ---
 
+## GQA 分片 decode attention（2026-12-14）
+
+`mllm_attention_decode` 每个 **query head** 一个 threadgroup。PaddleOCR-VL 是
+16 query heads / 2 KV heads（group = 8），于是同一份 KV 被重复读 8 次，且只有
+16 个 threadgroup 在跑。
+
+新增 `mllm_attention_decode_gqa` + `mllm_attention_decode_gqa_merge`：一个
+threadgroup 负责 (KV head, 序列分片)，**每个 key 只读一次、同时给 8 个 query
+head 打分**（K/V 流量降 8x），8 个 simdgroup 再细分片、各写各的 partial（无
+threadgroup memory、无 barrier），最后归并 partial。
+
+实测（Metal，M4 Pro，单次运行）：
+
+| 上下文 | 旧 decode | GQA decode | 加速 |
+| --- | ---: | ---: | ---: |
+| 869 tok（ocr_large，48 tok） | 160.1 tok/s | **178.1 tok/s** | 1.11x |
+| 5001 tok（64 tok） | 65.8 tok/s | **126.3 tok/s** | **1.92x** |
+
+splits 扫描（tok/s）：
+
+| splits | 869 tok | 5001 tok |
+| ---: | ---: | ---: |
+| 12 | 194 | 103 |
+| 16 | 196 | 111 |
+| 20 | 170 | 125 |
+| 24 | 162 | 115 |
+
+默认 `splits = clamp(seq_len / 250, 16, 32)`（869 → 16、5001 → 20，都落在实测
+最优点）；`MLLM_DECODE_GQA_SPLITS` 可覆盖，`MLLM_DISABLE_DECODE_GQA=1` 回退
+旧路径。触发条件：group > 1 && group ≤ 8 && head_dim % 32 == 0 &&
+head_dim ≤ 256 && seq_len ≥ 256。
+
+正确性：新增 `MetalParityTest.DeviceKVAttentionGqaSplitParity`（16/2 heads、
+hd 64、seq 700，覆盖空片与非整除切片）对比 CPU 参考；15/15 单测 + 4/4 golden
+OCR 输出哈希一致。
+
+### profile 口径警告（重要）
+
+`MLLM_LAYER_PROFILE=1` 的每个打点都会 flush + wait GPU。在长上下文 decode 下
+它把 decode 从 **1008 ms 放大到 4559 ms（4.5x）**，把 `d:attention` 从几百毫秒
+放大到 2.7 s。**用 layer-profile 得出的 decode 绝对耗时不能直接和 perf footer
+对比**，比吞吐必须关掉 profiler。此前「长上下文 decode 崩塌」的结论有一半是
+这个假象。
+
+---
+
 ## 基线 2026-12-12（PaddleOCR-VL-1.8 升级）
 
 **环境**: Apple M4 Pro，macOS 27.2.1，`--config=release`，官方 BF16

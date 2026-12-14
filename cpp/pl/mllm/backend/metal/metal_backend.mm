@@ -123,6 +123,8 @@ struct MetalBackend::Impl {
     id<MTLComputePipelineState> rope_ps = nil;
     id<MTLComputePipelineState> attention_flash_ps = nil; // unified flash-attention (host + device KV)
     id<MTLComputePipelineState> attention_decode_ps = nil; // simdgroup decode flash (single row)
+    id<MTLComputePipelineState> attention_decode_gqa_ps = nil;       // GQA + sequence-split decode
+    id<MTLComputePipelineState> attention_decode_gqa_merge_ps = nil; // its partial merge
     id<MTLComputePipelineState> attention_flash_batch_ps = nil; // batched prefill attention
     id<MTLComputePipelineState> swiglu_ps = nil;
     id<MTLComputePipelineState> add_ps = nil;
@@ -198,6 +200,9 @@ struct MetalBackend::Impl {
     // (grow-on-demand: 2 x [heads, n, head_dim] f32).
     id<MTLBuffer> attn_kv_scratch_ = nil;
     size_t attn_kv_scratch_bytes_ = 0;
+    // Partial acc/stat buffers for the GQA split decode attention.
+    id<MTLBuffer> attn_gqa_scratch_ = nil;
+    size_t attn_gqa_scratch_bytes_ = 0;
     // Cache of MPSMatrixMultiplication objects keyed by GEMM shape; creation
     // is non-trivial per call and the tiled attention issues thousands of
     // identically shaped GEMMs per image.
@@ -412,6 +417,8 @@ private:
         rope_ps = make_ps("mllm_rope");
         attention_flash_ps = make_ps("mllm_attention_flash");
         attention_decode_ps = make_ps("mllm_attention_decode");
+        attention_decode_gqa_ps = make_ps("mllm_attention_decode_gqa");
+        attention_decode_gqa_merge_ps = make_ps("mllm_attention_decode_gqa_merge");
         attention_flash_batch_ps = make_ps("mllm_attention_flash_batch");
         swiglu_ps = make_ps("mllm_swiglu");
         add_ps = make_ps("mllm_add_inplace");
@@ -2407,6 +2414,80 @@ Status MetalBackend::AttentionKV(TensorView out, TensorView q, int32_t layer,
     const NSUInteger tg_acc_bytes = tg_q_bytes;
     const NSUInteger tg_sc_bytes = 128 * sizeof(float);
     const NSUInteger tg_red_bytes = tg_sc_bytes;
+
+    // --- GQA + sequence-split decode --------------------------------------
+    // mllm_attention_decode runs one threadgroup per *query* head, so with
+    // group = num_heads / num_kv_heads = 8 the KV rows are re-read 8 times and
+    // only 16 threadgroups are in flight. The GQA variant reads every key once
+    // for all `group` query heads and splits the sequence across
+    // num_kv_heads * splits threadgroups, then merges the partials.
+    static const bool disable_gqa = [] {
+        const char* e = std::getenv("MLLM_DISABLE_DECODE_GQA");
+        return e != nullptr && e[0] == '1';
+    }();
+    const uint32_t group = static_cast<uint32_t>(num_heads / num_kv_heads);
+    if (!disable_gqa && group > 1 && group <= 8 && (head_dim % 32) == 0 && head_dim <= 256 &&
+        seq_len >= 256 && impl_->attention_decode_gqa_ps != nil &&
+        impl_->attention_decode_gqa_merge_ps != nil) {
+        const uint32_t nsg = 8;
+        // Measured optimum is ~32-40 threadgroups (num_kv_heads * splits) on
+        // M4 Pro: below that the GPU is under-occupied, above that the
+        // partial write + merge starts to dominate. seq_len / 250 lands on 16
+        // splits at 869 tokens and 20 at 5k, both at the measured optimum.
+        uint32_t splits = static_cast<uint32_t>(seq_len / 250);
+        if (splits < 16) {
+            splits = 16;
+        }
+        if (splits > 32) {
+            splits = 32;
+        }
+        if (const char* ov = std::getenv("MLLM_DECODE_GQA_SPLITS")) {
+            const int v = std::atoi(ov);
+            if (v > 0 && v <= 64) {
+                splits = static_cast<uint32_t>(v);
+            }
+        }
+        const uint32_t parts = splits * nsg;
+        const size_t acc_bytes = static_cast<size_t>(num_kv_heads) * parts * group * head_dim *
+                                 sizeof(float);
+        const size_t stat_bytes =
+            static_cast<size_t>(num_kv_heads) * parts * group * 2 * sizeof(float);
+        impl_->attn_gqa_scratch_ = impl_->ensure_scratch(
+            acc_bytes + stat_bytes, impl_->attn_gqa_scratch_, impl_->attn_gqa_scratch_bytes_);
+        if (impl_->attn_gqa_scratch_ != nil) {
+            id<MTLComputeCommandEncoder> genc = impl_->encoder();
+            [genc setComputePipelineState:impl_->attention_decode_gqa_ps];
+            [genc setBuffer:impl_->attn_gqa_scratch_ offset:0 atIndex:0];
+            [genc setBuffer:impl_->attn_gqa_scratch_ offset:acc_bytes atIndex:1];
+            [genc setBuffer:qbuf offset:0 atIndex:2];
+            [genc setBuffer:kv.keys offset:0 atIndex:3];
+            [genc setBuffer:kv.values offset:0 atIndex:4];
+            [genc setBytes:&nh length:sizeof(nh) atIndex:5];
+            [genc setBytes:&nkh length:sizeof(nkh) atIndex:6];
+            [genc setBytes:&hd length:sizeof(hd) atIndex:7];
+            [genc setBytes:&sl length:sizeof(sl) atIndex:8];
+            [genc setBytes:&sc length:sizeof(sc) atIndex:9];
+            [genc setBytes:&kv_base length:sizeof(kv_base) atIndex:10];
+            [genc setBytes:&splits length:sizeof(splits) atIndex:11];
+            [genc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(num_kv_heads),
+                                                   static_cast<NSUInteger>(splits), 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            id<MTLComputeCommandEncoder> menc = impl_->encoder();
+            [menc setComputePipelineState:impl_->attention_decode_gqa_merge_ps];
+            [menc setBuffer:obuf offset:0 atIndex:0];
+            [menc setBuffer:impl_->attn_gqa_scratch_ offset:0 atIndex:1];
+            [menc setBuffer:impl_->attn_gqa_scratch_ offset:acc_bytes atIndex:2];
+            [menc setBytes:&nh length:sizeof(nh) atIndex:3];
+            [menc setBytes:&nkh length:sizeof(nkh) atIndex:4];
+            [menc setBytes:&hd length:sizeof(hd) atIndex:5];
+            [menc setBytes:&parts length:sizeof(parts) atIndex:6];
+            [menc dispatchThreadgroups:MTLSizeMake(1, static_cast<NSUInteger>(num_heads), 1)
+                 threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(head_dim), 1, 1)];
+            // Deferred.
+            return {};
+        }
+    }
 
     id<MTLComputeCommandEncoder> enc = impl_->encoder();
     // Decode flash: 8 simdgroups per 256-thread group, one group per head;
