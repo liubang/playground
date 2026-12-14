@@ -751,12 +751,9 @@ if (auto s = ensure_ready(*impl_); !s.ok()) return s;
     [enc setBuffer:w.buf offset:0 atIndex:2];
     [enc setBytes:&in_d length:sizeof(in_d) atIndex:3];
     [enc setBytes:&out_d length:sizeof(out_d) atIndex:4];
-    // Quants use one simdgroup (32 lanes) per output row; F16/F32 keep
-    // split-K with NT=4 lanes/row and threadgroup-memory reduction.
-    const bool simd_per_row = is_quantized(w.dtype);
-    [enc setThreadgroupMemoryLength:256 * sizeof(float) atIndex:0];
-    [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(out_dim) * (simd_per_row ? 32 : 4),
-                                     1, 1)
+    // Every GEMV kernel now runs one simdgroup (32 lanes) per output row with
+    // a barrier-free simd_sum reduction; none of them uses threadgroup memory.
+    [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(out_dim) * 32, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         // Deferred — no commit/wait here.
         return {};
@@ -1208,11 +1205,9 @@ if (auto s = ensure_ready(*impl_); !s.ok()) return s;
     if (n >= 2) [enc setBuffer:ws[1]->buf offset:0 atIndex:5];
     if (n >= 3) [enc setBuffer:ws[2]->buf offset:0 atIndex:6];
     [enc setBytes:params length:sizeof(params) atIndex:7];
-    // Fused quants: one simdgroup per row; F16/F32 keep NT=4 split-K.
-    const bool simd_per_row = is_quantized(wtype);
-    [enc setThreadgroupMemoryLength:256 * sizeof(float) atIndex:0];
-    [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(total_rows) * (simd_per_row ? 32 : 4),
-                                     1, 1)
+    // One simdgroup per output row across all weight segments (see the
+    // kernels); no threadgroup memory is used.
+    [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(total_rows) * 32, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     // Deferred.
     return {};

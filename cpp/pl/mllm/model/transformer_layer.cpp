@@ -39,10 +39,10 @@ namespace {
 // once a profiler proves a module exceeds 10% of total time. The LM prefill
 // path had no such profiler, so the review had to guess at the breakdown.
 //
-// Accumulation is global (all layers, all prefill chunks) and the summary
-// prints at process exit. Only the batched prefill path (ForwardBatch) is
-// instrumented — that is where the review needed a breakdown; stage names are
-// prefixed "p:" to leave room for a decode path later.
+// Accumulation is global (all layers, all prefill chunks / decode steps) and
+// the summary prints at process exit. Stage names are prefixed "p:" for the
+// batched prefill path (ForwardBatch) and "d:" for the single-token decode
+// path (Forward).
 class LayerProfiler {
 public:
     LayerProfiler() {
@@ -112,6 +112,8 @@ Status TransformerLayer::Forward(TensorView hidden,
     const int32_t num_kv_heads = config.num_kv_heads;
     const int32_t head_dim = config.effective_head_dim();
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    auto& prof = layer_profiler();
+    prof.mark(backend, "d:pre-layer");
 
     // 1. Attention RMSNorm
     auto norm_out = scratch.AllocateTensor({1, hidden_size}, DType::kF32);
@@ -123,6 +125,7 @@ Status TransformerLayer::Forward(TensorView hidden,
         !s.ok()) {
         return s;
     }
+    prof.mark(backend, "d:attn_norm");
 
     // 2. Q/K/V projections (fused into a single GEMV dispatch)
     // Q: [1, num_heads * head_dim]
@@ -149,6 +152,7 @@ Status TransformerLayer::Forward(TensorView hidden,
         if (auto s = backend.MatMulFused(fused_outs, attn_out, fused_names); !s.ok())
             return s;
     }
+    prof.mark(backend, "d:qkv");
 
     // 3a. Optional Q/K/V bias (Qwen2): row-broadcast add after projection.
     if (weights_.q_bias.valid()) {
@@ -163,6 +167,7 @@ Status TransformerLayer::Forward(TensorView hidden,
         if (auto s = backend.AddBiasInPlace(v, weights_.v_bias); !s.ok())
             return s;
     }
+    prof.mark(backend, "d:qkv_bias");
 
     // 3b + 4. Optional per-head Q/K RMSNorm (Qwen3) FUSED into the RoPE call:
     // backends apply the norm before rotation inside one kernel (Metal) or
@@ -188,6 +193,7 @@ Status TransformerLayer::Forward(TensorView hidden,
         !s.ok()) {
         return s;
     }
+    prof.mark(backend, "d:rope");
 
     // 5/6. Append K/V and run attention. Backends with device-resident KV
     // storage (HasDeviceKV) take over both steps; otherwise use the host
@@ -221,12 +227,14 @@ Status TransformerLayer::Forward(TensorView hidden,
             !s.ok()) {
             return s;
         }
+        prof.mark(backend, "d:append_kv");
         // The query attends to positions [0, phys_pos] inclusive.
         if (auto s = backend.AttentionKV(
                 attn_ctx_out, q_reshaped.value(), layer_index_, phys_pos + 1, attn_cfg);
             !s.ok()) {
             return s;
         }
+        prof.mark(backend, "d:attention");
     } else {
         if (auto s = cache.Append(layer_index_, k_reshaped.value(), v_reshaped.value()); !s.ok()) {
             return s;
@@ -252,6 +260,7 @@ Status TransformerLayer::Forward(TensorView hidden,
     if (auto s = backend.MatMul(proj, attn_ctx_out, weights_.o_weight_name); !s.ok()) {
         return s;
     }
+    prof.mark(backend, "d:o_proj");
 
     // 8 + 9. Fused residual add + MLP RMSNorm (one dispatch on device
     // backends; the default implementation composes add then norm).
@@ -264,6 +273,7 @@ Status TransformerLayer::Forward(TensorView hidden,
         !s.ok()) {
         return s;
     }
+    prof.mark(backend, "d:resid_norm");
 
     // 10. Gate / Up projections (fused into a single GEMV dispatch)
     const int32_t inter = config.intermediate_size;
@@ -283,6 +293,7 @@ Status TransformerLayer::Forward(TensorView hidden,
         if (auto s = backend.MatMulFused(fused_outs, mlp_out, fused_names); !s.ok())
             return s;
     }
+    prof.mark(backend, "d:gate_up");
 
     // 11. SwiGLU
     auto act_out = scratch.AllocateTensor({1, inter}, DType::kF32);
@@ -292,6 +303,7 @@ Status TransformerLayer::Forward(TensorView hidden,
 
     if (auto s = backend.SwiGLU(act, gate, up); !s.ok())
         return s;
+    prof.mark(backend, "d:swiglu");
 
     // 12. Down projection
     auto down_out = scratch.AllocateTensor({1, hidden_size}, DType::kF32);
@@ -301,10 +313,12 @@ Status TransformerLayer::Forward(TensorView hidden,
 
     if (auto s = backend.MatMul(down, act, weights_.down_weight_name); !s.ok())
         return s;
+    prof.mark(backend, "d:down_proj");
 
     // 13. Residual add
     if (auto s = backend.AddInPlace(hidden, down); !s.ok())
         return s;
+    prof.mark(backend, "d:resid_add");
 
     return {};
 }

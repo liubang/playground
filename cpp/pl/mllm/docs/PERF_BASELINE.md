@@ -268,6 +268,61 @@ doc_large（n=3456）**同一进程内第二次编码**（排除冷启动）的�
 
 ---
 
+## 基线 2026-12-14（decode GEMV 改为 simdgroup-per-row）
+
+### 改动
+
+`mllm_gemv_f16` / `mllm_gemv_f32` 及其 fused 变体从「NT=4 split-K + threadgroup
+内存 + barrier 归约」改为**一个 simdgroup（32 lane）负责一行 + `simd_sum` 归约**，
+并在 `in_dim % 4 == 0` 时使用真正的向量载入（`float4` / `half4` 指针解引用，
+单条 16 B / 8 B load）。host 侧 dispatch 统一为 `out_dim × 32` 线程、不再绑定
+threadgroup 内存（量化 kernel 早就是这个几何，现在四条路径一致）。
+
+同时给 `TransformerLayer::Forward`（单 token decode）补上 `d:` 前缀的分层
+打点，与 prefill 的 `p:` 对称，用于定位 decode 内部构成。
+
+### 微基准（`bench_ops`，Metal，chained）
+
+| shape | 改前 | 改后 |
+| --- | ---: | ---: |
+| gemv f16 103424×1024 | 199.9 GB/s | **216.7 GB/s** |
+| gemv f16 3072×1024 | 292.0 GB/s | **342.6 GB/s** |
+| gemv f16 1024×2048 | 160.1 GB/s | **387.2 GB/s** |
+| gemv f32 32000×4096（单次） | 162.5 GB/s | **188.5 GB/s** |
+
+注意：小形状的 GB/s 超过 273 GB/s 的 DRAM 峰值是**权重常驻 GPU cache** 的
+结果，不能当作 DRAM 带宽读数；只有 103424×1024（212 MB）这类装不下 cache
+的形状才反映真实带宽。
+
+### 端到端 A/B（`perf_bench.sh`，best-of-3，gen=64，同机交替测量）
+
+| prompt tok | 改前 decode tok/s | 改后 decode tok/s | 加速 |
+| ---: | ---: | ---: | ---: |
+| 28 | 170.22 | **229.83** | **1.35x** |
+| 109 | 177.82 | **232.10** | **1.31x** |
+| 433 | 157.10 | **197.89** | **1.26x** |
+
+端到端收益（+26~35%）远大于微基准的 +8%，因为 decode 的绝大部分 GEMV 是
+每层的小形状（1024×1024 ~ 3072×1024），那里旧几何的 barrier + threadgroup
+归约开销占主导，而不是字节效率。
+
+### 正确性
+
+- `bazel test //cpp/pl/mllm/...`：**15/15 PASSED**
+- `e2e_golden_ocr`：**4/4 PASSED**，stdout SHA-256 与语义断言均未变化
+  —— 归约顺序从 4 路 threadgroup 求和改为 `simd_sum`，实测输出仍逐字节一致。
+- `e2e_tokenizer_parity`：不受影响（GEMV 不参与）。
+
+### 结论（修正上一节的推断）
+
+上一节据 chained 微基准推断「GEMV 已贴近带宽墙，decode 缺口在 dispatch 而
+不在 GEMV」。**这个推断只对大形状成立**：小形状 GEMV 的瓶颈是线程几何
+（每行 4 线程 + barrier），改成 simdgroup-per-row 后 decode 直接 +26~35%。
+也就是说 decode 侧「GEMV 字节效率」和「dispatch 几何」是**两个独立的杠杆**，
+前者已接近上限，后者此前还有很大空间。
+
+---
+
 ## 基线 2026-12-12（PaddleOCR-VL-1.8 升级）
 
 **环境**: Apple M4 Pro，macOS 27.2.1，`--config=release`，官方 BF16

@@ -833,10 +833,16 @@ kernel void mllm_gemv_q4_0(
 }
 
 // =========================================================================
-// f16 GEMV (split-K cooperative)
+// f16 GEMV (one simdgroup per output row)
 //   out[o] = sum_i x[i] * w[o, i]  (w is f16)
-// NT threads cooperate per output row using half4/float4 vectorized loads;
-// threadgroup reduction sums partials. NT=4, tsize=256 → 64 rows/group.
+// A whole simdgroup (32 lanes) cooperates on one row, 4 elements per lane
+// per step, and the reduction is a barrier-free simd_sum. The previous
+// NT=4 split-K variant needed threadgroup memory + a barrier per row and
+// could not use full-width vector loads; measured chained throughput is
+// what decode is sized against, so the geometry matters more than the
+// arithmetic.
+// Vector loads are only taken when in_dim % 4 == 0, which keeps every
+// (row, lane) address 16-byte (float4) / 8-byte (half4) aligned.
 // =========================================================================
 kernel void mllm_gemv_f16(
     device float* out        [[buffer(0)]],
@@ -846,37 +852,30 @@ kernel void mllm_gemv_f16(
     constant uint& out_dim   [[buffer(4)]],
     uint tid   [[thread_index_in_threadgroup]],
     uint tgid  [[threadgroup_position_in_grid]],
-    uint tsize [[threads_per_threadgroup]],
-    threadgroup float* partial [[threadgroup(0)]])
+    uint tsize [[threads_per_threadgroup]])
 {
-    constexpr uint NT = 4;
-    const uint rows_per_group = tsize / NT;
-    const uint lane = tid % NT;
-    const uint row = tgid * rows_per_group + (tid / NT);
+    const uint rows_per_group = tsize / 32;
+    const uint lane = tid % 32;
+    const uint row = tgid * rows_per_group + (tid / 32);
 
     float acc = 0.0f;
     if (row < out_dim) {
         const device half* wrow = w + (size_t)row * in_dim;
-        // Each lane processes chunks of 4 elements, strided by NT*4.
-        const uint vec_end = in_dim - (in_dim % 4);
-        for (uint i = lane * 4; i < vec_end; i += NT * 4) {
-            float4 xv = float4(x[i], x[i + 1], x[i + 2], x[i + 3]);
-            half4 wv = half4(wrow[i], wrow[i + 1], wrow[i + 2], wrow[i + 3]);
-            acc += dot(xv, float4(wv));
-        }
-        // Tail (assign to lane 0 only).
-        if (lane == 0) {
-            for (uint i = vec_end; i < in_dim; ++i) {
+        if ((in_dim % 4) == 0) {
+            for (uint i = lane * 4; i < in_dim; i += 128) {
+                const float4 xv = *(const device float4*)(x + i);
+                const half4 wv = *(const device half4*)(wrow + i);
+                acc += dot(xv, float4(wv));
+            }
+        } else {
+            for (uint i = lane; i < in_dim; i += 32) {
                 acc += x[i] * (float)wrow[i];
             }
         }
     }
-    partial[tid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    acc = simd_sum(acc);
     if (lane == 0 && row < out_dim) {
-        const uint base = (tid / NT) * NT;
-        out[row] = partial[base] + partial[base + 1]
-                 + partial[base + 2] + partial[base + 3];
+        out[row] = acc;
     }
 }
 
@@ -1028,7 +1027,8 @@ kernel void mllm_gemv_q4_0_fused(
     }
 }
 
-// Fused f16 GEMV (max 3 weights)
+// Fused f16 GEMV (max 3 weights) — one simdgroup per output row, same
+// geometry and reduction as mllm_gemv_f16.
 kernel void mllm_gemv_f16_fused(
     device float* out0  [[buffer(0)]],
     device float* out1  [[buffer(1)]],
@@ -1040,17 +1040,17 @@ kernel void mllm_gemv_f16_fused(
     constant uint* params  [[buffer(7)]],
     uint tid   [[thread_index_in_threadgroup]],
     uint tgid  [[threadgroup_position_in_grid]],
-    uint tsize [[threads_per_threadgroup]],
-    threadgroup float* partial [[threadgroup(0)]])
+    uint tsize [[threads_per_threadgroup]])
 {
-    constexpr uint NT = 4;
-    const uint rows_per_group = tsize / NT;
-    const uint lane = tid % NT;
-    const uint row_global = tgid * rows_per_group + (tid / NT);
+    const uint rows_per_group = tsize / 32;
+    const uint lane = tid % 32;
+    const uint row_global = tgid * rows_per_group + (tid / 32);
 
     const uint n = params[7];
     const uint in_dim = params[6];
 
+    // Row selection is uniform across the simdgroup, so the early-out never
+    // diverges within one (safe w.r.t. the simd_sum below).
     const device half* wbase = nullptr;
     device float* outrow = nullptr;
     uint row = 0;
@@ -1073,27 +1073,24 @@ kernel void mllm_gemv_f16_fused(
 
     const device half* wrow = wbase + (size_t)row * in_dim;
     float acc = 0.0f;
-    const uint vec_end = in_dim - (in_dim % 4);
-    for (uint i = lane * 4; i < vec_end; i += NT * 4) {
-        float4 xv = float4(x[i], x[i + 1], x[i + 2], x[i + 3]);
-        half4 wv = half4(wrow[i], wrow[i + 1], wrow[i + 2], wrow[i + 3]);
-        acc += dot(xv, float4(wv));
-    }
-    if (lane == 0) {
-        for (uint i = vec_end; i < in_dim; ++i) {
+    if ((in_dim % 4) == 0) {
+        for (uint i = lane * 4; i < in_dim; i += 128) {
+            const float4 xv = *(const device float4*)(x + i);
+            const half4 wv = *(const device half4*)(wrow + i);
+            acc += dot(xv, float4(wv));
+        }
+    } else {
+        for (uint i = lane; i < in_dim; i += 32) {
             acc += x[i] * (float)wrow[i];
         }
     }
-    partial[tid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    acc = simd_sum(acc);
     if (lane == 0) {
-        const uint base = (tid / NT) * NT;
-        outrow[row] = partial[base] + partial[base + 1]
-                   + partial[base + 2] + partial[base + 3];
+        outrow[row] = acc;
     }
 }
 
-// Fused f32 GEMV (max 3 weights)
+// Fused f32 GEMV (max 3 weights) — one simdgroup per output row.
 kernel void mllm_gemv_f32_fused(
     device float* out0  [[buffer(0)]],
     device float* out1  [[buffer(1)]],
@@ -1105,13 +1102,11 @@ kernel void mllm_gemv_f32_fused(
     constant uint* params  [[buffer(7)]],
     uint tid   [[thread_index_in_threadgroup]],
     uint tgid  [[threadgroup_position_in_grid]],
-    uint tsize [[threads_per_threadgroup]],
-    threadgroup float* partial [[threadgroup(0)]])
+    uint tsize [[threads_per_threadgroup]])
 {
-    constexpr uint NT = 4;
-    const uint rows_per_group = tsize / NT;
-    const uint lane = tid % NT;
-    const uint row_global = tgid * rows_per_group + (tid / NT);
+    const uint rows_per_group = tsize / 32;
+    const uint lane = tid % 32;
+    const uint row_global = tgid * rows_per_group + (tid / 32);
 
     const uint n = params[7];
     const uint in_dim = params[6];
@@ -1138,31 +1133,27 @@ kernel void mllm_gemv_f32_fused(
 
     const device float* wrow = wbase + (size_t)row * in_dim;
     float acc = 0.0f;
-    const uint vec_end = in_dim - (in_dim % 4);
-    for (uint i = lane * 4; i < vec_end; i += NT * 4) {
-        float4 xv = float4(x[i], x[i + 1], x[i + 2], x[i + 3]);
-        float4 wv = float4(wrow[i], wrow[i + 1], wrow[i + 2], wrow[i + 3]);
-        acc += dot(xv, wv);
-    }
-    if (lane == 0) {
-        for (uint i = vec_end; i < in_dim; ++i) {
+    if ((in_dim % 4) == 0) {
+        for (uint i = lane * 4; i < in_dim; i += 128) {
+            const float4 xv = *(const device float4*)(x + i);
+            const float4 wv = *(const device float4*)(wrow + i);
+            acc += dot(xv, wv);
+        }
+    } else {
+        for (uint i = lane; i < in_dim; i += 32) {
             acc += x[i] * wrow[i];
         }
     }
-    partial[tid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    acc = simd_sum(acc);
     if (lane == 0) {
-        const uint base = (tid / NT) * NT;
-        outrow[row] = partial[base] + partial[base + 1]
-                   + partial[base + 2] + partial[base + 3];
+        outrow[row] = acc;
     }
 }
 
 // =========================================================================
-// f32 GEMV (split-K cooperative)
+// f32 GEMV (one simdgroup per output row)
 //   out[o] = sum_i x[i] * w[o, i]  (w is f32)
-// NT threads cooperate per output row using float4 vectorized loads;
-// threadgroup reduction sums partials. NT=4, tsize=256 → 64 rows/group.
+// Same geometry as mllm_gemv_f16; see its comment.
 // =========================================================================
 kernel void mllm_gemv_f32(
     device float* out        [[buffer(0)]],
@@ -1172,35 +1163,30 @@ kernel void mllm_gemv_f32(
     constant uint& out_dim   [[buffer(4)]],
     uint tid   [[thread_index_in_threadgroup]],
     uint tgid  [[threadgroup_position_in_grid]],
-    uint tsize [[threads_per_threadgroup]],
-    threadgroup float* partial [[threadgroup(0)]])
+    uint tsize [[threads_per_threadgroup]])
 {
-    constexpr uint NT = 4;
-    const uint rows_per_group = tsize / NT;
-    const uint lane = tid % NT;
-    const uint row = tgid * rows_per_group + (tid / NT);
+    const uint rows_per_group = tsize / 32;
+    const uint lane = tid % 32;
+    const uint row = tgid * rows_per_group + (tid / 32);
 
     float acc = 0.0f;
     if (row < out_dim) {
         const device float* wrow = w + (size_t)row * in_dim;
-        const uint vec_end = in_dim - (in_dim % 4);
-        for (uint i = lane * 4; i < vec_end; i += NT * 4) {
-            float4 xv = float4(x[i], x[i + 1], x[i + 2], x[i + 3]);
-            float4 wv = float4(wrow[i], wrow[i + 1], wrow[i + 2], wrow[i + 3]);
-            acc += dot(xv, wv);
-        }
-        if (lane == 0) {
-            for (uint i = vec_end; i < in_dim; ++i) {
+        if ((in_dim % 4) == 0) {
+            for (uint i = lane * 4; i < in_dim; i += 128) {
+                const float4 xv = *(const device float4*)(x + i);
+                const float4 wv = *(const device float4*)(wrow + i);
+                acc += dot(xv, wv);
+            }
+        } else {
+            for (uint i = lane; i < in_dim; i += 32) {
                 acc += x[i] * wrow[i];
             }
         }
     }
-    partial[tid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    acc = simd_sum(acc);
     if (lane == 0 && row < out_dim) {
-        const uint base = (tid / NT) * NT;
-        out[row] = partial[base] + partial[base + 1]
-                 + partial[base + 2] + partial[base + 3];
+        out[row] = acc;
     }
 }
 
