@@ -402,6 +402,22 @@ f32，理论 DRAM 流量约 140 GB / 18.5 ms ≈ 7.5 TB/s，远超 273 GB/s，�
 （每 simdgroup 2 个 query fragment 以摊薄 load），而这条路已有「寄存器压力
 慢 3 倍」的负结果，需要换 fragment 精度配置重新评估。
 
+### kernel 代价拆分（探针，n=3456 / h=16 / hd=72，基线 18.21 ms）
+
+| 探针 | ms | 结论 |
+| --- | ---: | --- |
+| K/V fragment load 外提到 block 级（72 → 18 次 load/ block） | 17.81 | load 只占 **2.2%** |
+| 去掉 `O += P V` | 7.66 | P·V（f32）占 **58%** |
+| 把 S^T 缩成单次 multiply | 12.98 | S^T（f16）占 **29%** |
+| 剩余（softmax + rescale + barrier + epilogue） | ~2.4 | ~13% |
+
+两条硬结论：
+- **fragment load 不是瓶颈**（2.2%），所以「每 simdgroup 2 个 query fragment
+  以摊薄 load」的改造方向收益上限只有 ~1% —— 不值得再试。
+- f16 matmul 恰好比 f32 快 2x（36 次 5.24 ms vs 10.55 ms），所以 P·V 搬上 half
+  的理论收益是 ~5 ms，但 MSL 缺 fragment 加法，flush 回 f32 的代价 ~10 ms
+  （见上表负结果），净亏。
+
 ---
 
 ## GQA 分片 decode attention（2026-12-14）
