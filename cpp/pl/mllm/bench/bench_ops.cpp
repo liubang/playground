@@ -445,6 +445,115 @@ void bench_attention(Backend& backend, int seq_len, int num_heads, int num_kv_he
     std::printf("attention %6d : %9.3f ms  %7.1f GFLOP/s\n", seq_len, ms, flops / (ms / 1e3) / 1e9);
 }
 
+// Causal prefill attention over a device KV cache (AttentionPrefillKV): the
+// `rows` query rows sit at positions [ctx, ctx + rows) and row i attends to
+// the first ctx + i + 1 entries. The engine feeds the prompt in chunks of 256
+// rows over a growing cache, so both the cold-cache (rows == ctx) and the
+// late-chunk (rows << ctx) shapes matter.
+void bench_attention_prefill(Backend& backend,
+                             int ctx,
+                             int rows,
+                             int num_heads,
+                             int num_kv_heads,
+                             int head_dim,
+                             int capacity = 0) {
+    const int total = ctx + rows;
+    auto q = HostBuf::alloc({rows, num_heads, head_dim}, DType::kF32);
+    auto keys = HostBuf::alloc({total, num_kv_heads, head_dim}, DType::kF32);
+    auto values = HostBuf::alloc({total, num_kv_heads, head_dim}, DType::kF32);
+    auto out = HostBuf::alloc({rows, num_heads * head_dim}, DType::kF32);
+    q.fill_random(1);
+    keys.fill_random(2);
+    values.fill_random(3);
+
+    AttentionConfig cfg{
+        .num_heads = num_heads,
+        .num_kv_heads = num_kv_heads,
+        .head_dim = head_dim,
+        .scale = 1.0f / std::sqrt(static_cast<float>(head_dim)),
+    };
+    backend.ConfigureDeviceKV(1, num_kv_heads, head_dim, capacity > total ? capacity : total);
+    backend.AppendKV(0, keys.view, values.view, 0);
+    sync_backend(backend);
+
+    const double ms = bench_ms(
+        [&] {
+            auto s = backend.AttentionPrefillKV(out.view, q.view, 0, ctx + 1, cfg);
+            if (!s.ok())
+                std::fprintf(stderr, "attention_prefill failed: %s\n", s.message.c_str());
+            sync_backend(backend);
+        },
+        10);
+
+    // Scored pairs: sum over the rows of their causal prefix length.
+    const double pairs = static_cast<double>(rows) *
+                         (static_cast<double>(ctx) + 0.5 * (static_cast<double>(rows) + 1.0));
+    const double flops = 4.0 * pairs * static_cast<double>(num_heads) * head_dim;
+    std::printf(
+        "attn_prefill ctx=%-5d rows=%-5d h=%-3d kvh=%-2d hd=%-3d : %9.3f ms  %7.2f TFLOP/s\n",
+        ctx,
+        rows,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        ms,
+        flops / (ms / 1e3) / 1e12);
+}
+
+// The engine's real pattern: `layers` KV caches, one AttentionPrefillKV each
+// per chunk. Cycling over distinct per-layer caches makes the working set
+// layers x ctx x kv_heads x head_dim x 4 B x 2, which is what decides whether
+// the K/V reads stay cache-resident.
+void bench_attention_prefill_layers(Backend& backend,
+                                    int layers,
+                                    int ctx,
+                                    int rows,
+                                    int num_heads,
+                                    int num_kv_heads,
+                                    int head_dim) {
+    const int total = ctx + rows;
+    auto q = HostBuf::alloc({rows, num_heads, head_dim}, DType::kF32);
+    auto keys = HostBuf::alloc({total, num_kv_heads, head_dim}, DType::kF32);
+    auto values = HostBuf::alloc({total, num_kv_heads, head_dim}, DType::kF32);
+    auto out = HostBuf::alloc({rows, num_heads * head_dim}, DType::kF32);
+    q.fill_random(1);
+    keys.fill_random(2);
+    values.fill_random(3);
+
+    AttentionConfig cfg{
+        .num_heads = num_heads,
+        .num_kv_heads = num_kv_heads,
+        .head_dim = head_dim,
+        .scale = 1.0f / std::sqrt(static_cast<float>(head_dim)),
+    };
+    backend.ConfigureDeviceKV(layers, num_kv_heads, head_dim, total);
+    for (int l = 0; l < layers; ++l) {
+        backend.AppendKV(l, keys.view, values.view, 0);
+    }
+    sync_backend(backend);
+
+    const double ms = bench_ms(
+        [&] {
+            for (int l = 0; l < layers; ++l) {
+                auto s = backend.AttentionPrefillKV(out.view, q.view, l, ctx + 1, cfg);
+                if (!s.ok())
+                    std::fprintf(stderr, "attention_prefill failed: %s\n", s.message.c_str());
+            }
+            sync_backend(backend);
+        },
+        10);
+
+    const double pairs = static_cast<double>(rows) *
+                         (static_cast<double>(ctx) + 0.5 * (static_cast<double>(rows) + 1.0));
+    const double flops = 4.0 * pairs * static_cast<double>(num_heads) * head_dim * layers;
+    std::printf("attn_prefill_layers L=%-3d ctx=%-5d rows=%-4d : %9.3f ms/pass  %7.2f TFLOP/s\n",
+                layers,
+                ctx,
+                rows,
+                ms,
+                flops / (ms / 1e3) / 1e12);
+}
+
 // Batched GEMM (prefill MatMul path) at PaddleOCR-VL vision shapes.
 // weight [out_dim, in_dim] f16 (mmproj bf16 weights import as f16).
 
@@ -636,6 +745,27 @@ int main(int argc, char** argv) {
     std::printf("# attention_full vision dims (16 heads, head_dim 72)\n");
     for (int n : {768, 3456}) {
         bench_attention_full(*backend, n, 16, 72);
+    }
+    std::printf("# causal prefill attention (PaddleOCR-VL LM: 16 heads, 2 kv, hd 128)\n");
+    for (int n : {256, 1024, 2048, 4096}) {
+        bench_attention_prefill(*backend, 0, n, 16, 2, 128);
+    }
+    std::printf(
+        "# ... and the shape the engine actually issues: 256-row chunks over a growing cache\n");
+    for (int ctx : {0, 1024, 2048, 4096}) {
+        bench_attention_prefill(*backend, ctx, 256, 16, 2, 128);
+    }
+    std::printf("# ... with the engine's 8192-entry KV capacity (cache footprint 2x)\n");
+    for (int ctx : {1024, 4096}) {
+        bench_attention_prefill(*backend, ctx, 256, 16, 2, 128, 8192);
+    }
+    std::printf("# head_dim sweep (register pressure of the fused causal kernel)\n");
+    for (int hd : {32, 64, 96, 128}) {
+        bench_attention_prefill(*backend, 2048, 256, 16, 2, hd);
+    }
+    std::printf("# ... and cycling over 18 per-layer KV caches like the engine does\n");
+    for (int ctx : {1024, 4096}) {
+        bench_attention_prefill_layers(*backend, 18, ctx, 256, 16, 2, 128);
     }
 
     return 0;

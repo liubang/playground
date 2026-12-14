@@ -466,6 +466,54 @@ OCR 输出哈希一致。
 
 ---
 
+## Prefill attention：head_dim 128 的寄存器溢出（2026-12-14）
+
+### 占比
+
+用「跳过 dispatch」的差分法测（比 layer-profile 可靠，后者每个打点都 sync）：
+
+| 5001 tok 纯文本 prefill | ms |
+| --- | ---: |
+| 正常 | 2896 |
+| 跳过 `AttentionPrefillKV` | 825 |
+| **attention 占比** | **2071 ms / 72%** |
+
+### 根因：模型 head_dim 是 128，不是 64
+
+`effective_head_dim()` 返回 128（hidden 1024 / 16 heads 只是巧合，qkv 投影输出
+16×128 + 2×128 + 2×128）。于是 fused causal kernel 走 `kt = head_dim / 8 = 16`
+分支，而它把 `qt[16]` + `of[16]` 两个 f32 fragment 数组**同时**钉在寄存器里：
+
+| head_dim (kt) | ms @ ctx 2048 / rows 256 | TFLOP/s |
+| ---: | ---: | ---: |
+| 32 (4) | 0.508 | 2.24 |
+| 64 (8) | 0.924 | 2.47 |
+| 96 (12) | 1.662 | 2.06 |
+| **128 (16)** | **4.817** | **0.95** ← 溢出 |
+
+### 修法
+
+Q^T 不再常驻寄存器：给它一个独立的 threadgroup 区域（不被 score tile 覆盖），
+每个 32-key block 重新 `simdgroup_load` 一次（16 次 load / 16 次 matmul，load
+代价在视觉 kernel 上实测只占 2.2%）。`of[16]` 仍然常驻。
+
+| head_dim | 改前 | 改后 |
+| ---: | ---: | ---: |
+| 64 | 0.997 ms / 2.29 | 0.924 ms / 2.47 |
+| 96 | 1.662 ms / 2.06 | 1.783 ms / 1.92 |
+| **128** | **4.817 ms / 0.95** | **2.649 ms / 1.72**（1.82x） |
+
+端到端（5001 tok 纯文本 prefill）：**2896 → 1712 ms（1.69x）**，attention
+2129 → 1133 ms。15/15 单测 + 4/4 golden OCR 哈希不变。
+
+### 新增微基准
+
+`bench_ops` 加了 `attn_prefill`（ctx/rows 参数化）与 `attn_prefill_layers`
+（18 层 KV 循环），覆盖整块、256 行分块、8192 容量三种形态——都是真实引擎会
+发出的形状。
+
+---
+
 ## 基线 2026-12-12（PaddleOCR-VL-1.8 升级）
 
 **环境**: Apple M4 Pro，macOS 27.2.1，`--config=release`，官方 BF16

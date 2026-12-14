@@ -1991,8 +1991,13 @@ kernel void mllm_attention_causal_fused(
 
     // Per-simdgroup views; every barrier below is simdgroup-local.
     const uint sg_base = sg * 8;
-    const uint sg_s_stride = max(8 * hd, (uint)(BN * SK));
+    // Q^T lives in its own region (my_q) so it survives the score-tile reuse
+    // of my_s and can be re-loaded per key block instead of being pinned in
+    // registers: at head_dim 128 that is 16 f32 fragments, and holding them
+    // live next to of[16] spills (measured 0.95 vs 2.1 TFLOP/s at hd 96).
+    const uint sg_s_stride = max(8 * hd, (uint)(BN * SK)) + 8 * hd;
     threadgroup float* my_s = tg_s + sg * sg_s_stride;
+    threadgroup float* my_q = my_s + (sg_s_stride - 8 * hd);
     threadgroup float* my_m = tg_stat + sg * 88;
     threadgroup float* my_l = my_m + 8;
     threadgroup float* my_c = my_m + 16;
@@ -2014,19 +2019,16 @@ kernel void mllm_attention_causal_fused(
     for (uint e = lane; e < 8 * hd; e += 32) {
         const uint i = e / hd;
         const uint d = e - i * hd;
-        my_s[d * 8 + i] = qb[(size_t)i * row_stride + d];
+        my_q[d * 8 + i] = qb[(size_t)i * row_stride + d];
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Q^T fragments (dim, query) and zeroed O fragments, all held in
-    // registers for the whole kernel.
-    simdgroup_float8x8 qt[KT];
+    // Zeroed O fragments stay in registers for the whole kernel; the Q^T
+    // fragments are re-loaded from my_q per key block (see above).
     simdgroup_float8x8 of[KT];
     for (uint kk = 0; kk < kt; ++kk) {
-        simdgroup_load(qt[kk], my_s + kk * 64, 8);
         simdgroup_load(of[kk], my_d, 8); // zeros
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup); // my_s: now the score tile
 
     // Exclusive key limit of the LAST fragment row; every earlier row is a
     // strict subset, so the loop bound is exact for the whole simdgroup.
@@ -2036,6 +2038,10 @@ kernel void mllm_attention_causal_fused(
         // S^T = K Q^T: each fragment holds (key, query). Stored key-major
         // with the padded stride: my_s[(jj*8 + key) * SK + row].
         simdgroup_float8x8 st[BN / 8];
+        simdgroup_float8x8 qt[KT];
+        for (uint kk = 0; kk < kt; ++kk) {
+            simdgroup_load(qt[kk], my_q + kk * 64, 8);
+        }
         for (uint jj = 0; jj < BN / 8; ++jj) {
             const uint kr = min(k0 + jj * 8, cap8);
             const device float* kp = kb + (size_t)kr * kv_stride;
