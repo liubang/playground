@@ -44,7 +44,7 @@ enum OcrPreviewZoomMode: Int, CaseIterable {
 
 /// Scrollable original capture. The document is sized in view points while
 /// OCR blocks stay in image pixels, so every zoom mode shares one transform.
-private final class OcrPreviewView: NSView {
+final class OcrPreviewView: NSView {
     var image: CGImage? {
         didSet {
             renderedImage = image.map {
@@ -70,7 +70,7 @@ private final class OcrPreviewView: NSView {
         didSet { needsDisplay = true }
     }
 
-    var mode: OcrPreviewZoomMode = .fitWindow
+    private(set) var mode: OcrPreviewZoomMode = .fitWindow
     private(set) var displayScale: CGFloat = 1
     var onSelectBlock: ((Int) -> Void)?
     var onZoomBlock: ((Int) -> Void)?
@@ -101,7 +101,29 @@ private final class OcrPreviewView: NSView {
         frame.size
     }
 
-    func updateViewport(_ size: CGSize) {
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification, object: nil)
+        guard let clipView = superview as? NSClipView else { return }
+
+        // Resizing a clip view's frame does not post a bounds change notification.
+        clipView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(viewportFrameChanged(_:)),
+            name: NSView.frameDidChangeNotification,
+            object: clipView,
+        )
+        updateViewport(clipView.frame.size)
+    }
+
+    @objc private func viewportFrameChanged(_ notification: Notification) {
+        guard let clipView = notification.object as? NSClipView else { return }
+        updateViewport(clipView.frame.size)
+    }
+
+    private func updateViewport(_ size: CGSize) {
+        guard viewportSize != size else { return }
         viewportSize = size
         relayout()
     }
@@ -141,16 +163,18 @@ private final class OcrPreviewView: NSView {
         }
         displayScale = min(4, max(0.02, displayScale))
         let scaled = CGSize(width: width * displayScale, height: height * displayScale)
-        frame.size = CGSize(
+        let documentSize = CGSize(
             width: max(viewportSize.width, scaled.width),
             height: max(viewportSize.height, scaled.height),
         )
         imageRect = CGRect(
-            x: (frame.width - scaled.width) / 2,
-            y: (frame.height - scaled.height) / 2,
+            x: (documentSize.width - scaled.width) / 2,
+            y: (documentSize.height - scaled.height) / 2,
             width: scaled.width,
             height: scaled.height,
         )
+        // Changing the document size can retile the scrollbars and resize the clip view again.
+        frame.size = documentSize
         needsDisplay = true
     }
 
@@ -315,7 +339,6 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
 
     private var window: OcrResultPanel?
     private var previewView: OcrPreviewView?
-    private var previewScrollView: NSScrollView?
     private var textView: NSTextView?
     private var splitView: NSSplitView?
     private var statusLabel: NSTextField?
@@ -444,9 +467,6 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.layoutIfNeeded()
-        if let previewScrollView {
-            previewView?.updateViewport(previewScrollView.contentSize)
-        }
         setPreviewZoom(image.height > image.width * 3 / 2 ? .fitWidth : .fitWindow)
         previewView?.scrollToBeginning()
         startRecognition(provider: Settings.shared.ocrProvider, task: currentTask)
@@ -1016,15 +1036,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         imageScroll.borderType = .noBorder
         imageScroll.drawsBackground = true
         imageScroll.backgroundColor = .controlBackgroundColor
-        imageScroll.contentView.postsBoundsChangedNotifications = true
         imageScroll.documentView = preview
-        previewScrollView = imageScroll
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(previewViewportChanged(_:)),
-            name: NSView.boundsDidChangeNotification,
-            object: imageScroll.contentView,
-        )
         let imageTitle = NSTextField(labelWithString: "原始截图")
         imageTitle.font = .systemFont(ofSize: 12, weight: .semibold)
         let imageHint = NSTextField(labelWithString: "划选文字 · 点击定位 · 双击放大")
@@ -1170,17 +1182,11 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         applyWindowBehavior()
         content.layoutSubtreeIfNeeded()
         setSplitRatio(Settings.shared.ocrSplitRatio ?? 0.5)
-        preview.updateViewport(imageScroll.contentSize)
     }
 
     @objc private func zoomChanged(_ sender: NSPopUpButton) {
         guard let mode = OcrPreviewZoomMode(rawValue: sender.indexOfSelectedItem) else { return }
         previewView?.setMode(mode)
-    }
-
-    @objc private func previewViewportChanged(_: Notification) {
-        guard let previewScrollView else { return }
-        previewView?.updateViewport(previewScrollView.contentSize)
     }
 
     private func pane(header: NSView, body: NSView) -> NSView {

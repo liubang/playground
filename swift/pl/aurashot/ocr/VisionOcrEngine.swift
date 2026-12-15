@@ -97,6 +97,114 @@ enum OcrReadingOrder {
     }
 }
 
+/// Groups Vision text boxes into visual rows, without depending on OCR
+/// reading order. A table should have repeating column anchors in a large
+/// fraction of the crop, not just two accidentally aligned rows.
+struct OcrTableLayout {
+    private struct Cell {
+        var rect: CGRect
+        var fragments: [String]
+    }
+
+    /// Nonempty only when the capture has stable geometric table evidence.
+    let rows: [[String]]
+    var hasAlignedColumns: Bool {
+        !rows.isEmpty
+    }
+
+    init(_ blocks: [OcrBlock]) {
+        guard blocks.count >= 4 else {
+            rows = []
+            return
+        }
+        let sorted = blocks.filter { !$0.rect.isEmpty && $0.rect.midX.isFinite && $0.rect.midY.isFinite }
+            .sorted { $0.rect.midY < $1.rect.midY }
+        var row: [OcrBlock] = []
+        var grouped: [[Cell]] = []
+        for block in sorted {
+            if let first = row.first,
+               abs(block.rect.midY - first.rect.midY) > max(2, min(block.rect.height, first.rect.height) * 0.55)
+            {
+                grouped.append(Self.cells(in: row))
+                row.removeAll(keepingCapacity: true)
+            }
+            row.append(block)
+        }
+        if !row.isEmpty {
+            grouped.append(Self.cells(in: row))
+        }
+        rows = Self.hasTableRows(grouped) ? grouped.map { $0.map { $0.fragments.joined(separator: " ") } } : []
+    }
+
+    private static func cells(in row: [OcrBlock]) -> [Cell] {
+        var cells: [Cell] = []
+        for block in row.sorted(by: { $0.rect.minX < $1.rect.minX }) {
+            let box = block.rect
+            if let index = cells.indices.last,
+               box.minX - cells[index].rect.maxX < max(3, min(box.height, cells[index].rect.height) * 0.65)
+            {
+                // Adjacent words are not separate cells.
+                cells[index].rect = cells[index].rect.union(box)
+                cells[index].fragments.append(block.text)
+            } else {
+                cells.append(Cell(rect: box, fragments: [block.text]))
+            }
+        }
+        return cells
+    }
+
+    private static func hasTableRows(_ rows: [[Cell]]) -> Bool {
+        var recent: [(index: Int, boxes: [CGRect])] = []
+        var aligned = Set<Int>()
+        for (index, row) in rows.enumerated() where row.count >= 2 {
+            let boxes = row.map(\.rect)
+            for (previousIndex, previous) in recent {
+                let textHeight = max(boxes[0].height, previous[0].height)
+                if boxes[0].midY - previous[0].midY <= 6 * textHeight,
+                   sharesAlignedColumns(boxes, previous, tolerance: max(3, 0.75 * textHeight))
+                {
+                    aligned.insert(previousIndex)
+                    aligned.insert(index)
+                }
+            }
+            // Allow a sparse or merged row between matched rows without
+            // scanning all prior rows for every new candidate.
+            recent.append((index, boxes))
+            if recent.count > 2 {
+                recent.removeFirst()
+            }
+        }
+        return aligned.count >= 2 && aligned.count * 3 >= rows.count * 2 && (rows.count < 4 || aligned.count >= 3)
+    }
+
+    private static func sharesAlignedColumns(_ lhs: [CGRect], _ rhs: [CGRect], tolerance: CGFloat) -> Bool {
+        var i = 0
+        var j = 0
+        var rightEdge: CGFloat?
+        while i < lhs.count, j < rhs.count {
+            let a = lhs[i]
+            let b = rhs[j]
+            let aligns = abs(a.minX - b.minX) <= tolerance || abs(a.midX - b.midX) <= tolerance
+                || abs(a.maxX - b.maxX) <= tolerance
+            if aligns {
+                // Match nonadjacent columns too: an empty cell can be
+                // missing from one row's Vision boxes entirely.
+                if let rightEdge, rightEdge < min(a.minX, b.minX) {
+                    return true
+                }
+                rightEdge = max(a.maxX, b.maxX)
+                i += 1
+                j += 1
+            } else if a.midX < b.midX {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+        return false
+    }
+}
+
 /// Zero-setup, on-device OCR backed by Apple's Vision framework. Long captures
 /// are recognized in overlapping bands so preprocessing never shrinks an entire
 /// scrolling screenshot into one short-edge-limited bitmap.
@@ -124,8 +232,18 @@ final class VisionOcrEngine: OcrEngine {
     }
 
     func recognize(_ image: CGImage) async throws -> [OcrBlock] {
+        let blocks = try await recognizeGeometry(image)
+        return OcrReadingOrder.sort(blocks, imageWidth: CGFloat(image.width))
+    }
+
+    /// Table validation groups the boxes spatially; it does not need the
+    /// document-reading-order heuristic unless the result stays plain text.
+    func recognizeGeometry(_ image: CGImage) async throws -> [OcrBlock] {
         try Task.checkCancellation()
         let segments = Self.segmentRects(width: image.width, height: image.height)
+        if segments.count == 1 {
+            return try await recognizeBand(image)
+        }
         var recognizedSegments: [[OcrBlock]] = []
         for segment in segments {
             try Task.checkCancellation()
@@ -139,8 +257,7 @@ final class VisionOcrEngine: OcrEngine {
             }
             recognizedSegments.append(recognized)
         }
-        let stitched = Self.stitch(recognizedSegments, segments: segments, imageHeight: CGFloat(image.height))
-        return OcrReadingOrder.sort(stitched, imageWidth: CGFloat(image.width))
+        return Self.stitch(recognizedSegments, segments: segments, imageHeight: CGFloat(image.height))
     }
 
     /// Merges overlapping bands before applying ownership boundaries. Vision
@@ -245,14 +362,20 @@ final class VisionOcrEngine: OcrEngine {
     }
 
     private func recognizeBand(_ image: CGImage) async throws -> [OcrBlock] {
+        try Task.checkCancellation()
         let prepared = OcrImagePreprocessor.prepare(image)
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
         request.automaticallyDetectsLanguage = true
         request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try VNImageRequestHandler(cgImage: prepared.image, options: [:]).perform([request])
+        } onCancel: {
+            request.cancel()
+        }
         try Task.checkCancellation()
-        try VNImageRequestHandler(cgImage: prepared.image, options: [:]).perform([request])
         return (request.results ?? []).compactMap { observation -> OcrBlock? in
             guard let candidate = observation.topCandidates(1).first else { return nil }
             let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)

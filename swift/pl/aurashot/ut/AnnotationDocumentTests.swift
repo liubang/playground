@@ -140,6 +140,84 @@ final class OcrImagePreprocessorTests: XCTestCase {
     }
 }
 
+final class OcrPreviewResizeTests: XCTestCase {
+    func testFitWindowRefitsAsDividerMoves() async throws {
+        try await MainActor.run {
+            let preview = OcrPreviewView()
+            let (split, scroll) = Self.makeSplit(with: preview, scrollerStyle: .overlay)
+            preview.image = try Self.makeImage(width: 1200, height: 400)
+            preview.setMode(.fitWindow)
+
+            let widths: [CGFloat] = [340, 620, 280]
+            for width in widths {
+                split.setPosition(width, ofDividerAt: 0)
+                split.layoutSubtreeIfNeeded()
+                XCTAssertEqual(preview.imageRect.width, width, accuracy: 0.01)
+                XCTAssertEqual(preview.imageRect.height, width / 3, accuracy: 0.01)
+                XCTAssertEqual(preview.imageRect.midY, scroll.contentSize.height / 2, accuracy: 0.01)
+            }
+        }
+    }
+
+    func testLongImageTracksViewportWidthOnlyInFitMode() async throws {
+        try await MainActor.run {
+            let preview = OcrPreviewView()
+            let (split, scroll) = Self.makeSplit(with: preview, scrollerStyle: .legacy)
+            preview.image = try Self.makeImage(width: 400, height: 1200)
+            preview.setMode(.fitWidth)
+
+            let widths: [CGFloat] = [280, 560]
+            for width in widths {
+                split.setPosition(width, ofDividerAt: 0)
+                split.layoutSubtreeIfNeeded()
+                XCTAssertEqual(preview.imageRect.width, scroll.contentSize.width, accuracy: 0.01)
+                XCTAssertGreaterThan(preview.contentSize.height, scroll.contentSize.height)
+            }
+
+            preview.setMode(.actualSize)
+            split.setPosition(300, ofDividerAt: 0)
+            split.layoutSubtreeIfNeeded()
+            XCTAssertEqual(preview.displayScale, 1)
+
+            preview.magnify(by: 0.5)
+            split.setPosition(600, ofDividerAt: 0)
+            split.layoutSubtreeIfNeeded()
+            XCTAssertEqual(preview.mode, .custom)
+            XCTAssertEqual(preview.displayScale, 0.5)
+            XCTAssertEqual(preview.imageRect.midX, scroll.contentSize.width / 2, accuracy: 0.01)
+        }
+    }
+
+    @MainActor
+    private static func makeSplit(
+        with preview: OcrPreviewView, scrollerStyle: NSScroller.Style,
+    ) -> (NSSplitView, NSScrollView) {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = scrollerStyle
+        scroll.documentView = preview
+
+        let split = NSSplitView(frame: CGRect(x: 0, y: 0, width: 1000, height: 320))
+        split.isVertical = true
+        split.addSubview(scroll)
+        split.addSubview(NSView())
+        split.adjustSubviews()
+        return (split, scroll)
+    }
+
+    private static func makeImage(width: Int, height: Int) throws -> CGImage {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
+        ))
+        return try XCTUnwrap(context.makeImage())
+    }
+}
+
 final class LiveTextSelectionTests: XCTestCase {
     private func block(_ text: String, y: CGFloat, height: CGFloat = 20, width: CGFloat = 100) -> OcrBlock {
         OcrBlock(
@@ -422,19 +500,6 @@ final class OcrReadingOrderTests: XCTestCase {
         XCTAssertNil(MllmOcrEngine.automaticFormula(from: "AuraShot 支持普通文本识别。"))
     }
 
-    func testAutomaticOcrOnlyPromotesTwoDimensionalTables() throws {
-        let table = "<fcel>Name<fcel>Score<nl><fcel>Alice<fcel>98<nl><fcel>Bob<fcel>95<nl>"
-        let markdown = try MllmOcrEngine.markdownTable(from: table)
-        XCTAssertEqual(MllmOcrEngine.automaticMarkdownTable(from: table), markdown)
-        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(
-            from: "<fcel>AuraShot OCR 2026 中文识别<nl>",
-        ))
-        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(
-            from: "<fcel>第一行<nl><fcel>第二行<nl>",
-        ))
-        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(from: "普通文本，没有表格结构"))
-    }
-
     func testManualTableAcceptsSingleRowCellMarkers() throws {
         let raw = "<fcel>Name<fcel>Score<nl>"
         let expected = """
@@ -442,7 +507,7 @@ final class OcrReadingOrderTests: XCTestCase {
         | --- | --- |
         """
         XCTAssertEqual(try MllmOcrEngine.markdownTable(from: raw), expected)
-        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(from: raw))
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(from: raw, visualRows: [["Name", "Score"]]))
     }
 
     func testFormulaCleaningReturnsRawLatexWithoutFencesOrDelimiters() {
@@ -590,6 +655,385 @@ final class OcrReadingOrderTests: XCTestCase {
                 XCTAssertLessThanOrEqual(NSMaxRange(range), text.length)
                 XCTAssertEqual(text.substring(with: range), mapped.blocks[index].text)
             }
+        }
+    }
+}
+
+final class AutomaticTableOcrTests: XCTestCase {
+    private static let markers = "<fcel>Name<fcel>Score<nl><fcel>Alice<fcel>98<nl><fcel>Bob<fcel>95<nl>"
+    private static let generic = "Name Score\nAlice 98\nBob 95"
+    private static let rows = [["Name", "Score"], ["Alice", "98"], ["Bob", "95"]]
+
+    func testLayoutSupportsRightAlignmentAndRejectsSingleColumnOrAOneOffGutter() {
+        let table = Self.alignedBlocks
+        XCTAssertTrue(OcrTableLayout(table.reversed()).hasAlignedColumns)
+        XCTAssertFalse(OcrTableLayout(table.enumerated().map { index, block in
+            Self.block(block.text, x: 0, y: CGFloat(index * 30))
+        }).hasAlignedColumns)
+        XCTAssertFalse(OcrTableLayout(Array(table.prefix(3))).hasAlignedColumns)
+        XCTAssertFalse(OcrTableLayout([
+            Self.block("First", x: 0, y: 0), Self.block("sentence", x: 44, y: 0),
+            Self.block("Second", x: 0, y: 30), Self.block("sentence", x: 45, y: 30),
+        ]).hasAlignedColumns)
+        let sparseTable = Array(table.prefix(4)) + [Self.block("Status", x: 95, y: 0)]
+        XCTAssertTrue(OcrTableLayout(sparseTable).hasAlignedColumns)
+        let prose = Array(table.prefix(4)) + [
+            Self.block("Continued", x: 10, y: 65), Self.block("explanation", x: 10, y: 95),
+        ]
+        XCTAssertFalse(OcrTableLayout(prose).hasAlignedColumns)
+    }
+
+    func testEmptyMissingAndSpannedCellsDoNotCreateEvidence() throws {
+        let ragged = "<fcel>Name<fcel>Score<nl><fcel>Alice<nl><fcel>Bob<nl>"
+        let empty = "<fcel>Name<fcel>Score<nl><fcel>Alice<ecel><nl><fcel>Bob<ecel><nl>"
+        let spanned = #"<table><tr><td colspan="2">Name</td></tr><tr><td colspan="2">Alice</td></tr></table>"#
+        for candidate in [ragged, empty, spanned] {
+            XCTAssertNoThrow(try MllmOcrEngine.markdownTable(from: candidate))
+            XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(from: candidate, visualRows: Self.rows))
+        }
+    }
+
+    func testRaggedTableCannotShiftValuesIntoAnUnspecifiedColumn() throws {
+        let rows = [["Name", "Status", "Score"], ["Alice", "Ready", "98"], ["Bob", "95"]]
+        let incomplete = "<fcel>Name<fcel>Status<fcel>Score<nl><fcel>Alice<fcel>Ready<fcel>98<nl><fcel>Bob<fcel>95<nl>"
+        let complete = incomplete.replacingOccurrences(of: "Bob<fcel>95", with: "Bob<ecel><fcel>95")
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(from: incomplete, visualRows: rows))
+        XCTAssertTrue(try MllmOcrEngine.markdownTable(from: incomplete).contains("| Bob | 95 |  |"))
+        XCTAssertEqual(
+            MllmOcrEngine.automaticMarkdownTable(from: complete, visualRows: rows),
+            try MllmOcrEngine.markdownTable(from: complete),
+        )
+    }
+
+    func testGenuineMergedAndEmptyCellsStillRender() throws {
+        let table = """
+        <table>
+          <tr><th colspan="3">Results</th></tr>
+          <tr><td>Name</td><td>Score</td><td>Note</td></tr>
+          <tr><td>Alice</td><td>98</td><td></td></tr>
+          <tr><td>Bob</td><td>95</td><td>OK</td></tr>
+        </table>
+        """
+        let visual = [["Results"], ["Name", "Score", "Note"], ["Alice", "98"], ["Bob", "95", "OK"]]
+        XCTAssertEqual(
+            MllmOcrEngine.automaticMarkdownTable(from: table, visualRows: visual),
+            try MllmOcrEngine.markdownTable(from: table),
+        )
+    }
+
+    func testAutomaticRejectsUnconsumedTextAndMissingOrRewrittenContent() throws {
+        let html = "<table><tr><td>Name</td><td>Score</td></tr><tr><td>Alice</td><td>98</td></tr></table>"
+        let caption = html.replacingOccurrences(of: "<table>", with: "<table><caption>Units: %</caption>")
+        for output in ["Note\n" + html, html + "\nNote", html + html, caption, "Note<nl>" + Self.markers] {
+            XCTAssertNoThrow(try MllmOcrEngine.markdownTable(from: output))
+            XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(from: output, visualRows: Self.rows))
+        }
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(
+            from: Self.markers, visualRows: Self.rows + [["Quarterly summary and explanatory notes"]],
+        ))
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(
+            from: Self.markers, visualRows: Self.rows, plainText: Self.generic + "\nNotes",
+        ))
+        let unrelated = "<fcel>eman<fcel>erocs<nl><fcel>ecila<fcel>89<nl><fcel>boB<fcel>59<nl>"
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(from: unrelated, visualRows: Self.rows))
+    }
+
+    func testNativeTableCanStartWithoutAMarkerAndRecoverAnIncompleteFirstPass() throws {
+        let table = String(Self.markers.dropFirst("<fcel>".count))
+        let expected = try MllmOcrEngine.markdownTable(from: Self.markers)
+        XCTAssertEqual(try MllmOcrEngine.markdownTable(from: table), expected)
+        XCTAssertEqual(try MllmOcrEngine.markdownTable(from: "Here is the table: " + Self.markers), expected)
+        XCTAssertEqual(MllmOcrEngine.automaticMarkdownTable(
+            from: table, visualRows: Self.rows, plainText: "Name Score",
+        ), expected)
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(
+            from: table, visualRows: Array(Self.rows.prefix(2)), plainText: "Name Score",
+        ))
+    }
+
+    func testConflictingNumericCellsCannotReplacePlainOCR() {
+        let swapped = "<fcel>Name<fcel>Score<nl><fcel>Alice<fcel>95<nl><fcel>Bob<fcel>98<nl>"
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(from: swapped, visualRows: Self.rows, plainText: Self.generic))
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(
+            from: Self.markers, visualRows: Self.rows, plainText: "Name Score\nAlice 95\nBob 98",
+        ))
+        let amount = "<fcel>Name<fcel>Change<nl><fcel>Alice<fcel>-12.5%<nl><fcel>Bob<fcel>7%<nl>"
+        let visual = [["Name", "Change"], ["Alice", "−12.5%"], ["Bob", "7%"]]
+        XCTAssertNotNil(MllmOcrEngine.automaticMarkdownTable(from: amount, visualRows: visual))
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(
+            from: amount.replacingOccurrences(of: "-12.5%", with: "12.5"), visualRows: visual,
+        ))
+        XCTAssertNil(MllmOcrEngine.automaticMarkdownTable(
+            from: amount, visualRows: visual, plainText: "Name Change\nAlice -12.5%\nBob 7.0%",
+        ))
+        XCTAssertNotNil(MllmOcrEngine.automaticMarkdownTable(
+            from: Self.markers, visualRows: Self.rows, plainText: "Name\nAlice\nBob\nScore\n98\n95",
+        ))
+    }
+
+    func testFlattenedGenericOCRCanStillConfirmShortCells() throws {
+        let table = "<fcel>甲<fcel>1<fcel>2<fcel>3<nl><fcel>乙<fcel>4<fcel>5<fcel>6<nl>"
+        let visual = [["甲", "1", "2", "3"], ["乙", "4", "5", "6"]]
+        XCTAssertEqual(
+            MllmOcrEngine.automaticMarkdownTable(from: table, visualRows: visual, plainText: "甲123\n乙456"),
+            try MllmOcrEngine.markdownTable(from: table),
+        )
+    }
+
+    func testPlainTextDoesNotProbeWhenVisionFailsOrOnlyFindsOneColumn() async throws {
+        for visionFails in [true, false] {
+            let model = Model(generic: Self.generic, table: Self.markers)
+            let blocks = try await MllmOcrEngine.recognizeAutomatically(
+                Self.makeImage(),
+                recognizeText: { try await model.recognize($0) },
+                recognizeGeometry: {
+                    if visionFails {
+                        throw OcrError.emptyResult
+                    }
+                    return Self.generic.components(separatedBy: "\n").enumerated().map { index, text in
+                        Self.block(text, x: 0, y: CGFloat(index * 30))
+                    }
+                },
+            )
+            let calls = await model.calls
+            XCTAssertEqual(calls, [.text])
+            XCTAssertEqual(OcrTextMapper.layout(for: blocks).text, Self.generic)
+            XCTAssertTrue(blocks.allSatisfy { $0.kind == .text })
+        }
+    }
+
+    func testAlignedCodeAndLogsStayPlainWithoutAProbe() async throws {
+        let examples = [
+            (["let first =", "let count ="], ["load()", "99"], false),
+            (["12:01:02", "12:01:03"], ["INFO connected", "ERROR timeout"], false),
+            (["case .first:", "case .other:"], ["return a", "return b"], true),
+        ]
+        for (left, right, fenced) in examples {
+            let text = zip(left, right).map { "\($0) \($1)" }.joined(separator: "\n")
+            let generic = fenced ? "```swift\n\(text)\n```" : text
+            let geometry = zip(left, right).enumerated().flatMap { index, row in
+                [Self.block(row.0, x: 10, y: CGFloat(index * 30), width: 100),
+                 Self.block(row.1, x: 165, y: CGFloat(index * 30), width: 70)]
+            }
+            XCTAssertTrue(OcrTableLayout(geometry).hasAlignedColumns)
+            let model = Model(generic: generic, table: Self.markers)
+            let blocks = try await MllmOcrEngine.recognizeAutomatically(
+                Self.makeImage(),
+                recognizeText: { try await model.recognize($0) },
+                recognizeGeometry: { geometry },
+            )
+            let calls = await model.calls
+            XCTAssertEqual(calls, [.text])
+            XCTAssertEqual(OcrTextMapper.layout(for: blocks).text, generic)
+            XCTAssertTrue(blocks.allSatisfy { $0.kind == .text })
+        }
+    }
+
+    func testValidatedGenericTableUsesOneModelPass() async throws {
+        let model = Model(generic: Self.markers, table: nil)
+        let blocks = try await MllmOcrEngine.recognizeAutomatically(
+            Self.makeImage(),
+            recognizeText: { try await model.recognize($0) },
+            recognizeGeometry: { Self.alignedBlocks },
+        )
+        let calls = await model.calls
+        XCTAssertEqual(calls, [.text])
+        XCTAssertEqual(blocks.first?.kind, .table)
+        XCTAssertEqual(blocks.first?.text, try MllmOcrEngine.markdownTable(from: Self.markers))
+    }
+
+    func testOnlyAlignedTextTriggersOneTableRetryAndPreservesFallback() async throws {
+        let image = try Self.makeImage()
+        for table in [Self.markers, "<fcel>Wrong<fcel>Table<nl><fcel>Some<fcel>Rows<nl>", nil] {
+            let model = Model(generic: Self.generic, table: table)
+            let geometry = Geometry(blocks: Self.alignedBlocks)
+            let blocks = try await MllmOcrEngine.recognizeAutomatically(
+                image,
+                recognizeText: { try await model.recognize($0) },
+                recognizeGeometry: { await geometry.recognize() },
+            )
+            let calls = await model.calls
+            let visionCalls = await geometry.calls
+            XCTAssertEqual(calls, [.text, .table])
+            XCTAssertEqual(visionCalls, 1)
+            if table == Self.markers {
+                XCTAssertEqual(blocks.first?.kind, .table)
+            } else {
+                XCTAssertEqual(OcrTextMapper.layout(for: blocks).text, Self.generic)
+                XCTAssertTrue(blocks.allSatisfy { $0.kind == .text })
+            }
+        }
+    }
+
+    func testEmptyGenericOCRUsesTableOrFallsBackToVision() async throws {
+        for table in [Self.markers, nil] {
+            let model = Model(generic: " ", table: table)
+            let blocks = try await MllmOcrEngine.recognizeAutomatically(
+                Self.makeImage(),
+                recognizeText: { try await model.recognize($0) },
+                recognizeGeometry: { Self.alignedBlocks },
+            )
+            let calls = await model.calls
+            XCTAssertEqual(calls, [.text, .table])
+            if table != nil {
+                XCTAssertEqual(blocks.first?.kind, .table)
+            } else {
+                XCTAssertEqual(blocks.map(\.text), Self.rows.flatMap(\.self))
+                XCTAssertTrue(blocks.allSatisfy { $0.kind == .text })
+            }
+        }
+    }
+
+    func testCancelledTableProbeDoesNotReturnPlainText() async throws {
+        do {
+            _ = try await MllmOcrEngine.recognizeAutomatically(
+                Self.makeImage(),
+                recognizeText: { task in
+                    guard task == .text else { throw CancellationError() }
+                    return Self.generic
+                },
+                recognizeGeometry: { Self.alignedBlocks },
+            )
+            XCTFail("A cancelled probe must not publish a result")
+        } catch is CancellationError {
+            // The cancellation must not be swallowed by the optional probe.
+        }
+    }
+
+    func testGeneratedScreenshotsWithVisionAndOptionalPaddleModel() async throws {
+        let client = ProcessInfo.processInfo.environment["AURASHOT_TEST_OCR_PORT"].flatMap(Int.init)
+            .map { MllmServerClient(port: $0) }
+        let examples: [(cells: [[String]], ruled: Bool, isTable: Bool)] = [
+            (Self.rows, true, true),
+            (Array(Self.rows.prefix(2)), false, true),
+            ([
+                ["观测站点", "海拔", "里程"], ["松林入口", "420 m", "0.0 km"],
+                ["北岭垭口", "1380 m", "8.2 km"], ["山脊终点", "1640 m", "12.8 km"],
+            ], true, true),
+            ([["Name and score"], ["Alice scored 98"], ["Bob scored 95"]], false, false),
+        ]
+        for (cells, ruled, isTable) in examples {
+            let image = try await MainActor.run { try Self.drawFixture(cells: cells, ruled: ruled) }
+            if let client {
+                let png = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+                let start = ContinuousClock.now
+                var calls: [OcrTask] = []
+                let blocks = try await MllmOcrEngine.recognizeAutomatically(
+                    image,
+                    recognizeText: { task in
+                        calls.append(task)
+                        let start = ContinuousClock.now
+                        let raw = try await client.ocr(png: png, maxTokens: task.maxTokens, prompt: task.prompt)
+                        print("PaddleOCR \(task.rawValue) \(start.duration(to: .now)): \(raw)")
+                        return raw
+                    },
+                    recognizeGeometry: { try await VisionOcrEngine().recognizeGeometry(image) },
+                )
+                print("Automatic OCR (table=\(isTable)): \(start.duration(to: .now)), calls=\(calls)")
+                XCTAssertEqual(blocks.first?.kind, isTable ? .table : .text, OcrTextMapper.layout(for: blocks).text)
+                if isTable {
+                    let markers = cells.map { "<fcel>" + $0.joined(separator: "<fcel>") }.joined(separator: "<nl>")
+                    XCTAssertEqual(blocks.first?.text, try MllmOcrEngine.markdownTable(from: markers))
+                } else {
+                    XCTAssertEqual(calls, [.text])
+                }
+            } else {
+                let geometry = try await VisionOcrEngine().recognizeGeometry(image)
+                XCTAssertEqual(OcrTableLayout(geometry).hasAlignedColumns, isTable, "\(geometry.map(\.text))")
+            }
+        }
+    }
+
+    @MainActor
+    private static func drawFixture(cells: [[String]], ruled: Bool) throws -> CGImage {
+        let columnCount = max(2, cells.map(\.count).max() ?? 0)
+        let width = 56 + 272 * columnCount
+        let height = 85 + 75 * cells.count
+        let context = try bitmap(width: width, height: height)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        NSColor.white.setFill()
+        CGRect(x: 0, y: 0, width: width, height: height).fill()
+        if ruled {
+            context.setStrokeColor(NSColor.gray.cgColor)
+            context.setLineWidth(2)
+            for row in 0 ... cells.count {
+                let y = 40 + 75 * row
+                context.move(to: CGPoint(x: 28, y: y))
+                context.addLine(to: CGPoint(x: width - 28, y: y))
+            }
+            for column in 0 ... columnCount {
+                let x = 28 + 272 * column
+                context.move(to: CGPoint(x: x, y: 40))
+                context.addLine(to: CGPoint(x: x, y: 40 + 75 * cells.count))
+            }
+            context.strokePath()
+        }
+        for (row, cells) in cells.enumerated() {
+            for (column, cell) in cells.enumerated() {
+                cell.draw(at: CGPoint(x: 48 + 272 * column, y: height - 105 - 75 * row), withAttributes: [
+                    .font: NSFont.systemFont(ofSize: 36), .foregroundColor: NSColor.black,
+                ])
+            }
+        }
+        return try XCTUnwrap(context.makeImage())
+    }
+
+    private static var alignedBlocks: [OcrBlock] {
+        [
+            block("Name", x: 10, y: 0), block("Score", x: 161, y: 1, width: 44),
+            block("Alice", x: 12, y: 32, width: 49), block("98", x: 185, y: 34, width: 20),
+            block("Bob", x: 9, y: 64, width: 20), block("95", x: 186, y: 65, width: 20),
+        ]
+    }
+
+    private static func block(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat = 40) -> OcrBlock {
+        OcrBlock(rect: CGRect(x: x, y: y, width: width, height: 16), text: text, kind: .text, confidence: 1)
+    }
+
+    private static func makeImage() throws -> CGImage {
+        try XCTUnwrap(bitmap(width: 240, height: 90).makeImage())
+    }
+
+    private static func bitmap(width: Int, height: Int) throws -> CGContext {
+        try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
+        ))
+    }
+
+    private actor Model {
+        var calls: [OcrTask] = []
+        let generic: String
+        let table: String?
+
+        init(generic: String, table: String?) {
+            self.generic = generic
+            self.table = table
+        }
+
+        func recognize(_ task: OcrTask) throws -> String {
+            calls.append(task)
+            if task == .text {
+                return generic
+            }
+            guard task == .table, let table else { throw OcrError.emptyResult }
+            return table
+        }
+    }
+
+    private actor Geometry {
+        var calls = 0
+        let blocks: [OcrBlock]
+
+        init(blocks: [OcrBlock]) {
+            self.blocks = blocks
+        }
+
+        func recognize() -> [OcrBlock] {
+            calls += 1
+            return blocks
         }
     }
 }

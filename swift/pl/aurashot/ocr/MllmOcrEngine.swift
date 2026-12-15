@@ -449,7 +449,11 @@ final class MllmOcrEngine: OcrEngine, @unchecked Sendable {
         }
 
         if task == .automatic {
-            return try await recognizeAutomatically(image)
+            return try await Self.recognizeAutomatically(
+                image,
+                recognizeText: { try await self.recognizeText(image, task: $0) },
+                recognizeGeometry: { try await VisionOcrEngine().recognizeGeometry(image) },
+            )
         }
         if task != .text {
             let raw = try await recognizeText(image, task: task)
@@ -484,41 +488,75 @@ final class MllmOcrEngine: OcrEngine, @unchecked Sendable {
         return Self.align(visionBlocks: geometry ?? [], refinedText: trimmed, image: image)
     }
 
-    /// A single OCR pass is enough for ordinary prose and most formulas, but
-    /// PaddleOCR-VL deliberately flattens tables in its generic OCR mode.
-    /// Probe those non-formula results with the native table prompt and only
-    /// accept a real two-dimensional table; otherwise retain generic OCR.
-    private func recognizeAutomatically(_ image: CGImage) async throws -> [OcrBlock] {
-        let raw = try await recognizeText(image, task: .text)
+    /// Vision's existing text pass supplies both the table gate and the
+    /// fallback text boxes. Run it alongside generic OCR, never a second time.
+    static func recognizeAutomatically(
+        _ image: CGImage,
+        recognizeText: (OcrTask) async throws -> String,
+        recognizeGeometry: @Sendable () async throws -> [OcrBlock],
+    ) async throws -> [OcrBlock] {
+        async let visionBlocks = try? recognizeGeometry()
+        let raw = try await recognizeText(.text)
+        try Task.checkCancellation()
         let fullImageRect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-        if let formula = Self.automaticFormula(from: raw) {
+        if let formula = automaticFormula(from: raw) {
             return [OcrBlock(rect: fullImageRect, text: formula, kind: .formula, confidence: 1.0)]
         }
 
-        let trimmed = Self.cleanRecognizedText(raw)
-        guard !trimmed.isEmpty else { throw OcrError.emptyResult }
-        if let markdown = Self.automaticMarkdownTable(from: raw) {
-            return [OcrBlock(rect: fullImageRect, text: markdown, kind: .table, confidence: 1.0)]
-        }
-
+        let trimmed = cleanRecognizedText(raw)
+        let geometry = await visionBlocks ?? []
         try Task.checkCancellation()
-        do {
-            let tableRaw = try await recognizeText(image, task: .table)
-            if let markdown = Self.automaticMarkdownTable(from: tableRaw) {
+        guard !trimmed.isEmpty || !geometry.isEmpty else { throw OcrError.emptyResult }
+        let layout = OcrTableLayout(geometry)
+        if layout.hasAlignedColumns, !looksLikeCodeOrLog(layout.rows) {
+            if let markdown = automaticMarkdownTable(from: raw, visualRows: layout.rows) {
                 return [OcrBlock(rect: fullImageRect, text: markdown, kind: .table, confidence: 1.0)]
             }
+            // A fenced source block is not a failed table recognition.
+            if !trimmed.hasPrefix("```"),
+               let markdown = try await probeTable(
+                   visualRows: layout.rows, plainText: trimmed.isEmpty ? nil : trimmed, recognizeText: recognizeText,
+               )
+            {
+                return [OcrBlock(rect: fullImageRect, text: markdown, kind: .table, confidence: 1.0)]
+            }
+        }
+        try Task.checkCancellation()
+        let ordered = OcrReadingOrder.sort(geometry, imageWidth: fullImageRect.width)
+        return trimmed.isEmpty ? ordered : align(visionBlocks: ordered, refinedText: trimmed, image: image)
+    }
+
+    private static func probeTable(
+        visualRows: [[String]],
+        plainText: String?,
+        recognizeText: (OcrTask) async throws -> String,
+    ) async throws -> String? {
+        try Task.checkCancellation()
+        do {
+            // Generic OCR often reads only part of a real table. Retry once
+            // when the source layout supports it, never on a plain crop.
+            let raw = try await recognizeText(.table)
+            try Task.checkCancellation()
+            return automaticMarkdownTable(from: raw, visualRows: visualRows, plainText: plainText)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
-            // Generic OCR already succeeded. A failed optional table probe
-            // must not discard usable text merely because auto mode is on.
             NSLog("AuraShot: automatic table probe failed; keeping plain OCR: \(error.localizedDescription)")
+            return nil
         }
+    }
 
-        let geometry = try? await VisionOcrEngine().recognize(image)
-        try Task.checkCancellation()
-        return Self.align(visionBlocks: geometry ?? [], refinedText: trimmed, image: image)
+    private static func looksLikeCodeOrLog(_ rows: [[String]]) -> Bool {
+        // Only use repeated, explicit source syntax as negative evidence.
+        // Sentence length or punctuation alone would reject description tables.
+        let assignment = #"^(?:(?:let|var|const)\s+[\p{L}_][\p{L}\p{N}_.]*\s*(?:[:=])|[\p{L}_][\p{L}\p{N}_.]*\s*=\s*[^=].*;\s*$)"#
+        let logLine = #"^\[?(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\]?\s+\[?(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL)\b"#
+        return rows.allSatisfy { row in
+            let line = row.joined(separator: " ")
+            return line.range(of: assignment, options: .regularExpression) != nil
+                || line.range(of: logLine, options: .regularExpression) != nil
+        }
     }
 
     /// Generic OCR emits display-math delimiters or a leading TeX command for
@@ -541,26 +579,18 @@ final class MllmOcrEngine: OcrEngine, @unchecked Sendable {
         return source.hasPrefix("\\") && hasMathSyntax ? cleaned : nil
     }
 
-    /// The table prompt may wrap a plain paragraph in one cell. Auto mode only
-    /// promotes output with at least two rows and two columns; manual table
-    /// mode remains available for genuinely one-dimensional tables.
-    static func automaticMarkdownTable(from text: String) -> String? {
-        guard let markdown = try? markdownTable(from: text) else { return nil }
-        let rows = markdown.components(separatedBy: "\n")
-        guard rows.count >= 3, rows.allSatisfy({ markdownColumnCount($0) >= 2 }) else { return nil }
-        return markdown
-    }
-
-    private static func markdownColumnCount(_ line: String) -> Int {
-        var separators = 0
-        var previous: Character?
-        for character in line {
-            if character == "|", previous != "\\" {
-                separators += 1
-            }
-            previous = character
+    static func automaticMarkdownTable(from text: String, visualRows: [[String]], plainText: String? = nil) -> String? {
+        let source = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if source.hasPrefix("```") {
+            guard source.hasSuffix("```"), let firstLine = source.split(whereSeparator: \.isNewline).first,
+                  ["```", "```html", "```xml"].contains(firstLine.trimmingCharacters(in: .whitespaces).lowercased())
+            else { return nil }
         }
-        return max(0, separators - 1)
+        return OcrTableHTMLDecoder.markdown(
+            from: strippingCodeFence(source),
+            visualRows: visualRows,
+            plainText: plainText,
+        )
     }
 
     /// Converts model control tokens to user-visible plain text. In addition
@@ -967,8 +997,110 @@ final class MllmOcrEngine: OcrEngine, @unchecked Sendable {
     }
 }
 
-/// Small, strict XML reader for the single <table> fragment emitted by
-/// PaddleOCR-VL. It intentionally ignores prose before/after the table.
+/// Verify ordered text, not just the shape of the table. A character bag
+/// could approve swapped amounts or swallow a small caption in a large table.
+/// Normalization and comparison take linear time and preserve punctuation.
+private enum OcrTableTextEvidence {
+    private struct Row {
+        let cells: [String]
+        let compact: String
+        let numbers: [Substring]
+
+        init(_ parts: [String]) {
+            let normalized = parts.map(OcrTableTextEvidence.normalized)
+            cells = normalized.map { $0.filter { !$0.isWhitespace } }
+            compact = cells.joined()
+            numbers = normalized.flatMap { $0.split { !$0.isNumber } }
+        }
+    }
+
+    static func matches(tableRows: [[String]], visualRows: [[String]], plainText: String?) -> Bool {
+        let table = tableRows.map(Row.init).filter { !$0.compact.isEmpty }
+        let visual = visualRows.map(Row.init).filter { !$0.compact.isEmpty }
+        let tableText = table.map(\.compact).joined()
+        guard !tableText.isEmpty, !visual.isEmpty else { return false }
+
+        let exactVisualMatch: Bool
+        if table.count == visual.count {
+            let pairs = zip(table, visual)
+            guard pairs.allSatisfy({ tableRow, visualRow in
+                guard tableRow.numbers == visualRow.numbers else { return false }
+                // Compare cell boundaries when Vision saw the same number
+                // of separated cells. Otherwise it may have joined a pair.
+                let nonempty = tableRow.cells.filter { !$0.isEmpty }
+                if nonempty.count == visualRow.cells.count {
+                    return zip(nonempty, visualRow.cells).allSatisfy(resembles)
+                }
+                return resembles(tableRow.compact, visualRow.compact)
+            }) else { return false }
+            exactVisualMatch = pairs.allSatisfy { $0.compact == $1.compact }
+        } else {
+            // A visually wrapped row may have a different line count, but
+            // its text and numeric boundaries must still be accounted for.
+            guard tableText == visual.map(\.compact).joined(),
+                  table.flatMap(\.numbers) == visual.flatMap(\.numbers)
+            else { return false }
+            exactVisualMatch = true
+        }
+
+        guard let plainText else { return true }
+        let compact = normalized(plainText).filter { !$0.isWhitespace }
+        if compact == tableText {
+            return true
+        }
+        guard exactVisualMatch, !compact.isEmpty else { return false }
+
+        // Paddle's generic prompt sometimes returns only the header of a
+        // table. A prefix of complete rows is safe if Vision confirms all
+        // of the specialized result, including the rows missing from OCR.
+        var remaining = compact[...]
+        for row in table {
+            guard remaining.hasPrefix(row.compact) else { break }
+            remaining = remaining.dropFirst(row.compact.count)
+            if remaining.isEmpty {
+                return true
+            }
+        }
+        // Generic OCR may also read down columns. Check that exact order,
+        // rather than accepting arbitrary permutations of the same values.
+        let columnCount = table.map(\.cells.count).max() ?? 0
+        var columns = Array(repeating: "", count: columnCount)
+        for row in table {
+            for (column, cell) in row.cells.enumerated() {
+                columns[column].append(cell)
+            }
+        }
+        return compact == columns.joined()
+    }
+
+    private static func normalized(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+            .replacingOccurrences(of: "−", with: "-")
+    }
+
+    private static func resembles(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs {
+            return true
+        }
+        // Allow one letter of OCR noise on a substantial row, but never
+        // tolerate lost punctuation, a changed digit, or an omitted line.
+        guard lhs.count >= 8, rhs.count >= 8 else { return false }
+        var left = lhs[...]
+        var right = rhs[...]
+        while let first = left.first, first == right.first {
+            left = left.dropFirst()
+            right = right.dropFirst()
+        }
+        let leftLetter = left.first?.isLetter == true
+        let rightLetter = right.first?.isLetter == true
+        return leftLetter && left.dropFirst() == right
+            || rightLetter && left == right.dropFirst()
+            || leftLetter && rightLetter && left.dropFirst() == right.dropFirst()
+    }
+}
+
+/// Decodes PaddleOCR-VL's HTML and native cell markers. Manual mode accepts
+/// a table fragment; automatic mode must account for the whole capture.
 private final class OcrTableHTMLDecoder: NSObject, XMLParserDelegate {
     private struct Cell {
         var text = ""
@@ -979,16 +1111,39 @@ private final class OcrTableHTMLDecoder: NSObject, XMLParserDelegate {
     private var rows: [[Cell]] = []
     private var currentRow: [Cell]?
     private var currentCell: Cell?
+    private var hasTextOutsideCells = false
 
-    static func markdown(from raw: String) -> String? {
+    static func markdown(from raw: String, visualRows: [[String]]? = nil, plainText: String? = nil) -> String? {
+        guard let rows = parseRows(raw, wholeOutput: visualRows != nil) else { return nil }
+        if let visualRows {
+            // Count nonempty source cells, not column spans or Markdown padding.
+            let populatedRows = rows.lazy.filter { row in
+                row.lazy.filter { $0.text.contains(where: { !$0.isWhitespace }) }.prefix(2).count == 2
+            }
+            guard populatedRows.prefix(2).count == 2 else { return nil }
+            guard OcrTableTextEvidence.matches(
+                tableRows: rows.map { $0.map(\.text) },
+                visualRows: visualRows,
+                plainText: plainText,
+            ) else { return nil }
+        }
+        return makeMarkdown(rows: rows, requiresExplicitColumns: visualRows != nil)
+    }
+
+    private static func parseRows(_ raw: String, wholeOutput: Bool) -> [[Cell]]? {
         guard let start = raw.range(of: "<table", options: .caseInsensitive) else {
-            return markdownFromCellMarkers(raw)
+            return rowsFromCellMarkers(raw, wholeOutput: wholeOutput)
         }
         guard let end = raw.range(
             of: "</table>",
             options: .caseInsensitive,
             range: start.upperBound ..< raw.endIndex,
         ) else { return nil }
+        if wholeOutput, !raw[..<start.lowerBound].allSatisfy(\.isWhitespace)
+            || !raw[end.upperBound...].allSatisfy(\.isWhitespace)
+        {
+            return nil
+        }
         var fragment = String(raw[start.lowerBound ..< end.upperBound])
         fragment = fragment.replacingOccurrences(
             of: #"(?i)<br\s*/?>"#,
@@ -1009,34 +1164,47 @@ private final class OcrTableHTMLDecoder: NSObject, XMLParserDelegate {
         let parser = XMLParser(data: data)
         parser.delegate = decoder
         parser.shouldResolveExternalEntities = false
-        guard parser.parse(), !decoder.rows.isEmpty else { return nil }
-        return makeMarkdown(rows: decoder.rows)
+        guard parser.parse(), !decoder.rows.isEmpty, !wholeOutput || !decoder.hasTextOutsideCells else { return nil }
+        return decoder.rows
     }
 
     /// PaddleOCR-VL 1.8 emits <fcel>cell<fcel>next<nl>... for many table
     /// crops instead of an HTML <table>. Every cell marker starts a new cell;
     /// <nl> ends the visual row. The marker variants are retained as boundaries
     /// even when the cell itself is empty.
-    private static func markdownFromCellMarkers(_ raw: String) -> String? {
+    private static func rowsFromCellMarkers(_ raw: String, wholeOutput: Bool) -> [[Cell]]? {
         let markerPattern = #"(?i)<(?:fcel|ecel|xcel|lcel|ucel)>"#
         guard raw.range(of: markerPattern, options: .regularExpression) != nil else { return nil }
-        let normalized = raw.replacingOccurrences(of: "▁", with: " ")
+        let separator: Character = "\u{1F}"
+        let delimited = raw.replacingOccurrences(of: "▁", with: " ")
+            .replacingOccurrences(of: markerPattern, with: String(separator), options: .regularExpression)
+        let fields = delimited.components(separatedBy: "<nl>")
+            .map { $0.split(separator: separator, omittingEmptySubsequences: false) }
         var rows: [[Cell]] = []
-        for line in normalized.components(separatedBy: "<nl>") {
-            guard line.range(of: markerPattern, options: .regularExpression) != nil else { continue }
-            let delimited = line.replacingOccurrences(
-                of: markerPattern,
-                with: "\u{1F}",
-                options: .regularExpression,
-            )
-            let fields = delimited.split(separator: "\u{1F}", omittingEmptySubsequences: false)
-            let cells = fields.dropFirst().map { Cell(text: String($0)) }
-            if !cells.isEmpty {
-                rows.append(cells)
+        var implicitCell: (text: String, columnCount: Int)?
+        for row in fields {
+            let prefix = row.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // Some Paddle outputs omit the very first marker. A following
+            // complete row must confirm the width, so an ordinary model
+            // preamble is not inserted as the first cell in manual mode.
+            if rows.isEmpty, row.count > 1, !prefix.isEmpty, !prefix.contains(where: \.isNewline) {
+                implicitCell = (prefix, row.count)
+            } else if wholeOutput, !prefix.isEmpty {
+                return nil
+            }
+            if row.count > 1 {
+                rows.append(row.dropFirst().map { Cell(text: String($0)) })
             }
         }
         guard !rows.isEmpty else { return nil }
-        return makeMarkdown(rows: rows)
+        if let implicitCell {
+            if rows.dropFirst().contains(where: { $0.count == implicitCell.columnCount }) {
+                rows[0].insert(Cell(text: implicitCell.text), at: 0)
+            } else if wholeOutput {
+                return nil
+            }
+        }
+        return rows
     }
 
     func parser(
@@ -1052,13 +1220,11 @@ private final class OcrTableHTMLDecoder: NSObject, XMLParserDelegate {
                 currentRow = []
             }
         case "td", "th":
-            let attributes = Dictionary(
-                uniqueKeysWithValues: attributeDict.map { ($0.key.lowercased(), $0.value) },
-            )
-            currentCell = Cell(
-                rowSpan: min(100, max(1, Int(attributes["rowspan"] ?? "") ?? 1)),
-                colSpan: min(100, max(1, Int(attributes["colspan"] ?? "") ?? 1)),
-            )
+            func span(_ name: String) -> Int {
+                let value = attributeDict[name] ?? attributeDict.first { $0.key.lowercased() == name }?.value
+                return min(100, max(1, Int(value ?? "") ?? 1))
+            }
+            currentCell = Cell(rowSpan: span("rowspan"), colSpan: span("colspan"))
         case "br":
             currentCell?.text.append("\n")
         default:
@@ -1067,7 +1233,22 @@ private final class OcrTableHTMLDecoder: NSObject, XMLParserDelegate {
     }
 
     func parser(_: XMLParser, foundCharacters string: String) {
-        currentCell?.text.append(string)
+        appendText(string)
+    }
+
+    func parser(_: XMLParser, foundCDATA data: Data) {
+        if let text = String(data: data, encoding: .utf8) {
+            appendText(text)
+        }
+    }
+
+    private func appendText(_ text: String) {
+        if currentCell != nil {
+            currentCell?.text.append(text)
+        } else if !hasTextOutsideCells, text.contains(where: { !$0.isWhitespace }) {
+            // Captions and unit annotations cannot be dropped in auto mode.
+            hasTextOutsideCells = true
+        }
     }
 
     func parser(
@@ -1093,7 +1274,8 @@ private final class OcrTableHTMLDecoder: NSObject, XMLParserDelegate {
         }
     }
 
-    private static func makeMarkdown(rows: [[Cell]]) -> String? {
+    private static func makeMarkdown(rows: [[Cell]], requiresExplicitColumns: Bool) -> String? {
+        guard rows.count <= 256 else { return nil }
         // A carried span occupies its column in subsequent rows. Dictionary
         // presence (not text emptiness) marks occupancy, so genuinely blank
         // cells and merged-cell continuation cells retain their positions.
@@ -1108,6 +1290,7 @@ private final class OcrTableHTMLDecoder: NSObject, XMLParserDelegate {
                     while values[column] != nil {
                         column += 1
                     }
+                    guard column + cell.colSpan <= 100 else { return nil }
                     for offset in 0 ..< cell.colSpan {
                         if values[column + offset] != nil {
                             column += offset + 1
@@ -1137,12 +1320,12 @@ private final class OcrTableHTMLDecoder: NSObject, XMLParserDelegate {
                 }
             }
             grid.append(values)
-            if grid.count > 256 {
-                return nil
-            }
         }
         let columnCount = (grid.compactMap { $0.keys.max() }.max() ?? -1) + 1
-        guard (1 ... 100).contains(columnCount) else { return nil }
+        guard columnCount > 0 else { return nil }
+        // A missing cell could be interior, not trailing. Auto mode must
+        // not shift a value into the wrong column by guessing where to pad.
+        guard !requiresExplicitColumns || grid.allSatisfy({ $0.count == columnCount }) else { return nil }
         let table = grid.map { values in
             (0 ..< columnCount).map { escape(values[$0] ?? "") }
         }
