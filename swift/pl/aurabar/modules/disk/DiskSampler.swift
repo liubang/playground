@@ -8,8 +8,7 @@ enum DiskSampler {
     /// (read, write) bytes since boot, summed across every
     /// IOBlockStorageDriver (internal + external disks). Each driver
     /// publishes a "Statistics" dictionary with cumulative "Bytes (Read)"
-    /// / "Bytes (Write)" counters. nil only when no driver reports at
-    /// all — never on a real Mac with storage attached.
+    /// / "Bytes (Write)" counters. nil when no driver reports both counters.
     static func bytes() -> (read: UInt64, write: UInt64)? {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(
@@ -26,10 +25,12 @@ enum DiskSampler {
             defer { IOObjectRelease(service) }
             guard let stats = IORegistryEntryCreateCFProperty(
                 service, "Statistics" as CFString, kCFAllocatorDefault, 0,
-            )?.takeRetainedValue() as? [String: Any] else { continue }
+            )?.takeRetainedValue() as? [String: Any],
+                let readBytes = stats["Bytes (Read)"] as? NSNumber,
+                let writtenBytes = stats["Bytes (Write)"] as? NSNumber else { continue }
             found = true
-            read += (stats["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
-            write += (stats["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
+            read += readBytes.uint64Value
+            write += writtenBytes.uint64Value
         }
         return found ? (read, write) : nil
     }
@@ -64,7 +65,7 @@ enum DiskSampler {
         return VolumeInfo(
             name: values.volumeName ?? "Macintosh HD",
             total: UInt64(total),
-            available: UInt64(available),
+            available: min(UInt64(available), UInt64(total)),
         )
     }
 }

@@ -1,103 +1,73 @@
 import SwiftUI
 
-/// The disk popover: read/write rates with a dual sparkline (network
-/// widget's layout, drive's semantics), and the boot volume's usage
-/// with a fill bar.
 struct DiskPopover: View, StatsPopoverContent {
     @ObservedObject var store: DiskStore
     @AppStorage("themePreference") var themePreference = ThemePreference.system.rawValue
     @AppStorage(ThemeKind.key) var themeKind = ThemeKind.everforest.rawValue
-    // Feeds the theme accent override; subscribing re-renders on change.
     @AppStorage(AccentColor.key) var accentHex = ""
     @Environment(\.colorScheme) var colorScheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ratesCard
-            if let volume = store.volume {
-                volumeCard(volume)
-            }
-            StatsFooter()
+        PerformancePopover(title: "磁盘", symbol: "internaldrive", destination: .storage) {
+            volumeCard
+            TransferOverview(metric: .disk, readings: store.transfer)
         }
-        .padding(12)
-        .frame(width: 316)
-        .foregroundStyle(theme.textPrimary)
-        .background(theme.background)
         .environment(\.theme, theme)
         .preferredColorScheme(pinnedColorScheme)
     }
 
-    private var ratesCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private var volumeCard: some View {
+        let volume = store.volume
+        let available = volume.map { Formatters.storageAmount($0.available) }
+        let total = volume.map { Formatters.storageAmount($0.total) }
+        let used = volume.map { Formatters.storageAmount($0.used) }
+        let fraction = volume.map { Double($0.used) / Double($0.total) }
+        return PerformanceOverview {
             HStack {
-                Label("磁盘", systemImage: "internaldrive")
-                    .font(.caption)
-                    .foregroundStyle(theme.textSecondary)
+                Text("启动卷")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
-                HStack(spacing: 8) {
-                    Text("W \(Formatters.rate(store.writeRate))")
-                        .foregroundStyle(theme.orange)
-                    Text("R \(Formatters.rate(store.readRate))")
-                        .foregroundStyle(theme.accent)
-                }
-                .font(.system(.callout, design: .rounded))
-                .monospacedDigit()
-                .contentTransition(.numericText())
-            }
-            TimeSeriesChart(
-                series: [
-                    TimeSeriesChart.Series(color: theme.accent, values: store.readHistory, fill: true),
-                    TimeSeriesChart.Series(color: theme.orange, values: store.writeHistory),
-                ],
-                maxY: store.chartYMax,
-                yLabel: { Formatters.rate($0) },
-                xLabels: chartTimeLabels(count: store.readHistory.count),
-                accessibilityLabel: "磁盘读写速率趋势图",
-                accessibilityValue: "读取 \(Formatters.rate(store.readRate))每秒，写入 \(Formatters.rate(store.writeRate))每秒",
-            )
-        }
-        .cardStyle()
-    }
-
-    private func volumeCard(_ volume: DiskSampler.VolumeInfo) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label(volume.name, systemImage: "internaldrive.fill")
-                    .font(.caption)
-                    .foregroundStyle(theme.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                Text(Formatters.usagePair(volume.used, volume.total))
-                    .font(.system(.callout, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(theme.textPrimary)
-            }
-            let fraction = Double(volume.used) / Double(max(volume.total, 1))
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(theme.background)
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [theme.aqua, theme.orange],
-                                startPoint: .leading,
-                                endPoint: .trailing,
-                            ),
-                        )
-                        .frame(width: geo.size.width * fraction)
+                if let name = volume?.name {
+                    Text(name)
+                        .font(.caption)
+                        .foregroundStyle(theme.statsSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(name)
                 }
             }
-            .frame(height: 5)
-            .animation(.easeInOut(duration: 0.3), value: fraction)
-            HStack {
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("可用空间")
+                        .font(.caption)
+                        .foregroundStyle(theme.statsSecondary)
+                        .accessibilityHidden(true)
+                    PerformanceReading(value: available?.number, suffix: available?.unit ?? "")
+                        .accessibilityLabel("可用空间")
+                        .accessibilityValue(available.map { "\($0.number) \($0.unit)" } ?? "暂时无法读取容量")
+                }
                 Spacer()
-                Text("可用 \(Formatters.bytes(volume.available))")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(theme.textSecondary)
+                PerformanceDetail(
+                    title: "总容量",
+                    value: total.map { "\($0.number) \($0.unit)" } ?? "—",
+                    alignment: .trailing,
+                )
+                .padding(.bottom, 5)
             }
+            PerformanceBar(fraction: fraction ?? 0, color: theme.accent)
+                .help("已用比例。可用空间包含 macOS 可以回收的空间。")
+            HStack {
+                Text(used.map { "已用 \($0.number) \($0.unit)" } ?? "暂时无法读取容量")
+                Spacer()
+                if let fraction {
+                    Text(Formatters.percent(fraction * 100))
+                }
+            }
+            .font(.caption)
+            .monospacedDigit()
+            .foregroundStyle(theme.statsSecondary)
+            .accessibilityElement(children: .combine)
         }
-        .cardStyle()
     }
 }

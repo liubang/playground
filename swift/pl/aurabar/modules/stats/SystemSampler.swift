@@ -83,6 +83,23 @@ enum SystemSampler {
 
     // MARK: - Memory
 
+    /// The kernel exposes the same levels as Dispatch memory-pressure events.
+    enum MemoryPressure: UInt32 {
+        case normal = 1
+        case warning = 2
+        case critical = 4
+    }
+
+    /// Read the current level even if AuraBar hasn't seen a pressure transition yet.
+    static func memoryPressure() -> MemoryPressure? {
+        var level: UInt32 = 0
+        var size = MemoryLayout<UInt32>.size
+        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0,
+              size == MemoryLayout<UInt32>.size
+        else { return nil }
+        return MemoryPressure(rawValue: level)
+    }
+
     /// Estimate of Activity Monitor's Memory Used, excluding reclaimable file cache.
     struct MemoryBreakdown {
         let app: UInt64
@@ -219,13 +236,14 @@ enum SystemSampler {
     // MARK: - Interface info
 
     /// Snapshot of one active network interface for the connection card.
-    struct InterfaceInfo {
+    struct InterfaceInfo: Identifiable, Equatable, Sendable {
         enum Kind {
             case wifi
             case ethernet
-            case other
         }
 
+        /// BSD interface name, stable when IPs or the default route change.
+        var id: String
         var kind: Kind
         /// SSID on Wi-Fi (nil without location permission — macOS 14
         /// treats SSID as location privacy), or the localized interface
@@ -233,10 +251,8 @@ enum SystemSampler {
         var title: String
         /// dBm, Wi-Fi only.
         var rssi: Int?
-        /// Link rate in Mbps, Wi-Fi only.
-        var transmitRate: Double?
         /// IPv4 of this interface.
-        var localIP: String?
+        var localIP: String
         /// True when this interface carries the default IPv4 route —
         /// on a Mac with both Wi-Fi and ethernet up, service order
         /// decides, and it isn't necessarily Wi-Fi.
@@ -246,9 +262,9 @@ enum SystemSampler {
     /// All interfaces with a live IPv4 address, ordered with the
     /// default-route one first. Virtual interfaces (utun, bridge,
     /// awdl/llw, Thunderbolt bridge members) are excluded.
-    static func activeInterfaces() -> [InterfaceInfo] {
+    static func activeInterfaces() -> [InterfaceInfo]? {
+        guard let ipv4 = ipv4Addresses() else { return nil }
         let primary = primaryInterfaceName()
-        let ipv4 = ipv4Addresses()
         let wifi = CWWiFiClient.shared().interface()
         var result: [InterfaceInfo] = []
 
@@ -256,19 +272,19 @@ enum SystemSampler {
             if let wifi, name == wifi.interfaceName {
                 // ssid() returns nil when the app lacks location permission.
                 result.append(InterfaceInfo(
+                    id: name,
                     kind: .wifi,
                     title: wifi.ssid() ?? "Wi-Fi",
                     rssi: wifi.rssiValue(),
-                    transmitRate: wifi.transmitRate(),
                     localIP: ip,
                     isPrimary: name == primary,
                 ))
             } else {
                 result.append(InterfaceInfo(
+                    id: name,
                     kind: .ethernet,
                     title: interfaceDisplayName(for: name) ?? "以太网",
                     rssi: nil,
-                    transmitRate: nil,
                     localIP: ip,
                     isPrimary: name == primary,
                 ))
@@ -307,9 +323,9 @@ enum SystemSampler {
     /// BSD name → IPv4 for every up-and-running non-loopback interface.
     /// Virtual interfaces that don't count as a "connection" are
     /// filtered out by name prefix.
-    private static func ipv4Addresses() -> [String: String] {
+    private static func ipv4Addresses() -> [String: String]? {
         var addrs: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&addrs) == 0 else { return [:] }
+        guard getifaddrs(&addrs) == 0 else { return nil }
         defer { freeifaddrs(addrs) }
 
         let virtualPrefixes = ["lo", "utun", "bridge", "awdl", "llw", "anpi", "vmnet"]
@@ -342,30 +358,56 @@ enum SystemSampler {
 
     // MARK: - Network
 
-    /// Cumulative received/transmitted bytes across all interfaces except
-    /// the loopback. Note ifi_obytes/ifi_ibytes are 32-bit counters that
-    /// wrap; the store treats a decreasing sample as a wrap and skips it.
-    static func networkBytes() -> (rx: UInt64, tx: UInt64) {
-        var addrs: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&addrs) == 0 else { return (0, 0) }
-        defer { freeifaddrs(addrs) }
+    /// NET_RT_IFLIST2 provides 64-bit byte counters. The 32-bit fields in
+    /// getifaddrs roll over every 4 GiB, even during ordinary downloads.
+    static func networkBytes() -> TransferCounters? {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        let count = UInt32(mib.count)
+        for _ in 0 ..< 2 {
+            var length = 0
+            guard sysctl(&mib, count, nil, &length, nil, 0) == 0, length > 0 else { return nil }
+            var buffer = Data(count: length)
+            let result = buffer.withUnsafeMutableBytes { bytes in
+                sysctl(&mib, count, bytes.baseAddress, &length, nil, 0)
+            }
+            if result != 0 {
+                // An interface may have appeared between the sizing and data calls.
+                if errno == ENOMEM {
+                    continue
+                }
+                return nil
+            }
+            return buffer.withUnsafeBytes { bytes in
+                networkCounters(in: UnsafeRawBufferPointer(rebasing: bytes.prefix(length)))
+            }
+        }
+        return nil
+    }
 
+    static func networkCounters(in bytes: UnsafeRawBufferPointer) -> TransferCounters? {
+        var offset = 0
         var rx: UInt64 = 0
         var tx: UInt64 = 0
-        var seen = Set<String>()
-        var ptr = addrs
-        while let iface = ptr?.pointee {
-            defer { ptr = iface.ifa_next }
-            guard let addr = iface.ifa_addr,
-                  Int32(addr.pointee.sa_family) == AF_LINK,
-                  let data = iface.ifa_data else { continue }
-            let name = String(cString: iface.ifa_name)
-            guard name != "lo0", !seen.contains(name) else { continue }
-            seen.insert(name)
-            let counters = data.assumingMemoryBound(to: if_data.self).pointee
-            rx += UInt64(counters.ifi_ibytes)
-            tx += UInt64(counters.ifi_obytes)
+        var sources = Set<UInt16>()
+        while offset < bytes.count {
+            // All routing messages start with native UInt16 length, version and type.
+            guard bytes.count - offset >= 4 else { return nil }
+            let length = Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+            guard length >= 4, length <= bytes.count - offset else { return nil }
+            defer { offset += length }
+            guard bytes[offset + 2] == RTM_VERSION, bytes[offset + 3] == RTM_IFINFO2 else { continue }
+            guard length >= MemoryLayout<if_msghdr2>.size else { return nil }
+            let interface = bytes.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
+            guard interface.ifm_flags & IFF_LOOPBACK == 0,
+                  sources.insert(interface.ifm_index).inserted
+            else { continue }
+            let (nextRX, rxOverflow) = rx.addingReportingOverflow(interface.ifm_data.ifi_ibytes)
+            let (nextTX, txOverflow) = tx.addingReportingOverflow(interface.ifm_data.ifi_obytes)
+            guard !rxOverflow, !txOverflow else { return nil }
+            rx = nextRX
+            tx = nextTX
         }
-        return (rx, tx)
+        guard !sources.isEmpty else { return nil }
+        return TransferCounters(incoming: rx, outgoing: tx, sourceIDs: sources)
     }
 }

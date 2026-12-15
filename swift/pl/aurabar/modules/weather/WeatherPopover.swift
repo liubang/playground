@@ -299,8 +299,6 @@ struct WeatherPopover: View {
                     }
                 }
             }
-            // Same height as the Canvas-based TimeSeriesChart in the
-            // stats popovers — one chart rhythm across the app.
             .frame(height: 78)
         }
         .cardStyle()

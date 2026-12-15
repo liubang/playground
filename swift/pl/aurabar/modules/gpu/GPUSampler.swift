@@ -13,9 +13,8 @@ struct GPUInfo: Equatable, Sendable {
     var memoryUsed: UInt64?
 }
 
-/// Reads the primary GPU through IOKit's IOAccelerator class. Every Mac
-/// exposes at least one accelerator and each publishes a
-/// "PerformanceStatistics" dictionary; its keys vary by vendor:
+/// Reads the first GPU with usable metrics through IOKit's IOAccelerator
+/// class. The "PerformanceStatistics" dictionary's keys vary by vendor:
 /// - Apple (AGXAccelerator*): "Device Utilization %",
 ///   "In use system memory" / "Alloc system memory" (bytes, unified memory)
 /// - Intel: "Utilization %"
@@ -53,7 +52,7 @@ enum GPUSampler {
     /// uses; discrete GPUs can exceed 100, clamped by the caller.
     private static func utilization(from stats: [String: Any]) -> Double? {
         for key in ["Device Utilization %", "Utilization %", "GPU Activity(%)"] {
-            if let value = (stats[key] as? NSNumber)?.doubleValue {
+            if let value = (stats[key] as? NSNumber)?.doubleValue, value.isFinite, value >= 0 {
                 return value
             }
         }
@@ -65,8 +64,8 @@ enum GPUSampler {
     /// Activity Monitor reading; desktop GPUs may expose neither.
     private static func memory(from stats: [String: Any]) -> UInt64? {
         for key in ["In use system memory", "Alloc system memory"] {
-            if let value = (stats[key] as? NSNumber)?.uint64Value {
-                return value
+            if let value = (stats[key] as? NSNumber)?.int64Value, value >= 0 {
+                return UInt64(value)
             }
         }
         return nil

@@ -7,19 +7,29 @@ import IOKit.ps
 /// Battery snapshot from IOKit power sources plus the smart-battery
 /// registry entry (cycle count, design vs. max capacity).
 struct BatteryInfo: Equatable, Sendable {
+    enum PowerState {
+        case charging
+        case charged
+        case externalPower
+        case batteryPower
+    }
+
     /// 0-100.
     var percentage: Int
-    var isCharging: Bool
-    var onAC: Bool
-    /// Minutes to full when charging, to empty when discharging.
+    var powerState: PowerState
+    /// Minutes to full when charging, to empty on battery power.
     var timeRemaining: Int?
     var cycleCount: Int?
     /// 0...1, max capacity over design capacity.
     var health: Double?
+
+    var isCharging: Bool {
+        powerState == .charging
+    }
 }
 
 /// Reads the internal battery via IOPowerSources and IORegistry. Returns
-/// nil on machines without a battery (Mac mini, Mac Studio…).
+/// nil when no usable internal battery data is available.
 enum BatterySampler {
     static func info() -> BatteryInfo? {
         guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -28,38 +38,15 @@ enum BatterySampler {
             return nil
         }
 
-        var info = BatteryInfo(
-            percentage: 0,
-            isCharging: false,
-            onAC: false,
-            timeRemaining: nil,
-            cycleCount: nil,
-            health: nil,
-        )
-        var found = false
+        var battery: BatteryInfo?
         for source in sources {
-            guard let desc = IOPSGetPowerSourceDescription(blob, source)?
-                .takeUnretainedValue() as? [String: Any],
-                let type = desc[kIOPSTypeKey] as? String,
-                type == kIOPSInternalBatteryType else { continue }
-            found = true
-            let current = desc[kIOPSCurrentCapacityKey] as? Int ?? 0
-            let maxCap = max(desc[kIOPSMaxCapacityKey] as? Int ?? 100, 1)
-            info.percentage = Int((Double(current) / Double(maxCap) * 100).rounded())
-            info.isCharging = desc[kIOPSIsChargingKey] as? Bool ?? false
-            info.onAC = (desc[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
-            // kIOPSTimeToFullKey / kIOPSTimeToEmptyKey are CFSTR macros
-            // Swift doesn't import — use the literal keys.
-            if info.isCharging {
-                let minutes = desc["TimeToFull"] as? Int
-                info.timeRemaining = (minutes ?? 0) > 0 ? minutes : nil
-            } else {
-                let minutes = desc["TimeToEmpty"] as? Int
-                info.timeRemaining = (minutes ?? 0) > 0 ? minutes : nil
-            }
+            guard let description = IOPSGetPowerSourceDescription(blob, source)?.takeUnretainedValue() as? [String: Any],
+                  let snapshot = powerSource(description)
+            else { continue }
+            battery = snapshot
             break
         }
-        guard found else { return nil }
+        guard var info = battery else { return nil }
 
         // Cycle count and design capacity live in the registry entry.
         let service = IOServiceGetMatchingService(
@@ -71,7 +58,9 @@ enum BatterySampler {
             if IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
                let dict = props?.takeRetainedValue() as? [String: Any]
             {
-                info.cycleCount = dict["CycleCount"] as? Int
+                if let cycles = dict["CycleCount"] as? Int, cycles >= 0 {
+                    info.cycleCount = cycles
+                }
                 // Health = current max charge / design capacity. On modern
                 // Macs MaxCapacity is a *percentage*, not mAh — the mAh
                 // figures live in AppleRawMaxCapacity /
@@ -79,13 +68,43 @@ enum BatterySampler {
                 let design = dict["DesignCapacity"] as? Int
                 let rawMax = dict["AppleRawMaxCapacity"] as? Int
                     ?? dict["NominalChargeCapacity"] as? Int
-                if let design, design > 0, let rawMax {
+                if let design, design > 0, let rawMax, rawMax > 0 {
                     info.health = min(Double(rawMax) / Double(design), 1)
                 }
             }
             IOObjectRelease(service)
         }
         return info
+    }
+
+    static func powerSource(_ description: [String: Any]) -> BatteryInfo? {
+        guard (description[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType,
+              (description[kIOPSIsPresentKey] as? Bool) != false,
+              let current = description[kIOPSCurrentCapacityKey] as? Int, current >= 0,
+              let maximum = description[kIOPSMaxCapacityKey] as? Int, maximum > 0,
+              let source = description[kIOPSPowerSourceStateKey] as? String,
+              source == kIOPSACPowerValue || source == kIOPSBatteryPowerValue
+        else { return nil }
+
+        let percentage = Int((Double(min(current, maximum)) / Double(maximum) * 100).rounded())
+        let powerState: BatteryInfo.PowerState
+        let minutes: Int?
+        if (description[kIOPSIsChargingKey] as? Bool) == true {
+            powerState = .charging
+            minutes = description[kIOPSTimeToFullChargeKey] as? Int
+        } else if source == kIOPSACPowerValue {
+            let charged = (description[kIOPSIsChargedKey] as? Bool) ?? (percentage == 100)
+            powerState = charged ? .charged : .externalPower
+            minutes = nil
+        } else {
+            powerState = .batteryPower
+            minutes = description[kIOPSTimeToEmptyKey] as? Int
+        }
+        return BatteryInfo(
+            percentage: percentage,
+            powerState: powerState,
+            timeRemaining: minutes.flatMap { $0 >= 0 ? $0 : nil },
+        )
     }
 }
 
@@ -308,6 +327,7 @@ final class BatteryStore: ObservableObject {
     }
 
     private func refresh() {
+        // A newly reinserted status item also needs the unchanged snapshot.
         info = BatterySampler.info()
     }
 

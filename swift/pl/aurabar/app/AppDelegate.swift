@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visibilityKey: String,
         store: some VisibilityDriven,
         content: some View,
+        onPopoverVisibilityChange: ((Bool) -> Void)? = nil,
     ) -> StatusItemController {
         let item = StatusItemController(
             autosaveName: autosaveName,
@@ -32,7 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.observeStatusItemVisibility { [weak store] visible in
             store?.statusItemVisibilityChanged(visible)
         }
-        item.onPopoverVisibilityChange = { [weak store] open in
+        item.onPopoverVisibilityChange = onPopoverVisibilityChange ?? { [weak store] open in
             store?.popoverVisibilityChanged(open)
         }
         return item
@@ -112,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store: stats,
             content: CPUPopover(store: stats),
         )
-        cpuItem.bindLabel(to: stats.$cpuUsage) { button, usage in
+        cpuItem.bindLabel(to: stats.$cpu.map(\.usage)) { button, usage in
             guard let button else { return }
             let value = usage.map { "\(Int(($0 * 100).rounded()))%" } ?? "--"
             button.image = StatsGlyphs.makeCPU(fraction: usage ?? 0, value: value)
@@ -145,14 +146,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             visibilityKey: ModuleVisibility.networkKey,
             store: stats,
             content: NetworkPopover(store: stats),
+            onPopoverVisibilityChange: { [weak stats] in stats?.networkPopoverVisibilityChanged($0) },
         )
-        networkItem.bindLabel(to: stats.$downRate.combineLatest(stats.$upRate)) { button, rates in
+        networkItem.bindLabel(to: stats.$networkTransfer.map(\.rates)) { button, rates in
             guard let button else { return }
-            let (down, up) = rates
-            button.image = StatsGlyphs.makeNetwork(up: up, down: down)
+            button.image = StatsGlyphs.makeNetwork(rates: rates)
             button.imagePosition = .imageOnly
             button.title = ""
-            button.toolTip = "\u{2191}\(Formatters.rate(up))/s \u{2193}\(Formatters.rate(down))/s"
+            button.toolTip = rates.map {
+                "下行 \(Formatters.rate($0.incoming, expanded: true)) · 上行 \(Formatters.rate($0.outgoing, expanded: true))"
+            } ?? "暂无网络速率"
         }
         networkController = networkItem
 
@@ -166,15 +169,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store: gpu,
             content: GPUPopover(store: gpu),
         )
-        gpuItem.bindLabel(to: gpu.$usage) { button, usage in
+        gpuItem.bindLabel(to: gpu.$readings.map(\.info?.utilization)) { button, usage in
             guard let button else { return }
-            button.image = StatsGlyphs.makeGPU(
-                fraction: usage,
-                value: "\(Int((usage * 100).rounded()))%",
-            )
+            let value = usage.map { "\(Int(($0 * 100).rounded()))%" }
+            button.image = StatsGlyphs.makeGPU(fraction: usage ?? 0, value: value ?? "—")
             button.imagePosition = .imageOnly
             button.title = ""
-            button.toolTip = "GPU：\(Int((usage * 100).rounded()))%"
+            button.toolTip = value.map { "GPU：\($0)" } ?? "暂无 GPU 读数"
         }
         gpuController = gpuItem
 
@@ -187,13 +188,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store: disk,
             content: DiskPopover(store: disk),
         )
-        diskItem.bindLabel(to: disk.$readRate.combineLatest(disk.$writeRate)) { button, rates in
+        diskItem.bindLabel(to: disk.$transfer.map(\.rates)) { button, rates in
             guard let button else { return }
-            let (read, write) = rates
-            button.image = StatsGlyphs.makeDisk(read: read, write: write)
+            button.image = StatsGlyphs.makeDisk(rates: rates)
             button.imagePosition = .imageOnly
             button.title = ""
-            button.toolTip = "写入 \(Formatters.rate(write))/s · 读取 \(Formatters.rate(read))/s"
+            button.toolTip = rates.map {
+                "读取 \(Formatters.rate($0.incoming, expanded: true)) · 写入 \(Formatters.rate($0.outgoing, expanded: true))"
+            } ?? "暂无磁盘读写速率"
         }
         diskController = diskItem
 

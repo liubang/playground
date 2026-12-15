@@ -203,11 +203,11 @@ enum StatsGlyphs {
     /// Two value lines (up over down) — no leading glyph, the ↑/↓ in the
     /// text already say it. A direction with no traffic right now (<1K/s)
     /// is dimmed.
-    static func makeNetwork(up: Double, down: Double) -> NSImage {
-        let upText = "↑\(Formatters.rate(up))"
-        let downText = "↓\(Formatters.rate(down))"
-        let upAttrs = valueAttributes(size: 8.5, dimmed: up < 1024)
-        let downAttrs = valueAttributes(size: 8.5, dimmed: down < 1024)
+    static func makeNetwork(rates: TransferReadings.Rates?) -> NSImage {
+        let upText = "↑\(rates.map { Formatters.rate($0.outgoing) } ?? "—")"
+        let downText = "↓\(rates.map { Formatters.rate($0.incoming) } ?? "—")"
+        let upAttrs = valueAttributes(size: 8.5, dimmed: (rates?.outgoing ?? 0) < 1024)
+        let downAttrs = valueAttributes(size: 8.5, dimmed: (rates?.incoming ?? 0) < 1024)
         // Fixed width from the widest possible text. That is "↑99.9M",
         // not "↑888M": rates between 10 and 99.9 of a unit keep one
         // decimal ("36.2M"), and the dot makes that shape ~3pt wider
@@ -236,12 +236,12 @@ enum StatsGlyphs {
     /// language (Activity Monitor) rather than a borrowed network
     /// metaphor. Direction letters render dim like the captions;
     /// a direction idling below 1K/s dims its value too.
-    static func makeDisk(read: Double, write: Double) -> NSImage {
-        let writeText = Formatters.rate(write)
-        let readText = Formatters.rate(read)
+    static func makeDisk(rates: TransferReadings.Rates?) -> NSImage {
+        let writeText = rates.map { Formatters.rate($0.outgoing) } ?? "—"
+        let readText = rates.map { Formatters.rate($0.incoming) } ?? "—"
         let letterAttrs = valueAttributes(size: 8.5, dimmed: true)
-        let writeAttrs = valueAttributes(size: 8.5, dimmed: write < 1024)
-        let readAttrs = valueAttributes(size: 8.5, dimmed: read < 1024)
+        let writeAttrs = valueAttributes(size: 8.5, dimmed: (rates?.outgoing ?? 0) < 1024)
+        let readAttrs = valueAttributes(size: 8.5, dimmed: (rates?.incoming ?? 0) < 1024)
         let letterWidth = textWidth("W ", letterAttrs)
         // Fixed value column from the widest rate shape — "99.9M", not
         // "888M": rates between 10 and 99.9 of a unit keep one decimal

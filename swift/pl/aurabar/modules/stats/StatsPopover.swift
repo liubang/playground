@@ -23,401 +23,367 @@ extension StatsPopoverContent {
     }
 }
 
-/// The CPU popover: big percentage with a usage sparkline, and a
-/// per-core bar breakdown.
 struct CPUPopover: View, StatsPopoverContent {
     @ObservedObject var store: SystemStatsStore
     @AppStorage("themePreference") var themePreference = ThemePreference.system.rawValue
     @AppStorage(ThemeKind.key) var themeKind = ThemeKind.everforest.rawValue
-    // Feeds the theme accent override; subscribing re-renders on change.
     @AppStorage(AccentColor.key) var accentHex = ""
     @Environment(\.colorScheme) var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showsCores = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            usageCard
-            if !store.perCoreUsage.isEmpty {
-                perCoreCard
+        PerformancePopover(title: "CPU", symbol: "cpu") {
+            PerformanceOverview {
+                UtilizationHeadline(
+                    title: "整机使用率",
+                    accessibilityTitle: "整机 CPU 使用率",
+                    usage: store.cpu.usage,
+                    peak: store.cpu.peak,
+                    emptyMessage: "正在采样 CPU…",
+                )
+                TimeSeriesChart(
+                    series: [.init(color: theme.accent, points: store.cpu.trend, fill: true)],
+                    maxY: 1,
+                    scaleLabel: "100%",
+                    accessibilityLabel: "最近 \(StatsTrend.windowMinutes) 分钟 CPU 使用率趋势",
+                    emptyMessage: "正在采样 CPU…",
+                )
+                .help("整机使用率约每 2 秒采样，纵轴固定为 0–100%。")
+                Divider().overlay(theme.cardBorder.opacity(0.65))
+                coreDisclosure
+                if showsCores, !store.cpu.perCore.isEmpty {
+                    coreGrid.transition(.opacity)
+                }
             }
-            topProcessesCard
-            StatsFooter(cadenceLabel: "整机约 2s · 进程约 4s")
+            ProcessLeaderboard(metric: .cpu, ranking: store.topCPU)
         }
-        .padding(12)
-        .frame(width: 316)
-        .foregroundStyle(theme.textPrimary)
-        .background(theme.background)
         .environment(\.theme, theme)
         .preferredColorScheme(pinnedColorScheme)
     }
 
-    private var usageCard: some View {
-        let value = store.cpuUsage.map { "\(Int(($0 * 100).rounded()))%" } ?? "--"
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label("CPU", systemImage: "cpu")
-                    .font(.caption)
-                    .foregroundStyle(theme.textSecondary)
+    private var coreDisclosure: some View {
+        let count = store.cpu.perCore.count
+        return Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.20)) { showsCores.toggle() }
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "square.grid.2x2")
+                    .accessibilityHidden(true)
+                Text("每核心用量")
                 Spacer()
-                Text(value)
-                    .font(.system(.title3, design: .rounded).weight(.semibold))
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
+                if count > 0 {
+                    Text("\(count) 个逻辑核心")
+                        .monospacedDigit()
+                }
+                Image(systemName: showsCores ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .accessibilityHidden(true)
             }
-            TimeSeriesChart(
-                series: [TimeSeriesChart.Series(color: theme.accent, values: store.cpuHistory, fill: true)],
-                maxY: 1,
-                yLabel: { "\(Int($0 * 100))" },
-                xLabels: chartTimeLabels(count: store.cpuHistory.count),
-                accessibilityLabel: "CPU 使用率趋势图",
-                accessibilityValue: store.cpuUsage == nil ? "正在采样" : "当前 \(value)",
-            )
+            .font(.caption)
+            .foregroundStyle(theme.statsSecondary)
+            .padding(.vertical, 1)
         }
-        .cardStyle()
+        .buttonStyle(.hoverablePlain)
+        .disabled(!showsCores && count == 0)
+        .accessibilityValue(showsCores ? "已展开" : "已折叠")
     }
 
-    private var perCoreCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("每核心")
-                .font(.caption)
-                .foregroundStyle(theme.textSecondary)
-            HStack(alignment: .bottom, spacing: 4) {
-                ForEach(Array(store.perCoreUsage.enumerated()), id: \.offset) { _, usage in
-                    GeometryReader { geo in
-                        ZStack(alignment: .bottom) {
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(theme.background)
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(theme.accent)
-                                .frame(height: max(geo.size.height * usage, 2))
-                        }
-                    }
-                    .frame(height: 36)
+    private var coreGrid: some View {
+        let usages = store.cpu.perCore
+        let columns = 4
+        let rows = (usages.count + columns - 1) / columns
+        return ScrollView {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
+                ForEach(usages.indices, id: \.self) { index in
+                    coreTile(index: index, usage: usages[index])
                 }
             }
-            .animation(.easeInOut(duration: 0.3), value: store.perCoreUsage)
         }
-        .cardStyle()
+        .frame(height: CGFloat(min(rows, 3) * 38 - 6))
+        .scrollBounceBehavior(.basedOnSize)
     }
 
-    private var topProcessesCard: some View {
-        let processes = store.topCPU ?? []
-        return TopProcessesCard(
-            title: "CPU 占用 TOP 10",
-            processes: processes,
-            valueColor: theme.accent,
-            valueText: { Formatters.percent($0.cpuPercent) },
-            valueRatio: { $0.cpuPercent / (processes.first?.cpuPercent ?? 1) },
-            emptyMessage: store.topCPU == nil ? "正在采样进程…" : "本次未测得进程 CPU 占用",
-        )
+    private func coreTile(index: Int, usage: Double) -> some View {
+        let value = "\(Int((usage * 100).rounded()))%"
+        return VStack(spacing: 4) {
+            HStack(spacing: 3) {
+                Text("\(index + 1)")
+                    .foregroundStyle(theme.statsSecondary)
+                Spacer(minLength: 0)
+                Text(value).fontWeight(.medium)
+            }
+            .font(.caption2)
+            .monospacedDigit()
+            GeometryReader { geo in
+                Capsule()
+                    .fill(theme.accent)
+                    .frame(width: geo.size.width * usage)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(theme.cardBorder, in: Capsule())
+            }
+            .frame(height: 3)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: usage)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 32)
+        .background(theme.background, in: RoundedRectangle(cornerRadius: 6))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("逻辑核心 \(index + 1)")
+        .accessibilityValue(value)
     }
 }
 
-/// The memory popover: usage pair with a fill bar, and the app / wired /
-/// compressed breakdown.
 struct MemoryPopover: View, StatsPopoverContent {
     @ObservedObject var store: SystemStatsStore
     @AppStorage("themePreference") var themePreference = ThemePreference.system.rawValue
     @AppStorage(ThemeKind.key) var themeKind = ThemeKind.everforest.rawValue
-    // Feeds the theme accent override; subscribing re-renders on change.
     @AppStorage(AccentColor.key) var accentHex = ""
     @Environment(\.colorScheme) var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            usageCard
-            if let memory = store.memory {
-                breakdownCard(memory)
+        PerformancePopover(title: "内存", symbol: "memorychip") {
+            PerformanceOverview {
+                pressureHeader
+                usageReading
+                memoryComposition
             }
-            if !store.topMemory.isEmpty {
-                topProcessesCard
-            }
-            StatsFooter(cadenceLabel: "内存约 2s · 进程约 4s")
+            ProcessLeaderboard(metric: .memory, ranking: store.topMemory)
         }
-        .padding(12)
-        .frame(width: 316)
-        .foregroundStyle(theme.textPrimary)
-        .background(theme.background)
         .environment(\.theme, theme)
         .preferredColorScheme(pinnedColorScheme)
     }
 
-    private var usageCard: some View {
-        let memory = store.memory
-        return VStack(alignment: .leading, spacing: 6) {
+    private var pressureHeader: some View {
+        let (status, symbol, color, explanation) = switch store.memoryPressure {
+        case .level(.normal): ("正常", "checkmark.circle.fill", theme.ok, "系统目前可以满足内存需求。")
+        case .level(.warning): ("偏高", "exclamationmark.circle.fill", theme.warning, "内存吃紧，可查看下方占用较高的进程。")
+        case .level(.critical): ("严重", "exclamationmark.triangle.fill", theme.rest, "内存严重吃紧，建议关闭不用的应用。")
+        case .sampling: ("采样中", "waveform.path", theme.statsSecondary, "正在读取 macOS 内存压力。")
+        case .unavailable: ("不可用", "minus.circle", theme.statsSecondary, "未读到 macOS 内存压力。")
+        }
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Label("内存", systemImage: "memorychip")
-                    .font(.caption)
-                    .foregroundStyle(theme.textSecondary)
+                Text("内存压力")
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(memory.map { Formatters.usagePair($0.used, $0.total) } ?? "--")
-                    .font(.system(.callout, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(theme.textPrimary)
+                PerformanceBadge(title: status, symbol: symbol, color: color)
             }
-            if let memory {
-                GeometryReader { geo in
-                    let segments = [memory.app, memory.wired, memory.compressed]
-                    let colors = [theme.aqua, theme.accent, theme.orange]
-                    HStack(spacing: 0) {
-                        ForEach(segments.indices, id: \.self) { index in
-                            let fraction = Double(segments[index]) / Double(memory.total)
-                            Rectangle()
-                                .fill(colors[index])
-                                .frame(width: geo.size.width * fraction)
-                        }
-                        Spacer(minLength: 0)
+            Text(explanation)
+                .font(.caption)
+                .foregroundStyle(theme.statsSecondary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("内存压力")
+        .accessibilityValue(status)
+        .accessibilityHint(explanation)
+        .help("\(explanation) 内存压力由 macOS 报告，不等同于已用比例。")
+    }
+
+    private var usageReading: some View {
+        let amounts = store.memory.map { Formatters.capacityAmounts($0.used, $0.total) }
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("已用")
+                .font(.caption)
+                .foregroundStyle(theme.statsSecondary)
+            PerformanceReading(value: amounts?.used, suffix: amounts.map { "/ \($0.total)" } ?? "")
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("已用内存")
+        .accessibilityValue(amounts.map { "\($0.used) / \($0.total)" } ?? "暂无读数")
+    }
+
+    private var memoryComposition: some View {
+        let memory = store.memory
+        let segments: [(title: String, color: Color, bytes: UInt64?)] = [
+            ("应用内存", theme.aqua, memory?.app),
+            ("固定内存", theme.accent, memory?.wired),
+            ("压缩内存", theme.orange, memory?.compressed),
+        ]
+        return VStack(alignment: .leading, spacing: 9) {
+            GeometryReader { geo in
+                HStack(spacing: 0) {
+                    ForEach(segments, id: \.title) { segment in
+                        Rectangle()
+                            .fill(segment.color)
+                            .frame(width: geo.size.width * Double(segment.bytes ?? 0) / Double(memory?.total ?? 1))
                     }
-                    .background(theme.background)
-                    .clipShape(Capsule())
+                    Spacer(minLength: 0)
                 }
-                .frame(height: 5)
-                .animation(.easeInOut(duration: 0.3), value: memory.fraction)
+                .background(theme.background)
+                .clipShape(Capsule())
             }
-        }
-        .cardStyle()
-    }
+            .frame(height: 8)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: segments.map(\.bytes))
+            .accessibilityHidden(true)
+            .help("按物理内存总量绘制；未填充部分包含可回收缓存，并非全是空闲内存。")
 
-    private func breakdownCard(_ memory: SystemSampler.MemoryBreakdown) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            breakdownRow("应用内存", value: memory.app, color: theme.aqua)
-            breakdownRow("固定内存", value: memory.wired, color: theme.accent)
-            breakdownRow("被压缩", value: memory.compressed, color: theme.orange)
-        }
-        .cardStyle()
-    }
-
-    private var topProcessesCard: some View {
-        TopProcessesCard(
-            title: "内存占用 TOP 10",
-            processes: store.topMemory,
-            valueColor: theme.orange,
-            valueText: { Formatters.bytes($0.memory) },
-            valueRatio: { Double($0.memory) / Double(max(store.topMemory.first?.memory ?? 1, 1)) },
-        )
-    }
-
-    private func breakdownRow(_ name: String, value: UInt64, color: Color) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(color)
-                .frame(width: 6, height: 6)
-            Text(name)
-                .font(.callout)
-                .foregroundStyle(theme.textSecondary)
-            Spacer()
-            Text(Formatters.bytes(value))
-                .font(.callout)
-                .monospacedDigit()
-                .foregroundStyle(theme.textPrimary)
+            HStack(spacing: 8) {
+                ForEach(segments, id: \.title) { segment in
+                    let value = segment.bytes.map { Formatters.bytes($0, expanded: true) } ?? "—"
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Circle().fill(segment.color).frame(width: 6, height: 6)
+                            Text(segment.title)
+                                .font(.caption2)
+                                .foregroundStyle(theme.statsSecondary)
+                        }
+                        Text(value)
+                            .font(.system(.callout, design: .rounded).weight(.medium))
+                            .monospacedDigit()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(segment.title)
+                    .accessibilityValue(segment.bytes == nil ? "暂无读数" : value)
+                }
+            }
         }
     }
 }
 
-/// The network popover: current up/down rates with a dual sparkline,
-/// and cumulative totals since boot.
 struct NetworkPopover: View, StatsPopoverContent {
     @ObservedObject var store: SystemStatsStore
     @AppStorage("themePreference") var themePreference = ThemePreference.system.rawValue
     @AppStorage(ThemeKind.key) var themeKind = ThemeKind.everforest.rawValue
-    // Feeds the theme accent override; subscribing re-renders on change.
     @AppStorage(AccentColor.key) var accentHex = ""
     @Environment(\.colorScheme) var colorScheme
+    @ScaledMetric(relativeTo: .callout) private var interfaceRowHeight: CGFloat = 44
+    private let visibleInterfaceCount = 3
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        PerformancePopover(title: "网络", symbol: "network", destination: .network) {
+            TransferOverview(metric: .network, readings: store.networkTransfer)
             connectionCard
-            ratesCard
-            totalsCard
-            StatsFooter()
         }
-        .padding(12)
-        .frame(width: 316)
-        .foregroundStyle(theme.textPrimary)
-        .background(theme.background)
         .environment(\.theme, theme)
         .preferredColorScheme(pinnedColorScheme)
     }
 
-    /// The "connections" card: one row per active interface (Wi-Fi /
-    /// ethernet / …), the default-route one marked and sorted first,
-    /// plus Wi-Fi signal strength, local and public IP.
     private var connectionCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            if store.interfaces.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "network.slash")
-                        .foregroundStyle(theme.textSecondary)
-                    Text("未连接")
-                        .font(.callout)
-                        .foregroundStyle(theme.textSecondary)
+        PerformanceOverview {
+            Text("网络连接")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            switch store.interfaces {
+            case .sampling:
+                connectionMessage("正在读取网络接口…", symbol: "ellipsis.circle")
+            case .unavailable:
+                connectionMessage("暂时无法读取网络接口", symbol: "exclamationmark.circle")
+            case let .ready(infos):
+                if infos.isEmpty {
+                    connectionMessage("未检测到可用的本机 IPv4 地址", symbol: "network.slash")
+                } else {
+                    interfaceList(infos)
                 }
-            } else {
-                ForEach(Array(store.interfaces.enumerated()), id: \.offset) { index, info in
-                    if index > 0 {
-                        Divider().overlay(theme.cardBorder)
-                    }
+            }
+            Divider().overlay(theme.cardBorder.opacity(0.65))
+            HStack {
+                Label("公网 IPv4", systemImage: "globe")
+                    .font(.caption)
+                    .foregroundStyle(theme.statsSecondary)
+                    .help("由外部服务探测；经 VPN 或代理时，可能显示其出口地址。")
+                Spacer()
+                if case let .ready(infos) = store.interfaces, !infos.isEmpty, let ip = store.publicIP {
+                    CopyableIPText(ip: ip, label: "公网 IPv4")
+                } else {
+                    Text("—")
+                        .font(.caption)
+                        .foregroundStyle(theme.statsSecondary)
+                        .accessibilityLabel("暂无公网 IPv4")
+                }
+            }
+            .frame(minHeight: 18)
+        }
+    }
+
+    private func connectionMessage(_ title: String, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.caption)
+            .foregroundStyle(theme.statsSecondary)
+            .frame(maxWidth: .infinity, minHeight: interfaceRowHeight)
+    }
+
+    private func interfaceList(_ infos: [SystemSampler.InterfaceInfo]) -> some View {
+        let scrollable = infos.count > visibleInterfaceCount
+        return ScrollView {
+            VStack(spacing: 0) {
+                ForEach(infos) { info in
                     interfaceRow(info)
                 }
             }
-            if let publicIP = store.publicIP {
-                HStack {
-                    Spacer()
-                    CopyableIPText(ip: publicIP, prefix: "公网", color: theme.textSecondary)
-                }
-            }
+            .padding(.horizontal, 2)
         }
-        .cardStyle()
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(scrollable ? .automatic : .hidden)
+        .scrollDisabled(!scrollable)
+        .frame(height: interfaceRowHeight * CGFloat(min(infos.count, visibleInterfaceCount)))
     }
 
     private func interfaceRow(_ info: SystemSampler.InterfaceInfo) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Image(systemName: info.kind == .wifi ? "wifi" : "cable.connector")
-                    .foregroundStyle(theme.accent)
-                Text(info.title)
-                    .font(.callout)
-                    .fontWeight(.medium)
-                    .lineLimit(1)
-                    // SSIDs often share a prefix; the tail is what
-                    // distinguishes them.
-                    .truncationMode(.middle)
-                if info.isPrimary {
-                    Text("默认")
-                        .font(.caption2)
-                        .foregroundStyle(theme.accent)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(theme.accent.opacity(0.15), in: Capsule())
-                }
-                Spacer()
-                if let rssi = info.rssi {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(signalColor(rssi))
-                            .frame(width: 6, height: 6)
-                        Text("\(rssi) dBm · \(signalLabel(rssi))")
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(theme.textSecondary)
-                }
-            }
-            Group {
-                if let localIP = info.localIP {
-                    CopyableIPText(ip: localIP, color: theme.textPrimary)
-                } else {
-                    Text("—")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(theme.textPrimary)
-                }
-            }
-            .padding(.leading, 20)
-        }
-    }
-
-    private func signalColor(_ rssi: Int) -> Color {
-        if rssi >= -60 {
-            return theme.ok
-        }
-        if rssi >= -70 {
-            return theme.warning
-        }
-        return theme.rest
-    }
-
-    private func signalLabel(_ rssi: Int) -> String {
-        if rssi >= -50 {
-            return "极强"
-        }
-        if rssi >= -60 {
-            return "良好"
-        }
-        if rssi >= -70 {
-            return "一般"
-        }
-        return "较差"
-    }
-
-    private var ratesCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label("网络", systemImage: "network")
-                    .font(.caption)
-                    .foregroundStyle(theme.textSecondary)
-                Spacer()
-                HStack(spacing: 8) {
-                    Text("↑\(Formatters.rate(store.upRate))")
-                        .foregroundStyle(theme.orange)
-                    Text("↓\(Formatters.rate(store.downRate))")
-                        .foregroundStyle(theme.accent)
-                }
-                .font(.system(.callout, design: .rounded))
-                .monospacedDigit()
-                .contentTransition(.numericText())
-            }
-            TimeSeriesChart(
-                series: [
-                    TimeSeriesChart.Series(color: theme.accent, values: store.downHistory, fill: true),
-                    TimeSeriesChart.Series(color: theme.orange, values: store.upHistory),
-                ],
-                maxY: store.networkYMax,
-                yLabel: { Formatters.rate($0) },
-                xLabels: chartTimeLabels(count: store.downHistory.count),
-                accessibilityLabel: "网络速率趋势图",
-                accessibilityValue: "下行 \(Formatters.rate(store.downRate))每秒，上行 \(Formatters.rate(store.upRate))每秒",
-            )
-        }
-        .cardStyle()
-    }
-
-    private var totalsCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            totalRow("累计下载", value: store.downTotal, color: theme.accent)
-            // Dot colors mirror the chart series: down = accent, up = orange.
-            totalRow("累计上传", value: store.upTotal, color: theme.orange)
-        }
-        .cardStyle()
-    }
-
-    private func totalRow(_ name: String, value: UInt64, color: Color) -> some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(color)
-                .frame(width: 6, height: 6)
-            Text(name)
-                .font(.callout)
-                .foregroundStyle(theme.textSecondary)
-            Spacer()
-            Text(Formatters.bytes(value))
-                .font(.callout)
-                .monospacedDigit()
-                .foregroundStyle(theme.textPrimary)
+            Image(systemName: info.kind == .wifi ? "wifi" : "cable.connector")
+                .font(.callout.weight(.medium))
+                .frame(width: 26, height: 26)
+                .background(theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(info.title)
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(info.title)
+                    Spacer(minLength: 0)
+                    if info.isPrimary {
+                        Text("默认路由")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(theme.accent.opacity(0.14), in: Capsule())
+                            .fixedSize()
+                    }
+                }
+                HStack(spacing: 4) {
+                    CopyableIPText(ip: info.localIP, label: "本机 IPv4")
+                    Spacer(minLength: 0)
+                    if let rssi = info.rssi, rssi < 0 {
+                        signalReading(rssi)
+                    }
+                }
+            }
         }
+        .frame(height: interfaceRowHeight)
+    }
+
+    private func signalReading(_ rssi: Int) -> some View {
+        let (label, color) = if rssi >= -60 {
+            ("良好", theme.ok)
+        } else if rssi >= -70 {
+            ("一般", theme.warning)
+        } else {
+            ("较弱", theme.rest)
+        }
+        return HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text("\(rssi) dBm · \(label)")
+                .monospacedDigit()
+        }
+        .font(.caption2)
+        .foregroundStyle(theme.statsSecondary)
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Wi-Fi 信号\(label)")
+        .accessibilityValue("\(rssi) dBm")
     }
 }
 
-// MARK: - Shared pieces
-
-/// A copyable IP line in the network popover: single-click writes the
-/// address to the pasteboard, turns the line success-green and reveals
-/// a checkmark for a moment; hover tints the text with the accent
-/// color; right-click offers a context menu as the discoverable
-/// fallback. The row's only action is copying, so a mis-tap's worst
-/// outcome is a changed pasteboard — hence the cheap single click over
-/// a double click. The copied state and its reset are pure view state
-/// — the store stays untouched. A generation token keeps a fast second
-/// tap from being undone by the first tap's delayed reset.
 private struct CopyableIPText: View {
     let ip: String
-    /// Static prefix shown before the address ("公网 " on the public
-    /// row, empty for interface rows).
-    var prefix: String = ""
-    /// Base text color, replaced by theme.ok while the confirmation
-    /// flash is visible.
-    var color: Color
-
+    let label: String
     @Environment(\.theme) private var theme
-    /// Seconds the confirmation stays visible.
-    private let feedbackLifetime = 1.2
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var copied = false
     @State private var copiedGeneration = 0
     @State private var hovering = false
@@ -425,32 +391,27 @@ private struct CopyableIPText: View {
 
     var body: some View {
         Button(action: copy) {
-            HStack(spacing: 4) {
-                if !prefix.isEmpty {
-                    Text(prefix)
-                        .font(.caption)
-                        .foregroundStyle(textColor)
-                }
+            HStack(spacing: 5) {
                 Text(ip)
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(textColor)
-                // The checkmark slot has a fixed size and only toggles
-                // opacity — swapping the text for "✓ 已复制" would
-                // change the row's width and visibly jump the card's
-                // layout (worst on the right-aligned public-IP row).
-                Image(systemName: "checkmark")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(theme.ok)
-                    .opacity(copied ? 1 : 0)
+                    .foregroundStyle(hovering ? theme.accent : theme.textPrimary)
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(copied ? theme.ok : theme.statsSecondary)
+                    .frame(width: 12)
+                    .accessibilityHidden(true)
             }
             .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: copied)
         }
         .buttonStyle(.plain)
         .focused($focused)
         .onHover { hovering = $0 }
+        .onChange(of: ip) {
+            copiedGeneration &+= 1
+            copied = false
+        }
         .overlay {
-            // .plain suppresses the standard focus ring; draw a quiet
-            // one so Tab navigation stays visible.
             if focused {
                 RoundedRectangle(cornerRadius: 3)
                     .stroke(theme.accent.opacity(0.6), lineWidth: 1)
@@ -459,134 +420,480 @@ private struct CopyableIPText: View {
             }
         }
         .contextMenu {
-            Button("拷贝 IP", action: copy)
+            Button("复制 IP", action: copy)
         }
-        .help("点击拷贝 IP")
-    }
-
-    /// copied (success green) > hovered (accent) > resting color.
-    private var textColor: Color {
-        if copied {
-            return theme.ok
-        }
-        return hovering ? theme.accent : color
+        .help(copied ? "已复制" : "复制 \(label)")
+        .accessibilityLabel("复制 \(label)")
+        .accessibilityValue(copied ? "\(ip)，已复制" : ip)
     }
 
     private func copy() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(ip, forType: .string)
+        guard NSPasteboard.general.setString(ip, forType: .string) else { return }
         copiedGeneration &+= 1
         let generation = copiedGeneration
-        withAnimation(.easeInOut(duration: 0.15)) {
-            copied = true
-        }
+        copied = true
         Task { @MainActor in
-            try? await Task.sleep(for: .seconds(feedbackLifetime))
+            try? await Task.sleep(for: .seconds(1.2))
             guard copiedGeneration == generation else { return }
-            withAnimation(.easeInOut(duration: 0.25)) {
-                copied = false
-            }
+            copied = false
         }
     }
 }
 
-private let chartTimeFormatter: DateFormatter = {
-    let formatter = DateFormatter()
-    formatter.dateFormat = "HH:mm:ss"
-    return formatter
-}()
+// MARK: - Monitoring popover components
 
-/// Bottom time labels matching TimeSeriesChart's even label spacing:
-/// the i-th label describes the sample at index i·(count−1)/(ticks−1),
-/// so every label sits exactly above the data it describes and the
-/// rightmost label is the newest sample ("now"). Shared by the stats
-/// and GPU popovers.
-func chartTimeLabels(count: Int) -> [String] {
-    guard count > 1 else { return [] }
-    let ticks = 4
-    return (0 ..< ticks).map { i in
-        let index = i * (count - 1) / (ticks - 1)
-        let date = Date().addingTimeInterval(-Double(count - 1 - index) * 2)
-        return chartTimeFormatter.string(from: date)
+extension Theme {
+    /// Use the primary ink at lower emphasis: some palettes' secondary color
+    /// is too faint for small labels on a tinted surface.
+    var statsSecondary: Color {
+        textPrimary.opacity(0.9)
     }
 }
 
-/// A top-10 process list card: process name on the left (middle-
-/// truncated), a mini proportion bar and the colored value on the
-/// right.
-private struct TopProcessesCard: View {
-    let title: String
-    let processes: [ProcessSample]
-    let valueColor: Color
-    let valueText: (ProcessSample) -> String
-    /// 0...1 fill ratio for the proportion bar.
-    let valueRatio: (ProcessSample) -> Double
-    var emptyMessage: String?
+enum PerformanceDestination {
+    case activityMonitor
+    case network
+    case storage
+    case battery
 
+    var title: String {
+        switch self {
+        case .activityMonitor: "活动监视器"
+        case .network: "网络设置"
+        case .storage: "储存空间设置"
+        case .battery: "电池设置"
+        }
+    }
+
+    private var url: URL? {
+        switch self {
+        case .activityMonitor:
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor")
+        case .network:
+            URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension")
+        case .storage:
+            URL(string: "x-apple.systempreferences:com.apple.settings.Storage")
+        case .battery:
+            URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")
+        }
+    }
+
+    func open() {
+        guard let url, NSWorkspace.shared.open(url) else { return }
+        NotificationCenter.default.post(name: .statusItemPopoverCloseRequest, object: nil)
+    }
+}
+
+struct PerformancePopover<Content: View>: View {
+    let title: String
+    let symbol: String
+    var destination: PerformanceDestination = .activityMonitor
+    @ViewBuilder let content: Content
     @Environment(\.theme) private var theme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(theme.textSecondary)
-            if processes.isEmpty, let emptyMessage {
-                Text(emptyMessage)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 9) {
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 30, height: 30)
+                    .background(theme.accent.opacity(0.17), in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+            }
+            content
+            Divider().overlay(theme.cardBorder.opacity(0.65))
+            HStack(spacing: 10) {
+                Button(action: destination.open) {
+                    HStack(spacing: 5) {
+                        Text(destination.title)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 8, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }
                     .font(.caption)
-                    .foregroundStyle(theme.textSecondary)
-            }
-            ForEach(processes) { process in
-                HStack(spacing: 8) {
-                    Text(process.name)
-                        .font(.caption)
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 8)
-                    ratioBar(valueRatio(process))
-                    Text(valueText(process))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(valueColor)
-                        .frame(minWidth: 46, alignment: .trailing)
+                    .foregroundStyle(theme.statsSecondary)
                 }
+                .buttonStyle(.hoverablePlain)
+                .help("打开 macOS \(destination.title)")
+                Spacer()
+                SettingsGearMenu()
             }
+            .padding(.horizontal, 2)
         }
-        .cardStyle()
-    }
-
-    private func ratioBar(_ ratio: Double) -> some View {
-        ZStack(alignment: .leading) {
-            Capsule().fill(theme.background)
-            Capsule()
-                .fill(valueColor.opacity(0.75))
-                .frame(width: 28 * min(max(ratio, 0), 1))
-        }
-        .frame(width: 28, height: 3)
+        .padding(14)
+        .frame(width: 332)
+        .foregroundStyle(theme.textPrimary)
+        .background(theme.background)
     }
 }
 
-/// Footer shared by the stats popovers: a cadence note on the left,
-/// settings menu on the right. Each module passes its own cadence
-/// description — stats show the sampling/window format, battery shows
-/// its event-driven refresh model.
-struct StatsFooter: View, StatsPopoverContent {
-    /// Bottom-left note describing how this module's data refreshes.
-    var cadenceLabel = "2s 采样 · 2 分钟窗口"
-
-    @AppStorage("themePreference") var themePreference = ThemePreference.system.rawValue
-    @AppStorage(ThemeKind.key) var themeKind = ThemeKind.everforest.rawValue
-    // Feeds the theme accent override; subscribing re-renders on change.
-    @AppStorage(AccentColor.key) var accentHex = ""
-    @Environment(\.colorScheme) var colorScheme
+struct PerformanceOverview<Content: View>: View {
+    @ViewBuilder let content: Content
+    @Environment(\.theme) private var theme
 
     var body: some View {
-        HStack(spacing: 10) {
-            Text(cadenceLabel)
-                .font(.caption)
-                .foregroundStyle(theme.textSecondary)
-            Spacer()
-            SettingsGearMenu()
+        VStack(alignment: .leading, spacing: 10) {
+            content
         }
-        .padding(.horizontal, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(theme.cardBackground, in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(theme.cardBorder.opacity(0.7), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+struct PerformanceReading: View {
+    let value: String?
+    let suffix: String
+    var size: CGFloat = 40
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(value ?? "—")
+                .font(.system(size: size, weight: .semibold, design: .rounded))
+                .minimumScaleFactor(0.75)
+                .monospacedDigit()
+                .contentTransition(reduceMotion ? .identity : .numericText())
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: value)
+            if value != nil, !suffix.isEmpty {
+                Text(suffix)
+                    .font(.system(size: size * 0.4, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(theme.statsSecondary)
+                    .layoutPriority(1)
+            }
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+    }
+}
+
+struct UtilizationHeadline: View {
+    let title: String
+    let accessibilityTitle: String
+    let usage: Double?
+    let peak: Double?
+    let emptyMessage: String
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let formatted = usage.map { Formatters.percent($0 * 100) }
+        HStack(alignment: .bottom) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(theme.statsSecondary)
+                    .accessibilityHidden(true)
+                PerformanceReading(value: formatted.map { String($0.dropLast()) }, suffix: "%")
+                    .accessibilityLabel(accessibilityTitle)
+                    .accessibilityValue(formatted ?? emptyMessage)
+            }
+            Spacer(minLength: 12)
+            PerformanceDetail(
+                title: "近 \(StatsTrend.windowMinutes) 分钟峰值",
+                value: peak.map { Formatters.percent($0 * 100) } ?? "—",
+                alignment: .trailing,
+            )
+            .padding(.bottom, 5)
+            .help("最近 \(StatsTrend.windowMinutes) 分钟内测得的最高使用率")
+        }
+    }
+}
+
+struct TransferOverview: View {
+    enum Metric {
+        case network
+        case disk
+
+        var incomingLabel: String {
+            self == .network ? "下行" : "读取"
+        }
+
+        var outgoingLabel: String {
+            self == .network ? "上行" : "写入"
+        }
+
+        var trendLabel: String {
+            self == .network ? "网络速率趋势" : "磁盘读写速率趋势"
+        }
+
+        var help: String {
+            self == .network
+                ? "所有非回环接口的收发速率，约每 2 秒采样并平滑。"
+                : "受支持的块存储设备合计读写速率，约每 2 秒采样并平滑。"
+        }
+    }
+
+    let metric: Metric
+    let readings: TransferReadings
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let emptyMessage = readings.isUnavailable ? "暂时无法读取速率" : "正在采样速率…"
+        PerformanceOverview {
+            HStack(spacing: 12) {
+                rateReading(metric.incomingLabel, rate: readings.rates?.incoming, color: theme.accent, dashed: false, emptyMessage: emptyMessage)
+                Rectangle()
+                    .fill(theme.cardBorder.opacity(0.65))
+                    .frame(width: 1, height: 34)
+                    .accessibilityHidden(true)
+                rateReading(metric.outgoingLabel, rate: readings.rates?.outgoing, color: theme.orange, dashed: true, emptyMessage: emptyMessage)
+            }
+            TimeSeriesChart(
+                series: [
+                    .init(color: theme.accent, points: readings.history.trend(\.incoming), fill: true),
+                    .init(color: theme.orange, points: readings.history.trend(\.outgoing), dashed: true),
+                ],
+                maxY: readings.maxY,
+                scaleLabel: Formatters.rate(readings.maxY, expanded: true),
+                accessibilityLabel: "最近 \(StatsTrend.windowMinutes) 分钟\(metric.trendLabel)",
+                emptyMessage: emptyMessage,
+            )
+            .help(metric.help)
+            if metric == .network {
+                Divider().overlay(theme.cardBorder.opacity(0.65))
+                HStack {
+                    PerformanceDetail(
+                        title: "接口累计接收",
+                        value: readings.counters.map { Formatters.bytes($0.incoming, expanded: true) } ?? "—",
+                    )
+                    Spacer()
+                    PerformanceDetail(
+                        title: "接口累计发送",
+                        value: readings.counters.map { Formatters.bytes($0.outgoing, expanded: true) } ?? "—",
+                        alignment: .trailing,
+                    )
+                }
+                .help("当前非回环接口的计数器之和。接口增减会改变总量，VPN 流量可能被多个接口同时计入。")
+            }
+        }
+    }
+
+    private func rateReading(_ title: String, rate: Double?, color: Color, dashed: Bool, emptyMessage: String) -> some View {
+        let amount = rate.map(Formatters.rateAmount)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Canvas { context, size in
+                    let line = Path { path in
+                        path.move(to: CGPoint(x: 1, y: size.height / 2))
+                        path.addLine(to: CGPoint(x: size.width - 1, y: size.height / 2))
+                    }
+                    context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: dashed ? [3, 3] : []))
+                }
+                .frame(width: 14, height: 8)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(theme.statsSecondary)
+            }
+            PerformanceReading(value: amount?.number, suffix: amount?.unit ?? "", size: 28)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title)速率")
+        .accessibilityValue(amount.map { "\($0.number) \($0.unit)" } ?? emptyMessage)
+    }
+}
+
+struct PerformanceDetail: View {
+    let title: String
+    let value: String
+    var alignment: HorizontalAlignment = .leading
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        VStack(alignment: alignment, spacing: 3) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(theme.statsSecondary)
+            Text(value)
+                .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                .monospacedDigit()
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(value == "—" ? "暂无读数" : value)
+    }
+}
+
+struct PerformanceBadge: View {
+    let title: String
+    let symbol: String
+    let color: Color
+
+    var body: some View {
+        Label {
+            Text(title)
+        } icon: {
+            Image(systemName: symbol)
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(color)
+        }
+        .font(.caption.weight(.semibold))
+        .lineLimit(1)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(color.opacity(0.16), in: Capsule())
+    }
+}
+
+struct PerformanceBar: View {
+    let fraction: Double
+    let color: Color
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        GeometryReader { geo in
+            Capsule()
+                .fill(color)
+                .frame(width: geo.size.width * min(max(fraction, 0), 1))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(theme.textPrimary.opacity(0.09), in: Capsule())
+        }
+        .frame(height: 8)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: fraction)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ProcessLeaderboard: View {
+    enum Metric {
+        case cpu, memory
+
+        var title: String {
+            self == .cpu ? "CPU 占用最高的进程" : "内存占用最高的进程"
+        }
+
+        var help: String {
+            self == .cpu
+                ? "约每 4 秒更新。进程占满一个逻辑核心为 100%，占用多个核心可超过 100%。"
+                : "约每 4 秒更新，按进程的物理内存占用排序。"
+        }
+
+        func value(for sample: ProcessSample) -> String {
+            switch self {
+            case .cpu: Formatters.percent(sample.cpuPercent)
+            case .memory: Formatters.bytes(sample.memory, expanded: true)
+            }
+        }
+    }
+
+    let metric: Metric
+    let ranking: ProcessRanking
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showsMore = false
+    @ScaledMetric(relativeTo: .callout) private var rowHeight: CGFloat = 24
+    private let previewCount = 5
+
+    var body: some View {
+        let processes: [ProcessSample] = if case let .ready(samples) = ranking {
+            samples
+        } else {
+            []
+        }
+        let shown = Array(showsMore ? processes[...] : processes.prefix(previewCount))
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(metric.title)
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .help(metric.help)
+                Spacer()
+                if processes.count > previewCount || showsMore {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.20)) { showsMore.toggle() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(showsMore ? "收起" : "更多")
+                            Image(systemName: showsMore ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(theme.statsSecondary)
+                    }
+                    .buttonStyle(.hoverablePlain)
+                    .accessibilityLabel(showsMore ? "收起进程列表" : "显示更多进程")
+                }
+            }
+            .frame(minHeight: 22)
+            ScrollView {
+                processRows(shown)
+            }
+            .scrollIndicators(showsMore ? .automatic : .hidden)
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDisabled(!showsMore)
+            // Keep the first result and changing row counts from resizing the popover.
+            .frame(height: rowHeight * CGFloat(showsMore ? 8 : previewCount))
+            .accessibilityLabel(metric.title)
+        }
+    }
+
+    private func processRows(_ processes: [ProcessSample]) -> some View {
+        VStack(spacing: 0) {
+            if processes.isEmpty {
+                placeholder.frame(height: rowHeight * CGFloat(previewCount))
+            } else {
+                ForEach(Array(processes.enumerated()), id: \.element.id) { index, process in
+                    processRow(process, rank: index + 1)
+                        .transition(.opacity)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: processes.map(\.id))
+    }
+
+    private var placeholder: some View {
+        let (text, symbol) = switch ranking {
+        case .sampling: ("正在采样进程…", "waveform.path")
+        case .unavailable: ("暂时无法读取进程", "exclamationmark.circle")
+        case .ready: (metric == .cpu ? "本次未测得进程 CPU 占用" : "本次未测得进程内存占用", "minus.circle")
+        }
+        return Label(text, systemImage: symbol)
+            .font(.caption)
+            .foregroundStyle(theme.statsSecondary)
+            .frame(maxWidth: .infinity)
+    }
+
+    private func processRow(_ process: ProcessSample, rank: Int) -> some View {
+        let value = metric.value(for: process)
+        return HStack(spacing: 7) {
+            Text("\(rank)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(theme.statsSecondary)
+                .frame(width: 17, alignment: .trailing)
+            Text(process.name)
+                .font(.callout)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 7)
+            Text(value)
+                .font(.system(.callout, design: .rounded).weight(.medium))
+                .monospacedDigit()
+                .fixedSize()
+        }
+        .padding(.horizontal, 6)
+        .frame(height: rowHeight)
+        .background(theme.accent.opacity(rank == 1 ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
+        .help("\(process.name) · PID \(process.id.pid)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("第 \(rank) 位，\(process.name)")
+        .accessibilityValue(value)
     }
 }
