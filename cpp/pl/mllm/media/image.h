@@ -59,11 +59,10 @@ struct Image {
                                                  int32_t stride_px = 0);
 };
 
-// Qwen2-VL family "smart resize": both dimensions become multiples of
-// `factor` (patch_size * spatial_merge_size), the area is clamped into
-// [min_pixels, max_pixels] (0 = unbounded), and the aspect ratio is kept
-// as closely as possible. Returns {0, 0} on invalid input or an extreme
-// aspect ratio (> 200:1).
+// PaddleOCR-VL smart resize: round both dimensions to multiples of `factor`
+// (patch_size * spatial_merge_size) and use the pixel bounds (0 = unbounded)
+// to decide whether to rescale. Returns {0, 0} for an invalid grid or an
+// aspect ratio above 200:1.
 [[nodiscard]] std::pair<int32_t, int32_t> SmartResize(
     int32_t width, int32_t height, int32_t factor, int64_t min_pixels = 0, int64_t max_pixels = 0);
 

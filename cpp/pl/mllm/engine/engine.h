@@ -66,7 +66,8 @@ struct PerfStats {
     // request. Always zero for multimodal and ring-mode generation.
     int32_t cached_prompt_tokens = 0;
     int32_t generated_tokens = 0;
-    double prefill_ms = 0.0;
+    double prefill_ms = 0.0; // includes vision_ms for multimodal requests
+    double vision_ms = 0.0;  // image preprocessing + encoding; excludes image file decoding
     double decode_ms = 0.0;
     double total_ms = 0.0;
     double tok_per_sec = 0.0;

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cpp/pl/mllm/engine/engine.h"
@@ -172,15 +173,8 @@ int main(int argc, char** argv) {
     gp.repeat_penalty = repeat_penalty;
     gp.seed = seed;
 
-    // Chat mode: wrap the user message with the model's chat template
-    // (Qwen ChatML / Llama-2 / Llama-3 families, detected from GGUF
-    // metadata). Raw prompts pass through unchanged (embedding of the
-    // assistant-turn opener makes generation continue as the assistant).
-    std::string effective_prompt =
-        chat_mode ? engine->FormatChatPrompt(prompt, system_msg) : prompt;
-
-    // Decode images (if any). When the prompt lacks the placeholder piece,
-    // prepend one per image — the common single-image OCR usage.
+    // Decode images, then build the user message before applying the chat
+    // template. Image slots belong inside the user turn, not before the BOS.
     std::vector<media::Image> images;
     images.reserve(image_paths.size());
     for (const std::string& p : image_paths) {
@@ -191,7 +185,7 @@ int main(int argc, char** argv) {
         }
         images.push_back(std::move(img).value());
     }
-    if (!images.empty() && effective_prompt.find(image_placeholder) == std::string::npos) {
+    if (!images.empty() && prompt.find(image_placeholder) == std::string::npos) {
         // Match llama.cpp's mtmd layout: wrap each image in
         // <|IMAGE_START|> ... <|IMAGE_END|>. Bare placeholder tokens without
         // the boundary pair fall outside the model's training format and
@@ -200,8 +194,10 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < images.size(); ++i) {
             prefixed += "<|IMAGE_START|>" + image_placeholder + "<|IMAGE_END|>";
         }
-        effective_prompt = prefixed + effective_prompt;
+        prompt.insert(0, prefixed);
     }
+    std::string effective_prompt =
+        chat_mode ? engine->FormatChatPrompt(prompt, system_msg) : std::move(prompt);
 
     std::string output;
     GenerateInput input{std::move(effective_prompt), std::move(images)};
@@ -236,6 +232,13 @@ int main(int argc, char** argv) {
                  perf.total_ms,
                  perf.tok_per_sec,
                  perf.time_to_first_token_ms);
+    if (!input.images.empty()) {
+        std::fprintf(stderr,
+                     "vision ms     : %.2f\n"
+                     "lm prefill ms : %.2f\n",
+                     perf.vision_ms,
+                     perf.prefill_ms - perf.vision_ms);
+    }
 
     return 0;
 }

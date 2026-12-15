@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate deterministic OCR regression test images (doc_small / doc_large).
+"""Generate deterministic OCR regression images and their source transcripts.
 
 Renders realistic English document text with a system font so the
 PaddleOCR-VL model produces meaningful, stable transcriptions. Used by the
@@ -47,6 +47,9 @@ def render(paras, width, path, fsize=17):
         draw.text((24, y), para, font=font, fill=(10, 10, 10))
         y += line_h
     img.save(path)
+    # Multiple adjacent spaces are typographic spacing, not OCR content.
+    lines = [" ".join(para.split()) for para in paras]
+    path.with_suffix(".txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(path, img.size)
 
 

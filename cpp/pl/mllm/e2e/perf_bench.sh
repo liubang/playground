@@ -17,7 +17,7 @@
 # gate for the optimizations in docs/REVIEW_2026-12-14.md.
 #
 # Why a dedicated script instead of reading golden_ocr_regression.sh's perf
-# table: that table only covers 4 / 93 / 197 / 869 prompt tokens, and the
+# table: that table only covers a few fixed prompt lengths, and the
 # remaining prefill headroom is a function of prompt LENGTH (chunked prefill,
 # attention cost, per-chunk syncs). It also runs each case once, which on
 # Apple Silicon is +/-15% -- too noisy to attribute a 1.2x win. Here each case

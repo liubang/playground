@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -73,44 +74,55 @@ Result<Image> Image::FromRgba8(const uint8_t* data,
     return from_u8(data, width, height, /*channels=*/4, stride_px);
 }
 
-// Qwen2-VL family smart resize (mirrors the reference Python semantics:
-// round-to-nearest multiple, then shrink via floor or grow via ceil when
-// the area leaves the [min_pixels, max_pixels] band).
+// PaddleOCR-VL smart resize: the rounded grid decides which pixel bound
+// applies, but the resize scale is computed from the unrounded dimensions.
 std::pair<int32_t, int32_t> SmartResize(
     int32_t width, int32_t height, int32_t factor, int64_t min_pixels, int64_t max_pixels) {
     if (width <= 0 || height <= 0 || factor <= 0) {
         return {0, 0};
     }
-    const double f = static_cast<double>(factor);
-    if (height < factor) {
-        width = static_cast<int32_t>(std::lround(static_cast<double>(width) * f / height));
-        height = factor;
+    // Python round() uses ties-to-even. Use positive integer ratios so the
+    // result is independent of the host floating-point rounding mode.
+    const auto round_even = [](int64_t n, int64_t d) {
+        const int64_t q = n / d;
+        const int64_t twice_rem = 2 * (n % d);
+        return q + (twice_rem > d || (twice_rem == d && q % 2 != 0));
+    };
+    int64_t src_w = width;
+    int64_t src_h = height;
+    if (src_h < factor) {
+        src_w = round_even(src_w * factor, src_h);
+        src_h = factor;
     }
-    if (width < factor) {
-        height = static_cast<int32_t>(std::lround(static_cast<double>(height) * f / width));
-        width = factor;
+    if (src_w < factor) {
+        src_h = round_even(src_h * factor, src_w);
+        src_w = factor;
     }
-    if (std::max(height, width) > 200 * std::min(height, width)) {
+    if (std::max(src_h, src_w) > 200 * std::min(src_h, src_w)) {
         return {0, 0}; // extreme aspect ratio
     }
-    auto round_to = [&](int32_t v) {
-        return std::max(factor,
-                        static_cast<int32_t>(std::lround(static_cast<double>(v) / f)) * factor);
-    };
-    int32_t h = round_to(height);
-    int32_t w = round_to(width);
 
-    const int64_t area = static_cast<int64_t>(h) * w;
-    if (max_pixels > 0 && area > max_pixels) {
-        const double beta = std::sqrt(static_cast<double>(area) / static_cast<double>(max_pixels));
-        h = static_cast<int32_t>(std::floor(height / beta / f)) * factor;
-        w = static_cast<int32_t>(std::floor(width / beta / f)) * factor;
-    } else if (min_pixels > 0 && area < min_pixels) {
-        const double beta = std::sqrt(static_cast<double>(min_pixels) / static_cast<double>(area));
-        h = static_cast<int32_t>(std::ceil(height * beta / f)) * factor;
-        w = static_cast<int32_t>(std::ceil(width * beta / f)) * factor;
+    int64_t w = round_even(src_w, factor) * factor;
+    int64_t h = round_even(src_h, factor) * factor;
+    const double rounded_area = static_cast<double>(w) * static_cast<double>(h);
+    const double fw = static_cast<double>(src_w);
+    const double fh = static_cast<double>(src_h);
+    const double f = static_cast<double>(factor);
+    const double src_area = fw * fh;
+    if (max_pixels > 0 && rounded_area > static_cast<double>(max_pixels)) {
+        const double beta = std::sqrt(src_area / static_cast<double>(max_pixels));
+        w = static_cast<int64_t>(std::floor(fw / beta / f)) * factor;
+        h = static_cast<int64_t>(std::floor(fh / beta / f)) * factor;
+    } else if (min_pixels > 0 && rounded_area < static_cast<double>(min_pixels)) {
+        const double beta = std::sqrt(static_cast<double>(min_pixels) / src_area);
+        w = static_cast<int64_t>(std::ceil(fw * beta / f)) * factor;
+        h = static_cast<int64_t>(std::ceil(fh * beta / f)) * factor;
     }
-    return {w, h};
+    if (w <= 0 || h <= 0 || w > std::numeric_limits<int32_t>::max() ||
+        h > std::numeric_limits<int32_t>::max()) {
+        return {0, 0};
+    }
+    return {static_cast<int32_t>(w), static_cast<int32_t>(h)};
 }
 
 namespace {

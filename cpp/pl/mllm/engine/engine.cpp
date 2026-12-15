@@ -517,6 +517,9 @@ Result<Engine::MultimodalPrefill> Engine::RunPrefillMultimodal(
     // over the merged patch grid.
     std::vector<vision::VisionOutput> encoded;
     encoded.reserve(images.size());
+    // Encode already synchronizes its host-visible result; timing this span
+    // does not inject any waits into the GPU pipeline.
+    const auto vision_start = Clock::now();
     for (const auto& img : images) {
         auto out = impl.vision_tower->Encode(img, *impl.backend);
         if (!out.ok()) {
@@ -528,6 +531,7 @@ Result<Engine::MultimodalPrefill> Engine::RunPrefillMultimodal(
         }
         encoded.push_back(std::move(out).value());
     }
+    perf_.vision_ms = elapsed_ms(vision_start, Clock::now());
 
     // Expand the prompt into the physical row sequence: text-token rows and
     // image rows (one per placeholder, in order), and the matching MRoPE
@@ -625,6 +629,13 @@ Result<Engine::MultimodalPrefill> Engine::RunPrefillMultimodal(
         const size_t table_off = static_cast<size_t>(chunk_start) * static_cast<size_t>(head_dim);
         TensorView cos_chunk(rope_cos.data() + table_off, DType::kF32, Shape({n, head_dim}));
         TensorView sin_chunk(rope_sin.data() + table_off, DType::kF32, Shape({n, head_dim}));
+        // Each chunk is uploaded independently and cached by its host address.
+        // A subsequent image can reuse that address with different positions.
+        for (const auto& table : {cos_chunk, sin_chunk}) {
+            if (auto s = impl.backend->NotifyHostWrite(table); !s.ok()) {
+                return s;
+            }
+        }
         if (auto s = impl.model->PrefillRopeTables(
                 batch, chunk_start, cos_chunk, sin_chunk, *impl.cache, *impl.backend, *impl.arena);
             !s.ok()) {

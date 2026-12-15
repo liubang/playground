@@ -801,6 +801,29 @@ TEST(MetalParityTest, RmsNormParity) {
     expect_close(out_cpu.view, out_gpu.view, 1e-5f, 1e-5f);
 }
 
+TEST(MetalParityTest, RmsNormAndResidualNormWithNonPowerOfTwoWidth) {
+    REQUIRE_METAL();
+    constexpr int hidden = 896;
+    auto x = HostTensor::alloc({1, hidden}, DType::kF32);
+    auto residual = HostTensor::alloc({1, hidden}, DType::kF32);
+    auto w = HostTensor::alloc({hidden}, DType::kF32);
+    auto out_cpu = HostTensor::alloc({1, hidden}, DType::kF32);
+    auto out_gpu = HostTensor::alloc({1, hidden}, DType::kF32);
+    // A halving reduction over 896 lanes used to drop this lane entirely.
+    x.view.data_as<float>()[hidden - 1] = 1.0f;
+    w.view.data_as<float>()[hidden - 1] = 1.0f;
+    CpuBackend cpu;
+    MetalBackend gpu;
+    ASSERT_TRUE(cpu.RmsNorm(out_cpu.view, x.view, w.view, 1e-5f).ok());
+    ASSERT_TRUE(gpu.RmsNorm(out_gpu.view, x.view, w.view, 1e-5f).ok());
+    ASSERT_TRUE(gpu.SyncToHost(out_gpu.view).ok());
+    const float expected = out_cpu.view.data_as<float>()[hidden - 1];
+    EXPECT_NEAR(expected, out_gpu.view.data_as<float>()[hidden - 1], 1e-3f);
+    ASSERT_TRUE(gpu.RmsNormAdd(out_gpu.view, residual.view, x.view, w.view, 1e-5f).ok());
+    ASSERT_TRUE(gpu.SyncToHost(out_gpu.view).ok());
+    EXPECT_NEAR(expected, out_gpu.view.data_as<float>()[hidden - 1], 1e-3f);
+}
+
 // RoPE parity
 
 TEST(MetalParityTest, RoPEParity) {
@@ -1493,7 +1516,8 @@ TEST(MetalParityTest, AttentionFullParityPaddleOcrDims) {
 // Set MLLM_DISABLE_VISION_F16K=1 to check the f32 path at the same size.
 TEST(MetalParityTest, AttentionFullParityF16KDims) {
     REQUIRE_METAL();
-    const int n = 1200, num_heads = 16, head_dim = 72;
+    // Exercise the ragged query and key tiles as well as the full tiles.
+    const int n = 1203, num_heads = 16, head_dim = 72;
     auto q = HostTensor::alloc({n, num_heads, head_dim}, DType::kF32);
     auto k = HostTensor::alloc({n, num_heads, head_dim}, DType::kF32);
     auto v = HostTensor::alloc({n, num_heads, head_dim}, DType::kF32);
@@ -1518,6 +1542,31 @@ TEST(MetalParityTest, AttentionFullParityF16KDims) {
     ASSERT_TRUE(gpu.SyncToHost(out_gpu.view).ok());
 
     expect_close(out_cpu.view, out_gpu.view, 1e-3f, 1e-2f);
+}
+
+TEST(MetalParityTest, AttentionFullOnlineSoftmaxRescalesRowsIndependently) {
+    REQUIRE_METAL();
+    constexpr int n = 1027, head_dim = 72;
+    auto q = HostTensor::alloc({n, 1, head_dim}, DType::kF32);
+    auto k = HostTensor::alloc({n, 1, head_dim}, DType::kF32);
+    auto v = HostTensor::alloc({n, 1, head_dim}, DType::kF32);
+    auto out_cpu = HostTensor::alloc({n, head_dim}, DType::kF32);
+    auto out_gpu = HostTensor::alloc({n, head_dim}, DType::kF32);
+    fill_random(v.view.data_as<float>(), n * head_dim, 271);
+    for (int i = 0; i < n; ++i) {
+        // Each 32-key block raises the maximum for positive queries and
+        // leaves it unchanged for negative queries. The dot products are
+        // exactly representable in half, isolating the online correction.
+        q.view.data_as<float>()[i * head_dim] = i % 2 == 0 ? 1.0f : -1.0f;
+        k.view.data_as<float>()[i * head_dim] = static_cast<float>(i / 32);
+    }
+    const AttentionConfig cfg{.num_heads = 1, .num_kv_heads = 1, .head_dim = head_dim, .scale = 1.0f};
+    CpuBackend cpu;
+    MetalBackend gpu;
+    ASSERT_TRUE(cpu.AttentionFull(out_cpu.view, q.view, k.view, v.view, cfg).ok());
+    ASSERT_TRUE(gpu.AttentionFull(out_gpu.view, q.view, k.view, v.view, cfg).ok());
+    ASSERT_TRUE(gpu.SyncToHost(out_gpu.view).ok());
+    expect_close(out_cpu.view, out_gpu.view, 1e-5f, 1e-5f);
 }
 
 // bf16 weight import: converted to f16 on the GPU; runs the decode GEMV and

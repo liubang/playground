@@ -55,10 +55,10 @@ sh_test(
     tags = ["manual"],
 )
 
-# Real-model golden regression (PaddleOCR-VL LM + mmproj): frozen stdout
-# hashes plus known-image-text assertions, with perf timings printed as a
-# markdown table. Tagged "manual": requires the GGUF weights (see the
-# script header); excluded from the default test suite and CI on purpose.
+# Real-model golden regression for PaddleOCR-VL 1.6 and 1.8: frozen stdout
+# hashes plus full source transcripts, with inference timings printed as a
+# Markdown table. Tagged "manual": requires local GGUF weights. Set
+# MLLM_REQUIRE_OCR_MODELS=1 to fail rather than skip missing weights.
 #   bazel test //cpp/pl/mllm/e2e:e2e_golden_ocr --config=release --test_output=all
 sh_test(
     name = "e2e_golden_ocr",

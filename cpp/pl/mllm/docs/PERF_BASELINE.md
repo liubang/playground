@@ -7,14 +7,11 @@
 ### 0. 准备
 
 ```bash
-# 测试图像（确定性生成，依赖 Pillow）
-python3 cpp/pl/mllm/bench/testdata/gen_doc_images.py /tmp
-
-MODELS=<path-to-models>  # machine-local dir holding the PaddleOCR-VL-1.8 GGUF weights
-M=$MODELS/paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF.gguf
-MM=$MODELS/paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF-mmproj.gguf
+MODELS=${MLLM_MODELS_DIR:-"$HOME/models"}
+M="$MODELS/paddleocr-vl-1.8/PaddleOCR-VL-1.8-GGUF.gguf"
 CLI=./bazel-bin/cpp/pl/mllm/cli/mllm_cli
-bazel build //cpp/pl/mllm/cli:mllm_cli //cpp/pl/mllm/bench:bench_decode //cpp/pl/mllm/bench:bench_ops --config=release
+bazel build //cpp/pl/mllm/cli:mllm_cli //cpp/pl/mllm/bench:bench_decode \
+    //cpp/pl/mllm/bench:bench_ops --config=release
 ```
 
 ### 1. 单元测试
@@ -23,55 +20,158 @@ bazel build //cpp/pl/mllm/cli:mllm_cli //cpp/pl/mllm/bench:bench_decode //cpp/pl
 bazel test //cpp/pl/mllm/... --config=release --test_output=errors
 ```
 
-### 1.5 真实模型 golden 回归（自动化）
+### 2. 真实模型 golden 回归（严格模式）
 
-`//cpp/pl/mllm/e2e:e2e_golden_ocr`（manual tag）：用真实 LM + mmproj 跑
-text_short / text_long / ocr_small / ocr_large 四个用例，断言 (a) stdout
-SHA-256 等于冻结的 golden hash，(b) OCR 输出正确转写出测试图像中的已知文字
-（绝对答案，而非仅 backend 间相对一致），并打印性能表。当前默认权重为
-PaddleOCR-VL-1.8：
+`//cpp/pl/mllm/e2e:e2e_golden_ocr` 是独立的 `manual` 目标。覆盖 1.8 的两个纯文本
+用例，以及 1.6 / 1.8 各自的 OCR 小图、大图。除检查 prompt 行数和原始 stdout
+的冻结 SHA-256 外，OCR 还须到达 EOS，并在解码 `▁` 空格标记后与图片的完整源
+transcript 逐字节一致，不做裁剪或模糊匹配。验收要开启严格模式，避免缺少权重
+时被当成通过。LM 和 mmproj 目录格式见 `e2e/golden_ocr_regression.sh`。
 
 ```bash
 bazel test //cpp/pl/mllm/e2e:e2e_golden_ocr --config=release --test_output=all \
-    --test_env=MLLM_MODELS_DIR=$MODELS
-# 或直接：MLLM_MODELS_DIR=$MODELS ./cpp/pl/mllm/e2e/golden_ocr_regression.sh \
-#          ./bazel-bin/cpp/pl/mllm/cli/mllm_cli
-```
-
-### 2. 正确性（CPU vs Metal 输出对比）
-
-```bash
-# 纯文本短 prompt（前 ~24 token 后可能因 f16 精度漂移分叉 —— 属预期，记录匹配前缀长度）
-$CLI -m $M -p "OCR Recognition:" -n 32 --backend {cpu,metal} --ctx 8192
-
-# 纯文本长 prompt（~175 tokens，32 生成 token 应字节一致）
-#   prompt 见下文「固定 prompt」小节
-$CLI -m $M -p "$LONGP" -n 32 --backend {cpu,metal} --ctx 8192
-
-# OCR 小图 / 大图（48 生成 token 应字节一致）
-$CLI -m $M --mmproj $MM -p "OCR:" --image /tmp/doc_small.png -n 48 --backend {cpu,metal} --ctx 8192
-$CLI -m $M --mmproj $MM -p "OCR:" --image /tmp/doc_large.png -n 48 --backend {cpu,metal} --ctx 8192
+    --test_env="MLLM_MODELS_DIR=$MODELS" --test_env=MLLM_REQUIRE_OCR_MODELS=1 \
+    --test_env=BACKEND=metal
+# 或直接运行；CPU 仅保留 text_short 历史哈希豁免，不豁免任何 OCR 用例。
+MLLM_MODELS_DIR="$MODELS" MLLM_REQUIRE_OCR_MODELS=1 BACKEND=cpu \
+    bash cpp/pl/mllm/e2e/golden_ocr_regression.sh "$CLI"
 ```
 
 ### 3. 性能
 
 ```bash
-# decode 微基准
-./bazel-bin/cpp/pl/mllm/bench/bench_decode -m $M -n 64 --backend {metal,cpu}
-# op 微基准
-./bazel-bin/cpp/pl/mllm/bench/bench_ops --backend {metal,cpu}
-# 端到端（跑 3 次，shader 预热后取后两次）
-$CLI -m $M --mmproj $MM -p "OCR:" --image /tmp/doc_small.png -n 16 --backend metal --ctx 8192
-$CLI -m $M --mmproj $MM -p "OCR:" --image /tmp/doc_large.png -n 16 --backend metal --ctx 8192
-$CLI -m $M -p "$LONGP" -n 16 --backend {metal,cpu} --ctx 8192
-$CLI -m $M --mmproj $MM -p "OCR:" --image /tmp/doc_{small,large}.png -n 16 --backend cpu --ctx 8192
+./bazel-bin/cpp/pl/mllm/bench/bench_decode -m "$M" -n 64 --backend metal
+./bazel-bin/cpp/pl/mllm/bench/bench_ops --backend metal --only attn_full
 ```
+
+真实 OCR 的 A/B 按下面最新基线的口径复跑。不要用单次 golden 性能表、旧的
+裸 prompt 或截断输出用例推算这一轮的加速比。
 
 ### 固定 prompt
 
 ```bash
 LONGP="OCR: The quick brown fox jumps over the lazy dog. Invoices total one thousand dollars. Page one of three report two thousand twenty six. Packing list shipper consignee notify party vessel voyage bill of lading number container seal weight measurement. Description of goods harmonized code quantity unit price amount. Terms and conditions apply to all shipments. Payment due within thirty days of invoice date. Late payments accrue interest at one percent per month."
 ```
+
+---
+
+## 基线 2026-12-15（PaddleOCR-VL 1.6 / 1.8：视觉 Attention 与临时分配）
+
+**环境**：Apple M4 Pro（24 GiB），macOS 27.2.1（26B131），Metal，Bazel 9.3.3
+`--config=release`。两版均使用 BF16 LM + mmproj GGUF，不使用 Q8 权重。
+小图 760×125 / 3 行（600 个 ViT patch，163 个 prompt 行，49 个生成 token），
+大图 900×750 / 28 行（3456 个 ViT patch，877 个 prompt 行，365 个生成 token）。
+均使用同一批 `gen_doc_images.py` 生成的 PNG（Arial / Pillow 12.1.1）、`--chat`、
+`OCR:`、贪心采样、无 repetition penalty、上下文 8192、默认 prefill chunk 256。
+
+### 正确性与对照版本
+
+- 对照从 `8a9259d0f0` 上的**正确性修复后**开始，不用旧 resize、旧 chat
+  图像布局或缺少脏标记的版本作端到端分母。`VisionTowerTest.MetalRepeatedEncodeMatchesCpu`
+  在未修复版本上一度相差 0.105719（容差 `1e-4`）。视觉塔对宿主写入的 patch、
+  位置 embedding、RoPE 和 merge 输出显式通知 `NotifyHostWrite`；LM 按 MRoPE
+  chunk 通知 cos/sin 写入。新数据不能因为重用同一个宿主地址而命中旧的 Metal
+  shadow buffer。
+- **A**：上述修复、分段计时与每 lane 保存 Softmax 状态；保留旧 P·V 循环和
+  零初始化的视觉临时张量。**B**：只把 f16-K kernel 的 P·V 改为逐个 P fragment
+  复用到所有输出列，仍按相同的 key tile 顺序进行 f32 累加。**C**：在 B 上将
+  完全覆写后才读取的临时张量改成 `std::make_unique_for_overwrite<float[]>`；
+  这是最终实现，不包含 Decode 拆提交实验。
+- A、B、C 均过严格 Metal golden：6/6 原始 stdout 哈希相同，4/4 完整 OCR
+  transcript 与源文本零差异，49 / 365 token 后正常结束。C 在 CPU 上也通过 6/6，
+  包括本机恰好也匹配历史豁免的 `text_short` 哈希。最终 Bazel 验收
+  **15/15 默认测试目标 + 1/1 显式真实模型目标通过**，包括重复编码、ragged tile
+  的 f16-K 算子和非二次幂宽度的 Metal 归约对照。
+
+### 独立变更的证据
+
+- **每 lane 保存 Softmax 状态**：`bench_ops --only attn_full`，`n=3456`、
+  16 heads、`head_dim=72`，4 次/版中位数 **16.930 → 15.706 ms（−7.2%）**。
+  相同形状把共享 scratch 合并为重叠布局反而是 **20.829 ms**（3 次中位数），未保留。
+- **P·V fragment 串流（A→B）**：同一微基准 6 次/版，每次预热 2 次、计时
+  20 次取均值，再跨进程取中位数。大形状 **15.797 → 10.610 ms（−32.8%）**，
+  样本范围 **15.577–16.054 → 10.486–10.760 ms**；`n=768` 不走 f16-K，
+  不能用其耗时差异报收益。
+- **免零初始化（B→C）**：独立开 `MLLM_VISION_PROFILE=1`，用 1.8 同进程编码
+  两次同一图片，取第二张的 ViT 工作区 `alloc`，6 次/版中位数。大图
+  **8.20 → 0.00 ms**，小图约 **1.26 → 0.00 ms**；`0.00` 是显示精度，不是完全无分配。
+  该 profiler 会插入 GPU 等待，只用于分配归因，不纳入端到端采样。
+- **未保留：异步拆分 Decode 命令缓冲**。1.8 大图，同一二进制交错；不开拆分
+  （8 次）Decode 中位数 **1538.15 ms**，每 1 / 3 / 6 / 9 层提交一次（各 4 次）
+  分别为 **1543.70 / 1546.69 / 1509.07 / 1570.56 ms**。输出逐字节相同，但
+  最好的配置也只快 **1.9%**、样本范围与基线重叠，不足以引入新同步路径。
+
+### 真实模型 A/B/C
+
+每个模型、图像和二进制先跑 1 次不计入，再按轮串行交错采集，每组每版 10 个
+有效样本（4 组共 120 个）。每次启动新进程，逐次比对原始 stdout、prompt 行数和
+生成 token 数，不按耗时剔除任何样本。`total ms` 是引擎从多模态 prefill 到 Decode
+结束的总推理时间，不含权重加载、图像文件解码、模板渲染或 prompt tokenization。
+`vision ms` 含图像预处理、视觉编码及 projector；`tok/s` 只反映 Decode。
+
+各阶段单位为 ms，单元格按 **A / B / C** 给出中位数：
+
+| 模型 / 夹具 | 视觉 | LM Prefill | Decode | TTFT | 总推理 | Decode tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| 1.6 小图 | 190.59 / 197.26 / 216.99 | 35.48 / 48.57 / 53.91 | 190.58 / 195.88 / 203.19 | 231.54 / 253.82 / 283.63 | 421.00 / 440.93 / 472.38 | 257.13 / 250.18 / 241.61 |
+| 1.6 大图 | 1249.76 / 980.61 / 911.60 | 252.21 / 178.17 / 154.47 | 1646.33 / 1628.22 / 1615.38 | 1520.36 / 1206.84 / 1071.89 | 3157.88 / 2801.26 / 2673.43 | 221.86 / 224.20 / 226.07 |
+| 1.8 小图 | 231.94 / 215.53 / 230.19 | 68.70 / 60.66 / 90.00 | 217.53 / 225.45 / 227.50 | 313.43 / 287.62 / 364.80 | 517.87 / 497.53 / 572.48 | 225.25 / 217.36 / 215.39 |
+| 1.8 大图 | 1098.36 / 1026.20 / 924.47 | 191.79 / 188.40 / 147.18 | 1662.12 / 1651.13 / 1589.92 | 1353.47 / 1253.91 / 1075.99 | 3035.78 / 2945.02 / 2661.57 | 219.70 / 221.07 / 229.61 |
+
+| 模型 / 夹具 | 总推理范围 A（ms） | 总推理范围 B（ms） | 总推理范围 C（ms） | 视觉 A→C | TTFT A→C | 总推理 A→C |
+|---|---:|---:|---:|---:|---:|---:|
+| 1.6 小图 | 381.61–504.42 | 383.84–947.45 | 378.06–1268.26 | +13.9% | +22.5% | +12.2% |
+| 1.6 大图 | 2642.69–3968.99 | 2520.05–3547.26 | 2542.51–3888.78 | −27.1% | −29.5% | −15.3% |
+| 1.8 小图 | 390.08–2222.24 | 434.23–701.48 | 427.25–909.18 | −0.8% | +16.4% | +10.5% |
+| 1.8 大图 | 2691.50–3583.72 | 2558.05–3212.63 | 2535.27–3268.72 | −15.8% | −20.5% | −12.3% |
+
+各阶段独立取中位数，不能相加推算总推理中位数。范围列上界也是 10 个样本下的
+nearest-rank P95，只是观测最大值，不作为稳定的尾延迟估计。大图总推理 A→C
+按相邻轮次配对后，两版均有 **9/10** 轮变快，配对百分比中位数分别为 **−7.1%**、
+**−8.0%**。LM Prefill 和 Decode 在 A/B/C 间未改动，其波动不计入单项优化收益。
+大图最终 Decode 仍约占总耗时 60%。
+
+**小图复验**：首轮两版的总推理中位数都升高。独立再跑 12 轮（六种 A/B/C
+排列各用两次，另各预跑一次），所有原始输出仍逐字节相同：
+
+| 模型 | 总推理中位数 A / B / C（ms） | A→C 中位数变化 | A→C 配对变化中位数 | C 更快的轮次 |
+|---|---:|---:|---:|---:|
+| 1.6 | 412.14 / 417.73 / 408.26 | −0.9% | +0.5% | 5/12 |
+| 1.8 | 577.67 / 482.50 / 471.36 | −18.4% | −3.8% | 7/12 |
+
+首轮的小图变慢未复现，复验也不足以宣称小图加速：600 patch 不走 f16-K，
+且短任务的延迟波动大于实测分配节省。两个批次分别报告，不合并或剔除慢样本。
+
+### 复跑方法
+
+在独立工作树分别以相同 Bazel release 配置构建并留存 `mllm_cli` 和 `bench_ops`：
+
+1. **C** 用本节对应的交付代码。**B** 在 `paddleocr_tower.cpp` 把 `scratch_rows`
+   分配恢复为零初始化（原 B 用 `std::vector<float>(size)`；只对照零初始化时可把
+   `std::make_unique_for_overwrite` 替换为 `std::make_unique`），保留所有脏标记。
+2. **A** 在 B 上只恢复 `mllm_attention_full_fused_f16k` 的 P·V 循环：先加载 4 个
+   `pf[jj]`，再按 `dd` 外层、`jj` 内层累加，保留每 lane 的 Softmax 状态。若复测
+   Softmax 状态布局本身，则继续只恢复 `8a9259d0f0` 的 f16-K kernel 和对应的
+   `atIndex:2` 动态 threadgroup 内存大小（每 SIMD 组 88 个 `float`）。
+3. 各 CLI 先通过严格 Metal golden。用 `python3 cpp/pl/mllm/bench/testdata/gen_doc_images.py "$WORK"`
+   生成一批图；清除 `MLLM_VISION_PROFILE`、`MLLM_LAYER_PROFILE`、`MLLM_PREFILL_CHUNK`
+   和 `MLLM_DISABLE_*`、`MLLM_DECODE_GQA_*` 等覆盖项。每个模型 / 尺寸依次跑 `ABC`
+   （预跑）及 `ABC CBA BCA ACB CAB BAC ABC CBA BCA ACB`，不要并发跑。小图复验的
+   12 个正式轮次为 `ABC ACB BAC BCA CAB CBA CBA CAB BCA BAC ACB ABC`。
+
+每次运行用同一条命令，`CLI` 指向本轮选择的二进制，`WORK` 为同一批夹具的目录，
+`v` 和 `size` 分别取 `1.6` / `1.8` 和 `small` / `large`，`cap` 分别取 128 / 512：
+
+```bash
+prefix="$MODELS/paddleocr-vl-$v/PaddleOCR-VL-$v-GGUF"
+"$CLI" -m "$prefix.gguf" --mmproj "$prefix-mmproj.gguf" \
+    --image "$WORK/doc_$size.png" --chat -p 'OCR:' -n "$cap" -t 0 \
+    --repeat-penalty 1 --backend metal --ctx 8192
+```
+
+保留 stdout 逐字节 `cmp`，从 stderr 读取各阶段耗时与 token 数。大图 P·V 微基准用
+两版各自的 `bench_ops --backend metal --only attn_full`；测 `alloc` 时才设置
+`MLLM_VISION_PROFILE=1`，同一命令传两次 `--image`、`-n 1` 并取第二个 `alloc`。
 
 ---
 

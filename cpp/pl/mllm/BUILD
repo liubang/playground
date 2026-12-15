@@ -169,7 +169,10 @@ cc_test(
         "//cpp/pl/mllm/ut/testdata:gguf_writer",
         "//cpp/pl/mllm/vision",
         "@googletest//:gtest_main",
-    ],
+    ] + select({
+        "@platforms//os:macos": ["//cpp/pl/mllm/backend/metal:metal_backend"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_test(

@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -104,6 +105,12 @@ std::vector<float> to_f32(const TensorView& t) {
 
 // MPS rowBytes must be 16-byte aligned.
 size_t align16(size_t n) { return (n + 15u) & ~static_cast<size_t>(15u); }
+
+uint32_t reduction_threadgroup_size(uint32_t width, id<MTLComputePipelineState> pipeline) {
+    // The halving tree requires a power of two; each lane already handles
+    // the remaining row elements with a strided loop.
+    return std::bit_floor(std::min(width, static_cast<uint32_t>(pipeline.maxTotalThreadsPerThreadgroup)));
+}
 
 } // namespace
 
@@ -1291,8 +1298,7 @@ Status MetalBackend::RmsNorm(TensorView out, TensorView x, TensorView weight,
     [enc setBuffer:wbuf offset:0 atIndex:2];
     [enc setBytes:&n length:sizeof(n) atIndex:3];
     [enc setBytes:&e length:sizeof(e) atIndex:4];
-    const uint32_t tsize = static_cast<uint32_t>(std::min<int64_t>(
-        hidden, static_cast<int64_t>(impl_->device.maxThreadsPerThreadgroup.width)));
+    const uint32_t tsize = reduction_threadgroup_size(n, impl_->rmsnorm_ps);
     [enc setThreadgroupMemoryLength:tsize * sizeof(float) atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(batch), 1, 1)
          threadsPerThreadgroup:MTLSizeMake(tsize, 1, 1)];
@@ -1354,8 +1360,7 @@ Status MetalBackend::RmsNormAdd(TensorView out, TensorView residual, TensorView 
     [enc setBuffer:wbuf offset:0 atIndex:3];
     [enc setBytes:&n length:sizeof(n) atIndex:4];
     [enc setBytes:&e length:sizeof(e) atIndex:5];
-    const uint32_t tsize = static_cast<uint32_t>(std::min<int64_t>(
-        hidden, static_cast<int64_t>(impl_->device.maxThreadsPerThreadgroup.width)));
+    const uint32_t tsize = reduction_threadgroup_size(n, impl_->add_rmsnorm_ps);
     [enc setThreadgroupMemoryLength:tsize * sizeof(float) atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(batch), 1, 1)
          threadsPerThreadgroup:MTLSizeMake(tsize, 1, 1)];
@@ -1443,8 +1448,7 @@ Status MetalBackend::RoPE(TensorView q, TensorView k, int64_t position,
         [enc setBytes:&pos length:sizeof(pos) atIndex:6];
         [enc setBytes:&qh length:sizeof(qh) atIndex:7];
         [enc setBytes:&qk_eps length:sizeof(qk_eps) atIndex:8];
-        const uint32_t tsize =
-            static_cast<uint32_t>(std::min<int64_t>(head_dim, 256));
+        const uint32_t tsize = reduction_threadgroup_size(std::min(hd, 256u), impl_->rope_qknorm_ps);
         [enc setThreadgroupMemoryLength:tsize * sizeof(float) atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake(
                  static_cast<NSUInteger>(num_heads + num_kv_heads), 1, 1)
@@ -1797,13 +1801,8 @@ Status MetalBackend::AttentionFull(
         }();
 
         // --- f16-K variant ---------------------------------------------------
-        // Vision attention is K/V-bandwidth bound: the loads are
-        // (n / 8) * heads * n * head_dim * 8 B per layer, ~186 GB over the
-        // tower for doc_large, which matches the measured blk_attn time. The
-        // only lever left (raising the query rows per simdgroup was already
-        // measured 3x slower) is fewer bytes per element. Here K is narrowed
-        // to f16 and S^T = K Q^T runs on half fragments; P and V stay f32 so
-        // the long O accumulation keeps full precision.
+        // Narrow K to f16 so S^T = K Q^T uses half matrix fragments. P and V
+        // stay f32 so the long O accumulation keeps full precision.
         //
         // Needs the pre-transposed plane, so it shares the n >= 1024 gate.
         if (!disable_f16k && n >= 1024 && impl_->kv_transpose_ps != nil &&
@@ -1858,7 +1857,7 @@ Status MetalBackend::AttentionFull(
                 [enc setBytes:&scale length:sizeof(scale) atIndex:7];
                 [enc setThreadgroupMemoryLength:2 * sg_h * sizeof(uint16_t) atIndex:0];
                 [enc setThreadgroupMemoryLength:2 * sg_f * sizeof(float) atIndex:1];
-                [enc setThreadgroupMemoryLength:2 * 88 * sizeof(float) atIndex:2];
+                [enc setThreadgroupMemoryLength:2 * 64 * sizeof(float) atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((n + 15) / 16),
                                                       static_cast<NSUInteger>(num_heads), 1)
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];

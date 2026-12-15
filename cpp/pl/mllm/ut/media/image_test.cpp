@@ -94,20 +94,17 @@ TEST(SmartResizeTest, RoundsToNearestMultiple) {
         EXPECT_EQ(w, 28);
         EXPECT_EQ(h, 28);
     }
-    // 42/28 = 1.5 -> rounds up to 56 (lround at exactly .5 goes up).
-    {
-        const auto [w, h] = SmartResize(42, 30, 28);
-        EXPECT_EQ(w, 56);
-        EXPECT_EQ(h, 28);
-    }
+    // 1.5 rounds up and 2.5 rounds down: both use the even multiple.
+    EXPECT_EQ(SmartResize(42, 70, 28), std::make_pair(56, 56));
 }
 
 TEST(SmartResizeTest, MaxPixelsShrinks) {
-    // Rounded to multiples: (504, 504) area = 254016 > 3136;
-    // beta = sqrt(254016/3136) = 9 -> floor(500/9/28) = 1 -> 28 x 28.
-    const auto [w, h] = SmartResize(500, 500, 28, /*min_pixels=*/0, /*max_pixels=*/56 * 56);
-    EXPECT_EQ(w, 28);
-    EXPECT_EQ(h, 28);
+    // The rounded grid triggers the cap, but beta uses 500x500, not 504x504.
+    EXPECT_EQ(SmartResize(500, 500, 28, /*min_pixels=*/0, /*max_pixels=*/56 * 56),
+              std::make_pair(56, 56));
+    // A cap too small to fit even one merged row has no usable grid.
+    EXPECT_EQ(SmartResize(5600, 28, 28, /*min_pixels=*/0, /*max_pixels=*/2 * 28 * 28),
+              std::make_pair(0, 0));
 }
 
 TEST(SmartResizeTest, MinPixelsGrows) {
@@ -118,15 +115,23 @@ TEST(SmartResizeTest, MinPixelsGrows) {
     EXPECT_EQ(h, 84);
 }
 
+TEST(SmartResizeTest, PaddleOcrDocumentGridsMatchReference) {
+    // Both PaddleOCR-VL 1.6 and 1.8 use this pixel range. The old rounded
+    // area as beta's denominator produced 192 merged tokens instead of 150
+    // for the small page; the large page stays at 864 merged tokens.
+    EXPECT_EQ(SmartResize(760, 125, 28, 112896, 1003520), std::make_pair(840, 140));
+    EXPECT_EQ(SmartResize(900, 750, 28, 112896, 1003520), std::make_pair(896, 756));
+}
+
 TEST(SmartResizeTest, TinySideGetsScaledUp) {
-    // height < factor: width = lround(100 * 28 / 10) = 280, height = 28.
+    // height < factor: width scales to 100 * 28 / 10 = 280, height = 28.
     const auto [w, h] = SmartResize(100, 10, 28);
     EXPECT_EQ(w, 280);
     EXPECT_EQ(h, 28);
 }
 
 TEST(SmartResizeTest, ExtremeAspectRatioRejected) {
-    // width < factor: height = lround(300 * 28 / 1) = 8400 > 200 * 28.
+    // width < factor: height scales to 300 * 28 / 1 = 8400 > 200 * 28.
     const auto [w, h] = SmartResize(1, 300, 28);
     EXPECT_EQ(w, 0);
     EXPECT_EQ(h, 0);

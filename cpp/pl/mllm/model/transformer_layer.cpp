@@ -260,6 +260,11 @@ Status TransformerLayer::Forward(TensorView hidden,
     if (auto s = backend.MatMul(proj, attn_ctx_out, weights_.o_weight_name); !s.ok()) {
         return s;
     }
+    if (weights_.o_bias.valid()) {
+        if (auto s = backend.AddBiasInPlace(proj, weights_.o_bias); !s.ok()) {
+            return s;
+        }
+    }
     prof.mark(backend, "d:o_proj");
 
     // 8 + 9. Fused residual add + MLP RMSNorm (one dispatch on device

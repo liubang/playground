@@ -2409,9 +2409,7 @@ kernel void mllm_kv_transpose_f16(
 //      buffer and V is still read as f32, so the long (n-term) accumulation
 //      keeps full precision — the part that would actually break in half.
 //
-// Halving the K bytes is the point: the K/V loads are (n / 8) * heads * n *
-// head_dim * 8 bytes per layer, which for doc_large works out to ~186 GB
-// over the tower and matches the measured blk_attn time almost exactly.
+// Half matrix fragments accelerate QK^T without narrowing the P V sum.
 // Requiring the pre-transposed plane means this variant only runs for
 // n >= 1024 (same gate as the transposed f32 path).
 //
@@ -2434,7 +2432,7 @@ kernel void mllm_attention_full_fused_f16k(
     uint sg   [[simdgroup_index_in_threadgroup]],
     threadgroup half* tg_h   [[threadgroup(0)]], // per-sg: Q^T staging / S^T tile
     threadgroup float* tg_f  [[threadgroup(1)]], // per-sg: P tile / O epilogue
-    threadgroup float* tg_stat [[threadgroup(2)]]) // per-sg: [8 m][8 l][8 c][64 diag]
+    threadgroup float* tg_diag [[threadgroup(2)]]) // per-sg: 8x8 correction matrix
 {
     constexpr uint BM = 16;
     constexpr uint BN = 32;
@@ -2453,15 +2451,12 @@ kernel void mllm_attention_full_fused_f16k(
     const uint sg_h_stride = max(8 * hd, (uint)(BN * SK));
     threadgroup half* my_h = tg_h + sg * sg_h_stride;
     threadgroup float* my_s = tg_f + sg * max(8 * hd, (uint)(BN * 8));
-    threadgroup float* my_m = tg_stat + sg * 88;
-    threadgroup float* my_l = my_m + 8;
-    threadgroup float* my_c = my_m + 16;
-    threadgroup float* my_d = my_m + 24;
+    threadgroup float* my_d = tg_diag + sg * 64;
 
-    if (lane < 8) {
-        my_m[lane] = -INFINITY;
-        my_l[lane] = 0.0f;
-    }
+    // Lane r keeps the online softmax state for query row r. The SIMD
+    // reductions preserve their order; only the state storage changes.
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
     for (uint e = lane; e < 64; e += 32) my_d[e] = 0.0f;
 
     // Stage Q^T as half: my_h[d * 8 + i] = half(Q[qr + i][d]).
@@ -2506,37 +2501,31 @@ kernel void mllm_attention_full_fused_f16k(
         const uint kbase = k0 + lane_jj * 8;
         const uint kshift = (kbase > max_n8) ? (kbase - max_n8) : 0;
         const bool key_valid = lane_kc >= kshift;
-        float probs[8];
+        float row_corr = 1.0f;
         for (uint r = 0; r < 8; ++r) {
             const float srow = key_valid ? float(my_h[lane * SK + r]) * scale : -INFINITY;
             const float m_blk = simd_max(srow);
-            const float m_old = my_m[r];
+            const float m_old = simd_broadcast(running_max, r);
             const float m_new = max(m_old, m_blk);
             const float corr = exp(m_old - m_new);
             const float p = exp(srow - m_new);
             const float sum = simd_sum(p);
-            probs[r] = p;
-            if (lane == 0) {
-                my_m[r] = m_new;
-                my_l[r] = my_l[r] * corr + sum;
-                my_c[r] = corr;
+            // P has its own float tile; unlike the f32 kernel it never
+            // overwrites the score tile still being read by the other lanes.
+            my_s[r * BN + lane] = p;
+            if (lane == r) {
+                running_max = m_new;
+                running_sum = running_sum * corr + sum;
+                row_corr = corr;
             }
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-
-        // P goes back as FLOAT (my_s), so O += P V keeps f32 precision.
-        for (uint r = 0; r < 8; ++r) {
-            my_s[r * BN + lane] = probs[r];
+        const bool rescale = simd_any(row_corr != 1.0f);
+        if (rescale && lane < 8) {
+            my_d[lane * 9] = row_corr; // only the diagonal changes
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup); // publish P and diagonal together
 
-        bool rescale = false;
-        for (uint r = 0; r < 8; ++r) rescale = rescale || (my_c[r] != 1.0f);
         if (rescale) {
-            for (uint e = lane; e < 64; e += 32) {
-                my_d[e] = (e % 9 == 0) ? my_c[e / 9] : 0.0f;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_float8x8 df;
             simdgroup_load(df, my_d, 8);
             for (uint dd = 0; dd < kt; ++dd) {
@@ -2544,16 +2533,17 @@ kernel void mllm_attention_full_fused_f16k(
             }
         }
 
-        simdgroup_float8x8 pf[BN / 8];
+        // Stream one P fragment across the output columns. Each O fragment
+        // still accumulates the key tiles in increasing order.
         for (uint jj = 0; jj < BN / 8; ++jj) {
-            simdgroup_load(pf[jj], my_s + jj * 8, BN);
-        }
-        for (uint dd = 0; dd < kt; ++dd) {
-            for (uint jj = 0; jj < BN / 8; ++jj) {
-                const uint vr = min(k0 + jj * 8, max_n8);
+            simdgroup_float8x8 pf;
+            simdgroup_load(pf, my_s + jj * 8, BN);
+            const uint vr = min(k0 + jj * 8, max_n8);
+            const device float* vb = values + ((size_t)h * n + vr) * hd;
+            for (uint dd = 0; dd < kt; ++dd) {
                 simdgroup_float8x8 vf;
-                simdgroup_load(vf, values + ((size_t)h * n + vr) * hd + dd * 8, hd);
-                simdgroup_multiply_accumulate(of[dd], pf[jj], vf, of[dd]);
+                simdgroup_load(vf, vb + dd * 8, hd);
+                simdgroup_multiply_accumulate(of[dd], pf, vf, of[dd]);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup); // my_s reuse next block
@@ -2566,7 +2556,7 @@ kernel void mllm_attention_full_fused_f16k(
     for (uint r = 0; r < 8; ++r) {
         const uint row = qr + r;
         if (row >= sg_row && row < n) {
-            const float inv_l = 1.0f / my_l[r];
+            const float inv_l = 1.0f / simd_broadcast(running_sum, r);
             for (uint d = lane; d < hd; d += 32) {
                 out[(size_t)row * row_stride + (size_t)h * hd + d] = my_s[r * hd + d] * inv_l;
             }

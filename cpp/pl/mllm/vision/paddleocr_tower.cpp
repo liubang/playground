@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -80,12 +81,12 @@ float elem_f32(const TensorView& v, int64_t idx) {
     return fp16_to_fp32(v.data_as<const uint16_t>()[static_cast<size_t>(idx)]);
 }
 
-// Row-major f32 matrix view over a vector.
-TensorView view2d(std::vector<float>& buf, int64_t rows, int64_t cols) {
-    return TensorView(buf.data(), DType::kF32, Shape({rows, cols}));
+// Row-major f32 views over caller-owned storage.
+TensorView view2d(float* buf, int64_t rows, int64_t cols) {
+    return TensorView(buf, DType::kF32, Shape({rows, cols}));
 }
-TensorView view3d(std::vector<float>& buf, int64_t n, int64_t heads, int64_t dim) {
-    return TensorView(buf.data(), DType::kF32, Shape({n, heads, dim}));
+TensorView view3d(float* buf, int64_t n, int64_t heads, int64_t dim) {
+    return TensorView(buf, DType::kF32, Shape({n, heads, dim}));
 }
 
 // ---------------------------------------------------------------------------
@@ -305,7 +306,7 @@ void build_rope2d_tables(const VisionConfig& cfg,
 // with the (block_row, block_col) inner order of the reference
 // implementations (m1 index first, then m2).
 std::vector<float> merge_patches(
-    const std::vector<float>& x, int32_t gh, int32_t gw, int32_t hidden, int32_t m) {
+    const float* x, int32_t gh, int32_t gw, int32_t hidden, int32_t m) {
     const size_t sm = static_cast<size_t>(m);
     const size_t sgw = static_cast<size_t>(gw);
     const size_t shidden = static_cast<size_t>(hidden);
@@ -317,7 +318,7 @@ std::vector<float> merge_patches(
             float* dst = out.data() + (hb * mb_w + wb) * sm * sm * shidden;
             for (size_t i = 0; i < sm; ++i) {
                 for (size_t j = 0; j < sm; ++j) {
-                    const float* src = x.data() + ((hb * sm + i) * sgw + (wb * sm + j)) * shidden;
+                    const float* src = x + ((hb * sm + i) * sgw + (wb * sm + j)) * shidden;
                     std::memcpy(dst + (i * sm + j) * shidden, src, shidden * sizeof(float));
                 }
             }
@@ -621,10 +622,21 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
     // 2. Patchify and embed: x = patches @ Wp^T + bp  (+ interpolated pos emb)
     std::vector<float> patches = patchify(resized.value(), cfg.patch_size);
     prof.host_mark("patchify");
-    std::vector<float> x(static_cast<size_t>(n) * static_cast<size_t>(hidden));
+    // These scratch tensors are fully written by a backend op before any
+    // read. On Metal most of the host allocations are only shadow keys.
+    const auto scratch_rows = [](int64_t count, int64_t width) {
+        const auto size = static_cast<size_t>(count) * static_cast<size_t>(width);
+        return std::make_unique_for_overwrite<float[]>(size);
+    };
+    auto x = scratch_rows(n, hidden);
     {
-        TensorView pv = view2d(patches, n, 3 * cfg.patch_size * cfg.patch_size);
-        TensorView xv = view2d(x, n, hidden);
+        TensorView pv = view2d(patches.data(), n, 3 * cfg.patch_size * cfg.patch_size);
+        // The allocator can recycle addresses across Encode calls. A new host
+        // tensor at an old address must not reuse its previous Metal upload.
+        if (auto s = backend.NotifyHostWrite(pv); !s.ok()) {
+            return s;
+        }
+        TensorView xv = view2d(x.get(), n, hidden);
         if (auto s = backend.MatMul(xv, pv, patch_embd_w_); !s.ok()) {
             return s;
         }
@@ -632,7 +644,10 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
             return s;
         }
         std::vector<float> pos = interpolate_pos_embd(pos_embd_, hidden, geo.grid_h, geo.grid_w);
-        TensorView posv = view2d(pos, n, hidden);
+        TensorView posv = view2d(pos.data(), n, hidden);
+        if (auto s = backend.NotifyHostWrite(posv); !s.ok()) {
+            return s;
+        }
         if (auto s = backend.AddInPlace(xv, posv); !s.ok()) {
             return s;
         }
@@ -642,37 +657,39 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
     // 3. 2D rope tables for this grid.
     std::vector<float> rope_cos, rope_sin;
     build_rope2d_tables(cfg, geo.grid_h, geo.grid_w, rope_cos, rope_sin);
-    TensorView cos_v = view2d(rope_cos, n, hd);
-    TensorView sin_v = view2d(rope_sin, n, hd);
+    TensorView cos_v = view2d(rope_cos.data(), n, hd);
+    TensorView sin_v = view2d(rope_sin.data(), n, hd);
+    for (const auto& table : {cos_v, sin_v}) {
+        if (auto s = backend.NotifyHostWrite(table); !s.ok()) {
+            return s;
+        }
+    }
     prof.host_mark("rope_tables");
 
     // 4. ViT blocks.
-    const auto rows = [](int64_t count, int64_t width) {
-        return std::vector<float>(static_cast<size_t>(count) * static_cast<size_t>(width));
-    };
-    std::vector<float> hbuf = rows(n, hidden);
-    std::vector<float> q = rows(n, heads * hd);
-    std::vector<float> kbuf = rows(n, heads * hd);
-    std::vector<float> vbuf = rows(n, heads * hd);
-    std::vector<float> attn = rows(n, heads * hd);
-    std::vector<float> proj = rows(n, hidden);
-    std::vector<float> fbuf = rows(n, inter);
-    std::vector<float> fout = rows(n, hidden);
+    auto hbuf = scratch_rows(n, hidden);
+    auto q = scratch_rows(n, heads * hd);
+    auto kbuf = scratch_rows(n, heads * hd);
+    auto vbuf = scratch_rows(n, heads * hd);
+    auto attn = scratch_rows(n, heads * hd);
+    auto proj = scratch_rows(n, hidden);
+    auto fbuf = scratch_rows(n, inter);
+    auto fout = scratch_rows(n, hidden);
     prof.host_mark("alloc");
 
     for (const auto& lw : layers_) {
-        TensorView xv = view2d(x, n, hidden);
+        TensorView xv = view2d(x.get(), n, hidden);
         // ln1 -> qkv (+bias) -> rope -> attention -> o proj (+bias) -> residual
         {
-            TensorView hv = view2d(hbuf, n, hidden);
+            TensorView hv = view2d(hbuf.get(), n, hidden);
             if (auto s = backend.LayerNorm(hv, xv, lw.ln1_w, lw.ln1_b, cfg.layer_norm_eps);
                 !s.ok()) {
                 return s;
             }
             prof.mark(backend, "blk_ln1");
-            TensorView qv = view2d(q, n, heads * hd);
-            TensorView kv = view2d(kbuf, n, heads * hd);
-            TensorView vv = view2d(vbuf, n, heads * hd);
+            TensorView qv = view2d(q.get(), n, heads * hd);
+            TensorView kv = view2d(kbuf.get(), n, heads * hd);
+            TensorView vv = view2d(vbuf.get(), n, heads * hd);
             // QKV share the same LN output: one fused call lets device
             // backends upload/convert the input once (see MatMulFused).
             {
@@ -693,14 +710,14 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
                 return s;
             }
             prof.mark(backend, "blk_qkv_bias");
-            TensorView q3 = view3d(q, n, heads, hd);
-            TensorView k3 = view3d(kbuf, n, heads, hd);
-            TensorView v3 = view3d(vbuf, n, heads, hd);
+            TensorView q3 = view3d(q.get(), n, heads, hd);
+            TensorView k3 = view3d(kbuf.get(), n, heads, hd);
+            TensorView v3 = view3d(vbuf.get(), n, heads, hd);
             if (auto s = backend.RopeApply(q3, k3, cos_v, sin_v); !s.ok()) {
                 return s;
             }
             prof.mark(backend, "blk_qkv_rope");
-            TensorView av = view2d(attn, n, heads * hd);
+            TensorView av = view2d(attn.get(), n, heads * hd);
             AttentionConfig acfg{
                 .num_heads = heads,
                 .num_kv_heads = heads,
@@ -711,7 +728,7 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
                 return s;
             }
             prof.mark(backend, "blk_attn");
-            TensorView pv = view2d(proj, n, hidden);
+            TensorView pv = view2d(proj.get(), n, hidden);
             if (auto s = backend.MatMul(pv, av, lw.o_w); !s.ok()) {
                 return s;
             }
@@ -726,13 +743,13 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
         }
         // ln2 -> up (+bias) -> gelu -> down (+bias) -> residual
         {
-            TensorView hv = view2d(hbuf, n, hidden);
+            TensorView hv = view2d(hbuf.get(), n, hidden);
             if (auto s = backend.LayerNorm(hv, xv, lw.ln2_w, lw.ln2_b, cfg.layer_norm_eps);
                 !s.ok()) {
                 return s;
             }
             prof.mark(backend, "blk_ln2");
-            TensorView fv = view2d(fbuf, n, inter);
+            TensorView fv = view2d(fbuf.get(), n, inter);
             if (auto s = backend.MatMul(fv, hv, lw.up_w); !s.ok()) {
                 return s;
             }
@@ -744,7 +761,7 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
                 return s;
             }
             prof.mark(backend, "blk_mlp_bias_gelu");
-            TensorView ov = view2d(fout, n, hidden);
+            TensorView ov = view2d(fout.get(), n, hidden);
             if (auto s = backend.MatMul(ov, fv, lw.down_w); !s.ok()) {
                 return s;
             }
@@ -761,8 +778,8 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
 
     // 5. Post LayerNorm.
     {
-        TensorView xv = view2d(x, n, hidden);
-        TensorView hv = view2d(hbuf, n, hidden);
+        TensorView xv = view2d(x.get(), n, hidden);
+        TensorView hv = view2d(hbuf.get(), n, hidden);
         if (auto s = backend.LayerNorm(hv, xv, post_ln_w_, post_ln_b_, cfg.layer_norm_eps);
             !s.ok()) {
             return s;
@@ -773,8 +790,8 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
     // 6. Projector: LN -> spatial merge -> fc1 -> gelu -> fc2.
     std::vector<float> merged;
     {
-        TensorView xv = view2d(x, n, hidden);
-        TensorView hv = view2d(hbuf, n, hidden);
+        TensorView xv = view2d(x.get(), n, hidden);
+        TensorView hv = view2d(hbuf.get(), n, hidden);
         if (auto s = backend.LayerNorm(hv, xv, proj_norm_w_, proj_norm_b_, cfg.projector_norm_eps);
             !s.ok()) {
             return s;
@@ -785,16 +802,19 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
             return s;
         }
         prof.mark(backend, "post_ln_sync");
-        merged = merge_patches(hbuf, geo.grid_h, geo.grid_w, hidden, m);
+        merged = merge_patches(hbuf.get(), geo.grid_h, geo.grid_w, hidden, m);
         prof.mark(backend, "merge_patches");
     }
     const int32_t n_merged = geo.n_merged;
     const int32_t merged_dim = m * m * hidden;
-    std::vector<float> z = rows(n_merged, merged_dim);
-    std::vector<float> out = rows(n_merged, cfg.output_dim);
+    auto z = scratch_rows(n_merged, merged_dim);
+    std::vector<float> out(static_cast<size_t>(n_merged) * static_cast<size_t>(cfg.output_dim));
     {
-        TensorView mv = view2d(merged, n_merged, merged_dim);
-        TensorView zv = view2d(z, n_merged, merged_dim);
+        TensorView mv = view2d(merged.data(), n_merged, merged_dim);
+        if (auto s = backend.NotifyHostWrite(mv); !s.ok()) {
+            return s;
+        }
+        TensorView zv = view2d(z.get(), n_merged, merged_dim);
         if (auto s = backend.MatMul(zv, mv, proj_fc1_w_); !s.ok()) {
             return s;
         }
@@ -806,7 +826,7 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
         if (auto s = backend.GeluInPlace(zv, cfg.gelu_tanh); !s.ok()) {
             return s;
         }
-        TensorView ov = view2d(out, n_merged, cfg.output_dim);
+        TensorView ov = view2d(out.data(), n_merged, cfg.output_dim);
         if (auto s = backend.MatMul(ov, zv, proj_fc2_w_); !s.ok()) {
             return s;
         }
@@ -819,7 +839,7 @@ Result<VisionOutput> PaddleOcrTower::Encode(const media::Image& image, Backend& 
 
     // The final matrix output lives in `out` (device-side on GPU backends);
     // synchronize before the host-side memcpy below.
-    if (auto s = backend.SyncToHost(view2d(out, n_merged, cfg.output_dim)); !s.ok()) {
+    if (auto s = backend.SyncToHost(view2d(out.data(), n_merged, cfg.output_dim)); !s.ok()) {
         return s;
     }
     prof.mark(backend, "projector");

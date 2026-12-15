@@ -36,6 +36,10 @@
 #include "cpp/pl/mllm/vision/vision_tower.h"
 #include "gtest/gtest.h"
 
+#if defined(__APPLE__)
+#include "cpp/pl/mllm/backend/metal/metal_backend.h"
+#endif
+
 namespace pl::mllm::vision {
 namespace {
 
@@ -230,9 +234,8 @@ std::unique_ptr<TinyTower> make_tower(const TinyMmprojOptions& opts = {}) {
     return t;
 }
 
-// Import every mmproj tensor into the CPU backend (matmul weights are
-// resolved by name inside the tower).
-void import_all(const TinyTower& t, CpuBackend& backend) {
+// Matmul weights are resolved by name inside the tower.
+void import_all(const TinyTower& t, Backend& backend) {
     std::vector<TensorView> views;
     std::vector<std::string_view> names;
     views.reserve(t.entries.size());
@@ -322,6 +325,41 @@ TEST(VisionTowerTest, EncodeShapeGridAndDeterminism) {
     }
     EXPECT_GT(max_diff, 1e-6f);
 }
+
+#if defined(__APPLE__)
+TEST(VisionTowerTest, MetalRepeatedEncodeMatchesCpu) {
+    auto t = make_tower();
+    CpuBackend cpu;
+    MetalBackend gpu;
+    import_all(*t, cpu);
+    import_all(*t, gpu);
+
+    const media::Image first = ramp_image(16, 12);
+    media::Image second = first;
+    for (float& pixel : second.pixels) {
+        pixel = 1.0f - pixel;
+    }
+    const media::Image rotated_grid = ramp_image(12, 16);
+    // Same allocation sizes, but different pixels and grid geometry.
+    for (const auto* img : {&first,
+                            &rotated_grid,
+                            static_cast<const media::Image*>(&second),
+                            &first,
+                            &rotated_grid}) {
+        auto expected = t->tower->Encode(*img, cpu);
+        ASSERT_TRUE(expected.ok()) << expected.status().message;
+        auto actual = t->tower->Encode(*img, gpu);
+        ASSERT_TRUE(actual.ok()) << actual.status().message;
+        const auto cpu_rows = expected.value().embeddings.span_as<const float>();
+        const auto gpu_rows = actual.value().embeddings.span_as<const float>();
+        ASSERT_EQ(cpu_rows.size(), gpu_rows.size());
+        for (size_t i = 0; i < cpu_rows.size(); ++i) {
+            ASSERT_NEAR(cpu_rows[i], gpu_rows[i], 1e-4f)
+                << img->width << 'x' << img->height << ", index " << i;
+        }
+    }
+}
+#endif
 
 TEST(VisionTowerTest, EncodeRejectsInvalidImage) {
     auto t = make_tower();

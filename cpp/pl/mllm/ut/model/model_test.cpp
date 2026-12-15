@@ -403,6 +403,33 @@ TEST(ModelTest, Ernie45ForwardWithAllBiases) {
     EXPECT_NE(std::find(names.begin(), names.end(), "blk.1.attn_output.bias"), names.end());
 }
 
+TEST(ModelTest, ErnieOutputBiasPrefillDecodeParity) {
+    auto cfg = make_tiny_config();
+    cfg.architecture = "ernie4_5";
+    cfg.qkv_bias = true;
+    cfg.o_bias = true;
+    cfg.rope_freq_base = 500000.0f;
+    auto store = make_all_weights(cfg);
+    auto model_result = CreateModel(cfg, store.entries);
+    ASSERT_TRUE(model_result.ok()) << model_result.status().message;
+    auto model = std::move(model_result).value();
+    CpuBackend backend;
+    ASSERT_TRUE(import_weights(backend, store));
+    auto prefill_cache = KVCache::Create(cfg, 32, DType::kF32).value();
+    auto decode_cache = KVCache::Create(cfg, 32, DType::kF32).value();
+    auto arena = ScratchArena::Create(1024 * 1024).value();
+    std::vector<float> a(static_cast<size_t>(cfg.hidden_size), 0.12f);
+    auto b = a;
+    TensorView batch(a.data(), DType::kF32, {1, cfg.hidden_size});
+    TensorView row(b.data(), DType::kF32, {1, cfg.hidden_size});
+    ASSERT_TRUE(model->Prefill(batch, 0, prefill_cache, backend, arena).ok());
+    arena.Reset();
+    ASSERT_TRUE(model->Forward(row, 0, decode_cache, backend, arena).ok());
+    for (size_t i = 0; i < a.size(); ++i) {
+        EXPECT_NEAR(a[i], b[i], 1e-4f) << "hidden index " << i;
+    }
+}
+
 TEST(ModelTest, Ernie45MissingOutputBiasFailsFast) {
     auto cfg = make_tiny_config();
     cfg.architecture = "ernie4_5";
