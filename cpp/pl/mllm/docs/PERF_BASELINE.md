@@ -75,6 +75,119 @@ LONGP="OCR: The quick brown fox jumps over the lazy dog. Invoices total one thou
 
 ---
 
+## 基线 2026-12-15（decode attention 函数常量特化 + threadgroup 折叠）
+
+**环境**: Apple M4 Pro，macOS 27.2.1，`--config=release`，PaddleOCR-VL-1.8
+GGUF（Q8_0）。对比基线 = `HEAD ad1031d9bc` 的独立二进制，同机交替测量。
+
+### 改动
+
+1. **decode attention 的 `(group, dpl)` 函数常量特化**。`mllm_attention_decode`
+   / `mllm_attention_decode_gqa` / 新增的 `..._gqa_tg` 三个 kernel 的每线程
+   状态是局部数组（`qreg[GMAX*DMAX]` / `acc[GMAX*DMAX]`），用**运行时**下标
+   索引会把它们从寄存器文件挤到栈内存 —— 这正是 GQA kernel「每个 key 给 8 个
+   query head 打分」的内层循环此前要 ~45 ns/key 而不是 ~12 ns 的原因。现在
+   `mllm_dec_gqa_group` / `mllm_dec_gqa_dpl` 声明为 `[[function_constant]]`，
+   host 侧 `specialized_gqa_ps()` 按 `(group, dpl)` 惰性构建并缓存 pipeline
+   （`group*9+dpl` 索引，81 槽）。循环界编译期已知 ⇒ 数组留在寄存器、两层循环
+   展开。`mllm_attention_decode` 本身只消费 `dpl`（KV head 由运行时
+   `num_heads / num_kv_heads` 推出），因此固定用 `group = 1` 特化，
+   `group > 8` 的模型仍走这个 kernel 而不是静默退回 blockwise flash。
+2. **新增 `mllm_attention_decode_gqa_tg`（threadgroup 折叠 partial）**。旧 GQA
+   路径每个 (kv_head, split, simdgroup) 写一份 partial 到**全局**内存再由
+   merge kernel 归并：870 key 时是 256 份 × 8 query head × 128 dim ≈ 1 MiB 的
+   写回读 + 一个只有 16 个 threadgroup、串行 128 次循环的 merge dispatch。
+   新变体先把同一 split 的 `nsg` 份 partial 经 threadgroup 内存折叠，全局只剩
+   **每 (kv_head, split) 一份**（流量与 merge 循环各缩 8x），布局与
+   `mllm_attention_decode_gqa_merge` 在 `num_parts == num_splits` 时一致，
+   复用同一个 merge kernel。threadgroup 内存需求 `nsg * group * (head_dim+2)`
+   float，host 侧在 8 / 4 之间挑能塞进 32 KiB 的，都不行就回退旧路径。
+3. **GQA 切入阈值 `gqa_min_seq = 640`**（`MLLM_DECODE_GQA_MIN_SEQ` 可覆盖）。
+   低于此长度时 GQA 的 partial 写 + merge dispatch 比省下的 KV 重读更贵。
+   `MLLM_DISABLE_DECODE_GQA=1` / `MLLM_DISABLE_DECODE_GQA_TG=1` 可在同一
+   二进制上分别回退两条路径做 A/B。
+4. **`bench_ops` 新增两个小节**：`decode_layer`（按 `TransformerLayer::Forward`
+   的真实 op 顺序把一整层 chained 18 次，直接给出 ms/layer 与 ms/token）与
+   `append_kv`（prefill chunk 形状的 KV 拷贝）。
+
+### 正确性
+
+| 检查 | 结果 |
+| --- | --- |
+| `bazel test //cpp/pl/mllm/...` | **15/15 PASSED**（含 GQA 分片 / causal parity） |
+| `e2e_golden_ocr`（4 用例 stdout SHA-256 + 语义断言） | **4/4 PASSED**，哈希与冻结 golden 逐字节一致 |
+| 端到端 A/B 输出文本（ocr_small / ocr_large / text_long） | **三例全部 IDENTICAL** |
+
+### 性能 — 一层 decode chained（`bench_ops --only decode_layer`，同一二进制三配置）
+
+ms/layer（18 层 chained，PaddleOCR-VL 维度 hidden 1024 / 16 heads / 2 KV /
+hd 128 / inter 8960，每层独立 KV cache）：
+
+| seq | plain（`DISABLE_GQA`） | GQA 旧（`DISABLE_GQA_TG`） | **默认（GQA + tg 折叠）** | vs plain |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.1934 | 0.1924 | 0.1931 | — |
+| 256 | 0.2058 | 0.2020 | 0.2043 | — |
+| 512 | 0.2143 | 0.2141 | 0.2168 | — |
+| 870 | 0.2310 | 0.2411 | **0.2201** | 1.05x |
+| 1024 | 0.2377 | 0.2434 | **0.2308** | 1.03x |
+| 1536 | 0.2588 | 0.2491 | **0.2277** | 1.14x |
+| 2048 | 0.2832 | 0.2568 | **0.2352** | 1.20x |
+| 4096 | 0.3711 | 0.3002 | **0.2614** | 1.42x |
+
+只看 `attention` 这一个 op（ms）：
+
+| seq | plain | GQA 旧 | **默认** | 默认 vs plain / vs GQA 旧 |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 0.0319 | 0.0332 | 0.0324 | —（阈值以下，走 plain） |
+| 870 | 0.0482 | 0.0595 | **0.0381** | **1.27x / 1.56x** |
+| 1024 | 0.0582 | 0.0612 | **0.0386** | 1.51x / 1.59x |
+| 1536 | 0.0771 | 0.0678 | **0.0454** | 1.70x / 1.49x |
+| 2048 | 0.1346 | 0.0730 | **0.0528** | **2.55x / 1.38x** |
+| 4096 | 0.1915 | 0.0982 | **0.0764** | **2.51x / 1.29x** |
+
+要点：
+
+- **函数常量特化让 GQA 路径在 870 key 上反超 plain**（0.0595 → 0.0381）。
+  特化之前 GQA 在短上下文是**负收益**，这正是阈值从 256 抬到 640 的原因；
+  特化之后 crossover 明显左移，640 这个值偏保守，但两个方向都没有实测回退。
+- **threadgroup 折叠的收益是固定成本**（partial 往返 + merge 循环），所以
+  seq 越短占比越大：870 key 时 1.56x，4096 key 时 1.29x。
+- 一层里 `gate_up_fused` + `down_proj`（~0.145 ms）仍是最大头，attention 在
+  870 key 只占 ~0.038 ms（约 17%）。
+
+### 性能 — 端到端 A/B（`mllm_cli_ab.sh`，3 轮交替取中位数）
+
+| case | prompt tok | gen | base decode ms | new decode ms | decode 加速 | base tok/s | new tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| text_long | 93 | 128 | 524.8 | **413.1** | **1.27x** | 243.9 | **309.9** |
+| ocr_small | 197 | 256 | 999.4 | **796.9** | **1.25x** | 256.1 | **321.2** |
+| ocr_large | 869 | 256 | 1184.4 | **901.1** | **1.31x** | 216.1 | **284.1** |
+
+prefill 无变化（ocr_large 1459.7 → 1420.0 ms，ocr_small 298.8 → 268.3 ms，
+在 run-to-run 波动内），符合「本次只改 decode attention」的预期。
+
+### 口径与负结果
+
+- **`decode_layer` 必须每层一个独立 KV cache**。早期版本 18 次 rep 全打同一个
+  cache，KV 常驻 SLC，字节读得最多的 plain kernel 被系统性低估，测出来的
+  crossover 长度是错的。改成 `ConfigureDeviceKV(kLayers, ...)` 后与端到端一致。
+- **prefill 的 `p:append_kv` 174 ms 是 profiler 假象**。`bench_ops --only
+  append_kv` 实测 256 行 × 2 kvh × hd128 只有 **0.0081 ms**（869 行 0.0115 ms），
+  72 次调用合计 < 1 ms；纯文本 401 token prefill 的 layer-profile 也只有
+  14.7 ms（1.6%）。所谓「append_kv 占 prefill 25%」不成立，不要再据此优化。
+- **profile 打点会放大 decode**（见上一节警告），本次所有吞吐数字均在关闭
+  profiler 的条件下取得。
+
+### 结论 / 下一步
+
+decode 侧的 attention 已不再是瓶颈（870 key 下 ~17% 的一层时间）。OCR 场景
+剩下的最大头是**视觉塔**：doc_large 的 LM prefill 各阶段合计 ~342 ms，而
+prefill 总计 ~1507 ms ⇒ 视觉塔约 1100 ms（~73%），其中 `blk_attn` ~489 ms
+（hd=72 的 fused kernel，~3.3 TFLOP/s）、QKV/MLP 的 MPS f16 GEMM ~576 ms
+（~5.5 TFLOP/s，已贴近 MPS 在本机的水平）。
+
+---
+
 ## 基线 2026-12-14（SPM 编码修复 + prefill 同步消除 + causal attention 2D tile + vision f16-K）
 
 **环境**: Apple M4 Pro，macOS 27.2.1，`--config=release`，官方 BF16
