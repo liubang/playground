@@ -46,10 +46,11 @@ struct ModelConfig {
     float rms_norm_eps = 1e-5f;
     float rope_freq_base = 10000.0f;
     // Feature flags (see ArchSpec): additive Q/K/V bias (Qwen2), additive
-    // attention-output bias (ERNIE 4.5) and per-head Q/K RMSNorm (Qwen3).
+    // attention-output bias (ERNIE 4.5) and per-head Q/K RMSNorm.
     bool qkv_bias = false;
     bool o_bias = false;
     bool qk_norm = false;
+    bool qk_norm_after_rope = false;
 
     // Multimodal rotary (MRoPE, Qwen2-VL family): split of the head_dim/2
     // rotary pairs into (temporal, height, width) sections, e.g. {16, 24,
@@ -83,6 +84,10 @@ struct ModelConfig {
         }
         if (!(rms_norm_eps > 0.0f) || !(rope_freq_base > 0.0f)) {
             return Status::Error(ErrorCode::kInvalidFormat, "config: bad float field");
+        }
+        if (qk_norm_after_rope && (!qk_norm || has_mrope())) {
+            return Status::Error(ErrorCode::kUnsupported,
+                                 "post-RoPE Q/K norm requires Q/K weights and 1D RoPE");
         }
         if (has_mrope()) {
             const int64_t sum =

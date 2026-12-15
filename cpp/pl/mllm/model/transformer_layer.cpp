@@ -99,6 +99,20 @@ LayerProfiler& layer_profiler() {
     return profiler;
 }
 
+// Q/K are stored as contiguous [tokens, heads*head_dim] activations. The
+// per-head affine weights apply to every row after flattening tokens and heads.
+Status normalize_heads(Backend& backend, TensorView x, TensorView weight, int32_t head_dim,
+                       float eps) {
+    if (!weight.valid()) {
+        return {};
+    }
+    auto heads = x.reshape({x.shape().numel() / head_dim, head_dim});
+    if (!heads.ok()) {
+        return heads.status();
+    }
+    return backend.RmsNorm(heads.value(), heads.value(), weight, eps);
+}
+
 } // namespace
 
 Status TransformerLayer::Forward(TensorView hidden,
@@ -169,10 +183,8 @@ Status TransformerLayer::Forward(TensorView hidden,
     }
     prof.mark(backend, "d:qkv_bias");
 
-    // 3b + 4. Optional per-head Q/K RMSNorm (Qwen3) FUSED into the RoPE call:
-    // backends apply the norm before rotation inside one kernel (Metal) or
-    // inline (CPU reference). Saves 2 kernel dispatches per layer on device
-    // backends.
+    // 3b + 4. Qwen3's pre-rotation RMSNorm can be fused into RoPE. Hunyuan's
+    // learned per-dimension scales must instead be applied after rotation.
     auto q_reshaped = q.reshape({1, num_heads, head_dim});
     if (!q_reshaped.ok())
         return q_reshaped.status();
@@ -180,15 +192,14 @@ Status TransformerLayer::Forward(TensorView hidden,
     if (!k_reshaped.ok())
         return k_reshaped.status();
 
-    RopeConfig rope_cfg{
+    const RopeConfig rope_cfg{
         .head_dim = head_dim,
         .freq_base = config.rope_freq_base,
+        .q_norm = weights_.q_norm,
+        .k_norm = weights_.k_norm,
+        .rms_eps = config.rms_norm_eps,
+        .norm_after_rotation = config.qk_norm_after_rope,
     };
-    if (weights_.q_norm.valid()) {
-        rope_cfg.q_norm = weights_.q_norm;
-        rope_cfg.k_norm = weights_.k_norm;
-        rope_cfg.rms_eps = config.rms_norm_eps;
-    }
     if (auto s = backend.RoPE(q_reshaped.value(), k_reshaped.value(), position, rope_cfg);
         !s.ok()) {
         return s;
@@ -425,24 +436,13 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
     }
     prof.mark(backend, "p:qkv_bias");
 
-    // 3b. Optional per-head Q/K RMSNorm (Qwen3): [n, heads*hd] ->
-    // [n*heads, hd] so every (token, head) row is normalized independently.
-    if (weights_.q_norm.valid()) {
-        auto q_heads = q.reshape({n * num_heads, head_dim});
-        if (!q_heads.ok())
-            return q_heads.status();
-        if (auto s = backend.RmsNorm(
-                q_heads.value(), q_heads.value(), weights_.q_norm, config.rms_norm_eps);
+    // 3b. Qwen3 normalizes Q/K before rotation.
+    if (!config.qk_norm_after_rope) {
+        if (auto s = normalize_heads(backend, q, weights_.q_norm, head_dim, config.rms_norm_eps);
             !s.ok()) {
             return s;
         }
-    }
-    if (weights_.k_norm.valid()) {
-        auto k_heads = k.reshape({n * num_kv_heads, head_dim});
-        if (!k_heads.ok())
-            return k_heads.status();
-        if (auto s = backend.RmsNorm(
-                k_heads.value(), k_heads.value(), weights_.k_norm, config.rms_norm_eps);
+        if (auto s = normalize_heads(backend, k, weights_.k_norm, head_dim, config.rms_norm_eps);
             !s.ok()) {
             return s;
         }
@@ -460,7 +460,8 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
     if (!v_reshaped.ok())
         return v_reshaped.status();
 
-    if (rope_cos.valid() || rope_sin.valid()) {
+    const bool table_rope = rope_cos.valid() || rope_sin.valid();
+    if (table_rope) {
         // Table-driven rope (multimodal MRoPE): angles are per-row from
         // caller-built tables; start_pos no longer influences rotation.
         if (auto s = backend.RopeApply(q_reshaped.value(), k_reshaped.value(), rope_cos, rope_sin);
@@ -468,9 +469,13 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
             return s;
         }
     } else {
-        RopeConfig rope_cfg{
+        const RopeConfig rope_cfg{
             .head_dim = head_dim,
             .freq_base = config.rope_freq_base,
+            .q_norm = config.qk_norm_after_rope ? weights_.q_norm : TensorView{},
+            .k_norm = config.qk_norm_after_rope ? weights_.k_norm : TensorView{},
+            .rms_eps = config.rms_norm_eps,
+            .norm_after_rotation = config.qk_norm_after_rope,
         };
         if (auto s = backend.RoPE(q_reshaped.value(), k_reshaped.value(), start_pos, rope_cfg);
             !s.ok()) {
@@ -478,6 +483,17 @@ Status TransformerLayer::ForwardBatch(TensorView hidden,
         }
     }
     prof.mark(backend, "p:rope");
+    if (table_rope && config.qk_norm_after_rope) {
+        if (auto s = normalize_heads(backend, q, weights_.q_norm, head_dim, config.rms_norm_eps);
+            !s.ok()) {
+            return s;
+        }
+        if (auto s = normalize_heads(backend, k, weights_.k_norm, head_dim, config.rms_norm_eps);
+            !s.ok()) {
+            return s;
+        }
+        prof.mark(backend, "p:qk_norm");
+    }
 
     // 5/6. Append K/V and run causal attention. The GEMMs above are batched;
     // attention runs per query row (each row attends to exactly the prefix

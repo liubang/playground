@@ -564,45 +564,23 @@ Status CpuBackend::RoPE(TensorView q, TensorView k, int64_t position, const Rope
         return Status::Error(ErrorCode::kInvalidArgument, "RoPE: q/k dtype mismatch");
     }
 
-    // Optional per-head Q/K RMSNorm (Qwen3 family) applied before rotation.
-    // Matches standalone RmsNorm math exactly (serial accumulation, 1/sqrt).
-    const auto apply_qk_norm = [&](TensorView t, int32_t heads, TensorView w) -> Status {
-        if (t.dtype() != DType::kF32 || w.dtype() != DType::kF32) {
-            return Status::Error(ErrorCode::kUnsupported,
-                                 "RoPE qk_norm: f32 required (CPU reference)");
+    const auto norm = [&](TensorView t, TensorView w) -> Status {
+        if (!w.valid()) {
+            return {};
         }
-        float* d = t.data_as<float>();
-        const float* wd = w.data_as<const float>();
-        const float inv = 1.0f / static_cast<float>(head_dim);
-        for (int32_t h = 0; h < heads; ++h) {
-            float* row = d + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
-            float ms = 0.0f;
-            for (int32_t i = 0; i < head_dim; ++i) {
-                ms += row[i] * row[i];
-            }
-            ms *= inv;
-            const float denom = 1.0f / std::sqrt(ms + config.rms_eps);
-            for (int32_t i = 0; i < head_dim; ++i) {
-                row[i] = row[i] * denom * wd[i];
-            }
+        auto rows = t.reshape({t.shape().numel() / head_dim, head_dim});
+        if (!rows.ok()) {
+            return rows.status();
         }
-        return {};
+        return RmsNorm(rows.value(), rows.value(), w, config.rms_eps);
     };
-    if (config.q_norm.valid()) {
-        // q reshaped view: rows are (batch * heads); batch==1 in decode, but
-        // flatten the convention: every row of [batch, heads, hd] gets normed.
-        const int32_t rows = static_cast<int32_t>(q.shape().dim(0)) * num_heads;
-        const int32_t krows = static_cast<int32_t>(k.shape().dim(0)) * num_kv_heads;
-        auto q3 = q.reshape({rows, head_dim});
-        auto k3 = k.reshape({krows, head_dim});
-        if (!q3.ok())
-            return q3.status();
-        if (!k3.ok())
-            return k3.status();
-        if (auto s = apply_qk_norm(q3.value(), rows, config.q_norm); !s.ok())
+    if (!config.norm_after_rotation) {
+        if (auto s = norm(q, config.q_norm); !s.ok()) {
             return s;
-        if (auto s = apply_qk_norm(k3.value(), krows, config.k_norm); !s.ok())
+        }
+        if (auto s = norm(k, config.k_norm); !s.ok()) {
             return s;
+        }
     }
 
     if (q.dtype() == DType::kF32) {
@@ -611,6 +589,12 @@ Status CpuBackend::RoPE(TensorView q, TensorView k, int64_t position, const Rope
         apply_rope<uint16_t>(q, k, position, head_dim, num_heads, num_kv_heads, config.freq_base);
     } else {
         return Status::Error(ErrorCode::kUnsupported, "RoPE: unsupported dtype");
+    }
+    if (config.norm_after_rotation) {
+        if (auto s = norm(q, config.q_norm); !s.ok()) {
+            return s;
+        }
+        return norm(k, config.k_norm);
     }
     return {};
 }

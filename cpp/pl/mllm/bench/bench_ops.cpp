@@ -19,11 +19,16 @@
 // GEMV at target-model dimensions (f32 and fused Q8_0), and Attention across
 // sequence lengths. Run with `--backend cpu|metal`.
 
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "cpp/pl/mllm/backend/backend.h"
@@ -302,30 +307,6 @@ void bench_gemv_q8_0(Backend& backend, int out_dim, int in_dim) {
                 bytes / (chain_ms / 1e3) / 1e9);
 }
 
-// Deterministic q8_0 fill (ggml block layout: f16 scale + 32 int8).
-void fill_q8_0(HostBuf& w, int out_dim, int in_dim, unsigned seed) {
-    const int64_t num_blocks = in_dim / kQ8_0BlockSize;
-    std::mt19937 rng(seed);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    for (int64_t blk = 0; blk < num_blocks * out_dim; ++blk) {
-        float max_abs = 0.0f;
-        float vals[32];
-        for (int j = 0; j < 32; ++j) {
-            vals[j] = dist(rng);
-            max_abs = std::max(max_abs, std::abs(vals[j]));
-        }
-        const float scale = max_abs / 127.0f;
-        auto* bytes = static_cast<uint8_t*>(w.view.data()) + blk * 34;
-        const uint16_t scale_bits = fp32_to_fp16(scale);
-        std::memcpy(bytes, &scale_bits, 2);
-        for (int j = 0; j < 32; ++j) {
-            const int q = static_cast<int>(std::round(vals[j] / scale));
-            bytes[2 + j] =
-                static_cast<uint8_t>(static_cast<int8_t>(std::max(-128, std::min(127, q))));
-        }
-    }
-}
-
 // AppendKV at prefill shape (rows x nkv x hd), chained. The LM prefill profile
 // attributed ~25% of prefill time to this copy, which is far more than a
 // 256-row copy should cost — this measures it in isolation.
@@ -363,18 +344,11 @@ void bench_append_kv(Backend& backend, int rows, int num_kv_heads, int head_dim)
                 bytes / (ms / 1e3) / 1e9);
 }
 
-// One PaddleOCR-VL decode layer, chained.
-//
-// Decode issues 18 of these back to back inside a single command buffer, so
-// the only per-op number that predicts end-to-end tok/s is the CHAINED one —
-// a sync-per-op loop measures the ~0.12 ms commit+wait round trip instead of
-// the kernel (same caveat as the chained column in bench_gemv_q8_0).
-//
-// Both views are printed: a per-op table (each op repeated kReps times in one
-// command buffer) and the whole layer chained exactly as TransformerLayer::
-// Forward issues it. The layer total is the number to move; the per-op table
-// says where the time goes.
-void bench_decode_layer(Backend& backend, int seq_len) {
+// Shape-matched PaddleOCR-VL 1.6/1.8 FP16 decode with synthetic inputs.
+// Time all 18 layers in a single command buffer, excluding the final LM head.
+// The per-op rows each have their own amortized commit/wait and cache behavior,
+// so use them for attribution, not as additive parts of the chained time.
+void bench_decode_layer(Backend& backend) {
     if (!backend.HasDeviceKV()) {
         std::printf("decode_layer: backend has no device KV cache, skipped\n");
         return;
@@ -383,43 +357,48 @@ void bench_decode_layer(Backend& backend, int seq_len) {
     constexpr int heads = 16;
     constexpr int kv_heads = 2;
     constexpr int hd = 128;
-    constexpr int inter = 8960;
-    constexpr int kLayers = 18; // PaddleOCR-VL LM depth
-    constexpr int kReps = 18;
-
-    static std::vector<BenchWeight> pool;
-    // Reserve up front: the references below must survive the emplace_backs
-    // (a vector reallocation would dangle every earlier BenchWeight&).
-    pool.reserve(pool.size() + 8);
-    const auto add_w =
-        [&](int out_dim, int in_dim, unsigned seed, const char* tag) -> BenchWeight& {
-        auto& w = pool.emplace_back(HostBuf::alloc({out_dim, in_dim}, DType::kQ8_0),
-                                    std::string(tag) + std::to_string(pool.size()));
-        fill_q8_0(w.buf, out_dim, in_dim, seed);
-        return w;
+    constexpr int inter = 3072;
+    constexpr int kLayers = 18;
+    constexpr std::array seq_lens = {212, 878, 1060, 1242};
+    constexpr int kMaxSeq = seq_lens.back();
+    constexpr std::array weight_shapes = {
+        std::pair{heads * hd, hidden},
+        std::pair{kv_heads * hd, hidden},
+        std::pair{kv_heads * hd, hidden},
+        std::pair{hidden, heads * hd},
+        std::pair{inter, hidden},
+        std::pair{inter, hidden},
+        std::pair{hidden, inter},
     };
-    BenchWeight& wq = add_w(heads * hd, hidden, 1, "dl_q");
-    BenchWeight& wk = add_w(kv_heads * hd, hidden, 2, "dl_k");
-    BenchWeight& wv = add_w(kv_heads * hd, hidden, 3, "dl_v");
-    BenchWeight& wo = add_w(hidden, heads * hd, 4, "dl_o");
-    BenchWeight& wg = add_w(inter, hidden, 5, "dl_gate");
-    BenchWeight& wu = add_w(inter, hidden, 6, "dl_up");
-    BenchWeight& wd = add_w(hidden, inter, 7, "dl_down");
 
-    {
-        std::vector<TensorView> views = {wq.buf.view,
-                                         wk.buf.view,
-                                         wv.buf.view,
-                                         wo.buf.view,
-                                         wg.buf.view,
-                                         wu.buf.view,
-                                         wd.buf.view};
-        std::vector<std::string_view> names = {
-            wq.name, wk.name, wv.name, wo.name, wg.name, wu.name, wd.name};
-        if (!backend.ImportWeights(views, names).ok()) {
-            std::fprintf(stderr, "decode_layer: import failed\n");
-            return;
+    const auto check = [](Status status) {
+        if (!status.ok()) {
+            std::fprintf(stderr, "decode_layer: %s\n", status.message.c_str());
+            std::exit(EXIT_FAILURE);
         }
+    };
+
+    // Reusing one layer's matrices in every dispatch hits the system cache
+    // instead of streaming the full working set of a decode step.
+    std::vector<BenchWeight> weights;
+    weights.reserve(kLayers * weight_shapes.size());
+    std::array<std::array<std::string_view, weight_shapes.size()>, kLayers> names{};
+    std::mt19937 rng(1);
+    for (auto& layer_names : names) {
+        std::array<TensorView, weight_shapes.size()> views{};
+        for (size_t i = 0; i < weight_shapes.size(); ++i) {
+            const auto [rows, cols] = weight_shapes[i];
+            auto& w = weights.emplace_back(HostBuf::alloc({rows, cols}, DType::kF16),
+                                           "dl_f16_" + std::to_string(weights.size()));
+            const float scale = 1.0f / std::sqrt(static_cast<float>(cols));
+            std::uniform_real_distribution<float> dist(-scale, scale);
+            for (uint16_t& elem : w.buf.view.span_as<uint16_t>()) {
+                elem = fp32_to_fp16(dist(rng));
+            }
+            layer_names[i] = w.name;
+            views[i] = w.buf.view;
+        }
+        check(backend.ImportWeights(views, layer_names));
     }
 
     auto attn_norm = HostBuf::alloc({hidden}, DType::kF32);
@@ -452,23 +431,18 @@ void bench_decode_layer(Backend& backend, int seq_len) {
         .scale = 1.0f / std::sqrt(static_cast<float>(hd)),
     };
 
-    // One KV cache per layer, like the engine: the attention number only
-    // predicts decode when every rep touches a DIFFERENT cache. Repeating the
-    // same cache keeps it warm in the SLC and flatters the kernel that reads
-    // the most bytes (the plain decode kernel re-reads KV once per query
-    // head), which is how the isolated single-cache bench ended up
-    // recommending the wrong crossover length.
-    backend.ConfigureDeviceKV(kLayers, kv_heads, hd, seq_len + 8);
-    {
-        auto keys = HostBuf::alloc({seq_len, kv_heads, hd}, DType::kF32);
-        auto values = HostBuf::alloc({seq_len, kv_heads, hd}, DType::kF32);
-        keys.fill_random(21);
-        values.fill_random(22);
-        for (int l = 0; l < kLayers; ++l) {
-            backend.AppendKV(l, keys.view, values.view, 0);
-        }
-        sync_backend(backend);
+    check(backend.ConfigureDeviceKV(kLayers, kv_heads, hd, 8192));
+    auto keys = HostBuf::alloc({kMaxSeq, kv_heads, hd}, DType::kF32);
+    auto values = HostBuf::alloc({kMaxSeq, kv_heads, hd}, DType::kF32);
+    for (int layer = 0; layer < kLayers; ++layer) {
+        const auto seed = 21U + 2U * static_cast<unsigned>(layer);
+        keys.fill_random(seed);
+        values.fill_random(seed + 1);
+        check(backend.NotifyHostWrite(keys.view));
+        check(backend.NotifyHostWrite(values.view));
+        check(backend.AppendKV(layer, keys.view, values.view, 0));
     }
+    check(backend.Synchronize());
 
     // The op sequence of TransformerLayer::Forward, in order.
     const std::array<const char*, 11> op_names = {"attn_norm",
@@ -482,14 +456,15 @@ void bench_decode_layer(Backend& backend, int seq_len) {
                                                   "swiglu",
                                                   "down_proj",
                                                   "resid_add"};
-    const auto op = [&](int which, int layer) -> Status {
+    const auto op = [&](int which, int layer, int seq_len) -> Status {
+        const auto& w = names[static_cast<size_t>(layer)];
         switch (which) {
             case 0:
                 return backend.RmsNorm(norm_out.view, x_hidden.view, attn_norm.view, 1e-5f);
             case 1: {
                 std::array<TensorView, 3> outs = {q.view, k.view, v.view};
-                std::array<std::string_view, 3> names = {wq.name, wk.name, wv.name};
-                return backend.MatMulFused(outs, norm_out.view, names);
+                const std::array weight_names = {w[0], w[1], w[2]};
+                return backend.MatMulFused(outs, norm_out.view, weight_names);
             }
             case 2:
                 return backend.RoPE(q_r, k_r, seq_len - 1, rope_cfg);
@@ -498,74 +473,70 @@ void bench_decode_layer(Backend& backend, int seq_len) {
             case 4:
                 return backend.AttentionKV(attn_ctx.view, q_r, layer, seq_len, attn_cfg);
             case 5:
-                return backend.MatMul(proj.view, attn_ctx.view, wo.name);
+                return backend.MatMul(proj.view, attn_ctx.view, w[3]);
             case 6:
                 return backend.RmsNormAdd(
                     mlp_out.view, x_hidden.view, proj.view, mlp_norm.view, 1e-5f);
             case 7: {
                 std::array<TensorView, 2> outs = {gate.view, up.view};
-                std::array<std::string_view, 2> names = {wg.name, wu.name};
-                return backend.MatMulFused(outs, mlp_out.view, names);
+                const std::array weight_names = {w[4], w[5]};
+                return backend.MatMulFused(outs, mlp_out.view, weight_names);
             }
             case 8:
                 return backend.SwiGLU(act.view, gate.view, up.view);
             case 9:
-                return backend.MatMul(down.view, act.view, wd.name);
+                return backend.MatMul(down.view, act.view, w[6]);
             default:
                 return backend.AddInPlace(x_hidden.view, down.view);
         }
     };
 
-    std::printf("# decode layer (hidden=%d heads=%d kv=%d hd=%d inter=%d), chained\n",
+    double weight_bytes = 0.0;
+    for (const auto& [rows, cols] : weight_shapes) {
+        weight_bytes += static_cast<double>(rows) * cols * sizeof(uint16_t);
+    }
+    std::printf("# %d FP16 decode layers (hidden=%d heads=%d kv=%d hd=%d inter=%d), chained\n",
+                kLayers,
                 hidden,
                 heads,
                 kv_heads,
                 hd,
                 inter);
-    double sum = 0.0;
-    for (int i = 0; i < static_cast<int>(op_names.size()); ++i) {
-        const double ms = bench_ms(
-                              [&] {
-                                  for (int r = 0; r < kReps; ++r) {
-                                      if (auto s = op(i, r % kLayers); !s.ok()) {
-                                          std::fprintf(stderr,
-                                                       "decode_layer %s failed: %s\n",
-                                                       op_names[static_cast<size_t>(i)],
-                                                       s.message.c_str());
-                                      }
-                                  }
-                                  sync_backend(backend);
-                              },
-                              20) /
-                          kReps;
-        sum += ms;
-        std::printf("  %-16s %8.4f ms\n", op_names[static_cast<size_t>(i)], ms);
-    }
-
-    const double layer_ms =
-        bench_ms(
+    for (int seq_len : seq_lens) {
+        std::printf("# seq=%d\n", seq_len);
+        // Warm up and initialize all intermediates with the real layer order
+        // before measuring an isolated op that reads them.
+        const double token_ms = bench_ms(
             [&] {
-                for (int l = 0; l < kLayers; ++l) {
+                for (int layer = 0; layer < kLayers; ++layer) {
                     for (int i = 0; i < static_cast<int>(op_names.size()); ++i) {
-                        (void)op(i, l);
+                        check(op(i, layer, seq_len));
                     }
                 }
-                sync_backend(backend);
+                check(backend.Synchronize());
             },
-            20) /
-        kLayers;
-
-    const double weight_bytes = gemv_bytes(heads * hd, hidden, DType::kQ8_0) +
-                                2.0 * gemv_bytes(kv_heads * hd, hidden, DType::kQ8_0) +
-                                gemv_bytes(hidden, heads * hd, DType::kQ8_0) +
-                                2.0 * gemv_bytes(inter, hidden, DType::kQ8_0) +
-                                gemv_bytes(hidden, inter, DType::kQ8_0);
-    std::printf("  %-16s %8.4f ms  (sum of the ops above)\n", "sum", sum);
-    std::printf("decode_layer seq=%-5d : %8.4f ms/layer  %8.3f ms/token  %7.1f GB/s weights\n",
-                seq_len,
-                layer_ms,
-                layer_ms * kLayers,
-                weight_bytes / (layer_ms / 1e3) / 1e9);
+            20);
+        for (int i = 0; i < static_cast<int>(op_names.size()); ++i) {
+            const double ms = bench_ms(
+                [&] {
+                    for (int layer = 0; layer < kLayers; ++layer) {
+                        check(op(i, layer, seq_len));
+                    }
+                    check(backend.Synchronize());
+                },
+                20);
+            std::printf("  %-16s %8.4f ms/layer  %8.3f ms/18 layers\n",
+                        op_names[static_cast<size_t>(i)],
+                        ms / kLayers,
+                        ms);
+        }
+        std::printf("decode_layer seq=%-5d : %8.4f ms/layer  %8.3f ms/18 layers  "
+                    "%7.1f GB/s weights\n",
+                    seq_len,
+                    token_ms / kLayers,
+                    token_ms,
+                    weight_bytes * kLayers / (token_ms / 1e3) / 1e9);
+    }
 }
 
 void bench_gemv_q4_0(Backend& backend, int out_dim, int in_dim) {
@@ -1007,10 +978,7 @@ int main(int argc, char** argv) {
         }
     }
     if (want("decode_layer")) {
-        std::printf("# one decode layer chained (predicts end-to-end tok/s)\n");
-        for (int seq : {1, 64, 256, 512, 870, 1024, 1536, 2048, 4096}) {
-            bench_decode_layer(*backend, seq);
-        }
+        bench_decode_layer(*backend);
     }
     if (want("attn_decode")) {
         std::printf("# attention seq lengths (32 heads, 8 kv heads, head_dim 128)\n");

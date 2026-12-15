@@ -126,7 +126,8 @@ struct MetalBackend::Impl {
     // Pipeline states for compute kernels.
     id<MTLComputePipelineState> rmsnorm_ps = nil;
     id<MTLComputePipelineState> add_rmsnorm_ps = nil; // fused residual-add + rmsnorm
-    id<MTLComputePipelineState> rope_qknorm_ps = nil; // fused per-head qk-norm + rope (decode)
+    id<MTLComputePipelineState> rope_qknorm_ps = nil; // Qwen3: norm before rotation
+    id<MTLComputePipelineState> rope_post_norm_ps = nil; // Hunyuan: norm after rotation
     id<MTLComputePipelineState> rope_ps = nil;
     id<MTLComputePipelineState> attention_flash_ps = nil; // unified flash-attention (host + device KV)
     // simdgroup decode flash (single row); specialized per (group, dpl) like
@@ -454,6 +455,11 @@ private:
         rmsnorm_ps = make_ps("mllm_rmsnorm");
         add_rmsnorm_ps = make_ps("mllm_add_rmsnorm");
         rope_qknorm_ps = make_ps("mllm_rope_qknorm");
+        // Allow same-build comparisons against separate RoPE and RMSNorm passes.
+        const char* disable_rope_post_norm = std::getenv("MLLM_DISABLE_ROPE_POST_NORM");
+        if (!disable_rope_post_norm || disable_rope_post_norm[0] != '1') {
+            rope_post_norm_ps = make_ps("mllm_rope_post_norm_128");
+        }
         rope_ps = make_ps("mllm_rope");
         attention_flash_ps = make_ps("mllm_attention_flash");
         attention_decode_gqa_merge_ps = make_ps("mllm_attention_decode_gqa_merge");
@@ -1427,10 +1433,34 @@ Status MetalBackend::RoPE(TensorView q, TensorView k, int64_t position,
 
     id<MTLComputeCommandEncoder> enc = impl_->encoder();
 
-    // Fused path (Qwen3 decode): per-head Q/K RMSNorm + rotation in a
-    // single dispatch. Only for batch == 1 (the batch prefill variant
-    // keeps the separate norm + rope kernels).
-    if (q.shape().dim(0) == 1 && config.q_norm.valid() && config.k_norm.valid()) {
+    if (config.norm_after_rotation && hd == 128 && q.dtype() == DType::kF32 &&
+        config.q_norm.valid() && config.k_norm.valid() && config.q_norm.shape().numel() == hd &&
+        config.k_norm.shape().numel() == hd && config.rms_eps > 0.0f &&
+        impl_->rope_post_norm_ps.threadExecutionWidth == 32) {
+        id<MTLBuffer> qnbuf = upload_tensor(*impl_, config.q_norm);
+        id<MTLBuffer> knbuf = upload_tensor(*impl_, config.k_norm);
+        if (!qnbuf || !knbuf) {
+            return Status::Error(ErrorCode::kBackendFailure, "RoPE: norm weight upload failed");
+        }
+        const struct {
+            float freq_base, eps;
+            int32_t position;
+            uint32_t q_rows, k_rows, q_heads, kv_heads;
+        } args{fb, config.rms_eps, pos, qe / hd, static_cast<uint32_t>(k_elems / hd), qh, kh};
+        [enc setComputePipelineState:impl_->rope_post_norm_ps];
+        [enc setBuffer:qbuf offset:0 atIndex:0];
+        [enc setBuffer:kbuf offset:0 atIndex:1];
+        [enc setBuffer:qnbuf offset:0 atIndex:2];
+        [enc setBuffer:knbuf offset:0 atIndex:3];
+        [enc setBytes:&args length:sizeof(args) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((args.q_rows + args.k_rows + 3) / 4, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return {};
+    }
+
+    // Fused path (Qwen3 decode): per-head Q/K RMSNorm before rotation.
+    if (!config.norm_after_rotation && q.shape().dim(0) == 1 && config.q_norm.valid() &&
+        config.k_norm.valid()) {
         id<MTLBuffer> qnbuf = upload_tensor(*impl_, config.q_norm);
         id<MTLBuffer> knbuf = upload_tensor(*impl_, config.k_norm);
         if (!qnbuf || !knbuf) {
@@ -1471,7 +1501,22 @@ Status MetalBackend::RoPE(TensorView q, TensorView k, int64_t position,
     const uint32_t tsize = 256;
     [enc dispatchThreads:MTLSizeMake(pairs, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(tsize, 1, 1)];
-    // Deferred.
+    if (config.norm_after_rotation) {
+        const auto norm = [&](TensorView t, TensorView w) -> Status {
+            if (!w.valid()) {
+                return {};
+            }
+            auto rows = t.reshape({t.shape().numel() / head_dim, head_dim});
+            if (!rows.ok()) {
+                return rows.status();
+            }
+            return RmsNorm(rows.value(), rows.value(), w, config.rms_eps);
+        };
+        if (auto s = norm(q, config.q_norm); !s.ok()) {
+            return s;
+        }
+        return norm(k, config.k_norm);
+    }
     return {};
 }
 

@@ -54,6 +54,9 @@ public:
     // Exact whole-piece lookup (e.g. special tokens such as a multimodal
     // image placeholder). Returns -1 when the piece is not in the vocab.
     [[nodiscard]] int32_t LookupToken(std::string_view piece) const;
+    [[nodiscard]] bool IsSpecialToken(std::string_view piece) const noexcept {
+        return !piece.empty() && match_special(piece, 0) == piece.size();
+    }
 
 private:
     // Tokenizer family as declared by tokenizer.ggml.model.
@@ -64,11 +67,12 @@ private:
 
     void load_vocab(const GGUFFile& file, const std::vector<std::string>& tokens);
     void build_rank_table(const std::vector<std::string>& tokens, std::span<const float> scores);
-    void build_gpt2_merge_table(const GGUFFile& file);
+    void build_gpt2_merge_table(std::span<const std::string> merges);
     void build_bytes_map();
 
     [[nodiscard]] static std::vector<std::string> pre_tokenize_gpt2(std::string_view text);
     [[nodiscard]] std::vector<int32_t> bpe_merge_gpt2(const std::vector<std::string>& pieces) const;
+    void merge_gpt2_ranks(std::string_view piece, std::vector<int32_t>& out) const;
     // SentencePiece (tokenizer.ggml.model == "llama") encode of one raw text
     // fragment: escape whitespace, seed one token per UTF-8 codepoint, then
     // repeatedly merge the adjacent pair whose concatenation has the best
@@ -86,8 +90,12 @@ private:
 
     std::vector<std::string> tokens_;
     std::unordered_map<std::string, int32_t> piece_to_id_;
-    // GPT-2 only: (left<<32 | right) -> merge rank, from tokenizer.ggml.merges.
-    std::unordered_map<uint64_t, int32_t> merge_rank_;
+    struct Merge {
+        int32_t rank;
+        int32_t id;
+    };
+    // GPT-2 only: (left<<32 | right) -> ranked merge and its result token.
+    std::unordered_map<uint64_t, Merge> gpt2_merges_;
     // token id -> position in score-descending order (0 = best). Used as the
     // SPM merge priority: llama.cpp merges the pair whose concatenation has the
     // highest token score, which is exactly "lowest token_rank_".
@@ -102,6 +110,7 @@ private:
     // on the SPM path; the GPT-2 path never prepends a dummy space.
     bool add_space_prefix_ = true;
     ModelType model_type_ = ModelType::kLlama;
+    bool hunyuan_pre_ = false;
     // byte -> token id for 256 possible byte values (llama byte fallback)
     std::vector<int32_t> byte_to_id_;
 };

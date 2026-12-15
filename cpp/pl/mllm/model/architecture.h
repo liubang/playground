@@ -39,9 +39,10 @@ struct ArchSpec {
     // Additive bias on the attention output projection
     // (e.g. ERNIE 4.5: attn_output.bias).
     bool o_bias = false;
-    // Per-head RMSNorm on Q/K before RoPE
-    // (e.g. Qwen3: attn_q_norm.weight / attn_k_norm.weight).
+    // Per-head RMSNorm on Q/K (attn_q_norm.weight / attn_k_norm.weight).
     bool qk_norm = false;
+    // Qwen3 normalizes before RoPE; Hunyuan dense normalizes after it.
+    bool qk_norm_after_rope = false;
     // RoPE base frequency used when the GGUF metadata omits rope.freq_base.
     float default_rope_freq_base = 10000.0f;
 };
@@ -77,12 +78,21 @@ inline constexpr ArchSpec kArchPaddleOcr{
     .default_rope_freq_base = 500000.0f,
 };
 
+// Hy-MT's dense text decoder. The GGUF must supply a RoPE base with any
+// dynamic-NTK alpha already folded in, as in the official Hy-MT3 GGUF.
+inline constexpr ArchSpec kArchHunyuanDense{
+    .name = "hunyuan-dense",
+    .qk_norm = true,
+    .qk_norm_after_rope = true,
+};
+
 inline constexpr std::array kSupportedArchitectures{
     &kArchLlama,
     &kArchQwen2,
     &kArchQwen3,
     &kArchErnie45,
     &kArchPaddleOcr,
+    &kArchHunyuanDense,
 };
 
 // Look up an architecture by GGUF name; nullptr when unsupported.

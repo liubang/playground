@@ -22,9 +22,13 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <queue>
 #include <utility>
 #include <vector>
+
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
 
 namespace pl::mllm {
 
@@ -341,6 +345,75 @@ int utf8_len(unsigned char c) {
     return pieces;
 }
 
+// Hy-MT's tokenizer.json applies three isolated splits in this order. Each
+// pass preserves both matched and unmatched spans. ByteLevel(use_regex=false)
+// then maps the bytes in each span independently before ranked BPE.
+Result<std::vector<std::string_view>> pre_tokenize_hunyuan(std::string_view text) {
+    using Regex = std::unique_ptr<pcre2_code, decltype(&pcre2_code_free)>;
+    static const auto regexes = [] {
+        constexpr std::array patterns{
+            R"(\p{N}{1,3})",
+            R"([\x{4e00}-\x{9fa5}\x{3040}-\x{309f}\x{30a0}-\x{30ff}]+)",
+            R"hy([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)hy",
+        };
+        const auto compile = [](const char* pattern) {
+            int error = 0;
+            PCRE2_SIZE error_offset = 0;
+            return Regex(pcre2_compile(reinterpret_cast<PCRE2_SPTR>(pattern), PCRE2_ZERO_TERMINATED,
+                                       PCRE2_UTF | PCRE2_UCP, &error, &error_offset, nullptr),
+                         pcre2_code_free);
+        };
+        return std::array{compile(patterns[0]), compile(patterns[1]), compile(patterns[2])};
+    }();
+    if (std::ranges::any_of(regexes, [](const auto& re) { return !re; })) {
+        return Status::Error(ErrorCode::kInternal, "failed to compile Hunyuan pre-tokenizer");
+    }
+    // None of the patterns has capturing groups. Match data is local so
+    // parallel tokenizations only share the immutable compiled code.
+    const std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)> match(
+        pcre2_match_data_create(1, nullptr), pcre2_match_data_free);
+    if (!match) {
+        return Status::Error(ErrorCode::kInternal, "failed to allocate Hunyuan match data");
+    }
+    std::vector<std::string_view> pieces{text};
+    std::vector<std::string_view> split;
+    for (const auto& regex : regexes) {
+        split.clear();
+        for (const auto part : pieces) {
+            size_t cursor = 0;
+            uint32_t flags = 0;
+            while (cursor < part.size()) {
+                const int result = pcre2_match(regex.get(), reinterpret_cast<PCRE2_SPTR>(part.data()),
+                                               part.size(), cursor, flags, match.get(), nullptr);
+                if (result == PCRE2_ERROR_NOMATCH) {
+                    split.push_back(part.substr(cursor));
+                    break;
+                }
+                if (result < 0) {
+                    return Status::Error(ErrorCode::kInvalidArgument,
+                                         "Hunyuan pre-tokenizer: invalid input or regex match limit");
+                }
+                // The first match checks UTF-8 for this whole span; all
+                // following offsets are codepoint boundaries from PCRE2.
+                flags = PCRE2_NO_UTF_CHECK;
+                const PCRE2_SIZE* bounds = pcre2_get_ovector_pointer(match.get());
+                if (bounds[0] > cursor) {
+                    split.push_back(part.substr(cursor, bounds[0] - cursor));
+                }
+                split.push_back(part.substr(bounds[0], bounds[1] - bounds[0]));
+                cursor = bounds[1];
+            }
+        }
+        pieces.swap(split);
+    }
+    return pieces;
+}
+
+[[nodiscard]] uint64_t merge_key(int32_t left, int32_t right) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(left)) << 32) |
+           static_cast<uint32_t>(right);
+}
+
 } // namespace
 
 void Tokenizer::build_bytes_map() {
@@ -419,23 +492,9 @@ void Tokenizer::build_rank_table(const std::vector<std::string>& tokens,
     }
 }
 
-void Tokenizer::build_gpt2_merge_table(const GGUFFile& file) {
-    // GPT-2 BPE: merges come from the `tokenizer.ggml.merges` string array.
-    // Each entry is "left right" (space-separated). The rank of each merge
-    // is its position in the array (lower index = higher priority).
-    // We store pair -> rank in merge_rank_ (GPT-2 only; the SPM path ranks by
-    // token score instead).
-    auto merges = file.str_array_meta("tokenizer.ggml.merges");
-    if (!merges.ok()) {
-        // Some GPT-2 GGUFs store merges as `tokenizer.ggml.bpe_merges`; try
-        // the alternative key before giving up.
-        merges = file.str_array_meta("tokenizer.ggml.bpe_merges");
-        if (!merges.ok()) {
-            return; // no merges; BPE will just emit byte-level tokens
-        }
-    }
-
-    const auto& merge_list = merges.value();
+void Tokenizer::build_gpt2_merge_table(std::span<const std::string> merge_list) {
+    // Each "left right" entry's array index is its rank (lower is better).
+    gpt2_merges_.reserve(merge_list.size());
     for (int32_t rank = 0; rank < static_cast<int32_t>(merge_list.size()); ++rank) {
         const std::string& m = merge_list[static_cast<size_t>(rank)];
         // Split on the first space: "left right"
@@ -453,10 +512,9 @@ void Tokenizer::build_gpt2_merge_table(const GGUFFile& file) {
         if (rit == piece_to_id_.end())
             continue;
 
-        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(lit->second)) << 32) |
-                             static_cast<uint64_t>(static_cast<uint32_t>(rit->second));
         // Only store the first (best) rank for a pair.
-        merge_rank_.emplace(key, rank);
+        gpt2_merges_.try_emplace(merge_key(lit->second, rit->second),
+                                 Merge{rank, id_for_piece(left + right)});
     }
 }
 
@@ -481,10 +539,9 @@ std::vector<std::string> Tokenizer::pre_tokenize_gpt2(std::string_view text) {
 
 namespace {
 
-// One live surface-form span in the SPM work list. `off`/`len` index into the
-// escaped text, so merging two adjacent nodes is just `len` addition — no
-// string concatenation, matching llama.cpp's (pointer, length) node model.
-struct SpmNode {
+// One live symbol in the merge work list. SPM also tracks the symbol's
+// span in the escaped text; byte-level BPE can merge using token IDs alone.
+struct BpeNode {
     int32_t id = -1;  // token id; -1 when the codepoint has no byte fallback
     bool live = true; // false once merged into its left neighbour
     int prev = -1;
@@ -504,14 +561,15 @@ struct SpmNode {
 //   a < b  <=>  a.score < b.score || (a.score == b.score && a.left > b.left)
 // We carry `rank` (0 = best score) instead of the raw score, so "better" means
 // "smaller rank" — hence the inverted comparison below.
-struct SpmBigram {
+struct BpeBigram {
     int32_t rank;
     int left;
     int right;
     uint32_t left_gen;
     uint32_t right_gen;
+    int32_t merged_id = -1;
 
-    bool operator<(const SpmBigram& other) const {
+    bool operator<(const BpeBigram& other) const {
         if (rank != other.rank) {
             return rank > other.rank;
         }
@@ -526,7 +584,7 @@ void Tokenizer::spm_tokenize(std::string_view fragment, std::vector<int32_t>& ou
 
     // --- Seed: one node per UTF-8 codepoint; unknown codepoints fall back to
     // one node per byte (llama.cpp llm_tokenizer_spm_session::tokenize).
-    std::vector<SpmNode> nodes;
+    std::vector<BpeNode> nodes;
     nodes.reserve(escaped.size());
     for (size_t i = 0; i < escaped.size();) {
         int n = utf8_len(static_cast<unsigned char>(escaped[i]));
@@ -535,7 +593,7 @@ void Tokenizer::spm_tokenize(std::string_view fragment, std::vector<int32_t>& ou
         }
         const int32_t id = id_for_piece(escaped.substr(i, static_cast<size_t>(n)));
         if (id >= 0) {
-            SpmNode node;
+            BpeNode node;
             node.id = id;
             node.prev = static_cast<int>(nodes.size()) - 1;
             node.off = i;
@@ -544,7 +602,7 @@ void Tokenizer::spm_tokenize(std::string_view fragment, std::vector<int32_t>& ou
         } else {
             for (int j = 0; j < n; ++j) {
                 const auto b = static_cast<uint8_t>(escaped[i + static_cast<size_t>(j)]);
-                SpmNode node;
+                BpeNode node;
                 node.id = byte_to_id_[b];
                 node.prev = static_cast<int>(nodes.size()) - 1;
                 node.off = i + static_cast<size_t>(j);
@@ -562,15 +620,15 @@ void Tokenizer::spm_tokenize(std::string_view fragment, std::vector<int32_t>& ou
     // invalidated lazily: a popped bigram is stale when either node died, when
     // the right node is no longer the left node's successor, or when either
     // node's surface form changed after the entry was queued.
-    std::priority_queue<SpmBigram> queue;
+    std::priority_queue<BpeBigram> queue;
     std::string scratch;
 
     const auto try_add = [&](int left, int right) {
         if (left < 0 || right < 0) {
             return;
         }
-        const SpmNode& ln = nodes[static_cast<size_t>(left)];
-        const SpmNode& rn = nodes[static_cast<size_t>(right)];
+        const BpeNode& ln = nodes[static_cast<size_t>(left)];
+        const BpeNode& rn = nodes[static_cast<size_t>(right)];
         if (!ln.live || !rn.live || rn.prev != left) {
             return;
         }
@@ -580,7 +638,7 @@ void Tokenizer::spm_tokenize(std::string_view fragment, std::vector<int32_t>& ou
             return;
         }
         queue.push(
-            SpmBigram{token_rank_[static_cast<size_t>(merged)], left, right, ln.gen, rn.gen});
+            BpeBigram{token_rank_[static_cast<size_t>(merged)], left, right, ln.gen, rn.gen});
     };
 
     for (size_t i = 0; i + 1 < nodes.size(); ++i) {
@@ -588,11 +646,11 @@ void Tokenizer::spm_tokenize(std::string_view fragment, std::vector<int32_t>& ou
     }
 
     while (!queue.empty()) {
-        const SpmBigram bg = queue.top();
+        const BpeBigram bg = queue.top();
         queue.pop();
 
-        SpmNode& ln = nodes[static_cast<size_t>(bg.left)];
-        SpmNode& rn = nodes[static_cast<size_t>(bg.right)];
+        BpeNode& ln = nodes[static_cast<size_t>(bg.left)];
+        BpeNode& rn = nodes[static_cast<size_t>(bg.right)];
         if (!ln.live || !rn.live || rn.prev != bg.left || ln.gen != bg.left_gen ||
             rn.gen != bg.right_gen) {
             continue; // stale entry
@@ -616,7 +674,60 @@ void Tokenizer::spm_tokenize(std::string_view fragment, std::vector<int32_t>& ou
         try_add(bg.left, ln.next);
     }
 
-    for (const SpmNode& node : nodes) {
+    for (const BpeNode& node : nodes) {
+        if (node.live && node.id >= 0) {
+            out.push_back(node.id);
+        }
+    }
+}
+
+void Tokenizer::merge_gpt2_ranks(std::string_view piece, std::vector<int32_t>& out) const {
+    std::vector<BpeNode> nodes;
+    nodes.reserve(piece.size());
+    const auto& byte_table = gpt2_byte_table();
+    for (size_t i = 0; i < piece.size(); ++i) {
+        nodes.push_back(BpeNode{.id = id_for_piece(byte_table[static_cast<uint8_t>(piece[i])]),
+                                .prev = static_cast<int>(i) - 1,
+                                .next = i + 1 < piece.size() ? static_cast<int>(i + 1) : -1});
+    }
+
+    std::priority_queue<BpeBigram> queue;
+    const auto offer = [&](int left, int right) {
+        if (left < 0 || right < 0) {
+            return;
+        }
+        const auto& a = nodes[static_cast<size_t>(left)];
+        const auto& b = nodes[static_cast<size_t>(right)];
+        const auto it = gpt2_merges_.find(merge_key(a.id, b.id));
+        if (it != gpt2_merges_.end() && it->second.id >= 0) {
+            queue.push({it->second.rank, left, right, a.gen, b.gen, it->second.id});
+        }
+    };
+    for (size_t i = 1; i < nodes.size(); ++i) {
+        offer(static_cast<int>(i) - 1, static_cast<int>(i));
+    }
+    while (!queue.empty()) {
+        const auto next = queue.top();
+        queue.pop();
+        auto& a = nodes[static_cast<size_t>(next.left)];
+        auto& b = nodes[static_cast<size_t>(next.right)];
+        if (!a.live || !b.live || a.next != next.right || a.gen != next.left_gen ||
+            b.gen != next.right_gen) {
+            continue;
+        }
+        a.id = next.merged_id;
+        a.next = b.next;
+        ++a.gen;
+        if (b.next >= 0) {
+            nodes[static_cast<size_t>(b.next)].prev = next.left;
+        }
+        b.live = false;
+        offer(a.prev, next.left);
+        offer(next.left, a.next);
+    }
+    // Unmapped bytes remain boundaries until now, as in GGUF/llama.cpp (the
+    // Hy-MT vocabulary has no standalone carriage-return symbol).
+    for (const auto& node : nodes) {
         if (node.live && node.id >= 0) {
             out.push_back(node.id);
         }
@@ -695,35 +806,19 @@ std::vector<int32_t> Tokenizer::bpe_merge_gpt2(const std::vector<std::string>& p
             changed = false;
             int best_rank = INT32_MAX;
             size_t best_pos = 0;
+            int32_t merged_id = -1;
             for (size_t p = 0; p + 1 < toks.size(); ++p) {
                 if (toks[p] < 0 || toks[p + 1] < 0)
                     continue;
-                const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(toks[p])) << 32) |
-                                     static_cast<uint64_t>(static_cast<uint32_t>(toks[p + 1]));
-                const auto it = merge_rank_.find(key);
-                if (it == merge_rank_.end())
-                    continue;
-                if (it->second < best_rank) {
-                    best_rank = it->second;
+                const auto it = gpt2_merges_.find(merge_key(toks[p], toks[p + 1]));
+                if (it != gpt2_merges_.end() && it->second.rank < best_rank) {
+                    best_rank = it->second.rank;
                     best_pos = p;
+                    merged_id = it->second.id;
                 }
             }
-            if (best_rank == INT32_MAX)
+            if (merged_id < 0)
                 break;
-
-            // Resolve merged id by concatenating token text.
-            std::string merged;
-            merged.reserve(tokens_[static_cast<size_t>(toks[best_pos])].size() +
-                           tokens_[static_cast<size_t>(toks[best_pos + 1])].size());
-            merged += tokens_[static_cast<size_t>(toks[best_pos])];
-            merged += tokens_[static_cast<size_t>(toks[best_pos + 1])];
-            const int32_t merged_id = id_for_piece(merged);
-            if (merged_id < 0) {
-                // This pair is in the merge table but the result isn't in the
-                // vocab — shouldn't happen for well-formed GGUFs. Break to
-                // avoid an infinite loop.
-                break;
-            }
             toks[best_pos] = merged_id;
             toks.erase(toks.begin() + static_cast<ptrdiff_t>(best_pos + 1));
             changed = true;
@@ -783,13 +878,22 @@ Result<std::vector<int32_t>> Tokenizer::Encode(std::string_view text, bool add_b
     // First split the text on special tokens (whole-unit matches). Ordinary
     // segments go through the family's tokenizer; special tokens map directly
     // to their vocab id and are never split.
-    const auto append_segment = [&](std::string_view seg) {
-        if (model_type_ == ModelType::kGpt2) {
+    const auto append_segment = [&](std::string_view seg) -> Status {
+        if (hunyuan_pre_) {
+            auto pieces = pre_tokenize_hunyuan(seg);
+            if (!pieces.ok()) {
+                return pieces.status();
+            }
+            for (const auto piece : pieces.value()) {
+                merge_gpt2_ranks(piece, ids);
+            }
+        } else if (model_type_ == ModelType::kGpt2) {
             const auto body = bpe_merge_gpt2(pre_tokenize_gpt2(seg));
             ids.insert(ids.end(), body.begin(), body.end());
         } else {
             spm_tokenize(seg, ids);
         }
+        return {};
     };
 
     size_t i = 0;
@@ -798,7 +902,9 @@ Result<std::vector<int32_t>> Tokenizer::Encode(std::string_view text, bool add_b
         const size_t sp_len = match_special(raw, i);
         if (sp_len > 0) {
             if (i > seg_start) {
-                append_segment(raw.substr(seg_start, i - seg_start));
+                if (auto s = append_segment(raw.substr(seg_start, i - seg_start)); !s.ok()) {
+                    return s;
+                }
             }
             const int32_t id = id_for_piece(std::string(raw.substr(i, sp_len)));
             if (id >= 0) {
@@ -811,10 +917,12 @@ Result<std::vector<int32_t>> Tokenizer::Encode(std::string_view text, bool add_b
         }
     }
     if (seg_start < raw.size()) {
-        append_segment(raw.substr(seg_start));
+        if (auto s = append_segment(raw.substr(seg_start)); !s.ok()) {
+            return s;
+        }
     }
 
-    if (ids.empty() && !add_bos) {
+    if (ids.empty() && !add_bos && !hunyuan_pre_) {
         ids.push_back(eos_id_);
     }
     return ids;
@@ -875,9 +983,23 @@ Result<Tokenizer> Tokenizer::FromGGUF(const GGUFFile& file) {
         }
     }
 
+    const auto pre = file.string_meta("tokenizer.ggml.pre");
+    tok.hunyuan_pre_ = pre.ok() && pre.value() == "hunyuan-dense";
+    if ((file.architecture() == "hunyuan-dense" || tok.hunyuan_pre_) &&
+        (tok.model_type_ != ModelType::kGpt2 || !tok.hunyuan_pre_)) {
+        return Status::Error(ErrorCode::kUnsupported, "hunyuan-dense requires its GPT-2 tokenizer");
+    }
     if (tok.model_type_ == ModelType::kGpt2) {
-        // GPT-2 path: build the merge table from tokenizer.ggml.merges.
-        tok.build_gpt2_merge_table(file);
+        auto merges = file.str_array_meta("tokenizer.ggml.merges");
+        if (!merges.ok()) {
+            merges = file.str_array_meta("tokenizer.ggml.bpe_merges");
+        }
+        if (merges.ok()) {
+            tok.build_gpt2_merge_table(merges.value());
+        }
+        if (tok.hunyuan_pre_ && tok.gpt2_merges_.empty()) {
+            return Status::Error(ErrorCode::kInvalidFormat, "Hunyuan tokenizer has no BPE merges");
+        }
     } else {
         // LLaMA path: build the rank table from tokenizer.ggml.scores.
         std::vector<float> scores;

@@ -45,9 +45,8 @@ static void usage(const char* prog) {
                  "  --mmproj  vision tower weights (mmproj GGUF, e.g. PaddleOCR-VL)\n"
                  "  --image   image file to splice at the prompt's image placeholder\n"
                  "            (repeatable; auto-prepended when the prompt has none)\n"
-                 "  --tokens  print the prompt's token ids as `[id, id, ...]` on\n"
-                 "            stdout and exit without running inference (used by\n"
-                 "            the llama.cpp tokenizer parity e2e)\n",
+                 "  --tokens  print the effective prompt's token ids (including any\n"
+                 "            requested chat template) and exit without inference\n",
                  prog);
 }
 
@@ -149,8 +148,10 @@ int main(int argc, char** argv) {
     auto engine = std::move(engine_result).value();
 
     if (tokens_only) {
-        // Mirror llama.cpp's `llama-tokenize --ids` output shape so the two
-        // can be diffed directly.
+        // Mirror llama-tokenize --ids, but include any requested chat wrapper.
+        if (chat_mode) {
+            prompt = engine->FormatChatPrompt(prompt, system_msg);
+        }
         auto enc = engine->EncodePrompt(prompt);
         if (!enc.ok()) {
             std::fprintf(stderr, "error: %s\n", enc.status().message.c_str());

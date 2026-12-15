@@ -274,6 +274,8 @@ void MllmHttpService::HandleListModels(brpc::Controller* cntl) {
     sb.append_key_value("created", NowUnixSeconds());
     sb.append_comma();
     sb.append_key_value("owned_by", "mllm");
+    sb.append_comma();
+    sb.append_key_value("architecture", engine_->model_architecture());
     sb.end_object();
     sb.end_array();
     sb.end_object();

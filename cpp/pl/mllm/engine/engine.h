@@ -123,6 +123,9 @@ public:
                                         GenerateParams params,
                                         std::function<bool(std::string_view, int32_t)> on_piece);
 
+    // Metadata of the loaded GGUF, independent of its file name or API alias.
+    [[nodiscard]] std::string_view model_architecture() const noexcept;
+
     // Whether the engine was created with a vision tower (mmproj).
     [[nodiscard]] bool has_vision() const noexcept;
 
@@ -130,9 +133,8 @@ public:
 
     // Format a user (and optional system) message with the model's chat
     // template, taken from the GGUF `tokenizer.chat_template` metadata.
-    // Supports the ChatML (Qwen), PaddleOCR-VL, Llama-2 and Llama-3 template
-    // families; falls back to the raw user message when no template is
-    // present.
+    // Supports ChatML (Qwen), PaddleOCR-VL, Llama-2/3 and Hy-MT single-turn
+    // templates; falls back to the raw user message for other templates.
     // The result ends with the assistant-turn opener, so the model
     // continues as the assistant.
     [[nodiscard]] std::string FormatChatPrompt(std::string_view user,

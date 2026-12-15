@@ -365,6 +365,50 @@ TEST(GgufLoaderTest, PaddleOcrConfigFlags) {
     EXPECT_FLOAT_EQ(cfg.value().rope_freq_base, 500000.0f);
 }
 
+TEST(GgufLoaderTest, HunyuanDenseConfigUsesExportedRopeBaseAndPostNorm) {
+    auto w = make_arch_writer("hunyuan-dense");
+    w.meta_f32("hunyuan-dense.rope.freq_base", 11158840.0f);
+    w.meta_string("hunyuan-dense.rope.scaling.type", "none");
+    w.meta_u32("hunyuan-dense.rope.dimension_count", 8);
+    w.meta_u32("hunyuan-dense.attention.key_length", 8);
+    w.meta_u32("hunyuan-dense.attention.value_length", 8);
+    TempFile tmp(w.build(32));
+    auto file = GGUFFile::Open(tmp.path());
+    ASSERT_TRUE(file.ok()) << file.status().message;
+    auto cfg = file.value()->model_config();
+    ASSERT_TRUE(cfg.ok()) << cfg.status().message;
+    EXPECT_TRUE(cfg.value().qk_norm);
+    EXPECT_TRUE(cfg.value().qk_norm_after_rope);
+    EXPECT_FALSE(cfg.value().qkv_bias);
+    EXPECT_EQ(cfg.value().effective_head_dim(), 8);
+    EXPECT_FLOAT_EQ(cfg.value().rope_freq_base, 11158840.0f);
+}
+
+TEST(GgufLoaderTest, HunyuanDenseRejectsUnsupportedRopeOrAttention) {
+    for (const std::string_view key : {"rope.dimension_count", "attention.value_length",
+                                       "attention.shared_kv_layers"}) {
+        SCOPED_TRACE(key);
+        auto w = make_arch_writer("hunyuan-dense");
+        w.meta_f32("hunyuan-dense.rope.freq_base", 11158840.0f);
+        w.meta_u32("hunyuan-dense." + std::string(key), 4);
+        TempFile tmp(w.build(32));
+        auto file = GGUFFile::Open(tmp.path());
+        ASSERT_TRUE(file.ok()) << file.status().message;
+        auto cfg = file.value()->model_config();
+        ASSERT_FALSE(cfg.ok());
+        EXPECT_EQ(cfg.status().code, ErrorCode::kUnsupported);
+    }
+    auto w = make_arch_writer("hunyuan-dense");
+    w.meta_f32("hunyuan-dense.rope.freq_base", 10000.0f);
+    w.meta_f32("hunyuan-dense.rope.scaling.alpha", 1000.0f);
+    TempFile tmp(w.build(32));
+    auto file = GGUFFile::Open(tmp.path());
+    ASSERT_TRUE(file.ok()) << file.status().message;
+    auto cfg = file.value()->model_config();
+    ASSERT_FALSE(cfg.ok());
+    EXPECT_EQ(cfg.status().code, ErrorCode::kUnsupported);
+}
+
 // MRoPE: `<arch>.rope.mrope_section` splits the head_dim/2 rotary pairs
 // into (t, h, w) sections. Tiny arch fixture: hidden 16, 2 heads ->
 // head_dim 8 -> 4 pairs, so {2, 1, 1} is the valid split.

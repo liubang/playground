@@ -452,6 +452,8 @@ TEST_F(HttpServiceTest, ListModels) {
     const auto model = FirstElement(root, "data");
     ASSERT_EQ(model["id"].get(sv), simdjson::SUCCESS);
     EXPECT_EQ(sv, "test-model");
+    ASSERT_EQ(model["architecture"].get(sv), simdjson::SUCCESS);
+    EXPECT_EQ(sv, "llama");
 }
 
 TEST_F(HttpServiceTest, CorsPreflight) {

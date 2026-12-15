@@ -54,12 +54,12 @@ struct RopeConfig {
     float freq_base = 10000.0f;
     // If >0, scale low-frequency dims (NTK-aware, NTK-by-parts, etc.).
     float freq_scale = 1.0f;
-    // Optional per-head Q/K RMSNorm applied in-place before rotation (Qwen3
-    // family). Invalid TensorView = feature off. Backends may fuse the norm
-    // into the rotation kernel.
+    // Optional per-head Q/K RMSNorm. Qwen3 applies it before rotation;
+    // Hunyuan applies it after. An invalid TensorView disables the norm.
     TensorView q_norm{};
     TensorView k_norm{};
     float rms_eps = 1e-6f;
+    bool norm_after_rotation = false;
 };
 
 // Immutable view of one KV cache slot for a single layer.

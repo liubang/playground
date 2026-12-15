@@ -222,6 +222,54 @@ row[i + hd2] = a * s + b * c;
 }
 
 
+// Hunyuan: rotate first, then compute RMSNorm over the rotated head. One
+// SIMD group owns one 128-element head, keeping the rotated pairs in registers.
+// This uses the rotated values (not the mathematically invariant unrotated
+// norm) to preserve the rounding and affine order of the separate operations.
+struct RopePostNormArgs {
+    float freq_base;
+    float eps;
+    int position;
+    uint q_rows;
+    uint k_rows;
+    uint q_heads;
+    uint kv_heads;
+};
+
+kernel void mllm_rope_post_norm_128(
+    device float* q [[buffer(0)]],
+    device float* k [[buffer(1)]],
+    const device float* qn [[buffer(2)]],
+    const device float* kn [[buffer(3)]],
+    constant RopePostNormArgs& args [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint row_idx = group * 4 + simd;
+    if (row_idx >= args.q_rows + args.k_rows) return;
+    const bool is_q = row_idx < args.q_rows;
+    const uint row = is_q ? row_idx : row_idx - args.q_rows;
+    const uint heads = is_q ? args.q_heads : args.kv_heads;
+    device float* values = (is_q ? q : k) + (size_t)row * 128;
+    const device float* weight = is_q ? qn : kn;
+    const float p = (float)(args.position + (int)(row / heads));
+    const float2 pair(lane, lane + 32u);
+    const float2 angle = p / pow(float2(args.freq_base), pair * (1.0f / 64.0f));
+    const float2 c = cos(angle);
+    const float2 s = sin(angle);
+    const float2 a(values[lane], values[lane + 32]);
+    const float2 b(values[lane + 64], values[lane + 96]);
+    const float2 x = a * c - b * s;
+    const float2 y = a * s + b * c;
+    const float2 squares = x * x + y * y;
+    const float denom = rsqrt(simd_sum(squares.x + squares.y) * (1.0f / 128.0f) + args.eps);
+    values[lane] = x.x * denom * weight[lane];
+    values[lane + 32] = x.y * denom * weight[lane + 32];
+    values[lane + 64] = y.x * denom * weight[lane + 64];
+    values[lane + 96] = y.y * denom * weight[lane + 96];
+}
+
 // =========================================================================
 // Flash-attention style kernel (single-token decode)
 //   One threadgroup per query head; tsize=128 threads cooperate.

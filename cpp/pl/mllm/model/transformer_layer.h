@@ -54,7 +54,7 @@ struct LayerWeights {
     // Optional additive attention-output projection bias (ERNIE 4.5).
     // Invalid TensorView = absent; size is [hidden_size].
     TensorView o_bias;
-    // Optional per-head Q/K RMSNorm weights applied before RoPE (Qwen3).
+    // Optional per-head Q/K RMSNorm: before RoPE for Qwen3, after for Hunyuan.
     // Shape: [head_dim] each. Invalid TensorView = absent.
     TensorView q_norm;
     TensorView k_norm;

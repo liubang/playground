@@ -102,6 +102,11 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+constexpr std::string_view kHyBos = "<｜hy_begin▁of▁sentence｜>";
+constexpr std::string_view kHySystemEnd = "<｜hy_place▁holder▁no▁3｜>";
+constexpr std::string_view kHyUser = "<｜hy_User｜>";
+constexpr std::string_view kHyAssistant = "<｜hy_Assistant｜>";
+
 double elapsed_ms(Clock::time_point start, Clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - start).count();
 }
@@ -232,6 +237,28 @@ Result<std::unique_ptr<Engine>> Engine::Create(Options options) {
         return tok_result.status();
     }
     auto tokenizer = std::move(tok_result).value();
+
+    std::string chat_template;
+    if (auto tmpl = gguf->string_meta("tokenizer.chat_template"); tmpl.ok()) {
+        chat_template = std::move(tmpl).value();
+    }
+    if (config.architecture == "hunyuan-dense") {
+        for (const auto marker : {kHyBos, kHySystemEnd, kHyUser, kHyAssistant}) {
+            if (chat_template.find(marker) == std::string::npos ||
+                !tokenizer.IsSpecialToken(marker)) {
+                return Status::Error(ErrorCode::kUnsupported,
+                                     "hunyuan-dense requires the Hy-MT chat marker: " +
+                                         std::string(marker));
+            }
+        }
+        // The Jinja template already emits BOS. Encoding it alone must
+        // produce exactly that token, not an extra auto-prepended BOS.
+        const auto bos = tokenizer.Encode(kHyBos, /*add_bos=*/true);
+        if (!bos.ok() || bos.value().size() != 1 || bos.value()[0] != tokenizer.bos_id()) {
+            return Status::Error(ErrorCode::kInvalidFormat,
+                                 "Hy-MT requires an explicit template BOS without auto-add");
+        }
+    }
 
     // Collect weight entries from GGUF tensors.
     std::vector<Model::WeightEntry> weight_entries;
@@ -371,12 +398,6 @@ Result<std::unique_ptr<Engine>> Engine::Create(Options options) {
     auto embd_result = gguf->tensor("token_embd.weight");
     if (!embd_result.ok()) {
         return embd_result.status();
-    }
-
-    // Chat template (jinja source) — empty when the model ships none.
-    std::string chat_template;
-    if (auto tmpl = gguf->string_meta("tokenizer.chat_template"); tmpl.ok()) {
-        chat_template = std::move(tmpl).value();
     }
 
     auto engine = std::unique_ptr<Engine>(new Engine());
@@ -664,6 +685,10 @@ Result<Engine::MultimodalPrefill> Engine::RunPrefillMultimodal(
     };
 }
 
+std::string_view Engine::model_architecture() const noexcept {
+    return impl_->config.architecture;
+}
+
 bool Engine::has_chat_template() const noexcept {
     return !impl_->chat_template.empty();
 }
@@ -678,6 +703,20 @@ Result<std::vector<int32_t>> Engine::EncodePrompt(std::string_view prompt) const
 // what llama.cpp's jinja renderer produces for plain conversations).
 std::string Engine::FormatChatPrompt(std::string_view user, std::string_view system) const {
     const std::string& tpl = impl_->chat_template;
+
+    // Hy-MT's single-turn Jinja template. BOS is explicit (the official
+    // tokenizer does not prepend it), and there are no role newlines.
+    if (impl_->config.architecture == "hunyuan-dense") {
+        std::string out(kHyBos);
+        if (!system.empty()) {
+            out += system;
+            out += kHySystemEnd;
+        }
+        out += kHyUser;
+        out += user;
+        out += kHyAssistant;
+        return out;
+    }
 
     // ChatML family (Qwen, DeepSeek, ...): "<|im_start|>" markers.
     if (tpl.find("<|im_start|>") != std::string::npos) {

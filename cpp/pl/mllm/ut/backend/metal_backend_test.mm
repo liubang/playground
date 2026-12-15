@@ -781,6 +781,52 @@ TEST(MetalParityTest, RoPEBatchPrefillParity) {
     expect_close(k_cpu.view, k_gpu.view, 2e-2f, 2e-2f);
 }
 
+TEST(MetalParityTest, RoPEPostNormMatchesSeparateRotationAndNormalization) {
+    REQUIRE_METAL();
+    CpuBackend cpu;
+    // 128 is Hy-MT3's fused width; 64 exercises the unfused fallback. An odd
+    // total head count also covers a partially occupied SIMD threadgroup.
+    for (const int head_dim : {128, 64}) {
+        for (const int batch : {1, 3}) {
+            SCOPED_TRACE(::testing::Message() << "head_dim=" << head_dim << ", batch=" << batch);
+            constexpr int q_heads = 6, kv_heads = 3;
+            constexpr int position = 1023;
+            auto q_ref = HostTensor::alloc({batch, q_heads, head_dim}, DType::kF32);
+            auto k_ref = HostTensor::alloc({batch, kv_heads, head_dim}, DType::kF32);
+            auto q_gpu = HostTensor::alloc({batch, q_heads, head_dim}, DType::kF32);
+            auto k_gpu = HostTensor::alloc({batch, kv_heads, head_dim}, DType::kF32);
+            auto q_weight = HostTensor::alloc({head_dim}, DType::kF32);
+            auto k_weight = HostTensor::alloc({head_dim}, DType::kF32);
+            fill_random(q_ref.view.data_as<float>(), q_ref.view.byte_size() / sizeof(float), 63);
+            fill_random(k_ref.view.data_as<float>(), k_ref.view.byte_size() / sizeof(float), 64);
+            // Nonuniform affine weights make normalize-before-RoPE observably wrong.
+            fill_random(q_weight.view.data_as<float>(), q_weight.view.byte_size() / sizeof(float), 65);
+            fill_random(k_weight.view.data_as<float>(), k_weight.view.byte_size() / sizeof(float), 66);
+            std::memcpy(q_gpu.view.data(), q_ref.view.data(), q_ref.view.byte_size());
+            std::memcpy(k_gpu.view.data(), k_ref.view.data(), k_ref.view.byte_size());
+
+            RopeConfig cfg{.head_dim = head_dim, .freq_base = 11158840.0f};
+            ASSERT_TRUE(cpu.RoPE(q_ref.view, k_ref.view, position, cfg).ok());
+            auto q_rows = q_ref.view.reshape({batch * q_heads, head_dim});
+            auto k_rows = k_ref.view.reshape({batch * kv_heads, head_dim});
+            ASSERT_TRUE(q_rows.ok());
+            ASSERT_TRUE(k_rows.ok());
+            ASSERT_TRUE(cpu.RmsNorm(q_rows.value(), q_rows.value(), q_weight.view, cfg.rms_eps).ok());
+            ASSERT_TRUE(cpu.RmsNorm(k_rows.value(), k_rows.value(), k_weight.view, cfg.rms_eps).ok());
+
+            cfg.q_norm = q_weight.view;
+            cfg.k_norm = k_weight.view;
+            cfg.norm_after_rotation = true;
+            MetalBackend gpu;
+            ASSERT_TRUE(gpu.RoPE(q_gpu.view, k_gpu.view, position, cfg).ok());
+            ASSERT_TRUE(gpu.SyncToHost(q_gpu.view).ok());
+            ASSERT_TRUE(gpu.SyncToHost(k_gpu.view).ok());
+            expect_close(q_ref.view, q_gpu.view, 3e-4f, 3e-4f);
+            expect_close(k_ref.view, k_gpu.view, 3e-4f, 3e-4f);
+        }
+    }
+}
+
 TEST(MetalParityTest, RmsNormParity) {
     REQUIRE_METAL();
     const int batch = 2, hidden = 16;

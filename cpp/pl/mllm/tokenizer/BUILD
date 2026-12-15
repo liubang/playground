@@ -29,5 +29,6 @@ cc_library(
     deps = [
         "//cpp/pl/mllm/core",
         "//cpp/pl/mllm/loader",
+        "@pcre2",
     ],
 )

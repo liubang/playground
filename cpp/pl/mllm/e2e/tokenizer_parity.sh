@@ -26,6 +26,7 @@
 # Requirements (the test SKIPS with exit 0 when absent):
 #   - llama-tokenize in PATH (or $LLAMA_TOKENIZE_BIN)
 #   - model files in $MLLM_MODELS_DIR (default /tmp/mllm_models)
+# Set MLLM_REQUIRE_HY_MT3=1 to require Hy-MT3 tokenization coverage.
 #
 # Usage:
 #   bazel test //cpp/pl/mllm/e2e:e2e_tokenizer_parity --config=release \
@@ -39,12 +40,16 @@ if [[ -z "$MLLM_CLI" ]]; then
     MLLM_CLI="$(dirname "$0")/../cli/mllm_cli"
 fi
 if [[ ! -x "$MLLM_CLI" ]]; then
-    echo "SKIP: mllm_cli not found at $MLLM_CLI"
-    exit 0
+    echo "FAIL: mllm_cli not found at $MLLM_CLI"
+    exit 1
 fi
 
 LLAMA_TOKENIZE="${LLAMA_TOKENIZE_BIN:-$(command -v llama-tokenize || true)}"
 if [[ -z "$LLAMA_TOKENIZE" ]]; then
+    if [[ "${MLLM_REQUIRE_HY_MT3:-0}" == 1 ]]; then
+        echo "FAIL: Hy-MT3 tokenizer parity requires llama-tokenize"
+        exit 1
+    fi
     echo "SKIP: llama-tokenize not found (brew install llama.cpp)"
     exit 0
 fi
@@ -55,6 +60,7 @@ MODELS_DIR="${MLLM_MODELS_DIR:-/tmp/mllm_models}"
 SPM_MODEL="${MLLM_SPM_MODEL:-$MODELS_DIR/PaddleOCR-VL-1.8-GGUF.gguf}"
 # GPT-2 byte-level checkpoint — guards the other tokenizer family.
 GPT2_MODEL="${MLLM_GPT2_MODEL:-$MODELS_DIR/qwen3-0.6b-q8_0.gguf}"
+HY_MT3_MODEL="${MLLM_HY_MT3_MODEL:-$MODELS_DIR/hy-mt3-1.8b/Hy-MT3-1.8B-Q8_0.gguf}"
 
 failures=0
 cases=0
@@ -84,8 +90,12 @@ check() {
     cases=$((cases + 1))
 
     local ours llama
-    ours="$("$MLLM_CLI" -m "$model" -p "$prompt" --tokens 2>/dev/null)"
-    llama="$("$LLAMA_TOKENIZE" -m "$model" --ids -p "$prompt" 2>/dev/null)"
+    if ! ours="$("$MLLM_CLI" -m "$model" -p "$prompt" --tokens 2>/dev/null)" ||
+        ! llama="$("$LLAMA_TOKENIZE" -m "$model" --ids --no-escape -p "$prompt" 2>/dev/null)"; then
+        echo "FAIL: $label (tokenizer exited unsuccessfully)"
+        failures=$((failures + 1))
+        return
+    fi
 
     ours="$(normalize_ids "$ours")"
     llama="$(normalize_ids "$llama")"
@@ -152,6 +162,22 @@ check "gpt2 newline" "$GPT2_MODEL" "\n"
 check "gpt2 cjk" "$GPT2_MODEL" "识别文字"
 check "gpt2 digits" "$GPT2_MODEL" "12345"
 check "gpt2 paragraph" "$GPT2_MODEL" "The quick brown fox jumps over the lazy dog."
+
+echo "=== Hunyuan byte-level BPE (Hy-MT3) ==="
+if [[ -f "$HY_MT3_MODEL" ]]; then
+    check "hy-mt line boundaries" "$HY_MT3_MODEL" '!\r\n?\n'
+    check "hy-mt numeric groups" "$HY_MT3_MODEL" ' 2026-12-15 08:45 UTC; 1234567; 42.5%'
+    check "hy-mt mixed scripts and combining marks" "$HY_MT3_MODEL" $'こんにちは 世界 café e\u0301 — 안녕 👩🏽‍💻'
+    check "hy-mt whitespace and contractions" "$HY_MT3_MODEL" "  don't\twe're\n\n"
+    check "hy-mt literal role markers and BOS" "$HY_MT3_MODEL" \
+        '<｜hy_begin▁of▁sentence｜><｜hy_User｜>请翻译。<｜hy_Assistant｜>'
+else
+    if [[ "${MLLM_REQUIRE_HY_MT3:-0}" == 1 ]]; then
+        echo "FAIL: Hy-MT3 checkpoint not found: $HY_MT3_MODEL"
+        exit 1
+    fi
+    echo "SKIP: Hy-MT3 checkpoint not found: $HY_MT3_MODEL"
+fi
 
 echo "---"
 if [[ "$failures" -gt 0 ]]; then

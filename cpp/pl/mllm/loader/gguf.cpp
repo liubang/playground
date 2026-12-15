@@ -17,6 +17,7 @@
 
 #include "cpp/pl/mllm/loader/gguf.h"
 
+#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -654,6 +655,7 @@ Result<ModelConfig> GGUFFile::model_config() const {
         cfg.qkv_bias = arch->qkv_bias;
         cfg.o_bias = arch->o_bias;
         cfg.qk_norm = arch->qk_norm;
+        cfg.qk_norm_after_rope = arch->qk_norm_after_rope;
     }
 
     const std::string p = architecture_ + ".";
@@ -720,6 +722,47 @@ Result<ModelConfig> GGUFFile::model_config() const {
     } else {
         auto key_len = get_u32("attention.key_length");
         cfg.head_dim = key_len.ok() ? static_cast<int32_t>(key_len.value()) : 0;
+    }
+
+    if (arch == &kArchHunyuanDense) {
+        // Hy-MT3's conversion folds the training alpha into freq_base. Do
+        // not interpret a partially rotated, scaled or shared-KV variant
+        // as the same dense graph.
+        const auto u32_matches = [&](std::string_view key, uint32_t expected) {
+            const std::string full_key = p + std::string(key);
+            if (metadata(full_key) == nullptr) {
+                return true;
+            }
+            auto value = u32_meta(full_key);
+            return value.ok() && value.value() == expected;
+        };
+        const auto is_unit_scale = [&](std::string_view key) {
+            const std::string full_key = p + std::string(key);
+            if (metadata(full_key) == nullptr) {
+                return true;
+            }
+            auto value = f32_meta(full_key);
+            return value.ok() && value.value() == 1.0f;
+        };
+        const auto scaling = string_meta(p + "rope.scaling.type");
+        if (!rope.ok() || !std::isfinite(rope.value())) {
+            return Status::Error(ErrorCode::kInvalidFormat,
+                                 "hunyuan-dense requires an explicit RoPE frequency base");
+        }
+        const auto hd = static_cast<uint32_t>(
+            cfg.num_attention_heads > 0 ? cfg.effective_head_dim() : 0);
+        if (mrope != nullptr ||
+            (metadata(p + "rope.scaling.type") != nullptr &&
+             (!scaling.ok() || scaling.value() != "none")) ||
+            !is_unit_scale("rope.scaling.factor") || !is_unit_scale("rope.scaling.alpha") ||
+            !is_unit_scale("rope.scaling.attn_factor") || !is_unit_scale("rope.scale_linear") ||
+            !u32_matches("rope.dimension_count", hd) || !u32_matches("attention.key_length", hd) ||
+            !u32_matches("attention.value_length", hd) ||
+            !u32_matches("attention.shared_kv_layers", 0) ||
+            !u32_matches("attention.sliding_window", 0)) {
+            return Status::Error(ErrorCode::kUnsupported,
+                                 "unsupported hunyuan-dense RoPE or attention configuration");
+        }
     }
 
     // vocab size from token embedding tensor row count.

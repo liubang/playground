@@ -13,8 +13,10 @@
 # byte-for-byte on greedy decoding.
 #
 # Requirements (the test SKIPS with exit 0 when absent):
-#   - llama-cli in PATH (or $LLAMA_BIN)
+#   - llama-cli for the generic checkpoints (or $LLAMA_BIN)
+#   - llama-completion for Hy-MT3 (or $LLAMA_COMPLETION_BIN)
 #   - model files in $MLLM_MODELS_DIR (default /tmp/mllm_models)
+# Set MLLM_REQUIRE_HY_MT3=1 to require the Hy-MT3 checkpoint and reference binary.
 #
 # Usage:
 #   bazel test //cpp/pl/mllm/e2e:e2e_llama_parity --config=release --test_output=all
@@ -28,21 +30,19 @@ if [[ -z "$MLLM_CLI" ]]; then
     MLLM_CLI="$(dirname "$0")/../cli/mllm_cli"
 fi
 if [[ ! -x "$MLLM_CLI" ]]; then
-    echo "SKIP: mllm_cli not found at $MLLM_CLI"
-    exit 0
+    echo "FAIL: mllm_cli not found at $MLLM_CLI"
+    exit 1
 fi
 
 LLAMA_BIN="${LLAMA_BIN:-$(command -v llama-cli || true)}"
 if [[ -z "$LLAMA_BIN" ]]; then
-    echo "SKIP: llama-cli not found (brew install llama.cpp)"
-    exit 0
+    echo "SKIP: llama-cli not found (generic reference cases)"
 fi
 
 MODELS_DIR="${MLLM_MODELS_DIR:-/tmp/mllm_models}"
-if [[ ! -d "$MODELS_DIR" ]]; then
-    echo "SKIP: $MLLM_MODELS_DIR does not exist"
-    exit 0
-fi
+LLAMA_COMPLETION="${LLAMA_COMPLETION_BIN:-$(command -v llama-completion || true)}"
+HY_MT3_MODEL="${MLLM_HY_MT3_MODEL:-$MODELS_DIR/hy-mt3-1.8b/Hy-MT3-1.8B-Q8_0.gguf}"
+HY_MT3_BACKEND="${BACKEND:-metal}"
 
 failures=0
 cases=0
@@ -79,6 +79,7 @@ mllm_generate_chat() {
 
 # check <name> <backend> <model> <our_prompt> <llama_prompt> <n> <mode> <needle>
 check() {
+    [[ -n "$LLAMA_BIN" ]] || return 0
     local name="$1" backend="$2" model="$3" our_prompt="$4" llama_prompt="$5"
     local n="$6" mode="$7" needle="${8:-}"
     local model_path="$MODELS_DIR/$model"
@@ -129,7 +130,7 @@ check "qwen3-1.7b chat-template" metal "Qwen3-1.7B-Q8_0.gguf" \
 # --- chat-mode flag: --chat must apply the model's chat template and match
 # llama.cpp's jinja rendering token-for-token ---
 model_path="$MODELS_DIR/qwen3-0.6b-q8_0.gguf"
-if [[ -f "$model_path" ]]; then
+if [[ -n "$LLAMA_BIN" && -f "$model_path" ]]; then
     cases=$((cases + 1))
     ours="$(normalize "$(mllm_generate_chat metal "$model_path" "Hello" 32)")"
     llama="$(normalize "$(llama_generate "$model_path" "Hello" 32)")"
@@ -193,6 +194,49 @@ if [[ -f "$model_path" ]]; then
         echo "  metal: $(printf '%.80s' "$metal_out")"
         xfail_count=$((xfail_count + 1))
     fi
+fi
+
+# Render the reference scaffold independently of mllm. Keep internal line
+# breaks; only remove the CLI's output separator and llama.cpp's EOS footer.
+check_hy_mt3() {
+    local name="$1" prompt="$2"
+    local raw="<｜hy_begin▁of▁sentence｜><｜hy_User｜>${prompt}<｜hy_Assistant｜>"
+    local ours reference
+    cases=$((cases + 1))
+    if ours="$("$MLLM_CLI" -m "$HY_MT3_MODEL" --backend "$HY_MT3_BACKEND" --ctx 4096 --chat \
+        -p "$prompt" -n 384 -t 0 --repeat-penalty 1 2>/dev/null)" &&
+        reference="$("$LLAMA_COMPLETION" -m "$HY_MT3_MODEL" -p "$raw" -n 384 -c 4096 \
+            --temp 0 --repeat-penalty 1 -no-cnv --no-escape --no-display-prompt \
+            --no-warmup --simple-io 2>/dev/null)" &&
+        [[ "$reference" == *" [end of text]" && -n "$ours" && "$ours" == "${reference% \[end of text\]}" ]]; then
+        echo "PASS: Hy-MT3 $name ($HY_MT3_BACKEND, exact translation)"
+    else
+        echo "FAIL: Hy-MT3 $name ($HY_MT3_BACKEND; expected matching non-empty translation ending at EOS)"
+        printf '  mllm: %s\n  llama.cpp: %s\n' "${ours:-}" "${reference:-}"
+        failures=$((failures + 1))
+    fi
+}
+
+if [[ -f "$HY_MT3_MODEL" && -n "$LLAMA_COMPLETION" ]]; then
+    zh=$'Translate the following text into Simplified Chinese. Note that you should only output the translated result without any additional explanation:\n\n'
+    en=$'将以下文本翻译为英语，注意只需要输出翻译后的结果，不要额外解释：\n\n'
+    ja=$'Translate the following text into Japanese. Note that you should only output the translated result without any additional explanation:\n\n'
+    table=$'Translate only the text fields in the following JSON array into Japanese. Return only the JSON array, preserving the same indices, order and keys. Do not add any fields or explanations.\n\n'
+    check_hy_mt3 en-zh "${zh}The backup completed at 08:45 UTC. Do not restart worker-17 until all 3 replicas are healthy."
+    check_hy_mt3 zh-en "${en}请勿在 10:30 前重启 worker-17；只有在全部 3 个副本恢复健康后才能继续。"
+    check_hy_mt3 en-ja "${ja}Do not turn off the device during the update. The battery must be at least 50% charged."
+    check_hy_mt3 de-zh "${zh}Der Zug RE 42 fährt heute um 18:05 Uhr von Gleis 7 ab. Für Kinder unter sechs Jahren ist keine Fahrkarte erforderlich."
+    check_hy_mt3 lines "${zh}"$'Maintenance checklist:\n1. Visit https://example.com/status.\n2. Verify that build v2.4.1 is marked ready.\n3. Do not delete /var/log/app.log.'
+    paragraph='On 2026-12-15, worker-17 completed the backup at 08:45 UTC. The service stayed available throughout the maintenance window, but writes were briefly queued. Do not restart worker-17 until all three replicas report a healthy status. If a replica is still unavailable after 15 minutes, notify the on-call engineer and keep the previous snapshot. For the current status see https://example.com/status.'
+    paragraph+=$'\n\nThe incident report must include the exact time, the affected region, and the steps taken to recover. Do not publish the report until the reviewer has approved it. The final report should also state whether any customer data was lost.'
+    check_hy_mt3 paragraph "${zh}${paragraph}"
+    check_hy_mt3 table "${table}"'[{"index":0,"text":"Status"},{"index":1,"text":"Ready to ship"},{"index":2,"text":"Do not archive"}]'
+else
+    if [[ "${MLLM_REQUIRE_HY_MT3:-0}" == 1 ]]; then
+        echo "FAIL: Hy-MT3 parity requires $HY_MT3_MODEL and llama-completion"
+        exit 1
+    fi
+    echo "SKIP: Hy-MT3 parity (checkpoint or llama-completion missing)"
 fi
 
 echo "---"
