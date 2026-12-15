@@ -1,146 +1,220 @@
 import SwiftUI
 
-/// Precomputed, Equatable view model for a day cell. Built once per
-/// displayed month (see CalendarPopover.rebuildCells) so re-renders never
-/// redo calendar math or lunar conversion.
+/// Month annotations are built off the main actor and reused when selecting a day.
 struct DayCellData: Equatable, Identifiable, Sendable {
-    let date: Date
-    let day: Int
-    let isToday: Bool
-    let isInDisplayedMonth: Bool
-    /// Rest-style red coloring: holidays and weekends, unless shifted workday.
-    let isRestColored: Bool
-    let subtitle: String
-    /// Subtitle names a statutory festival — render in rest red.
-    let isFestival: Bool
-    /// Subtitle names a solar term — render in teal.
-    let isTerm: Bool
-    let badge: Holidays.Kind?
-    /// The day has at least one system-calendar event — a tiny dot.
-    let hasEvent: Bool
+    enum Annotation: Equatable, Sendable {
+        case lunar(String)
+        case solarTerm(String)
+        case festival(String)
+
+        var text: String {
+            switch self {
+            case let .lunar(text), let .solarTerm(text), let .festival(text): text
+            }
+        }
+    }
+
+    let day: CalendarDay
+    var annotation: Annotation?
+    var holiday: Holidays.Entry?
 
     var id: Date {
-        date
+        day.date
+    }
+
+    static func month(_ grid: [CalendarDay], showLunar: Bool) -> [Self] {
+        var previousHoliday: Holidays.Entry?
+        return grid.map { day in
+            guard day.isInDisplayedMonth else { return Self(day: day) }
+            let holiday = Holidays.entry(for: day.date)
+            defer { previousHoliday = holiday }
+            let annotation: Annotation? = if let holiday, holiday.isStatutoryFestival, holiday != previousHoliday {
+                .festival(holiday.name)
+            } else if showLunar {
+                if let term = SolarTerms.term(for: day.date) {
+                    .solarTerm(term)
+                } else {
+                    .lunar(Lunar.dayText(for: day.date))
+                }
+            } else {
+                nil
+            }
+            return Self(day: day, annotation: annotation, holiday: holiday)
+        }
     }
 }
 
-/// A single day cell: large Gregorian day number on top, tiny lunar /
-/// solar-term / festival subtitle below, and an optional 休/班 corner
-/// badge. Equatable by `data` and `isSelected` — unchanged cells cost
-/// nothing on re-render.
+/// Keep small text and the selected date legible with any theme accent.
+struct CalendarPalette: Equatable {
+    let primary: Color
+    let secondary: Color
+    let accent: Color
+    let rest: Color
+    let work: Color
+    let monthSelection: Color
+    let selectedFill: Color
+    let selectedInk: Color
+
+    init(theme: Theme) {
+        let environment = EnvironmentValues()
+        let surface = theme.background.resolve(in: environment)
+        let customAccent = theme.accent.resolve(in: environment)
+        let tint = Self.blend(surface, toward: customAccent, by: 0.06)
+        let backgrounds = [surface, tint].map(Self.luminance)
+        let black = Color.black.resolve(in: environment)
+        let white = Color.white.resolve(in: environment)
+        let anchor = Self.contrast(black, against: backgrounds) > Self.contrast(white, against: backgrounds) ? black : white
+
+        func ink(_ color: Color) -> Color {
+            let resolved = color.resolve(in: environment)
+            guard Self.contrast(resolved, against: backgrounds) < 4.5 else { return color }
+            var low: Float = 0
+            var high: Float = 1
+            for _ in 0 ..< 8 {
+                let middle = (low + high) / 2
+                let candidate = Self.blend(resolved, toward: anchor, by: middle)
+                if Self.contrast(candidate, against: backgrounds) >= 4.5 {
+                    high = middle
+                } else {
+                    low = middle
+                }
+            }
+            return Color(Self.blend(resolved, toward: anchor, by: high))
+        }
+
+        primary = ink(theme.textPrimary)
+        let secondaryInk = ink(theme.textSecondary).resolve(in: environment)
+        secondary = Color(Self.blend(secondaryInk, toward: primary.resolve(in: environment), by: 0.18))
+        let accentInk = ink(theme.accent)
+        accent = accentInk
+        rest = ink(theme.rest)
+        work = ink(theme.warning)
+        monthSelection = Color(tint)
+
+        let fill = Self.contrast(customAccent, against: [Self.luminance(surface)]) >= 3
+            ? customAccent : accentInk.resolve(in: environment)
+        let fillLuminance = [Self.luminance(fill)]
+        selectedFill = Color(fill)
+        if Self.contrast(surface, against: fillLuminance) >= 4.5 {
+            selectedInk = theme.background
+        } else {
+            selectedInk = Self.contrast(black, against: fillLuminance) > Self.contrast(white, against: fillLuminance) ? .black : .white
+        }
+    }
+
+    private static func blend(_ color: Color.Resolved, toward target: Color.Resolved, by fraction: Float) -> Color.Resolved {
+        var result = color
+        result.linearRed += (target.linearRed - color.linearRed) * fraction
+        result.linearGreen += (target.linearGreen - color.linearGreen) * fraction
+        result.linearBlue += (target.linearBlue - color.linearBlue) * fraction
+        return result
+    }
+
+    private static func luminance(_ color: Color.Resolved) -> Float {
+        0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
+    }
+
+    private static func contrast(_ color: Color.Resolved, against backgrounds: [Float]) -> Float {
+        let foreground = luminance(color)
+        return backgrounds.map { (max(foreground, $0) + 0.05) / (min(foreground, $0) + 0.05) }.min() ?? 1
+    }
+}
+
+/// A day number, one secondary annotation, and a separate slot for the event dot.
 struct DayCell: View, Equatable {
+    static let height: CGFloat = 42
+
     let data: DayCellData
     let isSelected: Bool
+    let hasEvent: Bool
+    let palette: CalendarPalette
     let action: () -> Void
 
-    @Environment(\.theme) private var theme
-    /// Not part of Equatable: hover is transient chrome, not content.
-    @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
 
     static func == (lhs: DayCell, rhs: DayCell) -> Bool {
-        lhs.data == rhs.data && lhs.isSelected == rhs.isSelected
+        lhs.data == rhs.data && lhs.isSelected == rhs.isSelected && lhs.hasEvent == rhs.hasEvent && lhs.palette == rhs.palette
     }
 
     private var numberColor: Color {
-        if data.isToday {
-            return theme.background
+        if isSelected {
+            return palette.selectedInk
         }
-        if !data.isInDisplayedMonth {
-            return theme.textSecondary.opacity(0.45)
+        if data.day.isToday {
+            return palette.accent
         }
-        if data.isRestColored {
-            return theme.rest.opacity(0.85)
+        if !data.day.isInDisplayedMonth {
+            return palette.secondary.opacity(0.7)
         }
-        return theme.textPrimary
+        if let holiday = data.holiday {
+            return holiday.kind == .rest ? palette.rest : palette.primary
+        }
+        return data.day.isWeekend ? palette.rest : palette.primary
     }
 
-    /// VoiceOver label, e.g. "9月6日，白露，休，今天，有日程".
+    private var annotationColor: Color {
+        switch data.annotation {
+        case .festival: palette.rest
+        case .solarTerm: palette.accent
+        default: palette.secondary
+        }
+    }
+
     private var accessibilityText: String {
-        let cal = CalendarModel.calendar
-        var parts = ["\(cal.component(.month, from: data.date))月\(data.day)日"]
-        if !data.subtitle.isEmpty {
-            parts.append(data.subtitle)
-        }
-        if let badge = data.badge {
-            parts.append(badge == .rest ? "休" : "补班")
-        }
-        if data.isToday {
+        let date = data.day.date
+        let fields = CalendarModel.calendar.dateComponents([.year, .month, .day], from: date)
+        var parts = ["\(fields.year ?? 0)年\(fields.month ?? 0)月\(data.day.day)日", CalendarModel.weekdayName(date)]
+        if data.day.isToday {
             parts.append("今天")
         }
-        if data.hasEvent {
+        if !data.day.isInDisplayedMonth {
+            parts.append("非本月")
+        }
+        if let holiday = data.holiday {
+            parts.append("\(holiday.name)\(holiday.kind == .rest ? "休假" : "补班")")
+        }
+        if let annotation = data.annotation, annotation.text != data.holiday?.name {
+            parts.append(annotation.text)
+        }
+        if hasEvent {
             parts.append("有日程")
         }
         return parts.joined(separator: "，")
     }
 
-    private var subtitleColor: Color {
-        if !data.isInDisplayedMonth {
-            return theme.textSecondary.opacity(0.4)
-        }
-        if data.isFestival {
-            return theme.rest
-        }
-        if data.isTerm {
-            return theme.accent
-        }
-        return theme.textSecondary.opacity(0.9)
-    }
-
     var body: some View {
         Button(action: action) {
             VStack(spacing: 1) {
-                Text("\(data.day)")
-                    .font(.system(.callout, design: .rounded).weight(data.isToday ? .bold : .regular))
+                Text("\(data.day.day)")
+                    .font(.system(size: 14, weight: data.day.isToday || isSelected ? .semibold : .medium, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(numberColor)
                     .frame(width: 24, height: 24)
-                    .background {
-                        if data.isToday {
-                            Circle().fill(theme.accent)
-                        }
-                    }
-                Text(data.subtitle)
-                    .font(.system(size: 8))
-                    .foregroundStyle(subtitleColor)
+                    .background(isSelected ? palette.selectedFill : .clear, in: Circle())
+                Text(data.annotation?.text ?? "")
+                    .font(.system(size: 9))
+                    .foregroundStyle(annotationColor)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.85)
+                    .frame(height: 11)
+                Circle()
+                    .fill(palette.accent)
+                    .frame(width: 3, height: 3)
+                    .opacity(hasEvent ? 1 : 0)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 40)
-            .padding(.bottom, 3)
+            .frame(height: Self.height)
             .background {
-                // The selected cell keeps its own border treatment; the
-                // hover wash only shows on "plain" cells, like the
-                // system calendar's day highlight.
-                if isSelected, !data.isToday {
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(theme.cardBackground)
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(theme.cardBorder, lineWidth: 1)
-                } else if hover {
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(theme.textPrimary.opacity(data.isToday ? 0.12 : 0.07))
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if data.hasEvent {
-                    Circle()
-                        .fill(theme.accent.opacity(0.9))
-                        .frame(width: 3, height: 3)
-                        .padding(.bottom, 1.5)
-                }
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(palette.primary.opacity(hovering && !isSelected ? 0.08 : 0))
+                    .padding(1)
             }
             .overlay(alignment: .topTrailing) {
-                if let badge = data.badge {
-                    Text(badge.badge)
-                        .font(.system(size: 7, weight: .bold))
-                        .foregroundStyle(theme.background)
-                        .padding(.horizontal, 2.5)
-                        .padding(.vertical, 1)
-                        .background(
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(badge == .rest ? theme.rest : theme.warning),
-                        )
+                if let holiday = data.holiday {
+                    Text(holiday.kind.badge)
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(holiday.kind == .rest ? palette.rest : palette.work)
                         .padding(.top, 1)
                         .padding(.trailing, 1)
                 }
@@ -148,8 +222,8 @@ struct DayCell: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .animation(.easeOut(duration: 0.12), value: hover)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         .accessibilityLabel(accessibilityText)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }

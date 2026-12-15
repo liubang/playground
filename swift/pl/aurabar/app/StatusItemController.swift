@@ -7,15 +7,6 @@ import SwiftUI
 /// closes its own, so at most one popover is open at a time.
 extension Notification.Name {
     static let statusItemPopoverWillShow = Notification.Name("AuraBar.statusItemPopoverWillShow")
-    /// Posted when a controller's popover closes (any path). userInfo
-    /// carries the controller's autosaveName under
-    /// `statusItemAutosaveNameKey`, so popover content can react to its
-    /// own dismissal specifically — NSWindow.didResignKeyNotification
-    /// fires for *any* window (e.g. the settings window) and can't do
-    /// this filtering.
-    static let statusItemPopoverDidClose = Notification.Name("AuraBar.statusItemPopoverDidClose")
-    /// userInfo key (String) for statusItemPopoverDidClose.
-    static let statusItemAutosaveNameKey = "autosaveName"
     /// Posted by popover content asking for its own popover to close
     /// (e.g. after opening an external app). Every controller closes
     /// its popover — at most one is open at a time per willShow.
@@ -148,14 +139,9 @@ final class StatusItemController: NSObject {
             queue: .main,
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.popover.isShown else { return }
                 self.stopMonitors()
                 self.reportVisibility(false)
-                center.post(
-                    name: .statusItemPopoverDidClose,
-                    object: self,
-                    userInfo: [Notification.Name.statusItemAutosaveNameKey: self.autosaveName],
-                )
             }
         }
         applyVisibility()

@@ -30,6 +30,10 @@ struct YearMonth: Equatable, Sendable {
         "\(year)年\(month)月"
     }
 
+    func firstDay(in calendar: Calendar) -> Date? {
+        calendar.date(from: DateComponents(year: year, month: month, day: 1))
+    }
+
     func shifted(by delta: Int) -> YearMonth {
         var m = month + delta
         var y = year
@@ -40,6 +44,31 @@ struct YearMonth: Equatable, Sendable {
             m += 12; y -= 1
         }
         return YearMonth(year: y, month: m)
+    }
+}
+
+/// The grid and its agenda always follow the same selection. Month paging
+/// clamps to shorter months without forgetting the user's preferred day.
+struct CalendarSelection: Equatable {
+    private(set) var date: Date
+    private var preferredDay: Int
+
+    init(date: Date, calendar: Calendar = CalendarModel.calendar) {
+        self.date = calendar.startOfDay(for: date)
+        preferredDay = calendar.component(.day, from: date)
+    }
+
+    mutating func select(_ date: Date, calendar: Calendar = CalendarModel.calendar) {
+        self = Self(date: date, calendar: calendar)
+    }
+
+    mutating func show(_ month: YearMonth, calendar: Calendar = CalendarModel.calendar) {
+        guard let first = month.firstDay(in: calendar),
+              let days = calendar.range(of: .day, in: .month, for: first),
+              let last = days.last,
+              let date = calendar.date(byAdding: .day, value: min(last, preferredDay) - 1, to: first)
+        else { return }
+        self.date = calendar.startOfDay(for: date)
     }
 }
 
@@ -99,21 +128,21 @@ enum CalendarModel {
 
     /// 42 cells (6 rows × 7 columns) covering the displayed month, padded
     /// with trailing/leading days of the adjacent months.
-    static func monthGrid(_ ym: YearMonth, weekStart: WeekStart) -> [CalendarDay] {
-        guard let first = calendar.date(from: DateComponents(year: ym.year, month: ym.month, day: 1)),
+    static func monthGrid(_ ym: YearMonth, weekStart: WeekStart, relativeTo now: Date = .now) -> [CalendarDay] {
+        guard let first = ym.firstDay(in: calendar),
               let gridStart = calendar.date(
                   byAdding: .day,
                   value: -((calendar.component(.weekday, from: first) - weekStart.rawValue + 7) % 7),
                   to: first,
               ) else { return [] }
 
-        let today = calendar.startOfDay(for: Date())
+        let today = calendar.startOfDay(for: now)
         return (0 ..< 42).compactMap { i in
             guard let date = calendar.date(byAdding: .day, value: i, to: gridStart) else { return nil }
             return CalendarDay(
-                date: date,
+                date: calendar.startOfDay(for: date),
                 day: calendar.component(.day, from: date),
-                isToday: date == today,
+                isToday: calendar.isDate(date, inSameDayAs: today),
                 isInDisplayedMonth: calendar.component(.month, from: date) == ym.month
                     && calendar.component(.year, from: date) == ym.year,
                 isWeekend: calendar.isDateInWeekend(date),

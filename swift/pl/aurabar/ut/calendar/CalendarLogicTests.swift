@@ -1,9 +1,10 @@
 @testable import AuraBar
+import SwiftUI
 import XCTest
 
 /// Pure calendar-logic tests: month grid math, day keys, solar terms,
-/// lunar text, the embedded holiday table, and EventStore's multi-day
-/// spanning. No EventKit daemon access (only the static `daysSpanned`).
+/// lunar text, the embedded holiday table, agenda grouping, and palette
+/// contrast. No EventKit daemon access.
 final class CalendarLogicTests: XCTestCase {
     private let cal = CalendarModel.calendar
 
@@ -22,6 +23,27 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(YearMonth(year: 2025, month: 12).shifted(by: 1), YearMonth(year: 2026, month: 1))
         XCTAssertEqual(YearMonth(year: 2026, month: 6).shifted(by: -6), YearMonth(year: 2025, month: 12))
         XCTAssertEqual(YearMonth(year: 2026, month: 6).shifted(by: 7), YearMonth(year: 2027, month: 1))
+    }
+
+    func testMonthNavigationKeepsPreferredDayAfterClamping() {
+        var selection = CalendarSelection(date: date(2024, 1, 31))
+        selection.show(.init(year: 2024, month: 2))
+        XCTAssertEqual(selection.date, date(2024, 2, 29))
+        selection.show(.init(year: 2024, month: 3))
+        XCTAssertEqual(selection.date, date(2024, 3, 31))
+        selection.select(date(2024, 3, 8))
+        selection.show(.init(year: 2025, month: 2))
+        XCTAssertEqual(selection.date, date(2025, 2, 8))
+    }
+
+    func testMonthNavigationKeepsTheIntendedDayAcrossMidnightDST() throws {
+        var calendar = cal
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Sao_Paulo"))
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2018, month: 10, day: 4, hour: 14)))
+        var selection = CalendarSelection(date: start, calendar: calendar)
+        selection.show(.init(year: 2018, month: 11), calendar: calendar)
+        let noon = try XCTUnwrap(calendar.date(from: DateComponents(year: 2018, month: 11, day: 4, hour: 12)))
+        XCTAssertEqual(selection.date, calendar.startOfDay(for: noon))
     }
 
     // MARK: - monthGrid
@@ -52,6 +74,28 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(inMonth.last?.day, 28)
         XCTAssertEqual(inMonth.first?.date, date(2026, 2, 1))
         XCTAssertEqual(inMonth.last?.date, date(2026, 2, 28))
+    }
+
+    func testGridOnlyLabelsTheStartOfAHolidayRun() {
+        let month = YearMonth(year: 2026, month: 10)
+        let grid = CalendarModel.monthGrid(month, weekStart: .monday, relativeTo: date(2026, 10, 3))
+        let cells = DayCellData.month(grid, showLunar: false)
+        XCTAssertEqual(cells.filter(\.day.isToday).map(\.id), [date(2026, 10, 3)])
+        XCTAssertEqual(cells.filter { $0.annotation == .festival("国庆节") }.map(\.id), [date(2026, 10, 1)])
+        XCTAssertEqual(cells.filter { $0.holiday?.kind == .rest }.count, 7)
+        XCTAssertNil(cells.first { $0.id == date(2026, 10, 3) }?.annotation)
+        XCTAssertEqual(cells.first { $0.id == date(2026, 10, 10) }?.holiday?.kind, .work)
+        XCTAssertTrue(cells.filter { !$0.day.isInDisplayedMonth }.allSatisfy { $0.holiday == nil && $0.annotation == nil })
+    }
+
+    func testLunarToggleKeepsHolidayBadgesAndControlsSolarTerms() {
+        let grid = CalendarModel.monthGrid(.init(year: 2026, month: 2), weekStart: .sunday)
+        let visible = DayCellData.month(grid, showLunar: true)
+        let hidden = DayCellData.month(grid, showLunar: false)
+        let termDay = date(2026, 2, 4)
+        XCTAssertEqual(visible.first { $0.id == termDay }?.annotation, .solarTerm("立春"))
+        XCTAssertNil(hidden.first { $0.id == termDay }?.annotation)
+        XCTAssertEqual(visible.map(\.holiday), hidden.map(\.holiday))
     }
 
     // MARK: - Day keys
@@ -172,13 +216,83 @@ final class CalendarLogicTests: XCTestCase {
         let end = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 9, day: 7, hour: 1)))
         XCTAssertEqual(EventStore.daysSpanned(from: start, to: end), [date(2026, 9, 6), date(2026, 9, 7)])
     }
+
+    func testAgendaClipsLongEventsAndSharesTheSameDaysWithGridMarkers() throws {
+        let first = date(2026, 10, 1)
+        let second = date(2026, 10, 2)
+        let month = try XCTUnwrap(cal.dateInterval(of: .month, for: first))
+        let appointment = first.addingTimeInterval(2 * 3600)
+        let agenda = EventStore.grouped([
+            event("standup", start: appointment, end: appointment),
+            event("previous", start: date(2026, 9, 30), end: first),
+            event("vacation", start: date(2026, 9, 1), end: second, allDay: true),
+            event("next", start: month.end, end: month.end),
+        ], in: month)
+        XCTAssertEqual(Set(agenda.keys), [first])
+        XCTAssertEqual(agenda[first]?.map(\.identifier), ["vacation", "standup"])
+    }
+
+    func testTimingDescribesOnlyTheSelectedDay() {
+        let first = date(2026, 9, 6)
+        let middle = date(2026, 9, 7)
+        let last = date(2026, 9, 8)
+        let start = first.addingTimeInterval(23 * 3600)
+        let end = last.addingTimeInterval(3600)
+        let spanning = event("overnight", start: start, end: end)
+        XCTAssertEqual(spanning.timing(on: first), .starts(start))
+        XCTAssertEqual(spanning.timing(on: middle), .continues)
+        XCTAssertEqual(spanning.timing(on: last), .ends(end))
+        XCTAssertEqual(event("all-day", start: first, end: last, allDay: true).timing(on: middle), .allDay)
+        XCTAssertEqual(event("instant", start: end, end: end).timing(on: last), .range(end, end))
+    }
+
+    func testCalendarInkStaysLegibleAcrossPalettesAndCustomAccents() {
+        let environment = EnvironmentValues()
+        let palettes = ThemeKind.allCases.flatMap { [$0.darkTheme, $0.lightTheme ?? $0.darkTheme] }
+        for base in palettes {
+            for accent in [base.accent, base.background, .white, .black] {
+                var theme = base
+                theme.accent = accent
+                let palette = CalendarPalette(theme: theme)
+                for ink in [palette.primary, palette.secondary, palette.accent, palette.rest, palette.work] {
+                    let foreground = luminance(ink.resolve(in: environment))
+                    for color in [theme.background, palette.monthSelection] {
+                        let background = luminance(color.resolve(in: environment))
+                        XCTAssertGreaterThanOrEqual(contrast(foreground, background), 4.5)
+                    }
+                }
+                let fill = luminance(palette.selectedFill.resolve(in: environment))
+                let ink = luminance(palette.selectedInk.resolve(in: environment))
+                let background = luminance(theme.background.resolve(in: environment))
+                XCTAssertGreaterThanOrEqual(contrast(ink, fill), 4.5)
+                XCTAssertGreaterThanOrEqual(contrast(fill, background), 3)
+            }
+        }
+    }
+
+    private func contrast(_ first: Float, _ second: Float) -> Float {
+        (max(first, second) + 0.05) / (min(first, second) + 0.05)
+    }
+
+    private func luminance(_ color: Color.Resolved) -> Float {
+        0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
+    }
+
+    private func event(_ identifier: String, start: Date, end: Date, allDay: Bool = false) -> CalendarEvent {
+        CalendarEvent(identifier: identifier, title: identifier, calendarTitle: nil, color: nil, start: start, end: end, isAllDay: allDay)
+    }
 }
 
 private final class HolidayURLProtocol: URLProtocol {
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
 
-    override class func canInit(with _: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override class func canInit(with _: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
 
     override func startLoading() {
         guard let handler = Self.handler else {
@@ -235,7 +349,7 @@ final class HolidaySyncTests: XCTestCase {
         XCTAssertEqual(sync.remoteYears, [2026, 2027])
         XCTAssertEqual(sync.lastSyncAt, syncedAt)
         XCTAssertEqual(
-            Holidays.entry(for: CalendarModel.date(forDayKey: 20_270_101)!),
+            try Holidays.entry(for: XCTUnwrap(CalendarModel.date(forDayKey: 20_270_101))),
             Holidays.Entry(name: "元旦", kind: .rest),
         )
         XCTAssertNotNil(defaults.data(forKey: "AuraBar.calendar.holidayCache"))
@@ -255,14 +369,14 @@ final class HolidaySyncTests: XCTestCase {
 
         await sync.refreshNow()
 
-        guard case .partialSuccess(let message) = sync.status else {
+        guard case let .partialSuccess(message) = sync.status else {
             return XCTFail("expected partial success, got \(sync.status)")
         }
         XCTAssertTrue(message.contains("2027"))
         XCTAssertTrue(message.contains("404"))
         XCTAssertEqual(sync.remoteYears, [2026])
         XCTAssertEqual(sync.lastSyncAt, syncedAt)
-        XCTAssertNil(Holidays.entry(for: CalendarModel.date(forDayKey: 20_270_101)!))
+        XCTAssertNil(try Holidays.entry(for: XCTUnwrap(CalendarModel.date(forDayKey: 20_270_101))))
     }
 
     func testPartialRefreshRetainsCachedFailedYear() async throws {
@@ -286,14 +400,14 @@ final class HolidaySyncTests: XCTestCase {
 
         await sync.refreshNow()
 
-        guard case .partialSuccess(let message) = sync.status else {
+        guard case let .partialSuccess(message) = sync.status else {
             return XCTFail("expected partial success, got \(sync.status)")
         }
         XCTAssertTrue(message.contains("2027"))
         XCTAssertTrue(message.contains("空数据"))
         XCTAssertEqual(sync.remoteYears, [2026, 2027])
         XCTAssertEqual(
-            Holidays.entry(for: CalendarModel.date(forDayKey: 20_270_206)!),
+            try Holidays.entry(for: XCTUnwrap(CalendarModel.date(forDayKey: 20_270_206))),
             Holidays.Entry(name: "春节", kind: .rest),
         )
 
@@ -302,7 +416,7 @@ final class HolidaySyncTests: XCTestCase {
         let restored = HolidaySync(defaults: defaults, automaticallyRefresh: false)
         XCTAssertEqual(restored.remoteYears, [2026, 2027])
         XCTAssertEqual(
-            Holidays.entry(for: CalendarModel.date(forDayKey: 20_270_206)!),
+            try Holidays.entry(for: XCTUnwrap(CalendarModel.date(forDayKey: 20_270_206))),
             Holidays.Entry(name: "春节", kind: .rest),
         )
     }
@@ -319,8 +433,10 @@ final class HolidaySyncTests: XCTestCase {
         let sync = makeSync()
 
         let refresh = Task { await sync.refreshNow() }
-        for _ in 0..<100 {
-            if case .syncing = sync.status { break }
+        for _ in 0 ..< 100 {
+            if case .syncing = sync.status {
+                break
+            }
             await Task.yield()
         }
         guard case .syncing = sync.status else {
@@ -336,7 +452,7 @@ final class HolidaySyncTests: XCTestCase {
         XCTAssertEqual(sync.lastSyncAt, syncedAt)
     }
 
-    func testRefreshNowFailureRetainsEmbeddedFallback() async {
+    func testRefreshNowFailureRetainsEmbeddedFallback() async throws {
         HolidayURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
         let sync = makeSync()
 
@@ -348,12 +464,12 @@ final class HolidaySyncTests: XCTestCase {
         XCTAssertTrue(sync.remoteYears.isEmpty)
         XCTAssertNil(sync.lastSyncAt)
         XCTAssertEqual(
-            Holidays.entry(for: CalendarModel.date(forDayKey: 20_260_101)!),
+            try Holidays.entry(for: XCTUnwrap(CalendarModel.date(forDayKey: 20_260_101))),
             Holidays.Entry(name: "元旦", kind: .rest),
         )
     }
 
-    func testCachedDataRestoresYearsAndTimestamp() throws {
+    func testCachedDataRestoresYearsAndTimestamp() {
         let json = """
         [
           {"name":"元旦","date":"2026-01-01","isOffDay":true},

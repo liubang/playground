@@ -71,6 +71,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         calendar.observeStatusItemVisibility { [weak clock] visible in
             clock?.setActive(visible)
         }
+        calendar.onPopoverVisibilityChange = { [weak eventStore] open in
+            eventStore?.popoverVisibilityChanged(open)
+        }
         calendarController = calendar
 
         // Weather: condition symbol + temperature.

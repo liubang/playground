@@ -1,598 +1,499 @@
 import AppKit
-import EventKit
 import SwiftUI
 
-/// Autosave name of the status item hosting this popover; the close
-/// signal (`Notification.Name.statusItemPopoverDidClose`) is filtered
-/// on it so only this popover's dismissal — not another module's —
-/// triggers a reset.
 let calendarModuleAutosaveName = "AuraBar.calendar"
 
-/// The popover shown when the calendar menu bar item is clicked: a month
-/// grid with lunar / holiday annotations, the selected day's system
-/// calendar events, and a compact footer with a settings menu.
+/// Month grid and the selected date's agenda. The clock only wakes the
+/// popover on a local-day rollover, never on a label tick.
 struct CalendarPopover: View {
-    /// Plain reference, not @ObservedObject: the popover rebuilds on
-    /// `clock.dayChanged` (once per midnight rollover) instead of
-    /// re-rendering with every label tick (every second in the
-    /// withSeconds format).
     let clock: MenuBarClock
     @ObservedObject var eventStore: EventStore
     @ObservedObject var holidaySync: HolidaySync
 
     @AppStorage("themePreference") private var themePreference = ThemePreference.system.rawValue
     @AppStorage(ThemeKind.key) private var themeKind = ThemeKind.everforest.rawValue
-    // Feeds the theme accent override; subscribing re-renders on change.
     @AppStorage(AccentColor.key) private var accentHex = ""
     @AppStorage("AuraBar.calendar.weekStart") private var weekStartRaw = WeekStart.monday.rawValue
     @AppStorage("AuraBar.calendar.showLunar") private var showLunar = true
     @Environment(\.colorScheme) private var colorScheme
-
-    @State private var displayed = YearMonth.containing(Date())
-    @State private var selected = CalendarModel.calendar.startOfDay(for: Date())
-    /// Precomputed cell view models; rebuilt off the main thread only
-    /// when an input changes (month, week start, lunar toggle, event or
-    /// holiday revision, midnight) — never on routine re-renders like
-    /// selection changes.
-    @State private var cells: [DayCellData] = []
-    /// Year/month quick picker state; replaces the grid while active.
-    @State private var picking = false
-    @State private var pickerYear = YearMonth.containing(Date()).year
-    @State private var hoveredMonth: Int?
-    /// In-flight grid rebuild; superseded rebuilds are cancelled so a
-    /// slow stale build (EventKit daemon round-trip) never overwrites
-    /// a newer grid.
-    @State private var rebuildTask: Task<Void, Never>?
-    /// Events listed for the selected day; loaded asynchronously.
-    @State private var selectedDayEvents: [EKEvent] = []
-    @State private var eventsTask: Task<Void, Never>?
-    /// Arrow-key grid navigation needs the container focused.
     @FocusState private var gridFocused: Bool
 
-    private var theme: Theme {
-        (ThemePreference(rawValue: themePreference) ?? .system).theme(
-            for: colorScheme,
-            kind: ThemeKind(rawValue: themeKind) ?? .everforest,
-            accentOverride: Color(hexString: accentHex),
-        )
+    @State private var selection = CalendarSelection(date: .now)
+    @State private var today = CalendarModel.calendar.startOfDay(for: .now)
+    @State private var timeZone = TimeZone.current
+    @State private var pickerYear: Int?
+    @State private var annotations: (input: AnnotationInput, cells: [DayCellData])?
+    @State private var agenda: (input: AgendaInput, days: [Date: [CalendarEvent]])?
+
+    private struct AnnotationInput: Equatable, Sendable {
+        let month: YearMonth
+        let today: Date
+        let weekStart: WeekStart
+        let showLunar: Bool
+        let holidayRevision: Int
     }
 
-    private var pinnedColorScheme: ColorScheme? {
-        (ThemePreference(rawValue: themePreference) ?? .system).pinnedColorScheme
+    private struct AgendaInput: Equatable {
+        let month: YearMonth
+        let timeZone: TimeZone
+        let revision: Int
+    }
+
+    private static let weekdayHeight: CGFloat = 16
+    private static let weekdaySpacing: CGFloat = 4
+    private static let monthHeight = 6 * DayCell.height + weekdayHeight + weekdaySpacing
+    private static let dayColumns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 7)
+    private static let monthColumns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
+
+    private var calendar: Calendar {
+        CalendarModel.calendar
+    }
+
+    private var displayed: YearMonth {
+        YearMonth.containing(selection.date)
     }
 
     private var weekStart: WeekStart {
         WeekStart(rawValue: weekStartRaw) ?? .monday
     }
 
-    /// Rebuild the precomputed cell models from all inputs off the main
-    /// thread: 42 days of lunar conversion + solar terms + holiday
-    /// lookups, plus one EventKit range query for the dot markers.
-    /// Lunar text is the expensive part, and the store query talks to
-    /// the calendar daemon — neither belongs on the main thread.
-    private func rebuildCells() {
-        rebuildTask?.cancel()
-        let month = displayed
-        let weekStart = weekStart
-        let showLunar = showLunar
-        let store = eventStore
-        // Capture the @State binding explicitly so the detached task
-        // can write the result back on the main actor.
-        rebuildTask = Task.detached { [binding = $cells] in
-            let built = buildCalendarCells(
-                month: month,
-                weekStart: weekStart,
-                showLunar: showLunar,
-                eventStore: store,
-            )
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                binding.wrappedValue = built
-            }
-        }
-    }
-
-    /// Load the selected day's events off the main thread (the query
-    /// round-trips to the calendar daemon).
-    private func reloadSelectedDayEvents() {
-        eventsTask?.cancel()
-        let day = selected
-        let store = eventStore
-        eventsTask = Task.detached { [binding = $selectedDayEvents] in
-            let events = store.events(on: day)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                binding.wrappedValue = events
-            }
-        }
+    private var appearance: ThemePreference {
+        ThemePreference(rawValue: themePreference) ?? .system
     }
 
     var body: some View {
-        VStack(spacing: 8) {
-            header
-            if picking {
-                monthPicker
-            } else {
-                weekdayRow
-                grid
+        let theme = appearance.theme(
+            for: colorScheme,
+            kind: ThemeKind(rawValue: themeKind) ?? .everforest,
+            accentOverride: Color(hexString: accentHex),
+        )
+        let palette = CalendarPalette(theme: theme)
+        let annotationInput = AnnotationInput(
+            month: displayed,
+            today: today,
+            weekStart: weekStart,
+            showLunar: showLunar,
+            holidayRevision: holidaySync.revision,
+        )
+        let agendaInput = AgendaInput(month: displayed, timeZone: timeZone, revision: eventStore.revision)
+        let days: [Date: [CalendarEvent]]? = if eventStore.status == .fullAccess, let agenda, agenda.input == agendaInput {
+            agenda.days
+        } else {
+            nil
+        }
+        let cells = if let annotations,
+                       annotations.input.month == annotationInput.month,
+                       annotations.input.today == annotationInput.today,
+                       annotations.input.weekStart == annotationInput.weekStart,
+                       annotations.input.showLunar == annotationInput.showLunar
+        {
+            annotations.cells
+        } else {
+            CalendarModel.monthGrid(displayed, weekStart: weekStart, relativeTo: today)
+                .map { DayCellData(day: $0) }
+        }
+
+        VStack(alignment: .leading, spacing: 7) {
+            header(palette)
+            Group {
+                if let pickerYear {
+                    monthPicker(year: pickerYear, palette: palette)
+                } else {
+                    monthGrid(cells: cells, events: days ?? [:], palette: palette)
+                }
             }
-            Divider().overlay(theme.cardBorder)
-            detail
-            holidayCountdown
-            eventsSection
-            footer
+            .frame(height: Self.monthHeight)
+
+            Divider().overlay(theme.cardBorder.opacity(0.6))
+            selectedDay(palette)
+            if let holiday = Holidays.nextHoliday(from: today) {
+                holidayCountdown(holiday, palette: palette)
+            }
+            agendaSection(events: days.map { $0[selection.date] ?? [] }, palette: palette)
+            footer(palette)
         }
         .padding(12)
         .frame(width: 316)
-        .foregroundStyle(theme.textPrimary)
+        .foregroundStyle(palette.primary)
         .background(theme.background)
         .environment(\.theme, theme)
-        .preferredColorScheme(pinnedColorScheme)
-        // Arrow-key day navigation handled at the container; the focus
-        // ring itself is suppressed (selection highlight is enough).
-        .focusable()
-        .focused($gridFocused)
-        .focusEffectDisabled()
-        .onKeyPress { press in
-            guard !picking else { return .ignored }
-            switch press.key {
-            case .leftArrow: moveSelection(by: -1)
-            case .rightArrow: moveSelection(by: 1)
-            case .upArrow: moveSelection(by: -7)
-            case .downArrow: moveSelection(by: 7)
-            default: return .ignored
+        .preferredColorScheme(appearance.pinnedColorScheme)
+        .task(id: eventStore.isPopoverOpen ? annotationInput : nil) {
+            guard eventStore.isPopoverOpen else { return }
+            let build = Task.detached(priority: .userInitiated) {
+                let grid = CalendarModel.monthGrid(annotationInput.month, weekStart: annotationInput.weekStart, relativeTo: annotationInput.today)
+                return DayCellData.month(grid, showLunar: annotationInput.showLunar)
             }
-            return .handled
+            let cells = await withTaskCancellationHandler {
+                await build.value
+            } onCancel: {
+                build.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            annotations = (annotationInput, cells)
+        }
+        .task(id: eventStore.isPopoverOpen && eventStore.status == .fullAccess ? agendaInput : nil) {
+            guard eventStore.isPopoverOpen, eventStore.status == .fullAccess, agenda?.input != agendaInput else { return }
+            var calendar = calendar
+            calendar.timeZone = agendaInput.timeZone
+            let days = await eventStore.agenda(for: agendaInput.month, calendar: calendar)
+            guard !Task.isCancelled else { return }
+            agenda = (agendaInput, days)
+        }
+        .onChange(of: eventStore.status) { _, status in
+            if status != .fullAccess {
+                agenda = nil
+            }
+        }
+        .onChange(of: eventStore.isPopoverOpen, initial: true) { _, open in
+            if open {
+                resetToToday()
+            } else {
+                gridFocused = false
+            }
         }
         .onAppear {
-            gridFocused = true
-            rebuildCells()
-            reloadSelectedDayEvents()
+            if eventStore.isPopoverOpen {
+                gridFocused = true
+            }
         }
-        .onChange(of: displayed) { _, _ in rebuildCells() }
-        .onChange(of: weekStartRaw) { _, _ in rebuildCells() }
-        .onChange(of: showLunar) { _, _ in rebuildCells() }
-        .onChange(of: eventStore.revision) { _, _ in
-            rebuildCells()
-            reloadSelectedDayEvents()
+        .onReceive(clock.dayChanged) { newToday in
+            let followsToday = selection.date == today && pickerYear == nil
+            today = newToday
+            if followsToday {
+                selection.select(newToday)
+            }
         }
-        .onChange(of: eventStore.status) { _, _ in reloadSelectedDayEvents() }
-        .onChange(of: holidaySync.revision) { _, _ in rebuildCells() }
-        .onChange(of: selected) { _, _ in reloadSelectedDayEvents() }
-        // Midnight rollover, fired exactly once per local-day change.
-        .onReceive(clock.dayChanged) { _ in rebuildCells() }
-        // The popover window is kept alive between opens, so @State
-        // survives dismissal. Reset to today's view whenever this
-        // popover (identified by its status item's autosave name) is
-        // dismissed, so every reopen starts at the current month with
-        // today selected. NSWindow.didResignKeyNotification would fire
-        // for *any* window — e.g. opening settings from the gear menu —
-        // and reset the calendar while it's still visible.
-        .onReceive(NotificationCenter.default.publisher(for: .statusItemPopoverDidClose)) { note in
-            guard note.userInfo?[Notification.Name.statusItemAutosaveNameKey] as? String
-                == calendarModuleAutosaveName else { return }
-            resetToToday()
-        }
-        // Time zone changes shift day boundaries; rebuild for the new
-        // local "today".
-        .onReceive(NotificationCenter.default.publisher(
-            for: NSNotification.Name.NSSystemTimeZoneDidChange,
-        )) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
             resetToToday()
         }
     }
 
     private func resetToToday() {
-        let today = CalendarModel.calendar.startOfDay(for: Date())
-        displayed = YearMonth.containing(today)
-        selected = today
-        picking = false
-        rebuildCells()
-        reloadSelectedDayEvents()
-    }
-
-    /// Select a day; when it lies outside the displayed month (a dimmed
-    /// leading/trailing cell), jump the grid to its month as well.
-    private func select(date: Date) {
-        let day = CalendarModel.calendar.startOfDay(for: date)
-        selected = day
-        let month = YearMonth.containing(day)
-        if month != displayed {
-            displayed = month
+        timeZone = .current
+        today = calendar.startOfDay(for: .now)
+        select(today)
+        if eventStore.isPopoverOpen {
+            gridFocused = true
         }
     }
 
-    /// Arrow-key navigation: ±1 day (left/right) or ±1 week (up/down),
-    /// crossing months via `select`.
-    private func moveSelection(by days: Int) {
-        guard let next = CalendarModel.calendar.date(byAdding: .day, value: days, to: selected)
-        else { return }
-        select(date: next)
+    private func select(_ date: Date) {
+        selection.select(date)
+        pickerYear = nil
     }
 
-    // MARK: - Header
+    private func showMonth(_ month: YearMonth) {
+        selection.show(month)
+        pickerYear = nil
+    }
 
-    private var header: some View {
-        HStack {
-            navButton(systemImage: "chevron.left", help: picking ? "上一年" : "上个月") {
-                if picking {
-                    pickerYear -= 1
-                } else {
-                    displayed = displayed.shifted(by: -1)
-                }
-            }
-            Spacer()
+    // MARK: - Month navigation
+
+    private func header(_ palette: CalendarPalette) -> some View {
+        HStack(spacing: 4) {
+            navButton("chevron.left", label: pickerYear == nil ? "上个月" : "上一年", delta: -1)
+                .foregroundStyle(palette.secondary)
+            Spacer(minLength: 0)
             Button {
-                pickerYear = displayed.year
-                picking.toggle()
-            } label: {
-                // While picking, the arrows change pickerYear — show it,
-                // otherwise year navigation is effectively blind.
-                Text(picking ? "\(pickerYear)年" : displayed.title)
-                    .font(.system(.headline, design: .rounded))
-                    .foregroundStyle(picking ? theme.accent : theme.textPrimary)
-            }
-            .buttonStyle(.plain)
-            .help("选择年月")
-            Spacer()
-            navButton(systemImage: "chevron.right", help: picking ? "下一年" : "下个月") {
-                if picking {
-                    pickerYear += 1
+                if pickerYear == nil {
+                    pickerYear = displayed.year
                 } else {
-                    displayed = displayed.shifted(by: 1)
+                    pickerYear = nil
+                    gridFocused = true
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(pickerYear.map { "\($0)年" } ?? displayed.title)
+                        .font(.system(.headline, design: .rounded).weight(.semibold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    Image(systemName: pickerYear == nil ? "chevron.down" : "chevron.up")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .accessibilityHidden(true)
                 }
             }
+            .buttonStyle(.hoverablePlain)
+            .help(pickerYear == nil ? "选择年月" : "返回月历")
+            .accessibilityLabel(pickerYear == nil ? "选择年月" : "返回月历")
+            .accessibilityValue(pickerYear.map { "\($0)年" } ?? displayed.title)
+
+            Spacer(minLength: 0)
+            navButton("chevron.right", label: pickerYear == nil ? "下个月" : "下一年", delta: 1)
+                .foregroundStyle(palette.secondary)
         }
     }
 
-    /// Year/month quick picker: 3×4 month grid for `pickerYear`, swapped
-    /// in place of the day grid. Height matches the grid so the popover
-    /// doesn't jump when toggling.
-    private var monthPicker: some View {
-        let todayYM = YearMonth.containing(Date())
-        return VStack(spacing: 10) {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
-                ForEach(1 ... 12, id: \.self) { month in
-                    let isCurrent = pickerYear == displayed.year && month == displayed.month
-                    let isTodayMonth = pickerYear == todayYM.year && month == todayYM.month
-                    Button {
-                        displayed = YearMonth(year: pickerYear, month: month)
-                        picking = false
-                    } label: {
-                        Text("\(month)月")
-                            .font(.system(.callout, design: .rounded))
-                            .fontWeight(isTodayMonth ? .semibold : .regular)
-                            .foregroundStyle(isCurrent ? theme.background : theme.textPrimary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background {
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(
-                                        isCurrent
-                                            ? theme.accent
-                                            : hoveredMonth == month
-                                            ? theme.cardBorder.opacity(0.45)
-                                            : theme.cardBackground,
-                                    )
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        hoveredMonth = hovering ? month : nil
-                    }
-                    .animation(.easeOut(duration: 0.12), value: hoveredMonth)
-                }
+    private func navButton(_ symbol: String, label: String, delta: Int) -> some View {
+        Button {
+            if let year = pickerYear {
+                pickerYear = year + delta
+            } else {
+                showMonth(displayed.shifted(by: delta))
             }
-            Button("回到今天", action: resetToToday)
-                .font(.callout)
+        } label: {
+            Image(systemName: symbol)
+                .font(.caption.weight(.semibold))
+                .frame(width: 16, height: 20)
+        }
+        .buttonStyle(.hoverablePlain)
+        .help(label)
+        .accessibilityLabel(label)
+    }
+
+    private func monthPicker(year: Int, palette: CalendarPalette) -> some View {
+        let current = YearMonth.containing(today)
+        return LazyVGrid(columns: Self.monthColumns, spacing: 8) {
+            ForEach(1 ... 12, id: \.self) { month in
+                let target = YearMonth(year: year, month: month)
+                let selected = target == displayed
+                Button {
+                    showMonth(target)
+                    gridFocused = true
+                } label: {
+                    Text("\(month)月")
+                        .font(.system(.callout, design: .rounded).weight(selected ? .semibold : .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(selected || target == current ? palette.accent : palette.primary)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .background(selected ? palette.monthSelection : .clear, in: RoundedRectangle(cornerRadius: 7))
+                }
                 .buttonStyle(.hoverablePlain)
-                .foregroundStyle(theme.accent)
-        }
-        .frame(height: 266)
-    }
-
-    private func navButton(systemImage: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(theme.textSecondary)
-                .frame(width: 22, height: 22)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(help)
-    }
-
-    // MARK: - Grid
-
-    private var weekdayRow: some View {
-        let symbols = CalendarModel.weekdaySymbols(weekStart: weekStart)
-        return LazyVGrid(columns: gridColumns, spacing: 0) {
-            ForEach(Array(symbols.enumerated()), id: \.offset) { index, symbol in
-                Text(symbol)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(isWeekendColumn(index) ? theme.rest.opacity(0.8) : theme.textSecondary)
-                    .frame(maxWidth: .infinity)
+                .accessibilityLabel(target == current ? "\(target.title)，本月" : target.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
+        .accessibilityLabel("选择月份")
     }
 
-    private func isWeekendColumn(_ index: Int) -> Bool {
-        let weekday = (weekStart.rawValue - 1 + index) % 7 + 1
-        return weekday == 1 || weekday == 7
-    }
-
-    private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
-
-    private var grid: some View {
-        LazyVGrid(columns: gridColumns, spacing: 0) {
-            ForEach(cells) { data in
-                DayCell(data: data, isSelected: selected == data.date) {
-                    select(date: data.date)
+    private func monthGrid(cells: [DayCellData], events: [Date: [CalendarEvent]], palette: CalendarPalette) -> some View {
+        VStack(spacing: Self.weekdaySpacing) {
+            LazyVGrid(columns: Self.dayColumns) {
+                ForEach(Array(CalendarModel.weekdaySymbols(weekStart: weekStart).enumerated()), id: \.offset) { index, symbol in
+                    let weekday = (weekStart.rawValue - 1 + index) % 7 + 1
+                    Text(symbol)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(weekday == 1 || weekday == 7 ? palette.rest : palette.secondary)
+                        .frame(maxWidth: .infinity, minHeight: Self.weekdayHeight)
                 }
-                .equatable()
             }
+            .accessibilityHidden(true)
+
+            LazyVGrid(columns: Self.dayColumns, spacing: 0) {
+                ForEach(cells) { data in
+                    DayCell(data: data, isSelected: selection.date == data.id, hasEvent: events[data.id] != nil, palette: palette) {
+                        select(data.id)
+                        gridFocused = true
+                    }
+                    .equatable()
+                }
+            }
+        }
+        .focusable()
+        .focused($gridFocused)
+        .focusEffectDisabled()
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
+            guard gridFocused else { return .ignored }
+            let days = switch press.key {
+            case .leftArrow: -1
+            case .rightArrow: 1
+            case .upArrow: -7
+            case .downArrow: 7
+            default: 0
+            }
+            guard let next = calendar.date(byAdding: .day, value: days, to: selection.date) else { return .ignored }
+            select(next)
+            return .handled
         }
     }
 
-    // MARK: - Detail
+    // MARK: - Selected date
 
-    private var detail: some View {
-        let cal = CalendarModel.calendar
-        let month = cal.component(.month, from: selected)
-        let day = cal.component(.day, from: selected)
-        var text = Text("\(month)月\(day)日 \(CalendarModel.weekdayName(selected))")
-            .foregroundStyle(theme.textPrimary)
-        if showLunar {
-            text = text + Text(" · \(Lunar.longText(for: selected))")
-                .foregroundStyle(theme.textSecondary)
-        }
-        if let entry = Holidays.entry(for: selected) {
-            let colored = entry.kind == .rest ? theme.rest : theme.warning
-            text = text + Text(" · \(entry.name)\(entry.kind == .work ? "补班" : "")")
-                .foregroundStyle(colored)
-        }
-        return text
-            .font(.callout)
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private func selectedDay(_ palette: CalendarPalette) -> some View {
+        let date = selection.date
+        let fields = calendar.dateComponents([.month, .day], from: date)
+        let day = Text("\(fields.month ?? 0)月\(fields.day ?? 0)日").font(.callout.weight(.semibold))
+        let lunar = showLunar ? " · \(Lunar.longText(for: date))" : ""
+        let context = Text("\(CalendarModel.weekdayName(date))\(lunar)").foregroundStyle(palette.secondary)
+        let holiday = Holidays.entry(for: date)
+        let note = holiday.map { " · \($0.name) \($0.kind == .rest ? "休假" : "补班")" } ?? ""
+        let status = Text(note).foregroundStyle(holiday?.kind == .work ? palette.work : palette.rest)
+        return Text("\(day)  \(context)\(status)")
+            .font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
             .padding(.horizontal, 2)
     }
 
-    /// "距 国庆节 还有 23 天"（或假期中的第 N 天）——法节假表已有数据
-    /// 的最强心智信息。
-    private var holidayCountdown: some View {
-        guard let block = Holidays.nextHoliday(from: Date()) else {
-            return AnyView(EmptyView())
-        }
-        let cal = CalendarModel.calendar
-        let today = cal.startOfDay(for: Date())
-        let delta = cal.dateComponents([.day], from: today, to: block.start).day ?? 0
-        var text: Text
-        if delta > 0 {
-            text = Text("距 ").foregroundStyle(theme.textSecondary)
-                + Text(block.name).foregroundStyle(theme.rest)
-                + Text(" 还有 \(delta) 天").foregroundStyle(theme.textPrimary)
-                + Text(" · \(formatDay(block.start))-\(formatDay(block.end)) 共 \(block.days) 天")
-                .foregroundStyle(theme.textSecondary)
-        } else {
-            let nth = (cal.dateComponents([.day], from: block.start, to: today).day ?? 0) + 1
-            text = Text(block.name).foregroundStyle(theme.rest)
-                + Text(" 假期中 · 第 \(nth)/\(block.days) 天").foregroundStyle(theme.textPrimary)
-        }
-        return AnyView(
-            text
-                .font(.caption)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 2),
-        )
-    }
+    // MARK: - Agenda
 
-    private func formatDay(_ date: Date) -> String {
-        let cal = CalendarModel.calendar
-        return "\(cal.component(.month, from: date)).\(cal.component(.day, from: date))"
-    }
-
-    // MARK: - Events
-
-    /// The selected day's system-calendar events, or a compact permission
-    /// prompt when access hasn't been granted yet. Granted + no events
-    /// renders nothing, keeping the popover compact.
     @ViewBuilder
-    private var eventsSection: some View {
+    private func agendaSection(events: [CalendarEvent]?, palette: CalendarPalette) -> some View {
         switch eventStore.status {
         case .notDetermined:
-            permissionRow(text: "允许访问系统日历以显示日程", buttonTitle: "允许") {
-                eventStore.requestAccess()
+            let requesting = eventStore.isRequestingAccess
+            agendaMessage(requesting ? "等待系统授权…" : "授权后显示日程", palette: palette) {
+                if !requesting {
+                    Button("允许访问", action: eventStore.requestAccess)
+                }
             }
         case .denied:
-            permissionRow(text: "日历访问未开启，无法显示日程", buttonTitle: "去设置") {
-                if let url = URL(
-                    string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
-                ) {
-                    NSWorkspace.shared.open(url)
-                    NotificationCenter.default.post(name: .statusItemPopoverCloseRequest, object: nil)
-                }
+            agendaMessage("未开启日历访问权限", palette: palette) {
+                Button("去设置", action: openCalendarPrivacySettings)
             }
         case .fullAccess:
-            if !selectedDayEvents.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(selectedDayEvents.prefix(4).enumerated()), id: \.offset) { _, event in
-                        EventRow(event: event) {
-                            Self.openCalendarApp()
-                            NotificationCenter.default.post(name: .statusItemPopoverCloseRequest, object: nil)
-                        }
-                    }
-                    if selectedDayEvents.count > 4 {
-                        Text("还有 \(selectedDayEvents.count - 4) 个日程…")
-                            .font(.caption2)
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 2)
+            if let events, !events.isEmpty {
+                eventList(events, palette: palette)
+            } else {
+                Text(events == nil ? "正在读取日程…" : "当天没有日程")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondary)
+                    .padding(.horizontal, 2)
             }
         }
     }
 
-    private func permissionRow(
-        text: String,
-        buttonTitle: String,
-        action: @escaping () -> Void,
-    ) -> some View {
+    private func agendaMessage(_ text: String, palette: CalendarPalette, @ViewBuilder action: () -> some View) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: "calendar.badge.exclamationmark")
-                .font(.caption)
-                .foregroundStyle(theme.warning)
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(theme.textSecondary)
-            Spacer()
-            Button(buttonTitle, action: action)
-                .font(.caption)
-                .buttonStyle(.plain)
-                .foregroundStyle(theme.accent)
+            Text(text).foregroundStyle(palette.secondary)
+            Spacer(minLength: 0)
+            action()
+                .buttonStyle(.hoverablePlain)
+                .foregroundStyle(palette.accent)
         }
+        .font(.caption)
         .padding(.horizontal, 2)
     }
 
-    /// Activate the system Calendar app. (Deep-linking to a specific
-    /// event needs a calendaritem:// URL whose identifiers don't map
-    /// reliably to EventKit's opaque IDs; activation is the robust
-    /// affordance.)
-    private static func openCalendarApp() {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal")
+    private func eventList(_ events: [CalendarEvent], palette: CalendarPalette) -> some View {
+        let visible = min(events.count, 4)
+        let scrollable = events.count > visible
+        let date = selection.date
+        return VStack(alignment: .leading, spacing: 3) {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(events) { event in
+                        CalendarEventRow(event: event, day: date, palette: palette, action: openCalendarApp)
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDisabled(!scrollable)
+            .scrollIndicators(scrollable ? .automatic : .hidden)
+            .frame(height: CGFloat(visible) * CalendarEventRow.height)
+            .id(date)
+            if scrollable {
+                Text("共 \(events.count) 项日程，滚动查看")
+                    .font(.caption2)
+                    .foregroundStyle(palette.secondary)
+                    .padding(.horizontal, 2)
+            }
+        }
+    }
+
+    private func openCalendarApp() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal"),
+              NSWorkspace.shared.open(url)
         else { return }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        NotificationCenter.default.post(name: .statusItemPopoverCloseRequest, object: nil)
     }
 
-    // MARK: - Footer
-
-    private var isViewingToday: Bool {
-        let today = CalendarModel.calendar.startOfDay(for: Date())
-        return !picking && selected == today && displayed == YearMonth.containing(today)
+    private func openCalendarPrivacySettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"),
+              NSWorkspace.shared.open(url)
+        else { return }
+        NotificationCenter.default.post(name: .statusItemPopoverCloseRequest, object: nil)
     }
 
-    private var footer: some View {
-        HStack {
-            // Always laid out (invisible while viewing today or while
-            // the month picker shows its own 回到今天) so the footer
-            // height doesn't jump when the button appears.
+    // MARK: - Upcoming holiday and footer
+
+    private func holidayCountdown(_ holiday: Holidays.HolidayBlock, palette: CalendarPalette) -> some View {
+        let delta = calendar.dateComponents([.day], from: today, to: holiday.start).day ?? 0
+        let name = Text(holiday.name).foregroundStyle(palette.rest)
+        let period = "\(shortDate(holiday.start))–\(shortDate(holiday.end))"
+        let text = if delta > 0 {
+            Text("距 \(name) 还有 \(delta) 天 · \(period) 共 \(holiday.days) 天")
+        } else {
+            Text("\(name)假期 · 第 \(1 - delta)/\(holiday.days) 天")
+        }
+        return text
+            .font(.caption)
+            .foregroundStyle(palette.secondary)
+            .padding(.horizontal, 2)
+    }
+
+    private func shortDate(_ date: Date) -> String {
+        let fields = calendar.dateComponents([.month, .day], from: date)
+        return "\(fields.month ?? 0).\(fields.day ?? 0)"
+    }
+
+    private func footer(_ palette: CalendarPalette) -> some View {
+        let canReturn = selection.date != today || pickerYear != nil
+        return HStack {
             Button("回到今天", action: resetToToday)
                 .font(.caption)
+                .foregroundStyle(palette.accent)
                 .buttonStyle(.hoverablePlain)
-                .foregroundStyle(theme.accent)
-                .opacity(isViewingToday || picking ? 0 : 1)
-                .disabled(isViewingToday || picking)
+                .opacity(canReturn ? 1 : 0)
+                .disabled(!canReturn)
+                .accessibilityHidden(!canReturn)
             Spacer()
             SettingsGearMenu()
         }
-        .padding(.horizontal, 2)
+        .padding(.trailing, 2)
     }
 }
 
-/// Pure grid construction: 42 cells with lunar / solar-term /
-/// festival subtitles plus event dots from a single range query.
-/// File-scope (not a CalendarPopover member) so it stays free of the
-/// MainActor isolation SwiftUI infers for View types — it's called
-/// from detached rebuild tasks.
-private func buildCalendarCells(
-    month: YearMonth,
-    weekStart: WeekStart,
-    showLunar: Bool,
-    eventStore: EventStore,
-) -> [DayCellData] {
-    let grid = CalendarModel.monthGrid(month, weekStart: weekStart)
-    // Dot markers need one range query covering the whole grid.
-    let eventDays: Set<Date> = {
-        guard let first = grid.first?.date, let last = grid.last?.date,
-              let end = CalendarModel.calendar.date(byAdding: .day, value: 1, to: last)
-        else { return [] }
-        return eventStore.eventDays(from: first, to: end)
-    }()
-    return grid.map { day in
-        let entry = Holidays.entry(for: day.date)
-        let isFestival = entry?.isStatutoryFestival ?? false
-        // One lookup per day serves both the subtitle and its color.
-        let term = SolarTerms.term(for: day.date)
-        let isRestColored = entry?.kind == .work ? false : (entry?.kind == .rest || day.isWeekend)
-        return DayCellData(
-            date: day.date,
-            day: day.day,
-            isToday: day.isToday,
-            isInDisplayedMonth: day.isInDisplayedMonth,
-            isRestColored: isRestColored,
-            subtitle: isFestival ? (entry?.name ?? "") : (showLunar ? term ?? Lunar.dayText(for: day.date) : ""),
-            isFestival: isFestival,
-            isTerm: !isFestival && showLunar && term != nil,
-            badge: entry?.kind,
-            hasEvent: eventDays.contains(day.date),
-        )
-    }
-}
+private struct CalendarEventRow: View {
+    static let height: CGFloat = 23
 
-/// "HH:mm" formatter shared by event rows — DateFormatter creation is
-/// expensive, don't make one per row per render.
-private let eventTimeFormatter: DateFormatter = {
-    let f = DateFormatter()
-    f.dateFormat = "HH:mm"
-    return f
-}()
-
-/// Compact time range for an event row, e.g. "14:00-15:00" (end time
-/// appended for same-day events only) or "全天".
-private func eventTimeLabel(_ event: EKEvent) -> String {
-    if event.isAllDay {
-        return "全天"
-    }
-    let cal = CalendarModel.calendar
-    var label = eventTimeFormatter.string(from: event.startDate)
-    if cal.startOfDay(for: event.endDate) == cal.startOfDay(for: event.startDate) {
-        label += "-" + eventTimeFormatter.string(from: event.endDate)
-    }
-    return label
-}
-
-/// One event row: calendar color bar, time range, title. Clicking runs
-/// `action` (open in Calendar); a subtle hover background signals
-/// clickability — plain buttons give no feedback on macOS.
-private struct EventRow: View {
-    let event: EKEvent
+    let event: CalendarEvent
+    let day: Date
+    let palette: CalendarPalette
     let action: () -> Void
 
-    @Environment(\.theme) private var theme
-    @State private var hovering = false
+    private var title: String {
+        event.title.isEmpty ? "未命名日程" : event.title
+    }
+
+    private var timeLabel: String {
+        switch event.timing(on: day) {
+        case .allDay: "全天"
+        case let .range(start, end): start == end ? time(start) : "\(time(start))–\(time(end))"
+        case let .starts(start): "\(time(start)) 起"
+        case let .ends(end): "至 \(time(end))"
+        case .continues: "跨日进行"
+        }
+    }
+
+    private func time(_ date: Date) -> String {
+        let fields = CalendarModel.calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", fields.hour ?? 0, fields.minute ?? 0)
+    }
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color(nsColor: event.calendar.color))
+                Capsule()
+                    .fill(event.color.map { Color(cgColor: $0) } ?? palette.accent)
                     .frame(width: 3, height: 12)
-                Text(eventTimeLabel(event))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(theme.textSecondary)
-                    .frame(width: 62, alignment: .leading)
-                Text(event.title ?? "")
-                    .font(.caption)
+                    .accessibilityHidden(true)
+                Text(timeLabel)
+                    .monospacedDigit()
+                    .foregroundStyle(palette.secondary)
                     .lineLimit(1)
-                Spacer(minLength: 0)
+                    .frame(width: 66, alignment: .leading)
+                Text(title)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 1)
-            .background {
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(theme.cardBackground)
-                    .opacity(hovering ? 1 : 0)
-            }
-            // The hover background bleeds 4pt past the text edge; take
-            // it back so the column stays aligned with the rows around
-            // it.
-            .padding(.horizontal, -4)
-            .contentShape(Rectangle())
+            .font(.caption)
         }
-        .buttonStyle(.plain)
-        .help("在日历 App 中查看")
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovering)
+        .buttonStyle(.hoverablePlain)
+        .frame(height: Self.height)
+        .help(event.calendarTitle.map { "\(title)\n\(timeLabel) · \($0)" } ?? "\(title)\n\(timeLabel)")
+        .accessibilityLabel([timeLabel, title, event.calendarTitle].compactMap(\.self).joined(separator: "，"))
+        .accessibilityHint("打开 macOS 日历")
     }
 }

@@ -1,19 +1,48 @@
+import CoreGraphics
 import EventKit
 import Foundation
 
-/// Wraps EKEventStore: authorization flow plus event lookups for the
-/// popover — a single day's events for the detail list, and a month-grid
-/// range fetch for the per-cell dot markers.
-///
-/// Predicate queries go to the calendar daemon and always return live
-/// data; `revision` simply re-triggers cell rebuilds after the store
-/// reports external changes.
-///
-/// Threading: every touch of the underlying EKEventStore funnels through
-/// a serial queue, so the popover can run its (potentially slow) daemon
-/// round-trips off the main thread inside detached rebuild tasks.
-/// Published state (`status`, `revision`) is only written on the main
-/// actor.
+/// Value snapshot of an EventKit occurrence. No EventKit objects leave the query queue.
+struct CalendarEvent: Identifiable, Sendable {
+    struct ID: Hashable, Sendable {
+        let identifier: String
+        let start: Date
+    }
+
+    enum Timing: Equatable {
+        case allDay
+        case range(Date, Date)
+        case starts(Date)
+        case ends(Date)
+        case continues
+    }
+
+    let identifier: String
+    let title: String
+    let calendarTitle: String?
+    let color: CGColor?
+    let start: Date
+    let end: Date
+    let isAllDay: Bool
+
+    var id: ID {
+        ID(identifier: identifier, start: start)
+    }
+
+    func timing(on date: Date, calendar: Calendar = CalendarModel.calendar) -> Timing {
+        if isAllDay {
+            return .allDay
+        }
+        guard let day = calendar.dateInterval(of: .day, for: date) else { return .range(start, end) }
+        if start >= day.start {
+            return end < day.end ? .range(start, end) : .starts(start)
+        }
+        return end < day.end ? .ends(end) : .continues
+    }
+}
+
+/// EventKit access is serialized on a background queue. One month query
+/// supplies both the grid's markers and the selected day's agenda.
 final class EventStore: ObservableObject, @unchecked Sendable {
     enum Status: Equatable {
         case notDetermined
@@ -21,146 +50,147 @@ final class EventStore: ObservableObject, @unchecked Sendable {
         case fullAccess
     }
 
-    @Published private(set) var status: Status
-    /// Bumped when events change externally or access is granted —
-    /// observed by the popover to rebuild the grid. Main-actor writes.
-    @Published private(set) var revision = 0
+    @MainActor @Published private(set) var status: Status
+    @MainActor @Published private(set) var revision = 0
+    @MainActor @Published private(set) var isRequestingAccess = false
+    @MainActor @Published private(set) var isPopoverOpen = false
 
     private let store = EKEventStore()
-    /// Serializes every EKEventStore access plus the mutable query state
-    /// (revision counter, day cache). Never call `store` outside `queue`.
-    private let queue = DispatchQueue(label: "aurabar.eventstore")
-
-    /// Queue-guarded mutable state mirrored by the published properties.
-    private struct State {
-        var revision = 0
-        /// Single-day lookup cache: the popover re-asks on every
-        /// selection change, but events only change with `revision` or
-        /// the selected day.
-        var dayCache: (day: Date, revision: Int, events: [EKEvent])?
-    }
-
-    /// Only mutated inside `queue`.
-    private var state = State()
-    /// Coalescing flag for EKEventStoreChanged bursts — main-actor only.
+    private let queue = DispatchQueue(label: "aurabar.eventstore", qos: .userInitiated)
+    private var observer: NSObjectProtocol?
     @MainActor private var bumpPending = false
 
-    init() {
-        status = Self.mapStatus(EKEventStore.authorizationStatus(for: .event))
-        NotificationCenter.default.addObserver(
-            forName: .EKEventStoreChanged, object: store, queue: nil,
-        ) { [weak self] _ in
+    @MainActor init() {
+        status = Self.currentStatus()
+        observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: store, queue: nil) { [weak self] _ in
             self?.noteExternalChange()
         }
     }
 
-    private static func mapStatus(_ value: EKAuthorizationStatus) -> Status {
-        switch value {
+    deinit {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    @MainActor
+    func popoverVisibilityChanged(_ open: Bool) {
+        if open {
+            refreshAuthorization()
+        }
+        isPopoverOpen = open
+    }
+
+    private static func currentStatus() -> Status {
+        switch EKEventStore.authorizationStatus(for: .event) {
         case .notDetermined: .notDetermined
         case .fullAccess: .fullAccess
         default: .denied
         }
     }
 
-    // MARK: - Revision bumps
+    @MainActor
+    private func refreshAuthorization() {
+        let current = Self.currentStatus()
+        if current != status {
+            status = current
+        }
+    }
 
-    /// EKEventStoreChanged arrives in bursts when the calendar daemon
-    /// applies a batch; coalesce to at most one bump per window so the
-    /// popover doesn't spin full grid rebuilds back-to-back.
     private func noteExternalChange() {
         Task { @MainActor [weak self] in
-            guard let self, !self.bumpPending else { return }
+            guard let self, !bumpPending else { return }
             bumpPending = true
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            try? await Task.sleep(for: .milliseconds(700))
             bumpPending = false
-            bumpRevision()
+            refreshAuthorization()
+            revision += 1
         }
     }
 
-    /// Raises the queue-guarded counter and republishes it on main.
     @MainActor
-    private func bumpRevision() {
-        let value = queue.sync {
-            state.revision += 1
-            return state.revision
-        }
-        revision = value
-    }
-
-    // MARK: - Authorization
-
-    /// Ask for read access. Only meaningful from .notDetermined; the
-    /// system shows its prompt at most once.
     func requestAccess() {
-        guard status == .notDetermined else { return }
-        queue.async { [weak self] in
-            self?.store.requestFullAccessToEvents { [weak self] granted, _ in
+        guard status == .notDetermined, !isRequestingAccess else { return }
+        isRequestingAccess = true
+        queue.async { [self] in
+            store.requestFullAccessToEvents { [weak self] _, _ in
                 Task { @MainActor in
-                    guard let self else { return }
-                    self.status = granted ? .fullAccess : .denied
-                    self.bumpRevision()
+                    self?.refreshAuthorization()
+                    self?.isRequestingAccess = false
                 }
             }
         }
     }
 
-    // MARK: - Queries
+    @MainActor
+    func agenda(for month: YearMonth, calendar: Calendar) async -> [Date: [CalendarEvent]] {
+        guard status == .fullAccess, !Task.isCancelled,
+              let first = month.firstDay(in: calendar),
+              let interval = calendar.dateInterval(of: .month, for: first)
+        else { return [:] }
 
-    /// Events intersecting [start, end). Callable from any thread.
-    func events(from start: Date, to end: Date) -> [EKEvent] {
-        guard status == .fullAccess else { return [] }
-        return queue.sync {
-            let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-            return store.events(matching: predicate)
-        }
-    }
-
-    /// Events on a single day: all-day first, then by start time.
-    /// Callable from any thread.
-    func events(on day: Date) -> [EKEvent] {
-        let cal = CalendarModel.calendar
-        let start = cal.startOfDay(for: day)
-        return queue.sync {
-            if let cache = state.dayCache, cache.day == start, cache.revision == state.revision {
-                return cache.events
-            }
-            guard status == .fullAccess,
-                  let end = cal.date(byAdding: .day, value: 1, to: start) else { return [] }
-            let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-            let sorted = store.events(matching: predicate).sorted {
-                if $0.isAllDay != $1.isAllDay {
-                    return $0.isAllDay
+        return await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let predicate = store.predicateForEvents(withStart: interval.start, end: interval.end, calendars: nil)
+                let events = store.events(matching: predicate).compactMap { event -> CalendarEvent? in
+                    guard let start = event.startDate, let end = event.endDate else { return nil }
+                    return CalendarEvent(
+                        identifier: event.eventIdentifier ?? event.calendarItemIdentifier,
+                        title: event.title ?? "",
+                        calendarTitle: event.calendar?.title,
+                        color: event.calendar?.cgColor,
+                        start: start,
+                        end: end,
+                        isAllDay: event.isAllDay,
+                    )
                 }
-                return $0.startDate < $1.startDate
+                continuation.resume(returning: Self.grouped(events, in: interval, calendar: calendar))
             }
-            state.dayCache = (start, state.revision, sorted)
-            return sorted
         }
     }
 
-    /// Local start-of-day dates covered by [startDate, endDate]. Event
-    /// end dates are exclusive (an all-day event "on Friday" ends
-    /// Saturday 00:00), so the last covered day is derived from one
-    /// second before the end.
-    static func daysSpanned(from startDate: Date, to endDate: Date) -> Set<Date> {
-        let cal = CalendarModel.calendar
+    static func grouped(_ events: [CalendarEvent], in interval: DateInterval, calendar: Calendar = CalendarModel.calendar) -> [Date: [CalendarEvent]] {
+        let ordered = events.sorted {
+            if $0.isAllDay != $1.isAllDay {
+                return $0.isAllDay
+            }
+            if $0.start != $1.start {
+                return $0.start < $1.start
+            }
+            return $0.identifier < $1.identifier
+        }
+        var agenda: [Date: [CalendarEvent]] = [:]
+        for event in ordered {
+            for day in daysSpanned(from: event.start, to: event.end, within: interval, calendar: calendar) {
+                agenda[day, default: []].append(event)
+            }
+        }
+        return agenda
+    }
+
+    /// Non-empty event ranges are half-open: midnight as an end belongs
+    /// only to the previous day. A zero-duration event belongs to its start day.
+    static func daysSpanned(
+        from startDate: Date,
+        to endDate: Date,
+        within interval: DateInterval? = nil,
+        calendar: Calendar = CalendarModel.calendar,
+    ) -> Set<Date> {
+        if endDate == startDate {
+            if let interval, startDate < interval.start || startDate >= interval.end {
+                return []
+            }
+            return [calendar.startOfDay(for: startDate)]
+        }
+        let start = interval.map { max(startDate, $0.start) } ?? startDate
+        let end = interval.map { min(endDate, $0.end) } ?? endDate
+        guard start < end else { return [] }
         var days = Set<Date>()
-        var day = cal.startOfDay(for: startDate)
-        let last = cal.startOfDay(for: endDate.addingTimeInterval(-1))
-        while day <= last {
+        var day = calendar.startOfDay(for: start)
+        while day < end {
             days.insert(day)
-            guard let next = cal.date(byAdding: .day, value: 1, to: day) else { break }
+            guard let next = calendar.dateInterval(of: .day, for: day)?.end else { break }
             day = next
-        }
-        return days
-    }
-
-    /// Local start-of-day dates within the range having at least one
-    /// event — the grid's dot markers. Callable from any thread.
-    func eventDays(from start: Date, to end: Date) -> Set<Date> {
-        var days = Set<Date>()
-        for event in events(from: start, to: end) {
-            days.formUnion(Self.daysSpanned(from: event.startDate, to: event.endDate))
         }
         return days
     }
