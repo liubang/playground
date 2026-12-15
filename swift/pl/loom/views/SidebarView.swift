@@ -591,6 +591,11 @@ private struct WorkspaceGroup: View {
         sessions.contains { $0.id == selection }
     }
 
+    private var groupAccessibilityLabel: String {
+        let count = sessions.count
+        return "\(name), \(count) sessions"
+    }
+
     /// In-group hierarchy (WebUI orderedItems): sub-agent sessions
     /// render indented immediately under their parent; a session whose
     /// parent is outside the group falls back to top level.
@@ -671,50 +676,13 @@ private struct WorkspaceGroup: View {
     /// .ws-node: caret + name + count; hover reveals new/delete.
     private var groupHeader: some View {
         HStack(spacing: 0) {
-            Button(action: onToggle) {
-                headerLabel
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .focused($headerFocused)
-            .accessibilityLabel("\(name), \(sessions.count) sessions")
-            .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
-            .accessibilityHint("Toggle workspace group")
-            .accessibilityAction(named: "Select all sessions") { onMarkAll(true) }
-            .accessibilityAction(named: "Deselect all sessions") { onMarkAll(false) }
-            .contextMenu {
-                if !archivedView, !sessions.isEmpty {
-                    Button("Select All Sessions") { onMarkAll(true) }
-                    Button("Deselect All") { onMarkAll(false) }
-                }
-            }
+            headerButton
 
             if !archivedView {
-                HStack(spacing: 2) {
-                    if let onNewSession {
-                        Button(action: onNewSession) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .buttonStyle(GroupActionButtonStyle())
-                        .help("New session in \(name)")
-                        .accessibilityLabel("New session in \(name)")
-                        .focused($focusedAction, equals: .newSession)
-                    }
-                    if let onDeleteWorkspace {
-                        Button(action: onDeleteWorkspace) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .medium))
-                        }
-                        .buttonStyle(GroupActionButtonStyle(danger: true))
-                        .help("Delete workspace \(name)")
-                        .accessibilityLabel("Delete workspace \(name)")
-                        .focused($focusedAction, equals: .deleteWorkspace)
-                    }
-                }
-                .opacity(showActions ? 1 : 0)
-                .accessibilityHidden(!showActions)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: showActions)
+                headerActions
+                    .opacity(showActions ? 1 : 0)
+                    .accessibilityHidden(!showActions)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: showActions)
             }
         }
         .padding(.horizontal, 6)
@@ -724,6 +692,64 @@ private struct WorkspaceGroup: View {
             in: RoundedRectangle(cornerRadius: Theme.radiusMd),
         )
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isCollapsed)
+    }
+
+    private var headerButton: some View {
+        Button(action: onToggle) {
+            headerLabel
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($headerFocused)
+        .accessibilityLabel(groupAccessibilityLabel)
+        .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
+        .accessibilityHint("Toggle workspace group")
+        .accessibilityAction(named: "Select all sessions") { onMarkAll(true) }
+        .accessibilityAction(named: "Deselect all sessions") { onMarkAll(false) }
+        .contextMenu {
+            groupContextMenu
+        }
+    }
+
+    @ViewBuilder
+    private var groupContextMenu: some View {
+        if !archivedView, !sessions.isEmpty {
+            Button("Select All Sessions") { onMarkAll(true) }
+            Button("Deselect All") { onMarkAll(false) }
+        }
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: 2) {
+            if let onNewSession {
+                newSessionButton(onNewSession)
+            }
+            if let onDeleteWorkspace {
+                deleteWorkspaceButton(onDeleteWorkspace)
+            }
+        }
+    }
+
+    private func newSessionButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "plus")
+                .font(.system(size: 11, weight: .medium))
+        }
+        .buttonStyle(GroupActionButtonStyle())
+        .help("New session in \(name)")
+        .accessibilityLabel("New session in \(name)")
+        .focused($focusedAction, equals: .newSession)
+    }
+
+    private func deleteWorkspaceButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .medium))
+        }
+        .buttonStyle(GroupActionButtonStyle(danger: true))
+        .help("Delete workspace \(name)")
+        .accessibilityLabel("Delete workspace \(name)")
+        .focused($focusedAction, equals: .deleteWorkspace)
     }
 
     private var showActions: Bool {
@@ -808,6 +834,18 @@ private struct SessionRow: View {
         hovered || rowFocused || focusedAction != nil
     }
 
+    private var deleteAccessibilityLabel: String {
+        "Delete \(title)"
+    }
+
+    private var toggleActionTitle: String {
+        isMarked ? "Deselect" : "Select"
+    }
+
+    private var archiveActionTitle: String {
+        archivedView ? "Unarchive" : "Archive"
+    }
+
     /// Live status dot: awaiting_approval gets an amber breathing light
     /// (needs attention the most), running/cancelling get green; other
     /// states show nothing, keeping the list quiet (WebUI SessionItem).
@@ -820,6 +858,27 @@ private struct SessionRow: View {
     }
 
     var body: some View {
+        rowButton
+            .accessibilityLabel(title)
+            .accessibilityValue(isMarked ? "Marked" : (isActive ? "Selected" : ""))
+            .accessibilityHint("Open session; use the actions menu to select, archive or delete")
+            .accessibilityAction(named: toggleActionTitle) { onToggleMark() }
+            .accessibilityAction(named: archiveActionTitle) { onArchive() }
+            .accessibilityAction(named: "Delete session") { onDelete() }
+            .contextMenu {
+                rowContextMenu
+            }
+            .overlay(alignment: .trailing) {
+                if showActions {
+                    rowActionButtons
+                        .padding(.trailing, 10)
+                }
+            }
+            .help(tooltip)
+            .onHover { hovered = $0 }
+    }
+
+    private var rowButton: some View {
         Button(action: onSelect) {
             rowLabel
                 .contentShape(Rectangle())
@@ -835,45 +894,44 @@ private struct SessionRow: View {
             including: .gesture,
         )
         .focused($rowFocused)
-        .accessibilityLabel(title)
-        .accessibilityValue(isMarked ? "Marked" : (isActive ? "Selected" : ""))
-        .accessibilityHint("Open session; use the actions menu to select, archive or delete")
-        .accessibilityAction(named: isMarked ? "Deselect" : "Select") { onToggleMark() }
-        .accessibilityAction(named: archivedView ? "Unarchive" : "Archive") { onArchive() }
-        .accessibilityAction(named: "Delete session") { onDelete() }
-        .contextMenu {
-            Button(isMarked ? "Deselect" : "Select", action: onToggleMark)
-            Divider()
-            Button(archivedView ? "Unarchive" : "Archive", action: onArchive)
-            Divider()
-            Button("Delete Session", role: .destructive, action: onDelete)
-        }
-        .overlay(alignment: .trailing) {
-            if showActions {
-                HStack(spacing: 2) {
-                    Button(action: onArchive) {
-                        Image(systemName: archivedView ? "arrow.uturn.left" : "archivebox")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(RowActionButtonStyle())
-                    .help(archivedView ? "Unarchive" : "Archive")
-                    .accessibilityLabel(archivedView ? "Unarchive \(title)" : "Archive \(title)")
-                    .focused($focusedAction, equals: .archive)
+    }
 
-                    Button(action: onDelete) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(RowActionButtonStyle(danger: true))
-                    .help("Delete session")
-                    .accessibilityLabel("Delete \(title)")
-                    .focused($focusedAction, equals: .delete)
-                }
-                .padding(.trailing, 10)
-            }
+    @ViewBuilder
+    private var rowContextMenu: some View {
+        Button(toggleActionTitle, action: onToggleMark)
+        Divider()
+        Button(archiveActionTitle, action: onArchive)
+        Divider()
+        Button("Delete Session", role: .destructive, action: onDelete)
+    }
+
+    private var rowActionButtons: some View {
+        HStack(spacing: 2) {
+            archiveButton
+            deleteButton
         }
-        .help(tooltip)
-        .onHover { hovered = $0 }
+    }
+
+    private var archiveButton: some View {
+        Button(action: onArchive) {
+            Image(systemName: archivedView ? "arrow.uturn.left" : "archivebox")
+                .font(.system(size: 11))
+        }
+        .buttonStyle(RowActionButtonStyle())
+        .help(archiveActionTitle)
+        .accessibilityLabel("\(archiveActionTitle) \(title)")
+        .focused($focusedAction, equals: .archive)
+    }
+
+    private var deleteButton: some View {
+        Button(action: onDelete) {
+            Image(systemName: "trash")
+                .font(.system(size: 11))
+        }
+        .buttonStyle(RowActionButtonStyle(danger: true))
+        .help("Delete session")
+        .accessibilityLabel(deleteAccessibilityLabel)
+        .focused($focusedAction, equals: .delete)
     }
 
     private var rowLabel: some View {
