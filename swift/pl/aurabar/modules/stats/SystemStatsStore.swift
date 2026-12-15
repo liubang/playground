@@ -6,24 +6,20 @@ import Foundation
 /// per-core and memory breakdowns shown in the popovers.
 ///
 /// Sampling cadence: a 2-second repeating timer with a wide tolerance so
-/// it coalesces with other system work. All sampling is cheap Mach calls
-/// — microseconds per tick.
+/// it coalesces with other system work. Process enumeration runs separately
+/// off the main actor.
 @MainActor
 final class SystemStatsStore: ObservableObject {
     // MARK: - CPU
 
-    /// 0...1, across all cores.
-    @Published private(set) var cpuUsage = 0.0
+    /// 0...1, across all cores; nil until there are two samples.
+    @Published private(set) var cpuUsage: Double?
     /// 0...1 per core, in core order.
     @Published private(set) var perCoreUsage: [Double] = []
 
     // MARK: - Memory
 
-    @Published private(set) var memoryUsed: UInt64 = 0
-    @Published private(set) var memoryTotal: UInt64 = 1
-    @Published private(set) var memoryApp: UInt64 = 0
-    @Published private(set) var memoryWired: UInt64 = 0
-    @Published private(set) var memoryCompressed: UInt64 = 0
+    @Published private(set) var memory: SystemSampler.MemoryBreakdown?
 
     // MARK: - Network
 
@@ -50,16 +46,14 @@ final class SystemStatsStore: ObservableObject {
 
     // MARK: - Processes
 
-    /// Top 10 by current CPU% (Activity Monitor semantics: can exceed
-    /// 100% on multicore).
-    @Published private(set) var topCPU: [ProcessSample] = []
-    /// Top 10 by resident memory.
+    /// Top 10 by current CPU% (can exceed 100%); nil while building a baseline.
+    @Published private(set) var topCPU: [ProcessSample]?
+    /// Top 10 by physical memory footprint.
     @Published private(set) var topMemory: [ProcessSample] = []
 
     // MARK: - Histories (last 60 samples ≈ 2 minutes)
 
     @Published private(set) var cpuHistory: [Double] = []
-    @Published private(set) var memoryHistory: [Double] = []
     @Published private(set) var upHistory: [Double] = []
     @Published private(set) var downHistory: [Double] = []
 
@@ -68,7 +62,8 @@ final class SystemStatsStore: ObservableObject {
 
     private var lastCPU: [SystemSampler.CPUTicks]?
     private var lastNet: (rx: UInt64, tx: UInt64, at: Date)?
-    private var lastProcTicks: [Int32: (ticks: UInt64, at: Date)] = [:]
+    private var lastProcessCPU: [Int32: SystemSampler.ProcessCPUTime] = [:]
+    private var processSampleTask: Task<Void, Never>?
     private var processTick = 0
     private var netInfoTick = 0
     private var publicIPTick = 0
@@ -83,8 +78,7 @@ final class SystemStatsStore: ObservableObject {
         onTick: { [weak self] in self?.sample() },
     )
 
-    /// Histories, breakdowns and process enumeration only run while a
-    /// stats popover is open — the menu bar labels update regardless.
+    /// Process enumeration and connection details only run while a stats popover is open.
     private var anyPopoverOpen: Bool {
         sampler.popoverOpen
     }
@@ -94,75 +88,64 @@ final class SystemStatsStore: ObservableObject {
     }
 
     func popoverVisibilityChanged(_ open: Bool) {
+        let wasOpen = anyPopoverOpen
         sampler.popoverVisibilityChanged(open)
-        // No immediate sample on open: sampling right after the timer's
-        // own tick would diff against a tiny dt and inflate the rates
-        // into bogus spikes. Histories are always warm anyway (they
-        // append regardless of visibility), so charts open populated.
+        if !wasOpen, anyPopoverOpen {
+            // Prime only the process sampler, not the shared rate baselines.
+            sampleProcesses()
+        } else if wasOpen, !anyPopoverOpen {
+            processSampleTask?.cancel()
+            processSampleTask = nil
+            lastProcessCPU.removeAll(keepingCapacity: true)
+            processTick = 0
+            topCPU = nil
+            topMemory = []
+        }
     }
 
     private func restartSampling() {
+        // Do not use a pre-pause CPU sample as a live baseline.
+        lastCPU = nil
+        resetCPUUsage()
         sample()
-        backfillHistories()
+        upHistory = Array(repeating: upRate, count: Self.historyCapacity)
+        downHistory = Array(repeating: downRate, count: Self.historyCapacity)
+        updateNetworkYMax()
         if publicIP == nil {
             fetchPublicIP()
         }
     }
 
-    /// Pre-fills the 2-minute window with the current reading so charts
-    /// open full-width with complete axis labels — new samples then slide
-    /// in from the right. Runs on every sampling start: after a pause the
-    /// frozen pre-pause history would read as live data, so a fresh flat
-    /// baseline is more honest than keeping it.
-    private func backfillHistories() {
-        cpuHistory = Array(repeating: cpuUsage, count: Self.historyCapacity)
-        memoryHistory = Array(
-            repeating: Double(memoryUsed) / Double(memoryTotal),
-            count: Self.historyCapacity,
-        )
-        upHistory = Array(repeating: upRate, count: Self.historyCapacity)
-        downHistory = Array(repeating: downRate, count: Self.historyCapacity)
-        updateNetworkYMax()
-    }
-
     // MARK: - Sampling
 
-    private func sample() {
-        // Label-critical readings are always sampled; popover-only state
-        // (histories, breakdowns, process lists) pauses while no stats
-        // popover is open.
-        let detailed = anyPopoverOpen
+    private func resetCPUUsage() {
+        cpuUsage = nil
+        perCoreUsage = []
+        cpuHistory.removeAll(keepingCapacity: true)
+    }
 
-        if let cores = SystemSampler.cpuTicks() {
-            if let last = lastCPU, last.count == cores.count {
-                var busyAll = 0.0
-                var totalAll = 0.0
-                var perCore: [Double] = []
-                for (new, old) in zip(cores, last) {
-                    let busyDelta = Double(new.busy - old.busy)
-                    let totalDelta = Double(new.total - old.total)
-                    busyAll += busyDelta
-                    totalAll += totalDelta
-                    perCore.append(totalDelta > 0 ? busyDelta / totalDelta : 0)
-                }
-                if totalAll > 0 {
-                    cpuUsage = busyAll / totalAll
-                }
-                if detailed {
-                    perCoreUsage = perCore
-                }
-            }
-            lastCPU = cores
+    private func sampleCPU() {
+        let cores = SystemSampler.cpuTicks()
+        defer { lastCPU = cores }
+        guard let cores, let lastCPU else { return }
+        guard lastCPU.count == cores.count else {
+            resetCPUUsage()
+            return
         }
+        guard let usage = SystemSampler.cpuUsage(from: lastCPU, to: cores) else { return }
+        cpuUsage = usage.overall
+        perCoreUsage = usage.perCore
+        cpuHistory.append(usage.overall)
+        if cpuHistory.count > Self.historyCapacity {
+            cpuHistory.removeFirst()
+        }
+    }
 
-        if let mem = SystemSampler.memory() {
-            memoryUsed = mem.used
-            memoryTotal = max(mem.total, 1)
-            if detailed {
-                memoryApp = mem.app
-                memoryWired = mem.wired
-                memoryCompressed = mem.compressed
-            }
+    private func sample() {
+        let detailed = anyPopoverOpen
+        sampleCPU()
+        if let snapshot = SystemSampler.memory() {
+            memory = snapshot
         }
 
         let net = SystemSampler.networkBytes()
@@ -189,9 +172,7 @@ final class SystemStatsStore: ObservableObject {
         }
         lastNet = (net.rx, net.tx, now)
 
-        // Histories are ~240 Doubles — appending them is free, and it
-        // keeps the charts warm for the next popover open.
-        appendHistory()
+        appendNetworkHistory()
         updateNetworkYMax()
 
         // Process enumeration is the only genuinely expensive sampler
@@ -199,7 +180,7 @@ final class SystemStatsStore: ObservableObject {
         // a stats popover is visible.
         guard detailed else { return }
         processTick &+= 1
-        if processTick % 2 == 1 {
+        if processTick % 2 == 0 {
             sampleProcesses()
         }
         // Interface info changes slowly — every ~10s is plenty.
@@ -243,35 +224,34 @@ final class SystemStatsStore: ObservableObject {
     /// Enumerating all processes costs ~1k syscalls; run it off the main
     /// actor and hop back only to publish.
     private func sampleProcesses() {
-        Task.detached(priority: .utility) { [weak self] in
+        guard processSampleTask == nil else { return }
+        processSampleTask = Task.detached(priority: .utility) { [weak self] in
             let infos = SystemSampler.processInfos()
-            await self?.ingestProcesses(infos, at: Date())
+            await self?.ingestProcesses(infos)
         }
     }
 
-    private func ingestProcesses(_ infos: [SystemSampler.ProcessInfo], at now: Date) {
+    private func ingestProcesses(_ infos: [SystemSampler.ProcessInfo]) {
+        guard !Task.isCancelled else { return }
+        processSampleTask = nil
+        var currentCPU: [Int32: SystemSampler.ProcessCPUTime] = [:]
+        currentCPU.reserveCapacity(infos.count)
         var samples: [ProcessSample] = []
         samples.reserveCapacity(infos.count)
+        var hasCPUUsage = false
         for info in infos {
-            var cpu = 0.0
-            if let last = lastProcTicks[info.pid], info.cpuTicks >= last.ticks {
-                let wall = now.timeIntervalSince(last.at)
-                if wall > 0 {
-                    cpu = Double(info.cpuTicks - last.ticks) / 1e9 / wall * 100
-                }
-            }
-            lastProcTicks[info.pid] = (info.cpuTicks, now)
-            samples.append(ProcessSample(
-                pid: info.pid,
-                name: info.name,
-                cpuPercent: cpu,
-                memory: info.memory,
-            ))
+            currentCPU[info.pid] = info.cpu
+            let cpu = lastProcessCPU[info.pid].flatMap { info.cpu.percent(since: $0) }
+            hasCPUUsage = hasCPUUsage || cpu != nil
+            samples.append(ProcessSample(pid: info.pid, name: info.name, cpuPercent: cpu ?? 0, memory: info.memory))
         }
-        let alive = Set(infos.map(\.pid))
-        lastProcTicks = lastProcTicks.filter { alive.contains($0.key) }
-        topCPU = samples.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(10).map(\.self)
-        topMemory = samples.sorted { $0.memory > $1.memory }.prefix(10).map(\.self)
+        lastProcessCPU = currentCPU
+        if hasCPUUsage {
+            topCPU = Array(samples.filter { $0.cpuPercent > 0 }.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(10))
+        } else {
+            topCPU = nil
+        }
+        topMemory = Array(samples.sorted { $0.memory > $1.memory }.prefix(10))
     }
 
     private func updateNetworkYMax() {
@@ -283,14 +263,10 @@ final class SystemStatsStore: ObservableObject {
         networkYMax = max(current, networkYMax * 0.94)
     }
 
-    private func appendHistory() {
-        cpuHistory.append(cpuUsage)
-        memoryHistory.append(Double(memoryUsed) / Double(memoryTotal))
+    private func appendNetworkHistory() {
         upHistory.append(upRate)
         downHistory.append(downRate)
-        if cpuHistory.count > Self.historyCapacity {
-            cpuHistory.removeFirst()
-            memoryHistory.removeFirst()
+        if upHistory.count > Self.historyCapacity {
             upHistory.removeFirst()
             downHistory.removeFirst()
         }
@@ -328,7 +304,7 @@ struct ProcessSample: Identifiable, Equatable {
     let name: String
     /// 0-100+ (multicore sum, like Activity Monitor).
     let cpuPercent: Double
-    /// Resident bytes.
+    /// Physical memory footprint in bytes.
     let memory: UInt64
 
     var id: Int32 {

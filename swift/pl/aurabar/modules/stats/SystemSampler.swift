@@ -8,22 +8,46 @@ import SystemConfiguration
 /// snapshot; rates and percentages are derived by diffing consecutive
 /// snapshots in SystemStatsStore.
 enum SystemSampler {
+    /// Reuse one Mach send right for the process lifetime.
+    private static let hostPort = mach_host_self()
+
     // MARK: - CPU
 
     /// Cumulative jiffies of one core, from PROCESSOR_CPU_LOAD_INFO.
     struct CPUTicks {
-        var user: UInt64 = 0
-        var system: UInt64 = 0
-        var idle: UInt64 = 0
-        var nice: UInt64 = 0
+        var user: UInt32 = 0
+        var system: UInt32 = 0
+        var idle: UInt32 = 0
+        var nice: UInt32 = 0
 
-        var total: UInt64 {
-            user + system + idle + nice
+        func delta(since previous: Self) -> (busy: UInt64, total: UInt64)? {
+            // Subtract each counter before widening so a 32-bit wrap is harmless.
+            let busy = UInt64(user &- previous.user) + UInt64(system &- previous.system)
+                + UInt64(nice &- previous.nice)
+            let total = busy + UInt64(idle &- previous.idle)
+            // A backwards/reset counter can look like a wrap with billions of ticks.
+            guard total <= UInt64(Int32.max) else { return nil }
+            return (busy, total)
         }
+    }
 
-        var busy: UInt64 {
-            user + system + nice
+    static func cpuUsage(
+        from previous: [CPUTicks],
+        to current: [CPUTicks],
+    ) -> (overall: Double, perCore: [Double])? {
+        guard previous.count == current.count else { return nil }
+        var busy: UInt64 = 0
+        var total: UInt64 = 0
+        var perCore: [Double] = []
+        perCore.reserveCapacity(current.count)
+        for (old, new) in zip(previous, current) {
+            guard let delta = new.delta(since: old) else { return nil }
+            busy += delta.busy
+            total += delta.total
+            perCore.append(delta.total > 0 ? Double(delta.busy) / Double(delta.total) : 0)
         }
+        guard total > 0 else { return nil }
+        return (Double(busy) / Double(total), perCore)
     }
 
     /// Per-core ticks, in core order.
@@ -32,7 +56,7 @@ enum SystemSampler {
         var info: processor_info_array_t?
         var count = mach_msg_type_number_t(0)
         let kr = host_processor_info(
-            mach_host_self(),
+            hostPort,
             PROCESSOR_CPU_LOAD_INFO,
             &numCPUs,
             &info,
@@ -44,74 +68,103 @@ enum SystemSampler {
             vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), size)
         }
 
-        // CPU_LOAD_INFO_COUNT (= CPU_STATE_MAX = 4: user/system/idle/nice
-        // per core) is a typed macro that Swift doesn't import.
-        let stride = 4
+        let stride = Int(CPU_STATE_MAX)
+        guard numCPUs > 0, Int(count) == Int(numCPUs) * stride else { return nil }
         return (0 ..< Int(numCPUs)).map { cpu in
             let base = cpu * stride
             return CPUTicks(
-                user: UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_USER)])),
-                system: UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_SYSTEM)])),
-                idle: UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_IDLE)])),
-                nice: UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_NICE)])),
+                user: UInt32(bitPattern: info[base + Int(CPU_STATE_USER)]),
+                system: UInt32(bitPattern: info[base + Int(CPU_STATE_SYSTEM)]),
+                idle: UInt32(bitPattern: info[base + Int(CPU_STATE_IDLE)]),
+                nice: UInt32(bitPattern: info[base + Int(CPU_STATE_NICE)]),
             )
         }
     }
 
     // MARK: - Memory
 
-    /// Physical memory breakdown in the Activity Monitor sense.
+    /// Estimate of Activity Monitor's Memory Used, excluding reclaimable file cache.
     struct MemoryBreakdown {
-        /// App Memory: internal pages minus purgeable.
-        var app: UInt64
-        var wired: UInt64
-        var compressed: UInt64
-        var total: UInt64
+        let app: UInt64
+        let wired: UInt64
+        let compressed: UInt64
+        let total: UInt64
 
-        /// "Memory Used": app + wired + compressed.
         var used: UInt64 {
             app + wired + compressed
+        }
+
+        var fraction: Double {
+            Double(used) / Double(total)
+        }
+
+        init?(stats: vm_statistics64, pageSize: UInt64, total: UInt64) {
+            guard pageSize > 0, total > 0, stats.internal_page_count >= stats.purgeable_count
+            else { return nil }
+            let appPages = UInt64(stats.internal_page_count - stats.purgeable_count)
+            let wiredPages = UInt64(stats.wire_count)
+            let compressedPages = UInt64(stats.compressor_page_count)
+            // The kernel counters are not read as one atomic snapshot. Discard
+            // inconsistent counts rather than publishing an impossible fraction.
+            guard appPages + wiredPages + compressedPages <= total / pageSize else { return nil }
+            app = appPages * pageSize
+            wired = wiredPages * pageSize
+            compressed = compressedPages * pageSize
+            self.total = total
         }
     }
 
     static func memory() -> MemoryBreakdown? {
         var stats = vm_statistics64()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride,
-        )
+        let wordSize = MemoryLayout<integer_t>.stride
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.stride / wordSize)
         let kr = withUnsafeMutablePointer(to: &stats) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, $0, &count)
             }
         }
-        guard kr == KERN_SUCCESS else { return nil }
+        guard kr == KERN_SUCCESS,
+              let offset = MemoryLayout<vm_statistics64>.offset(of: \.internal_page_count),
+              Int(count) * wordSize >= offset + MemoryLayout.size(ofValue: stats.internal_page_count)
+        else { return nil }
 
-        let pageSize = UInt64(vm_page_size)
+        var pageSize: vm_size_t = 0
+        guard host_page_size(hostPort, &pageSize) == KERN_SUCCESS else { return nil }
         var total: UInt64 = 0
-        var size = MemoryLayout<UInt64>.stride
-        sysctlbyname("hw.memsize", &total, &size, nil, 0)
-        return MemoryBreakdown(
-            app: (UInt64(stats.internal_page_count) - UInt64(stats.purgeable_count)) * pageSize,
-            wired: UInt64(stats.wire_count) * pageSize,
-            compressed: UInt64(stats.compressor_page_count) * pageSize,
-            total: total,
-        )
+        var size = MemoryLayout<UInt64>.size
+        guard sysctlbyname("hw.memsize", &total, &size, nil, 0) == 0,
+              size == MemoryLayout<UInt64>.size
+        else { return nil }
+        return MemoryBreakdown(stats: stats, pageSize: UInt64(pageSize), total: total)
     }
 
     // MARK: - Processes
+
+    /// Cumulative user + system time and the sampling instant, both in Mach ticks.
+    struct ProcessCPUTime {
+        let ticks: UInt64
+        let sampledAt: UInt64
+        let startedAt: UInt64
+
+        func percent(since previous: Self) -> Double? {
+            // The PID may have been reused between the two snapshots.
+            guard startedAt == previous.startedAt, sampledAt > previous.sampledAt, ticks >= previous.ticks
+            else { return nil }
+            // The timebase cancels out; 100% represents one fully busy core.
+            return Double(ticks - previous.ticks) / Double(sampledAt - previous.sampledAt) * 100
+        }
+    }
 
     /// Per-process snapshot for the top-N lists.
     struct ProcessInfo {
         var pid: Int32
         var name: String
-        /// user + system time since process start, in nanoseconds.
-        var cpuTicks: UInt64
-        /// Resident memory in bytes.
+        var cpu: ProcessCPUTime
+        /// Physical footprint in bytes, as reported by Activity Monitor.
         var memory: UInt64
     }
 
-    /// All user-visible processes with their task info. This is ~1k
-    /// syscalls — call it off the main thread.
+    /// CPU time and footprint for each readable PID. Call off the main thread.
     static func processInfos() -> [ProcessInfo] {
         let byteSize = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard byteSize > 0 else { return [] }
@@ -122,20 +175,27 @@ enum SystemSampler {
         var infos: [ProcessInfo] = []
         infos.reserveCapacity(Int(filled) / MemoryLayout<pid_t>.stride)
         for pid in pids where pid > 0 {
-            var info = proc_taskinfo()
-            let size = proc_pidinfo(
-                pid,
-                PROC_PIDTASKINFO,
-                0,
-                &info,
-                Int32(MemoryLayout<proc_taskinfo>.stride),
+            if Task.isCancelled {
+                return []
+            }
+            var usage = rusage_info_v0()
+            // libproc takes an opaque pointer to storage for the chosen revision.
+            let result = withUnsafeMutablePointer(to: &usage) { ptr in
+                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                    proc_pid_rusage(pid, RUSAGE_INFO_V0, $0)
+                }
+            }
+            guard result == 0 else { continue }
+            let cpu = ProcessCPUTime(
+                ticks: usage.ri_user_time + usage.ri_system_time,
+                sampledAt: mach_absolute_time(),
+                startedAt: usage.ri_proc_start_abstime,
             )
-            guard size == Int32(MemoryLayout<proc_taskinfo>.stride) else { continue }
             infos.append(ProcessInfo(
                 pid: pid,
                 name: processName(pid),
-                cpuTicks: info.pti_total_user + info.pti_total_system,
-                memory: info.pti_resident_size,
+                cpu: cpu,
+                memory: usage.ri_phys_footprint,
             ))
         }
         return infos

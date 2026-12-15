@@ -114,13 +114,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         cpuItem.bindLabel(to: stats.$cpuUsage) { button, usage in
             guard let button else { return }
-            button.image = StatsGlyphs.makeCPU(
-                fraction: usage,
-                value: "\(Int((usage * 100).rounded()))%",
-            )
+            let value = usage.map { "\(Int(($0 * 100).rounded()))%" } ?? "--"
+            button.image = StatsGlyphs.makeCPU(fraction: usage ?? 0, value: value)
             button.imagePosition = .imageOnly
             button.title = ""
-            button.toolTip = "CPU：\(Int((usage * 100).rounded()))%"
+            button.toolTip = "CPU：\(value)"
         }
         cpuController = cpuItem
 
@@ -130,16 +128,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store: stats,
             content: MemoryPopover(store: stats),
         )
-        memoryItem.bindLabel(to: stats.$memoryUsed.combineLatest(stats.$memoryTotal)) { button, pair in
+        memoryItem.bindLabel(to: stats.$memory) { button, memory in
             guard let button else { return }
-            let (used, total) = pair
             button.image = StatsGlyphs.makeMemory(
-                fraction: Double(used) / Double(max(total, 1)),
-                value: Formatters.bytes(used),
+                fraction: memory?.fraction ?? 0,
+                value: memory.map { Formatters.bytes($0.used) } ?? "--",
             )
             button.imagePosition = .imageOnly
             button.title = ""
-            button.toolTip = "内存：\(Formatters.usagePair(used, max(total, 1)))"
+            button.toolTip = "内存：\(memory.map { Formatters.usagePair($0.used, $0.total) } ?? "--")"
         }
         memoryController = memoryItem
 

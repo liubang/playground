@@ -39,10 +39,8 @@ struct CPUPopover: View, StatsPopoverContent {
             if !store.perCoreUsage.isEmpty {
                 perCoreCard
             }
-            if !store.topCPU.isEmpty {
-                topProcessesCard
-            }
-            StatsFooter()
+            topProcessesCard
+            StatsFooter(cadenceLabel: "整机约 2s · 进程约 4s")
         }
         .padding(12)
         .frame(width: 316)
@@ -53,13 +51,14 @@ struct CPUPopover: View, StatsPopoverContent {
     }
 
     private var usageCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let value = store.cpuUsage.map { "\(Int(($0 * 100).rounded()))%" } ?? "--"
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Label("CPU", systemImage: "cpu")
                     .font(.caption)
                     .foregroundStyle(theme.textSecondary)
                 Spacer()
-                Text("\(Int((store.cpuUsage * 100).rounded()))%")
+                Text(value)
                     .font(.system(.title3, design: .rounded).weight(.semibold))
                     .monospacedDigit()
                     .contentTransition(.numericText())
@@ -70,7 +69,7 @@ struct CPUPopover: View, StatsPopoverContent {
                 yLabel: { "\(Int($0 * 100))" },
                 xLabels: chartTimeLabels(count: store.cpuHistory.count),
                 accessibilityLabel: "CPU 使用率趋势图",
-                accessibilityValue: "当前 \(Int((store.cpuUsage * 100).rounded()))%",
+                accessibilityValue: store.cpuUsage == nil ? "正在采样" : "当前 \(value)",
             )
         }
         .cardStyle()
@@ -101,12 +100,14 @@ struct CPUPopover: View, StatsPopoverContent {
     }
 
     private var topProcessesCard: some View {
-        TopProcessesCard(
+        let processes = store.topCPU ?? []
+        return TopProcessesCard(
             title: "CPU 占用 TOP 10",
-            processes: store.topCPU,
+            processes: processes,
             valueColor: theme.accent,
             valueText: { Formatters.percent($0.cpuPercent) },
-            valueRatio: { $0.cpuPercent / max(store.topCPU.first?.cpuPercent ?? 1, 1) },
+            valueRatio: { $0.cpuPercent / (processes.first?.cpuPercent ?? 1) },
+            emptyMessage: store.topCPU == nil ? "正在采样进程…" : "本次未测得进程 CPU 占用",
         )
     }
 }
@@ -124,11 +125,13 @@ struct MemoryPopover: View, StatsPopoverContent {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             usageCard
-            breakdownCard
+            if let memory = store.memory {
+                breakdownCard(memory)
+            }
             if !store.topMemory.isEmpty {
                 topProcessesCard
             }
-            StatsFooter()
+            StatsFooter(cadenceLabel: "内存约 2s · 进程约 4s")
         }
         .padding(12)
         .frame(width: 316)
@@ -138,58 +141,47 @@ struct MemoryPopover: View, StatsPopoverContent {
         .preferredColorScheme(pinnedColorScheme)
     }
 
-    private var fraction: Double {
-        Double(store.memoryUsed) / Double(store.memoryTotal)
-    }
-
     private var usageCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let memory = store.memory
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Label("内存", systemImage: "memorychip")
                     .font(.caption)
                     .foregroundStyle(theme.textSecondary)
                 Spacer()
-                Text(Formatters.usagePair(store.memoryUsed, store.memoryTotal))
+                Text(memory.map { Formatters.usagePair($0.used, $0.total) } ?? "--")
                     .font(.system(.callout, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(theme.textPrimary)
             }
-            // Stacked segments matching the breakdown card's dots
-            // one-to-one: app (aqua), wired (accent), compressed
-            // (orange), and whatever "used" remains unattributed.
-            GeometryReader { geo in
-                let total = Double(max(store.memoryTotal, 1))
-                let widths = [
-                    Double(store.memoryApp) / total,
-                    Double(store.memoryWired) / total,
-                    Double(store.memoryCompressed) / total,
-                ]
-                let colors = [theme.aqua, theme.accent, theme.orange]
-                let used = min(widths.reduce(0, +), fraction)
-                HStack(spacing: 0) {
-                    ForEach(0 ..< 3, id: \.self) { index in
-                        Rectangle()
-                            .fill(colors[index])
-                            .frame(width: geo.size.width * widths[index])
+            if let memory {
+                GeometryReader { geo in
+                    let segments = [memory.app, memory.wired, memory.compressed]
+                    let colors = [theme.aqua, theme.accent, theme.orange]
+                    HStack(spacing: 0) {
+                        ForEach(segments.indices, id: \.self) { index in
+                            let fraction = Double(segments[index]) / Double(memory.total)
+                            Rectangle()
+                                .fill(colors[index])
+                                .frame(width: geo.size.width * fraction)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Rectangle()
-                        .fill(theme.textSecondary.opacity(0.35))
-                        .frame(width: geo.size.width * max(0, fraction - used))
+                    .background(theme.background)
+                    .clipShape(Capsule())
                 }
-                .clipShape(Capsule())
-                .background(Capsule().fill(theme.background))
+                .frame(height: 5)
+                .animation(.easeInOut(duration: 0.3), value: memory.fraction)
             }
-            .frame(height: 5)
-            .animation(.easeInOut(duration: 0.3), value: fraction)
         }
         .cardStyle()
     }
 
-    private var breakdownCard: some View {
+    private func breakdownCard(_ memory: SystemSampler.MemoryBreakdown) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            breakdownRow("应用内存", value: store.memoryApp, color: theme.aqua)
-            breakdownRow("固定内存", value: store.memoryWired, color: theme.accent)
-            breakdownRow("被压缩", value: store.memoryCompressed, color: theme.orange)
+            breakdownRow("应用内存", value: memory.app, color: theme.aqua)
+            breakdownRow("固定内存", value: memory.wired, color: theme.accent)
+            breakdownRow("被压缩", value: memory.compressed, color: theme.orange)
         }
         .cardStyle()
     }
@@ -529,6 +521,7 @@ private struct TopProcessesCard: View {
     let valueText: (ProcessSample) -> String
     /// 0...1 fill ratio for the proportion bar.
     let valueRatio: (ProcessSample) -> Double
+    var emptyMessage: String?
 
     @Environment(\.theme) private var theme
 
@@ -537,6 +530,11 @@ private struct TopProcessesCard: View {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(theme.textSecondary)
+            if processes.isEmpty, let emptyMessage {
+                Text(emptyMessage)
+                    .font(.caption)
+                    .foregroundStyle(theme.textSecondary)
+            }
             ForEach(processes) { process in
                 HStack(spacing: 8) {
                     Text(process.name)
