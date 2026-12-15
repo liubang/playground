@@ -1,6 +1,7 @@
 import AppKit
 import CoreText
 import Foundation
+import NaturalLanguage
 import Security
 
 enum TranslationProvider: String, CaseIterable, Sendable {
@@ -46,18 +47,24 @@ enum TranslationTarget: String, CaseIterable, Sendable {
         }
     }
 
-    var instruction: String {
+    var languageNames: (english: String, chinese: String)? {
         switch self {
-        case .automatic:
-            "If the source is primarily Chinese, translate it into English. Otherwise translate it into Simplified Chinese."
-        case .chinese: "Translate the source into Simplified Chinese."
-        case .english: "Translate the source into English."
-        case .japanese: "Translate the source into Japanese."
-        case .korean: "Translate the source into Korean."
-        case .french: "Translate the source into French."
-        case .german: "Translate the source into German."
-        case .spanish: "Translate the source into Spanish."
+        case .automatic: nil
+        case .chinese: ("Simplified Chinese", "简体中文")
+        case .english: ("English", "英语")
+        case .japanese: ("Japanese", "日语")
+        case .korean: ("Korean", "韩语")
+        case .french: ("French", "法语")
+        case .german: ("German", "德语")
+        case .spanish: ("Spanish", "西班牙语")
         }
+    }
+
+    var instruction: String {
+        if let languageNames {
+            return "Translate the source into \(languageNames.english)."
+        }
+        return "If the source is primarily Chinese, translate it into English. Otherwise translate it into Simplified Chinese."
     }
 }
 
@@ -78,6 +85,7 @@ enum TranslationError: LocalizedError {
     case transport(String)
     case httpError(Int, String)
     case malformedResponse
+    case outputTruncated
     case formatProtectionFailed
     case keychain(OSStatus)
 
@@ -94,6 +102,7 @@ enum TranslationError: LocalizedError {
         case let .transport(detail): "翻译请求失败：\(detail)"
         case let .httpError(status, detail): "翻译服务返回 HTTP \(status)：\(detail)"
         case .malformedResponse: "翻译服务返回格式无效"
+        case .outputTruncated: "译文超过长度上限，未使用不完整结果"
         case .formatProtectionFailed: "翻译结果破坏了 Markdown 表格结构，已保留原文"
         case let .keychain(status): "API Key 钥匙串操作失败（\(status)）"
         }
@@ -173,8 +182,47 @@ enum TranslationAPIKeyStore {
     }
 }
 
-private enum TranslationPrompt {
-    static func system(target: TranslationTarget, protected: Bool) -> String {
+enum TranslationPrompt: Sendable {
+    case standard
+    case qwen3
+    case hyMT(chineseSource: Bool)
+
+    func messages(text: String, target: TranslationTarget, protected: Bool) -> [[String: String]] {
+        switch self {
+        case let .hyMT(chineseSource):
+            let names = target.languageNames ?? (chineseSource ? ("English", "英语") : ("Simplified Chinese", "简体中文"))
+            let instruction: String
+            if protected {
+                instruction = "Translate only the text fields in the following JSON array into \(names.english). Return only the JSON array, preserving the same indices, order and keys. Do not add any fields or explanations."
+            } else if chineseSource {
+                instruction = "将以下文本翻译为\(names.chinese)，注意只需要输出翻译后的结果，不要额外解释："
+            } else {
+                instruction = "Translate the following text into \(names.english). Note that you should only output the translated result without any additional explanation:"
+            }
+            return [["role": "user", "content": instruction + "\n\n" + text]]
+        case .standard, .qwen3:
+            let userText = if case .qwen3 = self { "/no_think\n" + text } else { text }
+            return [
+                ["role": "system", "content": Self.system(target: target, protected: protected)],
+                ["role": "user", "content": userText],
+            ]
+        }
+    }
+
+    static func isPrimarilyChinese(_ source: String) -> Bool {
+        let sample = String(source.prefix(2048)).replacingOccurrences(
+            of: #"https?://\S+"#, with: " ", options: [.caseInsensitive, .regularExpression],
+        )
+        guard sample.range(of: #"\p{Han}"#, options: .regularExpression) != nil else { return false }
+        switch NLLanguageRecognizer.dominantLanguage(for: sample) {
+        case .simplifiedChinese, .traditionalChinese: return true
+        case nil, .undetermined:
+            return sample.range(of: #"[\p{Hiragana}\p{Katakana}\p{Hangul}]"#, options: .regularExpression) == nil
+        default: return false
+        }
+    }
+
+    private static func system(target: TranslationTarget, protected: Bool) -> String {
         var prompt = """
         You are a professional translation engine. \(target.instruction)
         Return only the translation, without explanations, notes, or Markdown code fences.
@@ -200,6 +248,50 @@ struct OpenAICompatibleTranslationClient: Sendable {
     let model: String
     let apiKey: String
     let timeout: TimeInterval
+    private let prompt: TranslationPrompt
+
+    init(baseURL: URL, model: String, apiKey: String, timeout: TimeInterval, prompt: TranslationPrompt = .standard) {
+        self.baseURL = baseURL
+        self.model = model
+        self.apiKey = apiKey
+        self.timeout = timeout
+        self.prompt = prompt
+    }
+
+    struct LocalModel: Decodable {
+        let id: String
+        let architecture: String?
+
+        func prompt(for source: String) -> TranslationPrompt {
+            switch architecture {
+            case "hunyuan-dense": .hyMT(chineseSource: TranslationPrompt.isPrimarilyChinese(source))
+            case "qwen3": .qwen3
+            // Older mllm servers provided the model ID but no architecture.
+            case nil where id.localizedCaseInsensitiveContains("qwen3"): .qwen3
+            default: .standard
+            }
+        }
+    }
+
+    private struct LocalModelList: Decodable {
+        let data: [LocalModel]
+    }
+
+    static func local(baseURL: URL, source: String) async throws -> Self {
+        var request = URLRequest(url: baseURL.appendingPathComponent("v1/models"))
+        request.timeoutInterval = 5
+        let (data, response) = try await send(request)
+        let model = try localModel(data: data, response: response)
+        return Self(baseURL: baseURL, model: model.id, apiKey: "", timeout: 300, prompt: model.prompt(for: source))
+    }
+
+    static func localModel(data: Data, response: URLResponse) throws -> LocalModel {
+        try checkStatus(data: data, response: response)
+        guard let list = try? JSONDecoder().decode(LocalModelList.self, from: data),
+              list.data.count == 1, let model = list.data.first, !model.id.isEmpty
+        else { throw TranslationError.malformedResponse }
+        return model
+    }
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -216,17 +308,14 @@ struct OpenAICompatibleTranslationClient: Sendable {
         min(4096, max(128, text.count + text.count / 2 + 64))
     }
 
-    static func userContent(_ text: String, disableThinking: Bool) -> String {
-        disableThinking ? "/no_think\n" + text : text
+    func translate(text: String, target: TranslationTarget, protected: Bool) async throws -> String {
+        let request = try makeRequest(text: text, target: target, protected: protected)
+        let (data, response) = try await Self.send(request)
+        return try Self.parse(data: data, response: response, protected: protected)
     }
 
-    func translate(
-        text: String,
-        target: TranslationTarget,
-        protected: Bool,
-        disableThinking: Bool = false,
-    ) async throws -> String {
-        var request = URLRequest(url: endpoint())
+    func makeRequest(text: String, target: TranslationTarget, protected: Bool) throws -> URLRequest {
+        var request = URLRequest(url: Self.endpoint(for: baseURL))
         request.httpMethod = "POST"
         request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -236,19 +325,17 @@ struct OpenAICompatibleTranslationClient: Sendable {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "model": model,
-            "messages": [
-                ["role": "system", "content": TranslationPrompt.system(target: target, protected: protected)],
-                ["role": "user", "content": Self.userContent(text, disableThinking: disableThinking)],
-            ],
+            "messages": prompt.messages(text: text, target: target, protected: protected),
             "temperature": 0,
             "max_tokens": Self.maxTokens(for: text),
             "stream": false,
         ])
+        return request
+    }
 
-        let data: Data
-        let response: URLResponse
+    private static func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
         do {
-            (data, response) = try await Self.session.data(for: request)
+            return try await session.data(for: request)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -257,22 +344,28 @@ struct OpenAICompatibleTranslationClient: Sendable {
             }
             throw TranslationError.transport(error.localizedDescription)
         }
-
-        return try Self.parse(data: data, response: response)
     }
 
-    static func parse(data: Data, response: URLResponse) throws -> String {
+    private static func checkStatus(data: Data, response: URLResponse) throws {
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         guard status == 200 else {
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             let message = (object?["error"] as? [String: Any])?["message"] as? String
                 ?? String(data: data, encoding: .utf8).map { String($0.prefix(300)) }
                 ?? "未知错误"
             throw TranslationError.httpError(status, message)
         }
-        guard let choices = object?["choices"] as? [[String: Any]],
-              let message = choices.first?["message"] as? [String: Any],
-              let content = message["content"] as? String
+    }
+
+    static func parse(data: Data, response: URLResponse, protected: Bool = false) throws -> String {
+        try checkStatus(data: data, response: response)
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = object["choices"] as? [[String: Any]], let choice = choices.first
+        else { throw TranslationError.malformedResponse }
+        if choice["finish_reason"] as? String == "length" {
+            throw protected ? TranslationError.formatProtectionFailed : TranslationError.outputTruncated
+        }
+        guard let message = choice["message"] as? [String: Any], let content = message["content"] as? String
         else { throw TranslationError.malformedResponse }
         let cleaned = TranslationOutput.clean(content)
         guard !cleaned.isEmpty else { throw TranslationError.emptyResult }
@@ -289,11 +382,9 @@ struct OpenAICompatibleTranslationClient: Sendable {
         }
         return baseURL.appendingPathComponent("v1/chat/completions")
     }
-
-    private func endpoint() -> URL {
-        Self.endpoint(for: baseURL)
-    }
 }
+
+extension OpenAICompatibleTranslationClient: TranslationEngine {}
 
 private enum TranslationOutput {
     static func clean(_ text: String) -> String {
@@ -382,7 +473,7 @@ struct TranslationProtection {
         let items = segments.enumerated().map { index, segment in
             ["index": index, "text": segment.text]
         }
-        let data = try! JSONSerialization.data(withJSONObject: items)
+        let data = try! JSONSerialization.data(withJSONObject: items, options: [.sortedKeys, .withoutEscapingSlashes])
         return TranslationProtection(
             template: template,
             segments: segments,
@@ -415,8 +506,9 @@ struct TranslationProtection {
         else { throw TranslationError.formatProtectionFailed }
 
         let translations = try items.enumerated().map { position, item in
-            guard let index = item["index"] as? Int,
-                  index == position,
+            guard item.count == 2,
+                  let index = item["index"] as? NSNumber,
+                  CFGetTypeID(index) != CFBooleanGetTypeID(), index == NSNumber(value: position),
                   let text = item["text"] as? String
             else { throw TranslationError.formatProtectionFailed }
             return text
@@ -489,7 +581,7 @@ final class OpenAICompatibleTranslationEngine: TranslationEngine {
 }
 
 @MainActor
-final class MllmTranslationEngine: TranslationEngine {
+final class MllmTranslationEngine {
     static let shared = MllmTranslationEngine()
     /// Translation prompts are bounded to small OCR chunks. Keeping the OCR
     /// server's 8192-token reservation here would waste 288 MiB of FP32 KV
@@ -551,12 +643,9 @@ final class MllmTranslationEngine: TranslationEngine {
                 guard !Task.isCancelled, activeRequestCount == 0 else { return }
                 activeRequestCount += 1
                 defer { requestDidFinish() }
-                _ = try await client().translate(
-                    text: "Hello",
-                    target: target,
-                    protected: false,
-                    disableThinking: Self.disablesThinking(model: model),
-                )
+                let source = "Hello"
+                let client = try await OpenAICompatibleTranslationClient.local(baseURL: server.baseURL, source: source)
+                _ = try await client.translate(text: source, target: target, protected: false)
                 warmedModel = model
                 warmedTarget = target
             } catch {
@@ -578,7 +667,12 @@ final class MllmTranslationEngine: TranslationEngine {
         server.terminate()
     }
 
-    func translate(text: String, target: TranslationTarget, protected: Bool) async throws -> String {
+    /// Negotiate the running model once per OCR job, then reuse its request profile for every chunk.
+    func withClient<T>(
+        source: String,
+        target: TranslationTarget,
+        _ perform: (OpenAICompatibleTranslationClient) async throws -> T,
+    ) async throws -> T {
         idleTask?.cancel()
         idleTask = nil
         // A real request has priority over the opportunistic tiny completion;
@@ -588,15 +682,16 @@ final class MllmTranslationEngine: TranslationEngine {
         defer { requestDidFinish() }
         let model = try Self.resolveModel()
         try await ensureServer(model: model)
-        let translated = try await client().translate(
-            text: text,
-            target: target,
-            protected: protected,
-            disableThinking: Self.disablesThinking(model: model),
-        )
-        warmedModel = model
-        warmedTarget = target
-        return translated
+        do {
+            let client = try await OpenAICompatibleTranslationClient.local(baseURL: server.baseURL, source: source)
+            let translated = try await perform(client)
+            warmedModel = model
+            warmedTarget = target
+            return translated
+        } catch let error as TranslationError {
+            if case .transport = error { server.noteTransportFailure() }
+            throw error
+        }
     }
 
     private func ensureServer(model: String) async throws {
@@ -615,48 +710,47 @@ final class MllmTranslationEngine: TranslationEngine {
         }
     }
 
-    private func client() -> OpenAICompatibleTranslationClient {
-        OpenAICompatibleTranslationClient(
-            baseURL: URL(string: "http://127.0.0.1:8311")!,
-            model: "local-translation",
-            apiKey: "",
-            timeout: 300,
-        )
-    }
-
-    private static func disablesThinking(model: String) -> Bool {
-        URL(fileURLWithPath: model).lastPathComponent.localizedCaseInsensitiveContains("qwen3")
-    }
-
     static func resolveModel() throws -> String {
-        let settings = Settings.shared
-        let configured = settings.translationModelPath
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        let directories = ["Library/Application Support/AuraShot/models", "Models", "models"]
+            .map { home.appendingPathComponent($0) }
+        return try resolveModel(configured: Settings.shared.translationModelPath, directories: directories)
+    }
+
+    nonisolated static func resolveModel(configured: String, directories: [URL]) throws -> String {
+        func isModel(_ url: URL) -> Bool {
+            guard url.pathExtension.lowercased() == "gguf",
+                  !url.deletingPathExtension().lastPathComponent.lowercased().hasSuffix("-mmproj"),
+                  FileManager.default.isReadableFile(atPath: url.path)
+            else { return false }
+            let resolved = url.resolvingSymlinksInPath()
+            return (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }
+
         if !configured.isEmpty {
-            guard FileManager.default.fileExists(atPath: configured) else {
-                throw TranslationError.missingModel(configured)
-            }
+            guard isModel(URL(fileURLWithPath: configured)) else { throw TranslationError.missingModel(configured) }
             return configured
         }
-        let directories = [
-            URL(fileURLWithPath: NSHomeDirectory())
-                .appendingPathComponent("Library/Application Support/AuraShot/models/qwen2.5-3b-instruct"),
-            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Models/qwen2.5-3b-instruct"),
-            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("models/qwen2.5-3b-instruct"),
-        ]
+        let recommended = "Hy-MT3-1.8B-Q8_0.gguf"
         for directory in directories {
-            let files = (try? FileManager.default.contentsOfDirectory(
-                at: directory,
-                includingPropertiesForKeys: nil,
-            )) ?? []
-            let models = files.filter { $0.pathExtension == "gguf" }.sorted {
-                $0.lastPathComponent.localizedCaseInsensitiveContains("q8_0")
-                    && !$1.lastPathComponent.localizedCaseInsensitiveContains("q8_0")
-            }
-            if let model = models.first {
-                return model.path
+            for location in [directory.appendingPathComponent("hy-mt3-1.8b"), directory] {
+                let candidate = location.appendingPathComponent(recommended)
+                if isModel(candidate) { return candidate.path }
             }
         }
-        throw TranslationError.missingModel("请在设置中选择 Qwen2.5/Qwen3 Instruct 的 Q4_0 或 Q8_0 GGUF 文件")
+        for directory in directories {
+            let location = directory.appendingPathComponent("qwen2.5-3b-instruct")
+            let files = (try? FileManager.default.contentsOfDirectory(at: location, includingPropertiesForKeys: nil)) ?? []
+            let models = files.filter(isModel).sorted { lhs, rhs in
+                let a = lhs.lastPathComponent
+                let b = rhs.lastPathComponent
+                let aIsQ8 = a.localizedCaseInsensitiveContains("q8_0")
+                let bIsQ8 = b.localizedCaseInsensitiveContains("q8_0")
+                return aIsQ8 == bIsQ8 ? a < b : aIsQ8
+            }
+            if let model = models.first { return model.path }
+        }
+        throw TranslationError.missingModel("请在设置中选择 \(recommended) 或 Qwen2.5/Qwen3 Instruct 的 GGUF 文件")
     }
 
     private func scheduleIdleShutdown() {
@@ -706,14 +800,18 @@ enum TranslationService {
         kind: TranslationContentKind,
         provider: TranslationProvider,
     ) async throws -> String {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw TranslationError.emptyInput
+        let protection = try prepare(text, kind: kind)
+        if let protection, !protection.hasTranslatableSegments { return text }
+        switch provider {
+        case .local:
+            return try await MllmTranslationEngine.shared.withClient(source: text, target: target) { client in
+                try await translatePrepared(text, target: target, protection: protection, engine: client)
+            }
+        case .openAICompatible:
+            return try await translatePrepared(
+                text, target: target, protection: protection, engine: OpenAICompatibleTranslationEngine(),
+            )
         }
-        let engine: any TranslationEngine = switch provider {
-        case .local: MllmTranslationEngine.shared
-        case .openAICompatible: OpenAICompatibleTranslationEngine()
-        }
-        return try await translate(text, target: target, kind: kind, engine: engine)
     }
 
     static func translate(
@@ -722,10 +820,23 @@ enum TranslationService {
         kind: TranslationContentKind,
         engine: any TranslationEngine,
     ) async throws -> String {
+        try await translatePrepared(text, target: target, protection: prepare(text, kind: kind), engine: engine)
+    }
+
+    private static func prepare(_ text: String, kind: TranslationContentKind) throws -> TranslationProtection? {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TranslationError.emptyInput
         }
-        if kind == .plainText {
+        return kind == .markdownTable ? TranslationProtection.make(text, kind: kind) : nil
+    }
+
+    private static func translatePrepared(
+        _ text: String,
+        target: TranslationTarget,
+        protection: TranslationProtection?,
+        engine: any TranslationEngine,
+    ) async throws -> String {
+        guard let protection else {
             var output = ""
             for chunk in contextBoundedChunks(text) {
                 try Task.checkCancellation()
@@ -737,7 +848,6 @@ enum TranslationService {
         // Keep the complete structural template local. Batch only extracted
         // text segments, sizing each request from its actual JSON payload so
         // index/escaping overhead cannot exceed the local context budget.
-        let protection = TranslationProtection.make(text, kind: kind)
         guard protection.hasTranslatableSegments else { return text }
         var translations: [String] = []
         var group: [String] = []

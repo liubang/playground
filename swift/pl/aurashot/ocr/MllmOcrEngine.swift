@@ -89,7 +89,7 @@ final class MllmServerClient: @unchecked Sendable {
         lock.unlock()
     }
 
-    private let baseURL: URL
+    let baseURL: URL
     private let port: Int
     private let logName: String
     let contextSize: Int

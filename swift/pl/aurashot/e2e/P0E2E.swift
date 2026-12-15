@@ -748,16 +748,11 @@
                 throw failure("选区译文复制不完整：\(selectionClipboard)")
             }
 
-            let compatibleTranslation = try await OpenAICompatibleTranslationClient(
-                baseURL: URL(string: "http://127.0.0.1:8311/v1")!,
-                model: "local-translation",
-                apiKey: "e2e-not-a-secret",
-                timeout: 120,
-            ).translate(
-                text: "AuraShot protects privacy.",
-                target: .chinese,
-                protected: false,
+            let source = "AuraShot protects privacy."
+            let client = try await OpenAICompatibleTranslationClient.local(
+                baseURL: MllmServerClient.translation.baseURL, source: source,
             )
+            let compatibleTranslation = try await client.translate(text: source, target: .chinese, protected: false)
             guard compatibleTranslation.range(
                 of: "[\u{4e00}-\u{9fff}]",
                 options: .regularExpression,

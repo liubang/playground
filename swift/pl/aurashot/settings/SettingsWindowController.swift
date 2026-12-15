@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 /// The preferences window: hotkey recorders, save folder, auto-save
 /// toggle and the filename pattern (with a live example preview).
@@ -222,7 +223,11 @@ final class SettingsWindowController: NSObject {
         let translationModelButton = NSButton(
             title: "选择…", target: self, action: #selector(chooseTranslationModel),
         )
-        let translationModelRow = NSStackView(views: [translationModelLabel, translationModelButton])
+        let automaticTranslationModel = NSButton(
+            title: "自动", target: self, action: #selector(useAutomaticTranslationModel),
+        )
+        automaticTranslationModel.toolTip = "自动优先使用已安装的 Hy-MT3-1.8B Q8_0"
+        let translationModelRow = NSStackView(views: [translationModelLabel, translationModelButton, automaticTranslationModel])
         translationModelRow.orientation = .horizontal
         translationModelRow.alignment = .firstBaseline
         translationModelRow.spacing = 8
@@ -356,9 +361,7 @@ final class SettingsWindowController: NSObject {
         translationProviderPopup?.selectItem(
             at: TranslationProvider.allCases.firstIndex(of: settings.translationProvider) ?? 0,
         )
-        translationModelLabel?.stringValue = settings.translationModelPath.isEmpty
-            ? (try? MllmTranslationEngine.resolveModel()) ?? "未选择，请点击“选择…”指定 GGUF 模型"
-            : settings.translationModelPath
+        updateTranslationModelLabel()
         openAIBaseURLField?.stringValue = settings.openAIBaseURL
         openAIModelField?.stringValue = settings.openAIModel
         translationAPIKeyField?.stringValue = ""
@@ -572,11 +575,34 @@ final class SettingsWindowController: NSObject {
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory())
+        panel.allowedContentTypes = [UTType(filenameExtension: "gguf") ?? .data]
+        panel.directoryURL = (try? MllmTranslationEngine.resolveModel()).map {
+            URL(fileURLWithPath: $0).deletingLastPathComponent()
+        } ?? FileManager.default.homeDirectoryForCurrentUser
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
+            MllmTranslationEngine.shared.cancelPrewarm()
             Settings.shared.translationModelPath = url.path
-            self?.translationModelLabel?.stringValue = url.path
+            self?.updateTranslationModelLabel()
+        }
+    }
+
+    @objc private func useAutomaticTranslationModel() {
+        MllmTranslationEngine.shared.cancelPrewarm()
+        Settings.shared.translationModelPath = ""
+        updateTranslationModelLabel()
+    }
+
+    private func updateTranslationModelLabel() {
+        let configured = Settings.shared.translationModelPath
+        let path = configured.isEmpty ? (try? MllmTranslationEngine.resolveModel()) : configured
+        if let path {
+            let model = URL(fileURLWithPath: path).lastPathComponent
+            translationModelLabel?.stringValue = configured.isEmpty ? "自动：\(model)" : model
+            translationModelLabel?.toolTip = path
+        } else {
+            translationModelLabel?.stringValue = "未找到 Hy-MT3 或 Qwen 模型"
+            translationModelLabel?.toolTip = "请选择本地 GGUF 模型文件"
         }
     }
 

@@ -1249,12 +1249,18 @@ final class TranslationEngineTests: XCTestCase {
         extra.append(["index": validItems.count, "text": "Extra"])
         var injectedStructure = validItems
         injectedStructure[0]["text"] = "Bad\n| --- |"
+        var extraKey = validItems
+        extraKey[0]["note"] = "unexpected"
+        var booleanIndex = validItems
+        booleanIndex[0]["index"] = false
         let invalidResults = [
             encode(missing),
             encode(duplicated),
             encode(reordered),
             encode(extra),
             encode(injectedStructure),
+            encode(extraKey),
+            encode(booleanIndex),
             "not json",
         ]
         for result in invalidResults {
@@ -1266,11 +1272,85 @@ final class TranslationEngineTests: XCTestCase {
         }
     }
 
-    func testTranslationRequestBoundsOutputAndControlsThinking() {
+    func testTranslationRequestBoundsOutputAndControlsThinking() throws {
         XCTAssertEqual(OpenAICompatibleTranslationClient.maxTokens(for: "Hello"), 128)
         XCTAssertEqual(OpenAICompatibleTranslationClient.maxTokens(for: String(repeating: "x", count: 5000)), 4096)
-        XCTAssertEqual(OpenAICompatibleTranslationClient.userContent("Hello", disableThinking: false), "Hello")
-        XCTAssertEqual(OpenAICompatibleTranslationClient.userContent("Hello", disableThinking: true), "/no_think\nHello")
+        let cases: [(String, String)] = [
+            (#"{"data":[{"id":"qwen3-renamed","architecture":"qwen2"}]}"#, "Hello"),
+            (#"{"data":[{"id":"alias","architecture":"qwen3"}]}"#, "/no_think\nHello"),
+            (#"{"data":[{"id":"Qwen3-Q8_0"}]}"#, "/no_think\nHello"),
+            (#"{"data":[{"id":"Hy-MT3-1.8B-Q8_0"}]}"#, "Hello"),
+        ]
+        for (json, expected) in cases {
+            let model = try OpenAICompatibleTranslationClient.localModel(data: jsonData(json), response: response(200))
+            let messages = model.prompt(for: "Hello").messages(text: "Hello", target: .automatic, protected: false)
+            XCTAssertEqual(messages.compactMap { $0["role"] }, ["system", "user"])
+            XCTAssertEqual(messages.last?["content"], expected)
+        }
+        XCTAssertThrowsError(try OpenAICompatibleTranslationClient.localModel(
+            data: jsonData(#"{"data":[{"id":"one"},{"id":"two"}]}"#), response: response(200),
+        ))
+    }
+
+    func testHyMTUsesOneUserMessageAndPinsAutomaticDirectionAcrossChunks() throws {
+        let model = try OpenAICompatibleTranslationClient.localModel(
+            data: jsonData(#"{"data":[{"id":"renamed.gguf","architecture":"hunyuan-dense"}]}"#),
+            response: response(200),
+        )
+        let source = "https://example.com/status\n请勿在恢复完成前重启设备。"
+        let client = OpenAICompatibleTranslationClient(
+            baseURL: URL(string: "http://127.0.0.1:8311")!, model: model.id, apiKey: "", timeout: 120,
+            prompt: model.prompt(for: source),
+        )
+        let request = try client.makeRequest(text: "worker-17", target: .automatic, protected: false)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "renamed.gguf")
+        XCTAssertEqual(body["messages"] as? [[String: String]], [[
+            "role": "user", "content": "将以下文本翻译为英语，注意只需要输出翻译后的结果，不要额外解释：\n\nworker-17",
+        ]])
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        let japanese = model.prompt(for: "端末の電源を切らないでください。")
+        XCTAssertEqual(japanese.messages(text: "端末", target: .automatic, protected: false), [[
+            "role": "user",
+            "content": "Translate the following text into Simplified Chinese. Note that you should only output the translated result without any additional explanation:\n\n端末",
+        ]])
+        let payload = #"[{"index":0,"text":"Status"}]"#
+        let protected = model.prompt(for: source).messages(text: payload, target: .japanese, protected: true)
+        XCTAssertEqual(protected.compactMap { $0["role"] }, ["user"])
+        XCTAssertTrue(protected.first?["content"]?.contains("JSON array into Japanese.") == true)
+        XCTAssertTrue(protected.first?["content"]?.hasSuffix("\n\n" + payload) == true)
+    }
+
+    func testDefaultTranslationModelPrefersHyMTAndKeepsExplicitOverride() throws {
+        // Directory enumeration can return /private/var for a file under /var.
+        func fileIdentifier(_ url: URL) throws -> NSObject {
+            let values = try url.resourceValues(forKeys: [.fileResourceIdentifierKey])
+            return try XCTUnwrap(values.fileResourceIdentifier as? NSObject)
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let preferred = root.appendingPathComponent("preferred")
+        let fallback = root.appendingPathComponent("fallback")
+        let qwenDir = preferred.appendingPathComponent("qwen2.5-3b-instruct")
+        let hyDir = fallback.appendingPathComponent("hy-mt3-1.8b")
+        let hy = hyDir.appendingPathComponent("Hy-MT3-1.8B-Q8_0.gguf")
+        let q4 = qwenDir.appendingPathComponent("qwen-Q4_0.gguf")
+        let q8 = qwenDir.appendingPathComponent("qwen-Q8_0.gguf")
+        defer { try? FileManager.default.removeItem(at: root) }
+        for dir in [qwenDir, hyDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        for model in [q4, q8, qwenDir.appendingPathComponent("a-Q8_0-mmproj.gguf")] {
+            try Data().write(to: model)
+        }
+        let dirs = [preferred, fallback]
+        let defaultQwen = try MllmTranslationEngine.resolveModel(configured: "", directories: dirs)
+        XCTAssertEqual(try fileIdentifier(URL(fileURLWithPath: defaultQwen)), try fileIdentifier(q8))
+        try Data().write(to: hy)
+        let defaultHy = try MllmTranslationEngine.resolveModel(configured: "", directories: dirs)
+        XCTAssertEqual(try fileIdentifier(URL(fileURLWithPath: defaultHy)), try fileIdentifier(hy))
+        XCTAssertEqual(try MllmTranslationEngine.resolveModel(configured: q4.path, directories: dirs), q4.path)
+        XCTAssertThrowsError(try MllmTranslationEngine.resolveModel(configured: root.path, directories: dirs))
     }
 
     func testTranslationPrewarmPolicyAndContextBudget() {
@@ -1289,22 +1369,13 @@ final class TranslationEngineTests: XCTestCase {
     }
 
     func testRealLocalTranslationPipeline() async throws {
-        guard let value = ProcessInfo.processInfo.environment["AURASHOT_TEST_TRANSLATION_URL"],
-              let baseURL = URL(string: value)
-        else {
-            throw XCTSkip("Set AURASHOT_TEST_TRANSLATION_URL to run against a real mllm server")
+        guard let value = ProcessInfo.processInfo.environment["AURASHOT_TEST_TRANSLATION_URL"] else {
+            throw XCTSkip("Set AURASHOT_TEST_TRANSLATION_URL to the origin of a real mllm server")
         }
-        let client = OpenAICompatibleTranslationClient(
-            baseURL: baseURL,
-            model: "local-translation",
-            apiKey: "e2e-not-a-secret",
-            timeout: 120,
-        )
-        let plain = try await client.translate(
-            text: "本地推理引擎需要降低内存带宽开销，并避免每个令牌都同步 GPU。",
-            target: .english,
-            protected: false,
-        )
+        let baseURL = try XCTUnwrap(URL(string: value))
+        let source = "本地推理引擎需要降低内存带宽开销，并避免每个令牌都同步 GPU。"
+        let client = try await OpenAICompatibleTranslationClient.local(baseURL: baseURL, source: source)
+        let plain = try await client.translate(text: source, target: .english, protected: false)
         XCTAssertTrue(plain.range(of: "memory", options: .caseInsensitive) != nil, plain)
         XCTAssertTrue(plain.contains("GPU"), plain)
 
@@ -1322,21 +1393,15 @@ final class TranslationEngineTests: XCTestCase {
         XCTAssertTrue(table.contains("42"), table)
         XCTAssertFalse(table.contains("[[AT"), table)
 
-        let chinese = try await client.translate(
-            text: "AuraShot protects privacy.",
-            target: .chinese,
-            protected: false,
-        )
+        let english = "AuraShot protects privacy."
+        let englishClient = try await OpenAICompatibleTranslationClient.local(baseURL: baseURL, source: english)
+        let chinese = try await englishClient.translate(text: english, target: .automatic, protected: false)
         XCTAssertTrue(chinese.range(of: "[\u{4e00}-\u{9fff}]", options: .regularExpression) != nil, chinese)
 
         // A maximal production chunk must not trip the engine's strict
         // prompt + max_tokens context check (unlike the abandoned 2048 budget).
-        let longChunk = String(repeating: "汉", count: 1200)
-        let longTranslation = try await client.translate(
-            text: longChunk,
-            target: .english,
-            protected: false,
-        )
+        let longChunk = String(repeating: "同步完成后请检查备份状态。", count: 92)
+        let longTranslation = try await client.translate(text: longChunk, target: .english, protected: false)
         XCTAssertFalse(longTranslation.isEmpty)
     }
 
@@ -1561,6 +1626,18 @@ final class TranslationEngineTests: XCTestCase {
             try OpenAICompatibleTranslationClient.parse(data: fence, response: response(200)),
             "Hello, world",
         )
+    }
+
+    func testOpenAICompatibleResponseRejectsTruncatedTranslation() {
+        let data = jsonData(#"{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}"#)
+        XCTAssertThrowsError(try OpenAICompatibleTranslationClient.parse(data: data, response: response(200))) { error in
+            guard case TranslationError.outputTruncated = error else { return XCTFail("unexpected error: \(error)") }
+        }
+        XCTAssertThrowsError(
+            try OpenAICompatibleTranslationClient.parse(data: data, response: response(200), protected: true),
+        ) { error in
+            guard case TranslationError.formatProtectionFailed = error else { return XCTFail("unexpected error: \(error)") }
+        }
     }
 
     func testOpenAICompatibleResponseParsingRejectsHTTPMalformedAndEmptyResults() {
