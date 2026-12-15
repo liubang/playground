@@ -188,6 +188,82 @@ final class OcrPreviewResizeTests: XCTestCase {
         }
     }
 
+    func testHighlightOnlyInvalidatesWhenTheBlockChanges() async throws {
+        try await MainActor.run {
+            let preview = OcrPreviewView()
+            let (_, scroll) = Self.makeSplit(with: preview, scrollerStyle: .overlay)
+            preview.image = try Self.makeImage(width: 200, height: 80)
+            preview.setMode(.actualSize)
+            let blocks = [Self.textBlock("Value", y: 10)]
+            preview.setBlocks(blocks, ranges: OcrTextMapper.layout(for: blocks).ranges)
+
+            // A partial invalidation is tracked by the backing layer, not
+            // necessarily by NSView.needsDisplay on an offscreen view.
+            let layer = try XCTUnwrap(preview.layer)
+            layer.displayIfNeeded()
+            XCTAssertFalse(layer.needsDisplay())
+            preview.highlightedBlock = 0
+            XCTAssertTrue(layer.needsDisplay())
+
+            layer.displayIfNeeded()
+            preview.highlightedBlock = 0
+            preview.clearLiveTextSelection()
+            XCTAssertFalse(layer.needsDisplay())
+
+            preview.highlightedBlock = nil
+            XCTAssertTrue(layer.needsDisplay())
+            withExtendedLifetime(scroll) {}
+        }
+    }
+
+    func testPreviewDragDeduplicatesUnchangedRangesAndUsesNewBlockOffsets() async throws {
+        try await MainActor.run {
+            let preview = OcrPreviewView()
+            let (_, scroll) = Self.makeSplit(with: preview, scrollerStyle: .overlay)
+            preview.image = try Self.makeImage(width: 200, height: 80)
+            preview.setMode(.actualSize)
+
+            var selections: [NSRange] = []
+            preview.onLiveTextSelection = { selections.append($0.textRange) }
+            for (prefix, expectedOffset) in [("😀", 4), ("前缀😀", 6)] {
+                let blocks = [Self.textBlock(prefix, y: 10), Self.textBlock("ABCD", y: 40)]
+                preview.setBlocks(blocks, ranges: OcrTextMapper.layout(for: blocks).ranges)
+                let rect = preview.rectForBlock(1)
+                func event(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+                    try XCTUnwrap(NSEvent.mouseEvent(
+                        with: type,
+                        location: preview.convert(CGPoint(x: rect.minX + rect.width * x, y: rect.midY), to: nil),
+                        modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                        eventNumber: 0, clickCount: 1, pressure: 1,
+                    ))
+                }
+
+                selections.removeAll()
+                let expected = NSRange(location: expectedOffset, length: 2)
+                let layer = try XCTUnwrap(preview.layer)
+                try preview.mouseDown(with: event(.leftMouseDown, x: 0.25))
+                try preview.mouseDragged(with: event(.leftMouseDragged, x: 0.75))
+                layer.displayIfNeeded()
+                try preview.mouseDragged(with: event(.leftMouseDragged, x: 0.76))
+                try preview.mouseUp(with: event(.leftMouseUp, x: 0.76))
+                XCTAssertEqual(selections, [expected])
+                XCTAssertFalse(layer.needsDisplay())
+
+                preview.clearLiveTextSelection()
+                XCTAssertTrue(layer.needsDisplay())
+                try preview.mouseDown(with: event(.leftMouseDown, x: 0.25))
+                try preview.mouseDragged(with: event(.leftMouseDragged, x: 0.75))
+                try preview.mouseUp(with: event(.leftMouseUp, x: 0.75))
+                XCTAssertEqual(selections, [expected, expected])
+            }
+            withExtendedLifetime(scroll) {}
+        }
+    }
+
+    private static func textBlock(_ text: String, y: CGFloat) -> OcrBlock {
+        OcrBlock(rect: CGRect(x: 20, y: y, width: 100, height: 20), text: text, kind: .text, confidence: 1)
+    }
+
     @MainActor
     private static func makeSplit(
         with preview: OcrPreviewView, scrollerStyle: NSScroller.Style,

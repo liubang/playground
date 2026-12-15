@@ -114,11 +114,16 @@ enum OcrTextMapper {
     static func layout(for blocks: [OcrBlock]) -> (text: String, ranges: [NSRange]) {
         var text = ""
         var ranges: [NSRange] = []
+        ranges.reserveCapacity(blocks.count)
+        var location = 0
         for (index, block) in blocks.enumerated() {
-            ranges.append(NSRange(location: text.utf16.count, length: block.text.utf16.count))
+            let length = block.text.utf16.count
+            ranges.append(NSRange(location: location, length: length))
             text += block.text
+            location += length
             if index != blocks.indices.last {
                 text += "\n"
+                location += 1
             }
         }
         return (text, ranges)

@@ -54,20 +54,17 @@ final class OcrPreviewView: NSView {
         }
     }
 
-    var blocks: [OcrBlock] = [] {
-        didSet {
-            liveTextSelection = nil
-            needsDisplay = true
-            window?.invalidateCursorRects(for: self)
-        }
-    }
+    private var blocks: [OcrBlock] = []
+    private var blockRanges: [NSRange] = []
+    private var liveTextRange: NSRange?
+    private var liveTextRangesByBlock: [Int: NSRange] = [:]
 
     var highlightedBlock: Int? {
-        didSet { needsDisplay = true }
-    }
-
-    var liveTextSelection: OcrLiveTextSelection? {
-        didSet { needsDisplay = true }
+        didSet {
+            guard oldValue != highlightedBlock else { return }
+            invalidateBlock(oldValue)
+            invalidateBlock(highlightedBlock)
+        }
     }
 
     private(set) var mode: OcrPreviewZoomMode = .fitWindow
@@ -83,6 +80,8 @@ final class OcrPreviewView: NSView {
     private var liveTextDidDrag = false
     private var viewportSize = CGSize.zero
     private var customScale: CGFloat = 1
+    /// Include the antialiased edge of the widest (2.5 pt) outline.
+    private static let outlineOutset: CGFloat = 2
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -99,6 +98,30 @@ final class OcrPreviewView: NSView {
 
     var contentSize: CGSize {
         frame.size
+    }
+
+    func setBlocks(_ blocks: [OcrBlock], ranges: [NSRange]) {
+        self.blocks = blocks
+        blockRanges = ranges
+        liveTextRange = nil
+        liveTextRangesByBlock.removeAll()
+        needsDisplay = true
+        window?.invalidateCursorRects(for: self)
+    }
+
+    func clearLiveTextSelection() {
+        liveTextRange = nil
+        for index in liveTextRangesByBlock.keys {
+            invalidateBlock(index)
+        }
+        liveTextRangesByBlock.removeAll()
+    }
+
+    private func invalidateBlock(_ index: Int?) {
+        guard let index else { return }
+        let rect = rectForBlock(index)
+        guard !rect.isNull else { return }
+        setNeedsDisplay(rect.insetBy(dx: -Self.outlineOutset, dy: -Self.outlineOutset))
     }
 
     override func viewDidMoveToSuperview() {
@@ -167,6 +190,7 @@ final class OcrPreviewView: NSView {
             width: max(viewportSize.width, scaled.width),
             height: max(viewportSize.height, scaled.height),
         )
+        let previousImageRect = imageRect
         imageRect = CGRect(
             x: (documentSize.width - scaled.width) / 2,
             y: (documentSize.height - scaled.height) / 2,
@@ -174,8 +198,12 @@ final class OcrPreviewView: NSView {
             height: scaled.height,
         )
         // Changing the document size can retile the scrollbars and resize the clip view again.
-        frame.size = documentSize
-        needsDisplay = true
+        if frame.size != documentSize {
+            frame.size = documentSize
+        }
+        if previousImageRect != imageRect {
+            needsDisplay = true
+        }
     }
 
     func rectForBlock(_ index: Int) -> CGRect {
@@ -197,8 +225,10 @@ final class OcrPreviewView: NSView {
         }
         let rect = rectForBlock(index)
         guard !rect.isNull else { return }
+        let target = rect.insetBy(dx: -24, dy: -24).intersection(bounds)
+        guard !target.isEmpty, magnify || !visibleRect.contains(target) else { return }
         enclosingScrollView?.layoutSubtreeIfNeeded()
-        scrollToVisible(rect.insetBy(dx: -24, dy: -24))
+        scrollToVisible(target)
     }
 
     func scrollToBeginning() {
@@ -209,27 +239,30 @@ final class OcrPreviewView: NSView {
         scrollView.reflectScrolledClipView(clipView)
     }
 
-    override func draw(_: NSRect) {
-        super.draw(bounds)
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
         guard !imageRect.isNull, let renderedImage else { return }
-        renderedImage.draw(in: imageRect)
-        let liveBlocks = Dictionary(
-            uniqueKeysWithValues: (liveTextSelection?.blocks ?? []).map { ($0.index, $0.range) },
-        )
-        for (index, _) in blocks.enumerated() {
-            let color = NSColor.controlAccentColor
-            if let liveRange = liveBlocks[index] {
-                for rect in liveTextRects(index: index, range: liveRange) {
+        if imageRect.intersects(dirtyRect) {
+            renderedImage.draw(in: imageRect)
+        }
+        let color = NSColor.controlAccentColor
+        for index in blocks.indices {
+            let rect = rectForBlock(index)
+            let outline = rect.insetBy(dx: -Self.outlineOutset, dy: -Self.outlineOutset)
+            guard outline.intersects(dirtyRect), needsToDraw(outline) else { continue }
+            if let liveRange = liveTextRangesByBlock[index] {
+                for lineRect in liveTextRects(index: index, range: liveRange, blockRect: rect) {
+                    let lineOutline = lineRect.insetBy(dx: -Self.outlineOutset, dy: -Self.outlineOutset)
+                    guard lineOutline.intersects(dirtyRect), needsToDraw(lineOutline) else { continue }
                     color.withAlphaComponent(0.32).setFill()
-                    rect.fill()
+                    lineRect.fill()
                     color.withAlphaComponent(0.95).setStroke()
-                    let path = NSBezierPath(rect: rect)
+                    let path = NSBezierPath(rect: lineRect)
                     path.lineWidth = 1.5
                     path.stroke()
                 }
                 continue
             }
-            let rect = rectForBlock(index)
             let selected = index == highlightedBlock
             color.withAlphaComponent(selected ? 0.24 : 0.08).setFill()
             rect.fill()
@@ -240,9 +273,7 @@ final class OcrPreviewView: NSView {
         }
     }
 
-    private func liveTextRects(index: Int, range: NSRange) -> [CGRect] {
-        guard blocks.indices.contains(index) else { return [] }
-        let blockRect = rectForBlock(index)
+    private func liveTextRects(index: Int, range: NSRange, blockRect: CGRect) -> [CGRect] {
         let lineRanges = OcrTextMapper.lineRanges(for: blocks[index].text)
         guard !blockRect.isNull, !lineRanges.isEmpty else { return [] }
         let lineHeight = blockRect.height / CGFloat(lineRanges.count)
@@ -308,11 +339,19 @@ final class OcrPreviewView: NSView {
     }
 
     private func updateLiveText(from start: CGPoint, to end: CGPoint) {
-        let ranges = OcrTextMapper.layout(for: blocks).ranges
         guard let selection = OcrTextMapper.liveTextSelection(
-            blocks: blocks, ranges: ranges, start: start, end: end,
-        ) else { return }
-        liveTextSelection = selection
+            blocks: blocks, ranges: blockRanges, start: start, end: end,
+        ), selection.textRange != liveTextRange else { return }
+
+        let updatedRanges = Dictionary(uniqueKeysWithValues: selection.blocks.map { ($0.index, $0.range) })
+        for (index, range) in liveTextRangesByBlock where updatedRanges[index] != range {
+            invalidateBlock(index)
+        }
+        for index in updatedRanges.keys where liveTextRangesByBlock[index] == nil {
+            invalidateBlock(index)
+        }
+        liveTextRangesByBlock = updatedRanges
+        liveTextRange = selection.textRange
         onLiveTextSelection?(selection)
     }
 
@@ -445,7 +484,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         ensureWindow()
         guard let window else { return }
         previewView?.image = image
-        previewView?.blocks = []
+        previewView?.setBlocks([], ranges: [])
         previewView?.highlightedBlock = nil
         mappedText = ""
         providerPopup?.selectItem(at: OcrProvider.allCases.firstIndex(of: Settings.shared.ocrProvider) ?? 0)
@@ -526,8 +565,8 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         mappedText = text
         textView?.string = text
         visibleBlocks = result
-        previewView?.blocks = result
-        rebuildBlockRanges()
+        blockRanges = layout.ranges
+        previewView?.setBlocks(result, ranges: layout.ranges)
         setBusy(false, text: text.isEmpty
             ? "\(provider.displayName) · 未识别到内容"
             : "\(provider.displayName) · \(taskDescription) · \(result.count) 个内容块")
@@ -577,6 +616,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         isNormalizingText = false
         if showingTranslation {
             blockRanges = []
+            previewView?.clearLiveTextSelection()
             previewView?.highlightedBlock = nil
         } else {
             rebuildBlockRanges()
@@ -710,7 +750,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     func selectTextBlock(_ index: Int, magnifyPreview: Bool = false) {
         showOriginalText()
         guard blockRanges.indices.contains(index), let textView else { return }
-        previewView?.liveTextSelection = nil
+        previewView?.clearLiveTextSelection()
         previewView?.highlightedBlock = index
         isApplyingPreviewSelection = true
         textView.setSelectedRange(blockRanges[index])
@@ -723,21 +763,21 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     }
 
     private func selectLiveText(_ selection: OcrLiveTextSelection) {
+        isApplyingPreviewSelection = true
+        defer { isApplyingPreviewSelection = false }
         showOriginalText()
         guard let textView, visibleBlocks.count == blockRanges.count,
               selection.textRange.location >= 0,
               NSMaxRange(selection.textRange) <= (textView.string as NSString).length
         else { return }
-        isApplyingPreviewSelection = true
         textView.setSelectedRange(selection.textRange)
-        isApplyingPreviewSelection = false
         textView.scrollRangeToVisible(selection.textRange)
         previewView?.highlightedBlock = selection.blocks.first?.index
     }
 
     func textViewDidChangeSelection(_: Notification) {
         guard !showingTranslation, !isApplyingPreviewSelection, let textView, !blockRanges.isEmpty else { return }
-        previewView?.liveTextSelection = nil
+        previewView?.clearLiveTextSelection()
         let location = textView.selectedRange().location
         let index = blockRanges.firstIndex {
             NSLocationInRange(location, $0) || location == NSMaxRange($0)
@@ -869,7 +909,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
             )
             visibleBlocks = mapping.blocks
             blockRanges = mapping.ranges
-            previewView?.blocks = mapping.blocks
+            previewView?.setBlocks(mapping.blocks, ranges: mapping.ranges)
         } else {
             blockRanges = []
         }
@@ -877,7 +917,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         updateStats()
         copyButton?.isEnabled = !newText.isEmpty
         previewView?.highlightedBlock = nil
-        previewView?.liveTextSelection = nil
+        previewView?.clearLiveTextSelection()
         updateSearch(selectFirst: false)
     }
 
@@ -896,7 +936,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         blockRanges = []
         mappedText = ""
         previewView?.image = nil
-        previewView?.blocks = []
+        previewView?.setBlocks([], ranges: [])
         textView?.string = ""
     }
 
