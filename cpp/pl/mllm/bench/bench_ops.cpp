@@ -642,14 +642,23 @@ void bench_attention_full(Backend& backend, int n, int num_heads, int head_dim) 
 
 int main(int argc, char** argv) {
     bool use_metal = false;
+    std::string only;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
             use_metal = std::strcmp(argv[++i], "metal") == 0;
+        } else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+            only = argv[++i];
         } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--backend cpu|metal]\n", argv[0]);
+            std::printf("usage: %s [--backend cpu|metal] [--only <section-substring>]\n", argv[0]);
             return 0;
         }
     }
+
+    // Section filter: `--only attn_prefill` keeps the ~100 s full sweep down to
+    // the one group being A/B'd.
+    const auto want = [&only](const char* name) {
+        return only.empty() || std::string(name).find(only) != std::string::npos;
+    };
 
     std::unique_ptr<Backend> backend;
 #if defined(__APPLE__)
@@ -669,103 +678,125 @@ int main(int argc, char** argv) {
     std::printf("# mllm bench_ops  backend=%s commit=%s\n",
                 use_metal ? "metal" : "cpu",
                 bench::git_commit().c_str());
-    std::printf("# rmsnorm hidden sizes (SPEC 13.2)\n");
-    for (int h : {1024, 2048, 4096, 8192}) {
-        bench_rmsnorm(*backend, h);
+    if (want("rmsnorm")) {
+        std::printf("# rmsnorm hidden sizes (SPEC 13.2)\n");
+        for (int h : {1024, 2048, 4096, 8192}) {
+            bench_rmsnorm(*backend, h);
+        }
     }
-    std::printf("# gemv f32 (out x in, LLaMA-like decode dims)\n");
-    for (auto [o, i] : std::vector<std::pair<int, int>>{
-             {4096, 4096}, {11008, 4096}, {4096, 11008}, {32000, 4096}}) {
-        bench_gemv_f32(*backend, o, i);
+    if (want("gemv_f32")) {
+        std::printf("# gemv f32 (out x in, LLaMA-like decode dims)\n");
+        for (auto [o, i] : std::vector<std::pair<int, int>>{
+                 {4096, 4096}, {11008, 4096}, {4096, 11008}, {32000, 4096}}) {
+            bench_gemv_f32(*backend, o, i);
+        }
     }
-    std::printf("# gemv f16 qwen3-0.6B / PaddleOCR-VL decode shapes\n");
-    for (auto [o, i] : std::vector<std::pair<int, int>>{{2048, 1024},
-                                                        {1024, 1024},
-                                                        {1024, 2048},
-                                                        {3072, 1024},
-                                                        {1024, 3072},
-                                                        {103424, 1024}}) {
-        bench_gemv_f16(*backend, o, i);
+    if (want("gemv_f16")) {
+        std::printf("# gemv f16 qwen3-0.6B / PaddleOCR-VL decode shapes\n");
+        for (auto [o, i] : std::vector<std::pair<int, int>>{{2048, 1024},
+                                                            {1024, 1024},
+                                                            {1024, 2048},
+                                                            {3072, 1024},
+                                                            {1024, 3072},
+                                                            {103424, 1024}}) {
+            bench_gemv_f16(*backend, o, i);
+        }
     }
-    std::printf("# gemv q8_0 fused dequant (metal decode path)\n");
-    for (auto [o, i] : std::vector<std::pair<int, int>>{
-             {4096, 4096}, {11008, 4096}, {4096, 11008}, {32000, 4096}}) {
-        bench_gemv_q8_0(*backend, o, i);
+    if (want("gemv_q8")) {
+        std::printf("# gemv q8_0 fused dequant (metal decode path)\n");
+        for (auto [o, i] : std::vector<std::pair<int, int>>{
+                 {4096, 4096}, {11008, 4096}, {4096, 11008}, {32000, 4096}}) {
+            bench_gemv_q8_0(*backend, o, i);
+        }
+        std::printf("# gemv q8_0 qwen3-0.6B decode shapes (q/k,v/o/gate,up/down/lm_head)\n");
+        for (auto [o, i] : std::vector<std::pair<int, int>>{{2048, 1024},
+                                                            {1024, 1024},
+                                                            {1024, 2048},
+                                                            {3072, 1024},
+                                                            {1024, 3072},
+                                                            {151936, 1024}}) {
+            bench_gemv_q8_0(*backend, o, i);
+        }
     }
-    std::printf("# gemv q8_0 qwen3-0.6B decode shapes (q/k,v/o/gate,up/down/lm_head)\n");
-    for (auto [o, i] : std::vector<std::pair<int, int>>{{2048, 1024},
-                                                        {1024, 1024},
-                                                        {1024, 2048},
-                                                        {3072, 1024},
-                                                        {1024, 3072},
-                                                        {151936, 1024}}) {
-        bench_gemv_q8_0(*backend, o, i);
+    if (want("gemv_q4")) {
+        std::printf("# gemv q4_0 fused dequant (same decode shapes as q8_0)\n");
+        for (auto [o, i] : std::vector<std::pair<int, int>>{
+                 {4096, 4096}, {11008, 4096}, {4096, 11008}, {32000, 4096}}) {
+            bench_gemv_q4_0(*backend, o, i);
+        }
+        std::printf("# gemv q4_0 qwen3-0.6B decode shapes\n");
+        for (auto [o, i] : std::vector<std::pair<int, int>>{{2048, 1024},
+                                                            {1024, 1024},
+                                                            {1024, 2048},
+                                                            {3072, 1024},
+                                                            {1024, 3072},
+                                                            {151936, 1024}}) {
+            bench_gemv_q4_0(*backend, o, i);
+        }
     }
-    std::printf("# gemv q4_0 fused dequant (same decode shapes as q8_0)\n");
-    for (auto [o, i] : std::vector<std::pair<int, int>>{
-             {4096, 4096}, {11008, 4096}, {4096, 11008}, {32000, 4096}}) {
-        bench_gemv_q4_0(*backend, o, i);
+    if (want("attn_decode")) {
+        std::printf("# attention seq lengths (32 heads, 8 kv heads, head_dim 128)\n");
+        for (int seq : {128, 512, 2048, 4096}) {
+            bench_attention(*backend, seq, 32, 8, 128);
+        }
     }
-    std::printf("# gemv q4_0 qwen3-0.6B decode shapes\n");
-    for (auto [o, i] : std::vector<std::pair<int, int>>{{2048, 1024},
-                                                        {1024, 1024},
-                                                        {1024, 2048},
-                                                        {3072, 1024},
-                                                        {1024, 3072},
-                                                        {151936, 1024}}) {
-        bench_gemv_q4_0(*backend, o, i);
+    if (want("gemm_vision")) {
+        std::printf(
+            "# gemm f16 batched (PaddleOCR-VL vision shapes: qkv/o, mlp, patch_embd, proj)\n");
+        for (auto [b, o, i] : std::vector<std::tuple<int, int, int>>{{3456, 1152, 1152},
+                                                                     {3456, 4304, 1152},
+                                                                     {3456, 1152, 4304},
+                                                                     {3456, 1152, 588},
+                                                                     {864, 4608, 4608},
+                                                                     {864, 1024, 4608},
+                                                                     {768, 1152, 1152},
+                                                                     {768, 4304, 1152}}) {
+            bench_gemm_f16(*backend, b, o, i);
+        }
     }
-    std::printf("# attention seq lengths (32 heads, 8 kv heads, head_dim 128)\n");
-    for (int seq : {128, 512, 2048, 4096}) {
-        bench_attention(*backend, seq, 32, 8, 128);
+    if (want("gemm_prefill")) {
+        std::printf(
+            "# gemm f16 batched (PaddleOCR-VL LM prefill shapes: qkv / o / gate-up / down)\n");
+        for (auto [b, o, i] : std::vector<std::tuple<int, int, int>>{{256, 2048, 1024},
+                                                                     {256, 256, 1024},
+                                                                     {256, 1024, 2048},
+                                                                     {256, 3072, 1024},
+                                                                     {256, 6144, 1024},
+                                                                     {256, 1024, 3072},
+                                                                     {1024, 2048, 1024},
+                                                                     {1024, 6144, 1024},
+                                                                     {1024, 1024, 3072}}) {
+            bench_gemm_f16(*backend, b, o, i);
+        }
     }
-    std::printf("# gemm f16 batched (PaddleOCR-VL vision shapes: qkv/o, mlp, patch_embd, proj)\n");
-    for (auto [b, o, i] : std::vector<std::tuple<int, int, int>>{{3456, 1152, 1152},
-                                                                 {3456, 4304, 1152},
-                                                                 {3456, 1152, 4304},
-                                                                 {3456, 1152, 588},
-                                                                 {864, 4608, 4608},
-                                                                 {864, 1024, 4608},
-                                                                 {768, 1152, 1152},
-                                                                 {768, 4304, 1152}}) {
-        bench_gemm_f16(*backend, b, o, i);
+    if (want("attn_full")) {
+        std::printf("# attention_full vision dims (16 heads, head_dim 72)\n");
+        for (int n : {768, 3456}) {
+            bench_attention_full(*backend, n, 16, 72);
+        }
     }
-    std::printf("# gemm f16 batched (PaddleOCR-VL LM prefill shapes: qkv / o / gate-up / down)\n");
-    for (auto [b, o, i] : std::vector<std::tuple<int, int, int>>{{256, 2048, 1024},
-                                                                 {256, 256, 1024},
-                                                                 {256, 1024, 2048},
-                                                                 {256, 3072, 1024},
-                                                                 {256, 6144, 1024},
-                                                                 {256, 1024, 3072},
-                                                                 {1024, 2048, 1024},
-                                                                 {1024, 6144, 1024},
-                                                                 {1024, 1024, 3072}}) {
-        bench_gemm_f16(*backend, b, o, i);
-    }
-    std::printf("# attention_full vision dims (16 heads, head_dim 72)\n");
-    for (int n : {768, 3456}) {
-        bench_attention_full(*backend, n, 16, 72);
-    }
-    std::printf("# causal prefill attention (PaddleOCR-VL LM: 16 heads, 2 kv, hd 128)\n");
-    for (int n : {256, 1024, 2048, 4096}) {
-        bench_attention_prefill(*backend, 0, n, 16, 2, 128);
-    }
-    std::printf(
-        "# ... and the shape the engine actually issues: 256-row chunks over a growing cache\n");
-    for (int ctx : {0, 1024, 2048, 4096}) {
-        bench_attention_prefill(*backend, ctx, 256, 16, 2, 128);
-    }
-    std::printf("# ... with the engine's 8192-entry KV capacity (cache footprint 2x)\n");
-    for (int ctx : {1024, 4096}) {
-        bench_attention_prefill(*backend, ctx, 256, 16, 2, 128, 8192);
-    }
-    std::printf("# head_dim sweep (register pressure of the fused causal kernel)\n");
-    for (int hd : {32, 64, 96, 128}) {
-        bench_attention_prefill(*backend, 2048, 256, 16, 2, hd);
-    }
-    std::printf("# ... and cycling over 18 per-layer KV caches like the engine does\n");
-    for (int ctx : {1024, 4096}) {
-        bench_attention_prefill_layers(*backend, 18, ctx, 256, 16, 2, 128);
+    if (want("attn_prefill")) {
+        std::printf("# causal prefill attention (PaddleOCR-VL LM: 16 heads, 2 kv, hd 128)\n");
+        for (int n : {256, 1024, 2048, 4096}) {
+            bench_attention_prefill(*backend, 0, n, 16, 2, 128);
+        }
+        std::printf("# ... and the shape the engine actually issues: 256-row chunks over a "
+                    "growing cache\n");
+        for (int ctx : {0, 1024, 2048, 4096}) {
+            bench_attention_prefill(*backend, ctx, 256, 16, 2, 128);
+        }
+        std::printf("# ... with the engine's 8192-entry KV capacity (cache footprint 2x)\n");
+        for (int ctx : {1024, 4096}) {
+            bench_attention_prefill(*backend, ctx, 256, 16, 2, 128, 8192);
+        }
+        std::printf("# head_dim sweep (register pressure of the fused causal kernel)\n");
+        for (int hd : {32, 64, 96, 128}) {
+            bench_attention_prefill(*backend, 2048, 256, 16, 2, hd);
+        }
+        std::printf("# ... and cycling over 18 per-layer KV caches like the engine does\n");
+        for (int ctx : {1024, 4096}) {
+            bench_attention_prefill_layers(*backend, 18, ctx, 256, 16, 2, 128);
+        }
     }
 
     return 0;

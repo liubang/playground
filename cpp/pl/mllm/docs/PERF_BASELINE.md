@@ -418,6 +418,76 @@ f32，理论 DRAM 流量约 140 GB / 18.5 ms ≈ 7.5 TB/s，远超 273 GB/s，�
   的理论收益是 ~5 ms，但 MSL 缺 fragment 加法，flush 回 f32 的代价 ~10 ms
   （见上表负结果），净亏。
 
+### LM prefill causal attention 的 f16-K 变体（负结果，2026-12-14）
+
+视觉塔的 f16-K 拿到 1.46x，于是照搬了一个 `mllm_attention_causal_fused_f16k`：
+同样 16 行 query tile / BN=32，`S^T = K Q^T` 走 half fragment，`P·V` 与 O 累加
+保持 f32，K/V 预先转置成 per-KV-head 平面（K 顺带窄化成 f16）。
+`bench_ops` 的 `attn_prefill` 实测（h=16 / kvh=2，ms，越小越好）：
+
+| shape | f32 kernel | f16-K（Q^T 每 block 重载） | f16-K（Q^T 常驻寄存器） |
+| --- | ---: | ---: | ---: |
+| ctx=1024 rows=256 hd=128 | **1.445** | 1.438 | 2.047 |
+| ctx=2048 rows=256 hd=128 | **2.648** | 2.796 | 2.758 |
+| ctx=4096 rows=256 hd=128 | **5.121** | 5.375 | 6.773 |
+| ctx=2048 rows=256 hd=32 | **0.573** | 0.985 | 0.884 |
+| ctx=2048 rows=256 hd=64 | **0.981** | 1.331 | 2.112 |
+| ctx=2048 rows=256 hd=96 | **1.664** | 1.932 | 2.424 |
+| ctx=2048 rows=256 hd=128 | **2.627** | 2.944 | 5.548 |
+| L=18 ctx=1024 rows=256 | 25.019 | **23.250** | 25.994 |
+| L=18 ctx=4096 rows=256 | 82.104 | **80.287** | 91.071 |
+| ctx=0 rows=4096 hd=128 | 31.615 | **28.752** | — |
+
+结论：**否决，保留 f32 kernel**。要点：
+
+- 只有冷 cache 的整块 prefill（ctx=0 / rows=4096）和 18 层循环的 ctx=1024 有
+  ≤1.10x 的微弱收益，其余形状一律更慢，hd 越小越亏（hd=32 慢 1.7x）。
+- 8 行探针（`ctx=2048 rows=8`，attention 工作量降到 1/32）两条路径同为
+  0.66 ms ⇒ **K/V 转置 + 额外 dispatch 不是开销来源**，是 kernel 本身更慢。
+- 与视觉塔的差别在于瓶颈类型：视觉塔 hd=72（kt=9，`of[9]` f32 + `qt[9]` half
+  ≈ 110 个寄存器）装得下寄存器文件，且算力受限 ⇒ half matmul 直接兑现 2x。
+  LM prefill hd=128 时 kt=16，`of[16]` f32 独占 128 个寄存器，Q^T 无论常驻
+  （5.548 ms，溢出）还是每 block 重载（2.944 ms）都要付代价，half 省下的那点
+  K 字节和 MMA 时间抵不过。
+- 推论：hd=128 的 causal kernel 是**寄存器受限**，不是带宽/算力受限。剩下的
+  杠杆是把 O 累加器搬出寄存器文件，而不是换操作数精度。
+
+### causal kernel：O 累加器移出寄存器文件（采纳，2026-12-14）
+
+顺着上一条的推论：`of[KT]` 在 head_dim 128 时是 16 个 f32 fragment = 128 个
+寄存器，独占整个寄存器文件。改成把 O 累加器放进线程组内存（`my_o`，布局
+`[8][head_dim]`，与尾声读取一致），每个 32-key block 每个 dim tile 多一次
+`simdgroup_load` + `simdgroup_store`；寄存器腾出来后 Q^T fragment 也就能常驻，
+不必再每 block 重载。线程组内存变成 `288（score tile）+ 8·hd（Q^T）+ 8·hd（O）`
+= 2336 float/simdgroup（hd=128 时 18.7 KB，仍在 32 KB 限制内）。
+
+`bench_ops --only attn_prefill`。这台机器的 run-to-run 漂移可达 ±15%（同一
+二进制连续跑 3 次，hd=96 为 1.60 / 1.85 / 1.78 ms），所以结论只用**两个二进制
+交替跑 4 轮**的中位数；单层形状另取 3 次最好值（ms）：
+
+| shape (h=16 / kvh=2) | O 在寄存器 | O 在线程组内存 | 加速 |
+| --- | ---: | ---: | ---: |
+| ctx=1024 rows=256 hd=128 | 1.436 | **1.278** | 1.12x |
+| ctx=2048 rows=256 hd=128 | 2.493 | **2.228** | 1.12x |
+| ctx=4096 rows=256 hd=128 | 4.788 | **4.536** | 1.06x |
+| ctx=2048 rows=256 hd=32 | 0.696 | 0.631 | — |
+| ctx=2048 rows=256 hd=64 | 1.088 | **0.961** | 1.13x |
+| ctx=2048 rows=256 hd=96 | 1.634 | 1.601 | — |
+| ctx=2048 rows=256 hd=128 | 2.614 | **2.437** | 1.07x |
+| L=18 ctx=1024（交替 4 轮中位数） | 25.16 | **23.07** | 1.09x |
+| L=18 ctx=4096（交替 4 轮中位数） | 84.26 | 84.90 | 0.99x |
+
+- 18 层 ctx=1024 逐轮对比：24.37 → 24.08、26.51 → 24.06、25.95 → 22.04、
+  23.68 → 22.05，**四轮全部是新版更快**（1.01x / 1.10x / 1.18x / 1.07x）。
+- 各 head_dim 都没有回退（此前单次测到的 hd=96 1.4x 回退是噪声）。
+- 长上下文（ctx=4096、18 层循环）是持平，收益集中在 ctx ≤ 2048——寄存器溢出
+  的代价随 key 块数被摊薄后，load/store 的固定成本就显出来了。
+- `bench_ops` 新增 `--only <section>`，把 ~100 s 的全量 sweep 缩到 ~4 s，
+  后续 kernel A/B 直接用 `--only attn_prefill`。
+- 单测 `//cpp/pl/mllm:metal_backend_test` **PASSED**（41/41，含 causal /
+  GQA 分片 parity）。`e2e_golden_ocr` 本轮 SKIP（`/tmp/mllm_models` 已被清空），
+  需在模型就位后补跑。
+
 ---
 
 ## GQA 分片 decode attention（2026-12-14）
