@@ -1937,10 +1937,12 @@ kernel void mllm_attention_full_fused(
 // The S^T tile is staged key-major in threadgroup memory with a padded
 // stride (conflict-free strided softmax reads), softmaxed per query row
 // with simd reductions, and written back query-major so O += P V uses plain
-// row-major fragments. The O accumulator lives in REGISTERS as one fragment
-// per 8-wide dim tile; the online-softmax rescale by the per-row corr factor
-// is a layout-safe fragment multiply by a diagonal matrix, skipped while no
-// row max moved.
+// row-major fragments. The O accumulator lives in threadgroup memory as
+// [8][head_dim] (one load + one store per 8-wide dim tile per key block):
+// at head_dim 128 the 16 f32 fragments it would need in registers fill the
+// register file on their own. The online-softmax rescale by the per-row corr
+// factor is a layout-safe fragment multiply by a diagonal matrix, skipped
+// while no row max moved.
 //
 // Requires: head_dim % 8 == 0, head_dim <= 128, rows >= 8, capacity >= 8.
 // Grid: (ceil(rows / 16), num_heads); 64 threads per group.
@@ -1991,13 +1993,16 @@ kernel void mllm_attention_causal_fused(
 
     // Per-simdgroup views; every barrier below is simdgroup-local.
     const uint sg_base = sg * 8;
-    // Q^T lives in its own region (my_q) so it survives the score-tile reuse
-    // of my_s and can be re-loaded per key block instead of being pinned in
-    // registers: at head_dim 128 that is 16 f32 fragments, and holding them
-    // live next to of[16] spills (measured 0.95 vs 2.1 TFLOP/s at hd 96).
-    const uint sg_s_stride = max(8 * hd, (uint)(BN * SK)) + 8 * hd;
+    // Three regions: the 32x8 score tile (key-major stride 9 / query-major
+    // 32x8), the Q^T staging area, and the O accumulator. Keeping O in
+    // threadgroup memory is what makes the other two fit in the register
+    // file: at head_dim 128 the O fragments alone are 16 x 8 f32 registers,
+    // and holding them live next to Q^T spills (measured 0.95 vs 2.1 TFLOP/s
+    // at hd 96, and 1.44 -> 1.28 ms at hd 128 once they are moved out).
+    const uint sg_s_stride = (uint)(BN * SK) + 16 * hd;
     threadgroup float* my_s = tg_s + sg * sg_s_stride;
-    threadgroup float* my_q = my_s + (sg_s_stride - 8 * hd);
+    threadgroup float* my_q = my_s + BN * SK; // [head_dim][8] Q^T staging
+    threadgroup float* my_o = my_q + 8 * hd;  // [8][head_dim] O accumulator
     threadgroup float* my_m = tg_stat + sg * 88;
     threadgroup float* my_l = my_m + 8;
     threadgroup float* my_c = my_m + 16;
@@ -2010,7 +2015,7 @@ kernel void mllm_attention_causal_fused(
     // Zero the diag staging; the O fragments are initialised from it.
     for (uint e = lane; e < 64; e += 32) my_d[e] = 0.0f;
 
-    // Stage Q^T for this simdgroup's 8 query rows: my_s[d * 8 + i] holds
+    // Stage Q^T for this simdgroup's 8 query rows: my_q[d * 8 + i] holds
     // Q[qr + i][d]. Edge tiles clamp the fragment base row; padded rows
     // produce garbage that is never stored back.
     const uint sg_row = row0 + sg_base;
@@ -2023,11 +2028,18 @@ kernel void mllm_attention_causal_fused(
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Zeroed O fragments stay in registers for the whole kernel; the Q^T
-    // fragments are re-loaded from my_q per key block (see above).
-    simdgroup_float8x8 of[KT];
+    // The O accumulator lives in threadgroup memory (my_o): at head_dim 128
+    // that is 16 f32 fragments = 128 registers, which on its own fills the
+    // register file and spills the P fragments with it. Keeping it in memory
+    // costs one load + one store per dim tile per key block.
+    for (uint e = lane; e < 8 * hd; e += 32) my_o[e] = 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // With O out of the register file the Q^T fragments fit again, so they
+    // are loaded once instead of per key block.
+    simdgroup_float8x8 qt[KT];
     for (uint kk = 0; kk < kt; ++kk) {
-        simdgroup_load(of[kk], my_d, 8); // zeros
+        simdgroup_load(qt[kk], my_q + kk * 64, 8);
     }
 
     // Exclusive key limit of the LAST fragment row; every earlier row is a
@@ -2038,10 +2050,6 @@ kernel void mllm_attention_causal_fused(
         // S^T = K Q^T: each fragment holds (key, query). Stored key-major
         // with the padded stride: my_s[(jj*8 + key) * SK + row].
         simdgroup_float8x8 st[BN / 8];
-        simdgroup_float8x8 qt[KT];
-        for (uint kk = 0; kk < kt; ++kk) {
-            simdgroup_load(qt[kk], my_q + kk * 64, 8);
-        }
         for (uint jj = 0; jj < BN / 8; ++jj) {
             const uint kr = min(k0 + jj * 8, cap8);
             const device float* kp = kb + (size_t)kr * kv_stride;
@@ -2116,8 +2124,12 @@ kernel void mllm_attention_causal_fused(
             simdgroup_float8x8 df;
             simdgroup_load(df, my_d, 8);
             for (uint dd = 0; dd < kt; ++dd) {
-                simdgroup_multiply(of[dd], df, of[dd]);
+                simdgroup_float8x8 of;
+                simdgroup_load(of, my_o + dd * 8, hd);
+                simdgroup_multiply(of, df, of);
+                simdgroup_store(of, my_o + dd * 8, hd);
             }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         // O += P V. P fragments (query, key) come from the query-major
@@ -2127,30 +2139,29 @@ kernel void mllm_attention_causal_fused(
             simdgroup_load(pf[jj], my_s + jj * 8, BN);
         }
         for (uint dd = 0; dd < kt; ++dd) {
+            simdgroup_float8x8 of;
+            simdgroup_load(of, my_o + dd * 8, hd);
             for (uint jj = 0; jj < BN / 8; ++jj) {
                 const uint vr = min(k0 + jj * 8, cap8);
                 simdgroup_float8x8 vf;
                 simdgroup_load(vf, vb + (size_t)vr * kv_stride + dd * 8, kv_stride);
-                simdgroup_multiply_accumulate(of[dd], pf[jj], vf, of[dd]);
+                simdgroup_multiply_accumulate(of, pf[jj], vf, of);
             }
+            simdgroup_store(of, my_o + dd * 8, hd);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup); // my_s reuse next block
+        simdgroup_barrier(mem_flags::mem_threadgroup); // my_s / my_o reuse next block
     }
 
-    // Epilogue: stage O through my_s (dead after the last block), then
-    // write valid rows. Fragment row r holds query row qr + r (clamped
-    // near the tail); write only rows inside this tile's own window
-    // [sg_row, sg_row + 8) so every row is written exactly once.
-    for (uint dd = 0; dd < kt; ++dd) {
-        simdgroup_store(of[dd], my_s + dd * 8, hd);
-    }
+    // Epilogue: O already sits in my_o as [8][head_dim]. Row r holds query
+    // row qr + r (clamped near the tail); write only rows inside this tile's
+    // own window [sg_row, sg_row + 8) so every row is written exactly once.
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint r = 0; r < 8; ++r) {
         const uint row = qr + r;
         if (row >= sg_row && row < n) {
             const float inv_l = 1.0f / my_l[r];
             for (uint d = lane; d < hd; d += 32) {
-                out[(size_t)row * row_stride + (size_t)h * hd + d] = my_s[r * hd + d] * inv_l;
+                out[(size_t)row * row_stride + (size_t)h * hd + d] = my_o[r * hd + d] * inv_l;
             }
         }
     }

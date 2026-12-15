@@ -2611,16 +2611,15 @@ Status MetalBackend::AttentionPrefillKV(TensorView out, TensorView q, int32_t la
     if (!disable_fused && (head_dim % 8) == 0 && head_dim <= 128 && n >= 8 && kv.capacity >= 8) {
         id<MTLComputePipelineState> ps = impl_->attn_causal_fused_ps(head_dim / 8);
         if (ps != nil) {
-            // Per simdgroup the score buffer doubles as the Q^T staging area
-            // ([head_dim][8]) and then holds the 32x8 score tile (key-major
-            // stride 9 / query-major 32x8); the stride is the larger of the
-            // two. A second Q^T region survives the score-tile reuse so the
-            // kernel can re-load it per key block instead of pinning 16 f32
-            // fragments in registers (which spills at head_dim 128). The stat
-            // buffer packs [8 m][8 l][8 corr][64 diag] per simdgroup.
+            // Per simdgroup: the 32x8 score tile (key-major stride 9 /
+            // query-major 32x8), then a Q^T staging region that survives the
+            // score-tile reuse (re-loaded per key block instead of pinning 16
+            // f32 fragments in registers), then the O accumulator -- 16 more
+            // f32 fragments, which is what actually overflows the register
+            // file at head_dim 128. The stat buffer packs
+            // [8 m][8 l][8 corr][64 diag] per simdgroup.
             const NSUInteger hd_ns = static_cast<NSUInteger>(head_dim);
-            const NSUInteger sg_stride =
-                (8 * hd_ns > 288 ? 8 * hd_ns : 288) + 8 * hd_ns;
+            const NSUInteger sg_stride = 288 + 16 * hd_ns;
             const NSUInteger tg_s_bytes = 2 * sg_stride * sizeof(float);
             const NSUInteger tg_stat_bytes = 2 * 88 * sizeof(float);
             const uint32_t nrows = static_cast<uint32_t>(n);
