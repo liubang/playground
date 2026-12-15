@@ -342,6 +342,20 @@ kernel void mllm_attention_flash(
 }
 
 // =========================================================================
+// Decode attention specialization constants (shared by both decode kernels).
+//
+// The per-thread state of both decode attention kernels lives in local arrays
+// (qreg / acc) indexed by `g * DMAX + i`. Indexing a local array with a RUNTIME
+// index forces it out of the register file into stack memory, which is what
+// made the 8-heads-per-key inner loop of mllm_attention_decode_gqa cost ~45 ns
+// per key instead of ~12 ns. Making the two loop bounds function constants
+// keeps the arrays in registers and lets both loops unroll; the host builds one
+// pipeline per (group, dpl) pair.
+// =========================================================================
+constant uint mllm_dec_gqa_group [[function_constant(3)]]; // num_heads / num_kv_heads
+constant uint mllm_dec_gqa_dpl [[function_constant(4)]];   // head_dim / 32
+
+// =========================================================================
 // Decode flash attention (single query row). One threadgroup per head;
 // the 8 simdgroups of the group each own a contiguous slice of the KV
 // sequence and run online softmax fully lane-local (no barriers in the hot
@@ -375,7 +389,7 @@ const device float* kb = keys + kv_base + (size_t)kv_head * head_dim;
 const device float* vb = values + kv_base + (size_t)kv_head * head_dim;
 const device float* qh = q + (size_t)h * head_dim;
 
-const uint dpl = head_dim / 32;  // dims per lane (head_dim <= 256 -> <= 8)
+const uint dpl = mllm_dec_gqa_dpl;  // dims per lane (head_dim <= 256 -> <= 8)
 
 float qreg[8];
 float acc[8];
@@ -457,6 +471,14 @@ out[(size_t)h * head_dim + lane * dpl + i] = face[i] * inv;
 // slice and each writes its own partial (no threadgroup memory, no barriers);
 // mllm_attention_decode_gqa_merge reduces the partials.
 //
+// `group` and `dpl` (head_dim / 32) are FUNCTION CONSTANTS, not runtime
+// arguments: the per-thread state is `qreg[GMAX * DMAX]` / `acc[GMAX * DMAX]`,
+// and indexing a local array with a runtime index forces it out of the
+// register file into stack memory. With the loop bounds known at compile time
+// the arrays stay in registers and both loops unroll, which is what makes the
+// 8-heads-per-key inner loop cheap. The host builds one pipeline per
+// (group, dpl) pair.
+//
 // Requires head_dim % 32 == 0, head_dim <= 256, group <= 8.
 // =========================================================================
 kernel void mllm_attention_decode_gqa(
@@ -482,14 +504,14 @@ kernel void mllm_attention_decode_gqa(
 
     const uint kv_head = tgid.x;
     const uint split = tgid.y;
-    const uint group = num_heads / num_kv_heads;
+    const uint group = mllm_dec_gqa_group;
     if (kv_head >= num_kv_heads || split >= num_splits || group > GMAX) return;
 
     const size_t kv_stride = (size_t)num_kv_heads * head_dim;
     const device float* kb = keys + kv_base + (size_t)kv_head * head_dim;
     const device float* vb = values + kv_base + (size_t)kv_head * head_dim;
     const device float* qg = q + (size_t)(kv_head * group) * head_dim;
-    const uint dpl = head_dim / 32;
+    const uint dpl = mllm_dec_gqa_dpl;
 
     float qreg[GMAX * DMAX];
     float acc[GMAX * DMAX];
@@ -589,6 +611,165 @@ kernel void mllm_attention_decode_gqa_merge(
         M = Mn;
     }
     out[(size_t)h * head_dim + d] = (L > 0.0f) ? face / L : 0.0f;
+}
+
+// =========================================================================
+// GQA decode attention with threadgroup-memory partial folding.
+//
+// mllm_attention_decode_gqa writes one partial per (kv_head, split,
+// simdgroup) to GLOBAL memory and reduces them in a second kernel. At the OCR
+// decode length (870 keys, 16 splits x 8 simdgroups x 2 kv heads) that round
+// trip costs more than the attention itself: 256 partials x 8 query heads x
+// 128 dims = 1 MiB written and read back, plus a merge dispatch whose
+// 128-iteration serial loop runs on only 16 threadgroups. Measured chained:
+// ~52 us of fixed cost, independent of seq_len.
+//
+// This variant keeps the "read every key once for all `group` query heads"
+// property and the same sequence split, but folds the simdgroups of one split
+// through THREADGROUP memory first, so only ONE partial per (kv_head, split)
+// reaches global memory — 8x less traffic and an 8x shorter merge loop. The
+// price is threadgroup memory: nsg * group * (head_dim + 2) floats, which the
+// host caps at 32 KiB (it picks nsg = 8 or 4 and falls back to
+// mllm_attention_decode_gqa when neither fits).
+//
+// Partial layout matches mllm_attention_decode_gqa_merge with
+// num_parts == num_splits, so the same merge kernel consumes it.
+//
+// Requires head_dim % 32 == 0, head_dim <= 256, group <= 8.
+// =========================================================================
+kernel void mllm_attention_decode_gqa_tg(
+    device float* partial_acc     [[buffer(0)]], // [kv_head, split, group, head_dim]
+    device float* partial_stat    [[buffer(1)]], // [kv_head, split, group, 2] (m, l)
+    const device float* q         [[buffer(2)]], // [num_heads, head_dim]
+    const device float* keys      [[buffer(3)]],
+    const device float* values    [[buffer(4)]],
+    constant uint& num_heads      [[buffer(5)]],
+    constant uint& num_kv_heads   [[buffer(6)]],
+    constant uint& head_dim       [[buffer(7)]],
+    constant uint& seq_len        [[buffer(8)]],
+    constant float& scale         [[buffer(9)]],
+    constant ulong& kv_base       [[buffer(10)]],
+    constant uint& num_splits     [[buffer(11)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint nsg  [[simdgroups_per_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    threadgroup float* tg [[threadgroup(0)]])
+{
+    constexpr uint GMAX = 8;
+    constexpr uint DMAX = 8; // head_dim / 32
+
+    const uint kv_head = tgid.x;
+    const uint split = tgid.y;
+    const uint group = mllm_dec_gqa_group;
+    // Uniform across the threadgroup, so the barrier below stays well defined.
+    if (kv_head >= num_kv_heads || split >= num_splits || group > GMAX) return;
+
+    const size_t kv_stride = (size_t)num_kv_heads * head_dim;
+    const device float* kb = keys + kv_base + (size_t)kv_head * head_dim;
+    const device float* vb = values + kv_base + (size_t)kv_head * head_dim;
+    const device float* qg = q + (size_t)(kv_head * group) * head_dim;
+    const uint dpl = mllm_dec_gqa_dpl;
+
+    float qreg[GMAX * DMAX];
+    float acc[GMAX * DMAX];
+    float m_run[GMAX];
+    float l_run[GMAX];
+    for (uint g = 0; g < group; ++g) {
+        const device float* qh = qg + (size_t)g * head_dim;
+        for (uint i = 0; i < dpl; ++i) {
+            qreg[g * DMAX + i] = qh[lane * dpl + i];
+            acc[g * DMAX + i] = 0.0f;
+        }
+        m_run[g] = -INFINITY;
+        l_run[g] = 0.0f;
+    }
+
+    const uint T = (seq_len + num_splits - 1) / num_splits;
+    const uint s_begin = split * T;
+    const uint s_end = min(s_begin + T, seq_len);
+    const uint chunk = (s_end > s_begin) ? (s_end - s_begin + nsg - 1) / nsg : 0;
+    const uint j_begin = s_begin + sg * chunk;
+    const uint j_end = min(j_begin + chunk, s_end);
+
+    for (uint j = j_begin; j < j_end; ++j) {
+        const device float* kj = kb + (size_t)j * kv_stride;
+        const device float* vj = vb + (size_t)j * kv_stride;
+        float kreg[DMAX];
+        float vreg[DMAX];
+        for (uint i = 0; i < dpl; ++i) {
+            kreg[i] = kj[lane * dpl + i];
+            vreg[i] = vj[lane * dpl + i];
+        }
+        for (uint g = 0; g < group; ++g) {
+            float dot = 0.0f;
+            for (uint i = 0; i < dpl; ++i) {
+                dot += qreg[g * DMAX + i] * kreg[i];
+            }
+            const float s = simd_sum(dot) * scale;
+            const float m_new = max(m_run[g], s);
+            const float corr = exp(m_run[g] - m_new);
+            const float w = exp(s - m_new);
+            for (uint i = 0; i < dpl; ++i) {
+                acc[g * DMAX + i] = acc[g * DMAX + i] * corr + w * vreg[i];
+            }
+            l_run[g] = l_run[g] * corr + w;
+            m_run[g] = m_new;
+        }
+    }
+
+    // One partial per (simdgroup, query head): [head_dim acc, m, l].
+    const uint slot = head_dim + 2;
+    for (uint g = 0; g < group; ++g) {
+        threadgroup float* e = tg + (size_t)(sg * group + g) * slot;
+        for (uint i = 0; i < dpl; ++i) {
+            e[lane * dpl + i] = acc[g * DMAX + i];
+        }
+        if (lane == 0) {
+            e[head_dim] = m_run[g];
+            e[head_dim + 1] = (j_end > j_begin) ? l_run[g] : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Simdgroup 0 folds the nsg partials of every query head into the single
+    // global partial of this (kv_head, split). l == 0 marks an empty slice
+    // (possible when seq_len < num_splits * nsg).
+    if (sg == 0) {
+        const size_t base = ((size_t)kv_head * num_splits + split) * group;
+        for (uint g = 0; g < group; ++g) {
+            float face[DMAX];
+            for (uint i = 0; i < dpl; ++i) {
+                face[i] = 0.0f;
+            }
+            float M = -INFINITY;
+            float L = 0.0f;
+            for (uint sgi = 0; sgi < nsg; ++sgi) {
+                const threadgroup float* e = tg + (size_t)(sgi * group + g) * slot;
+                const float l2 = e[head_dim + 1];
+                if (l2 <= 0.0f) {
+                    continue;
+                }
+                const float m2 = e[head_dim];
+                const float Mn = max(M, m2);
+                const float c1 = exp(M - Mn);
+                const float c2 = exp(m2 - Mn);
+                for (uint i = 0; i < dpl; ++i) {
+                    face[i] = face[i] * c1 + e[lane * dpl + i] * c2;
+                }
+                L = L * c1 + l2 * c2;
+                M = Mn;
+            }
+            const size_t o = base + g;
+            for (uint i = 0; i < dpl; ++i) {
+                partial_acc[o * head_dim + lane * dpl + i] = face[i];
+            }
+            if (lane == 0) {
+                partial_stat[o * 2] = M;
+                partial_stat[o * 2 + 1] = L;
+            }
+        }
+    }
 }
 
 // Legacy mllm_attention_kv is replaced by mllm_attention_flash above.

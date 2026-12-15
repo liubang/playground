@@ -302,6 +302,272 @@ void bench_gemv_q8_0(Backend& backend, int out_dim, int in_dim) {
                 bytes / (chain_ms / 1e3) / 1e9);
 }
 
+// Deterministic q8_0 fill (ggml block layout: f16 scale + 32 int8).
+void fill_q8_0(HostBuf& w, int out_dim, int in_dim, unsigned seed) {
+    const int64_t num_blocks = in_dim / kQ8_0BlockSize;
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (int64_t blk = 0; blk < num_blocks * out_dim; ++blk) {
+        float max_abs = 0.0f;
+        float vals[32];
+        for (int j = 0; j < 32; ++j) {
+            vals[j] = dist(rng);
+            max_abs = std::max(max_abs, std::abs(vals[j]));
+        }
+        const float scale = max_abs / 127.0f;
+        auto* bytes = static_cast<uint8_t*>(w.view.data()) + blk * 34;
+        const uint16_t scale_bits = fp32_to_fp16(scale);
+        std::memcpy(bytes, &scale_bits, 2);
+        for (int j = 0; j < 32; ++j) {
+            const int q = static_cast<int>(std::round(vals[j] / scale));
+            bytes[2 + j] =
+                static_cast<uint8_t>(static_cast<int8_t>(std::max(-128, std::min(127, q))));
+        }
+    }
+}
+
+// AppendKV at prefill shape (rows x nkv x hd), chained. The LM prefill profile
+// attributed ~25% of prefill time to this copy, which is far more than a
+// 256-row copy should cost — this measures it in isolation.
+void bench_append_kv(Backend& backend, int rows, int num_kv_heads, int head_dim) {
+    if (!backend.HasDeviceKV()) {
+        std::printf("append_kv: backend has no device KV cache, skipped\n");
+        return;
+    }
+    auto k = HostBuf::alloc({rows, num_kv_heads, head_dim}, DType::kF32);
+    auto v = HostBuf::alloc({rows, num_kv_heads, head_dim}, DType::kF32);
+    k.fill_random(1);
+    v.fill_random(2);
+    backend.ConfigureDeviceKV(1, num_kv_heads, head_dim, 8192);
+    sync_backend(backend);
+
+    constexpr int kReps = 32;
+    const double ms =
+        bench_ms(
+            [&] {
+                for (int r = 0; r < kReps; ++r) {
+                    if (auto s = backend.AppendKV(0, k.view, v.view, r); !s.ok()) {
+                        std::fprintf(stderr, "append_kv failed: %s\n", s.message.c_str());
+                    }
+                }
+                sync_backend(backend);
+            },
+            20) /
+        kReps;
+    const double bytes = 2.0 * static_cast<double>(rows) * num_kv_heads * head_dim * sizeof(float);
+    std::printf("append_kv rows=%-5d kvh=%-2d hd=%-4d : %8.4f ms  %8.1f GB/s\n",
+                rows,
+                num_kv_heads,
+                head_dim,
+                ms,
+                bytes / (ms / 1e3) / 1e9);
+}
+
+// One PaddleOCR-VL decode layer, chained.
+//
+// Decode issues 18 of these back to back inside a single command buffer, so
+// the only per-op number that predicts end-to-end tok/s is the CHAINED one —
+// a sync-per-op loop measures the ~0.12 ms commit+wait round trip instead of
+// the kernel (same caveat as the chained column in bench_gemv_q8_0).
+//
+// Both views are printed: a per-op table (each op repeated kReps times in one
+// command buffer) and the whole layer chained exactly as TransformerLayer::
+// Forward issues it. The layer total is the number to move; the per-op table
+// says where the time goes.
+void bench_decode_layer(Backend& backend, int seq_len) {
+    if (!backend.HasDeviceKV()) {
+        std::printf("decode_layer: backend has no device KV cache, skipped\n");
+        return;
+    }
+    constexpr int hidden = 1024;
+    constexpr int heads = 16;
+    constexpr int kv_heads = 2;
+    constexpr int hd = 128;
+    constexpr int inter = 8960;
+    constexpr int kLayers = 18; // PaddleOCR-VL LM depth
+    constexpr int kReps = 18;
+
+    static std::vector<BenchWeight> pool;
+    // Reserve up front: the references below must survive the emplace_backs
+    // (a vector reallocation would dangle every earlier BenchWeight&).
+    pool.reserve(pool.size() + 8);
+    const auto add_w =
+        [&](int out_dim, int in_dim, unsigned seed, const char* tag) -> BenchWeight& {
+        auto& w = pool.emplace_back(HostBuf::alloc({out_dim, in_dim}, DType::kQ8_0),
+                                    std::string(tag) + std::to_string(pool.size()));
+        fill_q8_0(w.buf, out_dim, in_dim, seed);
+        return w;
+    };
+    BenchWeight& wq = add_w(heads * hd, hidden, 1, "dl_q");
+    BenchWeight& wk = add_w(kv_heads * hd, hidden, 2, "dl_k");
+    BenchWeight& wv = add_w(kv_heads * hd, hidden, 3, "dl_v");
+    BenchWeight& wo = add_w(hidden, heads * hd, 4, "dl_o");
+    BenchWeight& wg = add_w(inter, hidden, 5, "dl_gate");
+    BenchWeight& wu = add_w(inter, hidden, 6, "dl_up");
+    BenchWeight& wd = add_w(hidden, inter, 7, "dl_down");
+
+    {
+        std::vector<TensorView> views = {wq.buf.view,
+                                         wk.buf.view,
+                                         wv.buf.view,
+                                         wo.buf.view,
+                                         wg.buf.view,
+                                         wu.buf.view,
+                                         wd.buf.view};
+        std::vector<std::string_view> names = {
+            wq.name, wk.name, wv.name, wo.name, wg.name, wu.name, wd.name};
+        if (!backend.ImportWeights(views, names).ok()) {
+            std::fprintf(stderr, "decode_layer: import failed\n");
+            return;
+        }
+    }
+
+    auto attn_norm = HostBuf::alloc({hidden}, DType::kF32);
+    auto mlp_norm = HostBuf::alloc({hidden}, DType::kF32);
+    auto x_hidden = HostBuf::alloc({1, hidden}, DType::kF32);
+    auto norm_out = HostBuf::alloc({1, hidden}, DType::kF32);
+    auto q = HostBuf::alloc({1, heads * hd}, DType::kF32);
+    auto k = HostBuf::alloc({1, kv_heads * hd}, DType::kF32);
+    auto v = HostBuf::alloc({1, kv_heads * hd}, DType::kF32);
+    auto attn_ctx = HostBuf::alloc({1, heads * hd}, DType::kF32);
+    auto proj = HostBuf::alloc({1, hidden}, DType::kF32);
+    auto mlp_out = HostBuf::alloc({1, hidden}, DType::kF32);
+    auto gate = HostBuf::alloc({1, inter}, DType::kF32);
+    auto up = HostBuf::alloc({1, inter}, DType::kF32);
+    auto act = HostBuf::alloc({1, inter}, DType::kF32);
+    auto down = HostBuf::alloc({1, hidden}, DType::kF32);
+    attn_norm.fill_random(11);
+    mlp_norm.fill_random(12);
+    x_hidden.fill_random(13);
+
+    auto q_r = q.view.reshape({1, heads, hd}).value();
+    auto k_r = k.view.reshape({1, kv_heads, hd}).value();
+    auto v_r = v.view.reshape({1, kv_heads, hd}).value();
+
+    RopeConfig rope_cfg{.head_dim = hd, .freq_base = 10000.0f};
+    AttentionConfig attn_cfg{
+        .num_heads = heads,
+        .num_kv_heads = kv_heads,
+        .head_dim = hd,
+        .scale = 1.0f / std::sqrt(static_cast<float>(hd)),
+    };
+
+    // One KV cache per layer, like the engine: the attention number only
+    // predicts decode when every rep touches a DIFFERENT cache. Repeating the
+    // same cache keeps it warm in the SLC and flatters the kernel that reads
+    // the most bytes (the plain decode kernel re-reads KV once per query
+    // head), which is how the isolated single-cache bench ended up
+    // recommending the wrong crossover length.
+    backend.ConfigureDeviceKV(kLayers, kv_heads, hd, seq_len + 8);
+    {
+        auto keys = HostBuf::alloc({seq_len, kv_heads, hd}, DType::kF32);
+        auto values = HostBuf::alloc({seq_len, kv_heads, hd}, DType::kF32);
+        keys.fill_random(21);
+        values.fill_random(22);
+        for (int l = 0; l < kLayers; ++l) {
+            backend.AppendKV(l, keys.view, values.view, 0);
+        }
+        sync_backend(backend);
+    }
+
+    // The op sequence of TransformerLayer::Forward, in order.
+    const std::array<const char*, 11> op_names = {"attn_norm",
+                                                  "qkv_fused",
+                                                  "rope",
+                                                  "append_kv",
+                                                  "attention",
+                                                  "o_proj",
+                                                  "resid_norm",
+                                                  "gate_up_fused",
+                                                  "swiglu",
+                                                  "down_proj",
+                                                  "resid_add"};
+    const auto op = [&](int which, int layer) -> Status {
+        switch (which) {
+            case 0:
+                return backend.RmsNorm(norm_out.view, x_hidden.view, attn_norm.view, 1e-5f);
+            case 1: {
+                std::array<TensorView, 3> outs = {q.view, k.view, v.view};
+                std::array<std::string_view, 3> names = {wq.name, wk.name, wv.name};
+                return backend.MatMulFused(outs, norm_out.view, names);
+            }
+            case 2:
+                return backend.RoPE(q_r, k_r, seq_len - 1, rope_cfg);
+            case 3:
+                return backend.AppendKV(layer, k_r, v_r, seq_len - 1);
+            case 4:
+                return backend.AttentionKV(attn_ctx.view, q_r, layer, seq_len, attn_cfg);
+            case 5:
+                return backend.MatMul(proj.view, attn_ctx.view, wo.name);
+            case 6:
+                return backend.RmsNormAdd(
+                    mlp_out.view, x_hidden.view, proj.view, mlp_norm.view, 1e-5f);
+            case 7: {
+                std::array<TensorView, 2> outs = {gate.view, up.view};
+                std::array<std::string_view, 2> names = {wg.name, wu.name};
+                return backend.MatMulFused(outs, mlp_out.view, names);
+            }
+            case 8:
+                return backend.SwiGLU(act.view, gate.view, up.view);
+            case 9:
+                return backend.MatMul(down.view, act.view, wd.name);
+            default:
+                return backend.AddInPlace(x_hidden.view, down.view);
+        }
+    };
+
+    std::printf("# decode layer (hidden=%d heads=%d kv=%d hd=%d inter=%d), chained\n",
+                hidden,
+                heads,
+                kv_heads,
+                hd,
+                inter);
+    double sum = 0.0;
+    for (int i = 0; i < static_cast<int>(op_names.size()); ++i) {
+        const double ms = bench_ms(
+                              [&] {
+                                  for (int r = 0; r < kReps; ++r) {
+                                      if (auto s = op(i, r % kLayers); !s.ok()) {
+                                          std::fprintf(stderr,
+                                                       "decode_layer %s failed: %s\n",
+                                                       op_names[static_cast<size_t>(i)],
+                                                       s.message.c_str());
+                                      }
+                                  }
+                                  sync_backend(backend);
+                              },
+                              20) /
+                          kReps;
+        sum += ms;
+        std::printf("  %-16s %8.4f ms\n", op_names[static_cast<size_t>(i)], ms);
+    }
+
+    const double layer_ms =
+        bench_ms(
+            [&] {
+                for (int l = 0; l < kLayers; ++l) {
+                    for (int i = 0; i < static_cast<int>(op_names.size()); ++i) {
+                        (void)op(i, l);
+                    }
+                }
+                sync_backend(backend);
+            },
+            20) /
+        kLayers;
+
+    const double weight_bytes = gemv_bytes(heads * hd, hidden, DType::kQ8_0) +
+                                2.0 * gemv_bytes(kv_heads * hd, hidden, DType::kQ8_0) +
+                                gemv_bytes(hidden, heads * hd, DType::kQ8_0) +
+                                2.0 * gemv_bytes(inter, hidden, DType::kQ8_0) +
+                                gemv_bytes(hidden, inter, DType::kQ8_0);
+    std::printf("  %-16s %8.4f ms  (sum of the ops above)\n", "sum", sum);
+    std::printf("decode_layer seq=%-5d : %8.4f ms/layer  %8.3f ms/token  %7.1f GB/s weights\n",
+                seq_len,
+                layer_ms,
+                layer_ms * kLayers,
+                weight_bytes / (layer_ms / 1e3) / 1e9);
+}
+
 void bench_gemv_q4_0(Backend& backend, int out_dim, int in_dim) {
     static std::vector<BenchWeight> pool;
     auto& w = pool.emplace_back(HostBuf::alloc({out_dim, in_dim}, DType::kQ4_0),
@@ -732,6 +998,18 @@ int main(int argc, char** argv) {
                                                             {1024, 3072},
                                                             {151936, 1024}}) {
             bench_gemv_q4_0(*backend, o, i);
+        }
+    }
+    if (want("append_kv")) {
+        std::printf("# AppendKV copy (prefill chunk shapes)\n");
+        for (int rows : {1, 64, 256, 869}) {
+            bench_append_kv(*backend, rows, 2, 128);
+        }
+    }
+    if (want("decode_layer")) {
+        std::printf("# one decode layer chained (predicts end-to-end tok/s)\n");
+        for (int seq : {1, 64, 256, 512, 870, 1024, 1536, 2048, 4096}) {
+            bench_decode_layer(*backend, seq);
         }
     }
     if (want("attn_decode")) {
