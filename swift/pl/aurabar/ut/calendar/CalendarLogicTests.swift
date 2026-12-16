@@ -85,7 +85,20 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(cells.filter { $0.holiday?.kind == .rest }.count, 7)
         XCTAssertNil(cells.first { $0.id == date(2026, 10, 3) }?.annotation)
         XCTAssertEqual(cells.first { $0.id == date(2026, 10, 10) }?.holiday?.kind, .work)
-        XCTAssertTrue(cells.filter { !$0.day.isInDisplayedMonth }.allSatisfy { $0.holiday == nil && $0.annotation == nil })
+    }
+
+    func testAdjacentMonthCellsKeepHolidayBadgesWithoutAnnotations() {
+        let cases: [(month: YearMonth, rest: Date, work: Date)] = [
+            (.init(year: 2025, month: 2), date(2025, 1, 28), date(2025, 1, 26)),
+            (.init(year: 2025, month: 12), date(2026, 1, 1), date(2026, 1, 4)),
+        ]
+        for (month, rest, work) in cases {
+            let grid = CalendarModel.monthGrid(month, weekStart: .sunday)
+            let adjacent = DayCellData.month(grid, showLunar: true).filter { !$0.day.isInDisplayedMonth }
+            XCTAssertTrue(adjacent.allSatisfy { $0.annotation == nil })
+            XCTAssertEqual(adjacent.first { $0.id == rest }?.holiday?.kind, .rest)
+            XCTAssertEqual(adjacent.first { $0.id == work }?.holiday?.kind, .work)
+        }
     }
 
     func testLunarToggleKeepsHolidayBadgesAndControlsSolarTerms() {
@@ -338,7 +351,7 @@ final class CalendarLogicTests: XCTestCase {
                 let inks = [palette.primary, palette.secondary, palette.annotation, palette.accent, palette.rest, palette.work]
                 for ink in inks {
                     let foreground = luminance(ink.resolve(in: environment))
-                    for color in [theme.background, palette.monthSelection] {
+                    for color in [theme.background, palette.monthSelection, theme.cardBackground] {
                         let background = luminance(color.resolve(in: environment))
                         XCTAssertGreaterThanOrEqual(contrast(foreground, background), 4.5)
                     }

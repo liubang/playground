@@ -25,8 +25,8 @@ struct DayCellData: Equatable, Identifiable, Sendable {
     static func month(_ grid: [CalendarDay], showLunar: Bool) -> [Self] {
         var previousHoliday: Holidays.Entry?
         return grid.map { day in
-            guard day.isInDisplayedMonth else { return Self(day: day) }
             let holiday = Holidays.entry(for: day.date)
+            guard day.isInDisplayedMonth else { return Self(day: day, holiday: holiday) }
             defer { previousHoliday = holiday }
             let annotation: Annotation? = if let holiday, holiday.isStatutoryFestival, holiday != previousHoliday {
                 .festival(holiday.name)
@@ -61,7 +61,7 @@ struct CalendarPalette: Equatable {
         let surface = theme.background.resolve(in: environment)
         let customAccent = theme.accent.resolve(in: environment)
         let tint = Self.blend(surface, toward: customAccent, by: 0.06)
-        let backgrounds = [surface, tint].map(Self.luminance)
+        let backgrounds = [surface, tint, theme.cardBackground.resolve(in: environment)].map(Self.luminance)
         let black = Color.black.resolve(in: environment)
         let white = Color.white.resolve(in: environment)
         let anchor = Self.contrast(black, against: backgrounds) > Self.contrast(white, against: backgrounds) ? black : white
@@ -147,7 +147,7 @@ struct DayCell: View, Equatable {
             return palette.accent
         }
         if !data.day.isInDisplayedMonth {
-            return palette.secondary.opacity(0.7)
+            return data.holiday == nil ? palette.secondary.opacity(0.7) : palette.secondary
         }
         if let holiday = data.holiday {
             return holiday.kind == .rest ? palette.rest : palette.primary

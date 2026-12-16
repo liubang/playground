@@ -431,7 +431,8 @@ struct CalendarPopover: View {
 
     private func eventList(_ rows: [CalendarAgenda.Row], day: Date, palette: CalendarPalette) -> some View {
         let visible = min(rows.count, 4)
-        let scrollable = rows.count > visible
+        let overflowCount = rows.count - visible
+        let scrollable = overflowCount > 0
         return VStack(alignment: .leading, spacing: 3) {
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -440,13 +441,15 @@ struct CalendarPopover: View {
                     }
                 }
             }
+            // Leave room for the native overlay scroller without moving it inward.
+            .contentMargins(.trailing, scrollable ? 18 : 0, for: .scrollContent)
             .scrollBounceBehavior(.basedOnSize)
             .scrollDisabled(!scrollable)
             .scrollIndicators(scrollable ? .automatic : .hidden)
             .frame(height: CGFloat(visible) * CalendarEventRow.height)
             .id(day)
             if scrollable {
-                Text("共 \(rows.count) 项日程 · 滚动查看")
+                Text("还有 \(overflowCount) 项 · 滚动查看")
                     .font(.caption2)
                     .foregroundStyle(palette.secondary)
             }
@@ -474,20 +477,30 @@ struct CalendarPopover: View {
         let context = delta > 0 ? "下个假期" : "假期中"
         let dates = holiday.start == holiday.end
             ? shortDate(holiday.start) : "\(shortDate(holiday.start))–\(shortDate(holiday.end))"
-        let timing = delta > 0 ? "还有 \(delta) 天" : "第 \(1 - delta)/\(holiday.days) 天"
-        let name = Text(holiday.name).fontWeight(.medium).foregroundStyle(palette.primary)
-        return HStack(spacing: 4) {
-            Text("\(context) · \(name)")
-                .lineLimit(1)
-            Text("· \(dates) · \(holiday.days) 天")
-                .fixedSize(horizontal: true, vertical: false)
+        let timing = delta > 0 ? "还有 \(delta) 天" : "第 \(1 - delta) 天"
+        return HStack(alignment: .firstTextBaseline, spacing: 7) {
+            summaryIcon("calendar", color: palette.accent)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(holiday.name)
+                        .font(.callout.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Text(timing)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                        .fixedSize()
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(palette.monthSelection, in: Capsule())
+                }
+                Text("\(context) · \(dates) · 共 \(holiday.days) 天")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondary)
+            }
         }
-        .font(.caption)
-        .monospacedDigit()
-        .foregroundStyle(palette.secondary)
-        .help("\(holiday.name) · \(dates) · 共 \(holiday.days) 天\n\(timing)")
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(context)，\(holiday.name)，\(dates)，共 \(holiday.days) 天，\(timing)")
+        .accessibilityLabel("\(context)，\(holiday.name)，\(timing)，\(dates)，共 \(holiday.days) 天")
     }
 
     private func workdaySummary(_ workdays: [Holidays.ShiftedWorkday], holiday: Holidays.HolidayBlock?, palette: CalendarPalette) -> some View {
@@ -498,13 +511,23 @@ struct CalendarPopover: View {
             return "\(shortDate(workday.date))（\(weekday)\(suffix)）"
         }.joined(separator: "、")
         let label = Text("补班").fontWeight(.medium).foregroundStyle(palette.work)
-        return Text("\(label) · \(dates)")
-            .font(.caption)
-            .monospacedDigit()
-            .foregroundStyle(palette.secondary)
-            .lineLimit(2)
-            .help("补班：\(dates)")
-            .accessibilityLabel("补班：\(dates)")
+        return HStack(alignment: .firstTextBaseline, spacing: 7) {
+            summaryIcon("briefcase", color: palette.work)
+            Text("\(label) · \(dates)")
+                .font(.caption)
+                .foregroundStyle(palette.secondary)
+                .lineLimit(2)
+                .help("补班：\(dates)")
+                .accessibilityLabel("补班：\(dates)")
+        }
+    }
+
+    private func summaryIcon(_ symbol: String, color: Color) -> some View {
+        Image(systemName: symbol)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(color)
+            .frame(width: 14)
+            .accessibilityHidden(true)
     }
 
     private func shortDate(_ date: Date) -> String {
@@ -515,21 +538,29 @@ struct CalendarPopover: View {
     private func footer(_ palette: CalendarPalette) -> some View {
         let holiday = Holidays.nextHoliday(from: today)
         let workdays = Holidays.upcomingWorkdays(from: today, for: holiday)
-        return HStack(alignment: .top, spacing: 8) {
-            if holiday != nil || !workdays.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    if let holiday {
-                        holidaySummary(holiday, palette: palette)
-                    }
-                    if !workdays.isEmpty {
-                        workdaySummary(workdays, holiday: holiday, palette: palette)
+        return VStack(alignment: .trailing, spacing: 5) {
+            VStack(alignment: .leading, spacing: 5) {
+                if let holiday {
+                    holidaySummary(holiday, palette: palette)
+                } else if workdays.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        summaryIcon("calendar", color: palette.secondary)
+                        Text("暂无已知的假期安排")
+                            .font(.caption)
+                            .foregroundStyle(palette.secondary)
                     }
                 }
+                if !workdays.isEmpty {
+                    workdaySummary(workdays, holiday: holiday, palette: palette)
+                }
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .monospacedDigit()
+            .cardStyle()
+
             SettingsGearMenu()
+                .padding(.trailing, 2)
         }
-        .padding(.horizontal, 2)
     }
 }
 
