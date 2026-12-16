@@ -36,22 +36,31 @@ struct AppleWeatherProvider: WeatherProvider {
                 name: qualifier.map { "\(name) · \($0)" } ?? name,
                 latitude: coordinate.latitude,
                 longitude: coordinate.longitude,
+                timeZone: placemark.timeZone,
             )
         }
     }
 
     func fetch(location: WeatherLocation) async throws -> WeatherSnapshot {
+        let coordinate = CLLocation(latitude: location.latitude, longitude: location.longitude)
         let weather: Weather
         do {
-            weather = try await service.weather(for: CLLocation(
-                latitude: location.latitude,
-                longitude: location.longitude,
-            ))
+            weather = try await service.weather(for: coordinate)
         } catch {
             // Typically WeatherDaemon permission errors when the App ID
             // lacks the WeatherKit capability — the hint matters more
             // than the raw error.
             throw WeatherError.appleUnavailable(error.localizedDescription)
+        }
+
+        // WeatherKit gives absolute forecast times, not the city's time zone.
+        // Legacy saved cities may not carry the geocoder's time zone yet.
+        let timeZone: TimeZone
+        if let knownTimeZone = location.timeZone {
+            timeZone = knownTimeZone
+        } else {
+            let placemark = try? await CLGeocoder().reverseGeocodeLocation(coordinate).first
+            timeZone = placemark?.timeZone ?? .current
         }
 
         let now = Date()
@@ -90,6 +99,7 @@ struct AppleWeatherProvider: WeatherProvider {
 
         return WeatherSnapshot(
             location: location,
+            timeZone: timeZone,
             current: current,
             hourly: Array(hourly),
             daily: Array(daily),

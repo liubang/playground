@@ -154,14 +154,18 @@ final class LocationService: NSObject, ObservableObject {
         return placemark.location
     }
 
-    /// City-level display name for a coordinate ("北京", "上海"…).
-    func placeName(for location: CLLocation) async -> String? {
-        guard let placemark = try? await CLGeocoder().reverseGeocodeLocation(location).first else {
-            return nil
-        }
-        return placemark.locality
-            ?? placemark.subAdministrativeArea
-            ?? placemark.administrativeArea
+    /// City-level display name and time zone from the same geocoding result.
+    func weatherLocation(for location: CLLocation) async -> WeatherLocation {
+        let placemark = try? await CLGeocoder().reverseGeocodeLocation(location).first
+        return WeatherLocation(
+            name: placemark?.locality
+                ?? placemark?.subAdministrativeArea
+                ?? placemark?.administrativeArea
+                ?? "当前位置",
+            latitude: location.coordinate.latitude,
+            longitude: location.coordinate.longitude,
+            timeZone: placemark?.timeZone,
+        )
     }
 
     fileprivate func resume(with location: CLLocation?) {

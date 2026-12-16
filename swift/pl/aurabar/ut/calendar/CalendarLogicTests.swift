@@ -611,3 +611,103 @@ final class HolidaySyncTests: XCTestCase {
         )
     }
 }
+
+final class WeatherForecastTimeTests: XCTestCase {
+    func testTodayAndTomorrowChangeAtForecastCityMidnight() throws {
+        let beforeMidnight = try date("2026-12-15T15:30:00Z")
+        let afterMidnight = try date("2026-12-15T16:30:00Z")
+        let today = try DayForecast(date: date("2026-12-14T16:00:00Z"), condition: .clear, tempMin: 2, tempMax: 10)
+        let tomorrow = try DayForecast(
+            date: date("2026-12-15T16:00:00Z"),
+            condition: .clear,
+            tempMin: 5,
+            tempMax: 13,
+            sunrise: date("2026-12-15T23:42:00Z"),
+        )
+        var snapshot = try forecast(in: "Asia/Shanghai", fetchedAt: beforeMidnight)
+        snapshot.daily = [today, tomorrow]
+
+        XCTAssertEqual(snapshot.dayForecast(on: beforeMidnight), today)
+        XCTAssertEqual(snapshot.dayForecast(on: afterMidnight), tomorrow)
+        XCTAssertEqual(snapshot.dayLabel(for: tomorrow.date, relativeTo: beforeMidnight), "明天")
+        XCTAssertEqual(snapshot.dayLabel(for: tomorrow.date, relativeTo: afterMidnight), "今天")
+        XCTAssertEqual(try snapshot.clockTime(for: XCTUnwrap(tomorrow.sunrise)), "07:42")
+    }
+
+    func testTomorrowLabelAcrossDaylightSavingTimeChange() throws {
+        // 23:30 on a 25-hour local day; adding 24 hours to midnight
+        // would still land on this day, not tomorrow.
+        let now = try date("2026-11-02T04:30:00Z")
+        let tomorrow = try date("2026-11-02T05:00:00Z")
+        let snapshot = try forecast(in: "America/New_York", fetchedAt: now)
+        XCTAssertEqual(snapshot.dayLabel(for: tomorrow, relativeTo: now), "明天")
+        XCTAssertEqual(snapshot.hourLabel(for: tomorrow), "0 时")
+    }
+
+    func testPrecipitationHintUsesNearestUpcomingHourAndLocalDay() throws {
+        let now = try date("2026-12-15T15:35:00Z")
+        let midnight = try date("2026-12-15T16:00:00Z")
+        var snapshot = try forecast(in: "Asia/Shanghai", fetchedAt: now)
+        snapshot.hourly = try [
+            HourPoint(date: date("2026-12-15T17:00:00Z"), temperature: 3, precipProbability: 95, condition: .rain),
+            HourPoint(date: now.addingTimeInterval(-3600), temperature: 5, precipProbability: 100, condition: .rain),
+            HourPoint(date: midnight, temperature: 4, precipProbability: 70, condition: .rain),
+        ]
+
+        XCTAssertEqual(snapshot.precipitationHint(relativeTo: now), "明天 0 时 · 降水概率 70%")
+        XCTAssertEqual(snapshot.precipitationHint(relativeTo: midnight.addingTimeInterval(60)), "1 时 · 降水概率 95%")
+    }
+
+    func testMissingProbabilityDoesNotMasqueradeAsZero() throws {
+        let now = try date("2026-12-16T00:00:00Z")
+        var snapshot = try forecast(in: "Asia/Kathmandu", fetchedAt: now)
+        snapshot.hourly = [
+            HourPoint(date: now.addingTimeInterval(3600), temperature: 3, precipProbability: 0, condition: .rain),
+            HourPoint(date: now.addingTimeInterval(7200), temperature: 3, precipProbability: nil, condition: .overcast),
+            HourPoint(date: now.addingTimeInterval(7 * 3600), temperature: 3, precipProbability: 100, condition: .rain),
+        ]
+        XCTAssertNil(snapshot.precipitationHint(relativeTo: now))
+
+        snapshot.hourly.append(HourPoint(
+            date: now.addingTimeInterval(10800), temperature: 0, precipProbability: nil, condition: .snow,
+        ))
+        XCTAssertEqual(snapshot.precipitationHint(relativeTo: now), "08:45 · 预报：雪")
+    }
+
+    func testQWeatherParsesHourlyOffsetsWithAndWithoutSeconds() throws {
+        let json = """
+        {"code":"200","hourly":[
+          {"fxTime":"invalid","temp":"1","icon":"100"},
+          {"fxTime":"2026-12-16T06:00+08:00","temp":"2","icon":"305"},
+          {"fxTime":"2026-12-16T07:00:00+08:00","temp":"3","icon":"300","pop":"70"}
+        ]}
+        """
+        let (points, timeZone) = try QWeatherProvider.decodeHourly(Data(json.utf8))
+
+        XCTAssertEqual(points.map(\.date), try [date("2026-12-15T22:00:00Z"), date("2026-12-15T23:00:00Z")])
+        XCTAssertEqual(points.map(\.precipProbability), [nil, 70])
+        XCTAssertEqual(timeZone?.secondsFromGMT(), 8 * 3600)
+    }
+
+    func testLegacySavedLocationCanStillBeDecoded() throws {
+        let json = #"{"name":"北京","latitude":39.9042,"longitude":116.4074}"#
+        let location = try JSONDecoder().decode(WeatherLocation.self, from: Data(json.utf8))
+        XCTAssertEqual(location.name, "北京")
+        XCTAssertNil(location.timeZone)
+    }
+
+    private func date(_ value: String) throws -> Date {
+        try Date.ISO8601FormatStyle().parse(value)
+    }
+
+    private func forecast(in zone: String, fetchedAt: Date) throws -> WeatherSnapshot {
+        try WeatherSnapshot(
+            location: WeatherLocation(name: "测试城市", latitude: 0, longitude: 0),
+            timeZone: XCTUnwrap(TimeZone(identifier: zone)),
+            current: CurrentWeather(temperature: 3, apparentTemperature: 2, humidity: 50, windSpeedKmh: 0, condition: .clear),
+            hourly: [],
+            daily: [],
+            fetchedAt: fetchedAt,
+        )
+    }
+}

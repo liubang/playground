@@ -25,6 +25,7 @@ struct OpenMeteoProvider: WeatherProvider {
                 name: qualifier.map { "\(r.name) · \($0)" } ?? r.name,
                 latitude: r.latitude,
                 longitude: r.longitude,
+                timeZone: r.timezone.flatMap(TimeZone.init(identifier:)),
             )
         }
     }
@@ -54,7 +55,7 @@ struct OpenMeteoProvider: WeatherProvider {
 
         // With timezone=auto all timestamps are local to the location and
         // carry no offset; parse them in the reported time zone.
-        let timeZone = TimeZone(identifier: response.timezone) ?? .current
+        let timeZone = TimeZone(identifier: response.timezone) ?? location.timeZone ?? .current
         let parser = DateFormatter()
         parser.locale = Locale(identifier: "en_US_POSIX")
         parser.dateFormat = "yyyy-MM-dd'T'HH:mm"
@@ -75,32 +76,32 @@ struct OpenMeteoProvider: WeatherProvider {
             condition: Self.condition(for: response.current.weatherCode),
         )
 
-        // Next 24 hourly points starting from the current hour. The
-        // parallel arrays are only as trustworthy as their shortest
-        // member — a truncated/malformed response must not crash us.
+        // Next 24 hourly points at or after the observation time. Bound
+        // the index by the shortest required array in a partial response.
         let hours = response.hourly
         let hourlyCount = min(
             hours.time.count,
             hours.temperature2m.count,
             hours.weatherCode.count,
         )
-        let startIndex = hours.time.firstIndex(where: {
-            parser.date(from: $0).map { $0 >= currentTime } ?? false
-        }) ?? 0
+        let startIndex = (0 ..< hourlyCount).first { i in
+            parser.date(from: hours.time[i]).map { $0 >= currentTime } ?? false
+        } ?? hourlyCount
+        let hourlyProbabilities = hours.precipitationProbability ?? []
         var hourly: [HourPoint] = []
         for i in startIndex ..< min(startIndex + 24, hourlyCount) {
             guard let date = parser.date(from: hours.time[i]) else { continue }
             hourly.append(HourPoint(
                 date: date,
                 temperature: hours.temperature2m[i],
-                precipProbability: i < hours.precipitationProbability.count
-                    ? hours.precipitationProbability[i] : nil,
+                precipProbability: i < hourlyProbabilities.count ? hourlyProbabilities[i] : nil,
                 condition: Self.condition(for: hours.weatherCode[i]),
             ))
         }
 
         // Same defensive bound as the hourly loop above.
         let days = response.daily
+        let dailyProbabilities = days.precipitationProbabilityMax ?? []
         let dailyCount = min(
             days.time.count,
             days.weatherCode.count,
@@ -115,8 +116,7 @@ struct OpenMeteoProvider: WeatherProvider {
                 condition: Self.condition(for: days.weatherCode[i]),
                 tempMin: days.temperature2mMin[i],
                 tempMax: days.temperature2mMax[i],
-                precipProbability: i < days.precipitationProbabilityMax.count
-                    ? days.precipitationProbabilityMax[i] : nil,
+                precipProbability: i < dailyProbabilities.count ? dailyProbabilities[i] : nil,
                 sunrise: i < days.sunrise.count
                     ? parser.date(from: days.sunrise[i]) : nil,
                 sunset: i < days.sunset.count
@@ -126,6 +126,7 @@ struct OpenMeteoProvider: WeatherProvider {
 
         return await WeatherSnapshot(
             location: location,
+            timeZone: timeZone,
             current: current,
             hourly: hourly,
             daily: daily,
@@ -194,6 +195,7 @@ struct OpenMeteoProvider: WeatherProvider {
             let longitude: Double
             let admin1: String?
             let country: String?
+            let timezone: String?
         }
 
         let results: [Result]?
@@ -222,7 +224,7 @@ struct OpenMeteoProvider: WeatherProvider {
             let time: [String]
             let temperature2m: [Double]
             let weatherCode: [Int]
-            let precipitationProbability: [Int?]
+            let precipitationProbability: [Int?]?
 
             enum CodingKeys: String, CodingKey {
                 case time
@@ -237,7 +239,7 @@ struct OpenMeteoProvider: WeatherProvider {
             let weatherCode: [Int]
             let temperature2mMax: [Double]
             let temperature2mMin: [Double]
-            let precipitationProbabilityMax: [Int?]
+            let precipitationProbabilityMax: [Int?]?
             let sunrise: [String]
             let sunset: [String]
 

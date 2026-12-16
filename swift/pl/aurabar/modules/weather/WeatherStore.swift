@@ -56,10 +56,6 @@ final class WeatherStore: ObservableObject {
     /// permission UI.
     let locationService = LocationService()
 
-    var lastUpdated: Date? {
-        snapshot?.fetchedAt
-    }
-
     private var checkmarkTask: Task<Void, Never>?
 
     /// Fetches only matter while the module is visible (status item
@@ -111,6 +107,7 @@ final class WeatherStore: ObservableObject {
         name: "北京",
         latitude: 39.9042,
         longitude: 116.4074,
+        timeZone: TimeZone(identifier: "Asia/Shanghai"),
     )
 
     init() {
@@ -187,14 +184,19 @@ final class WeatherStore: ObservableObject {
         defer { endLoading() }
         do {
             let results = try await makeProvider().geocode(city: trimmed)
-            guard let first = results.first else {
+            guard var first = results.first else {
                 lastError = WeatherError.cityNotFound(trimmed).localizedDescription
                 return
             }
-            if !savedLocations.contains(first) {
+            // Re-adding a saved city can fill in its time zone without
+            // duplicating the location.
+            if let index = savedLocations.firstIndex(where: { $0.id == first.id }) {
+                first.timeZone = first.timeZone ?? savedLocations[index].timeZone
+                savedLocations[index] = first
+            } else {
                 savedLocations.append(first)
-                Self.encode(savedLocations, forKey: Self.savedLocationsKey)
             }
+            Self.encode(savedLocations, forKey: Self.savedLocationsKey)
             // No manual isLoading reset here: selectLocation's refresh
             // is scheduled as a Task, which runs after the defer below
             // has already released the loading state.
@@ -231,12 +233,7 @@ final class WeatherStore: ObservableObject {
             }
             return nil
         }
-        let name = await locationService.placeName(for: fix) ?? "当前位置"
-        return WeatherLocation(
-            name: name,
-            latitude: fix.coordinate.latitude,
-            longitude: fix.coordinate.longitude,
-        )
+        return await locationService.weatherLocation(for: fix)
     }
 
     /// Concurrency contract: one fetch at a time, but a refresh

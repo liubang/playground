@@ -36,6 +36,7 @@ struct QWeatherProvider: WeatherProvider {
                 name: qualifier.map { "\(r.name) · \($0)" } ?? r.name,
                 latitude: latitude,
                 longitude: longitude,
+                timeZone: r.tz.flatMap(TimeZone.init(identifier:)),
             )
         }
     }
@@ -46,13 +47,14 @@ struct QWeatherProvider: WeatherProvider {
         let loc = "\(location.longitude),\(location.latitude)"
         async let current = fetchNow(loc)
         async let hourlyResult = fetch24h(loc)
-        // fetch7d needs the city's timezone — derived from the hourly
-        // fxTime offset — to place its naive sunrise/sunset clock times
-        // in the right day, so it waits on the hourly response.
-        let (hourly, timeZone) = try await hourlyResult
+        // Prefer the geocoder's named zone over a fixed offset so daily
+        // forecasts and sunrise/sunset stay correct across DST changes.
+        let (hourly, forecastOffset) = try await hourlyResult
+        let timeZone = location.timeZone ?? forecastOffset ?? .current
         async let daily = fetch7d(loc, timeZone: timeZone)
         return try await WeatherSnapshot(
             location: location,
+            timeZone: timeZone,
             current: current,
             hourly: hourly,
             daily: daily,
@@ -89,25 +91,35 @@ struct QWeatherProvider: WeatherProvider {
     /// offset), which the daily parser needs for sunrise/sunset.
     private func fetch24h(_ loc: String) async throws -> ([HourPoint], TimeZone?) {
         let data = try await get("/v7/weather/24h", query: [URLQueryItem(name: "location", value: loc)])
+        return try Self.decodeHourly(data)
+    }
+
+    static func decodeHourly(_ data: Data) throws -> (points: [HourPoint], timeZone: TimeZone?) {
         let response = try JSONDecoder().decode(HourlyResponse.self, from: data)
         guard response.code == "200" else {
             throw WeatherError.badResponse("weather/24h code=\(response.code)")
         }
-        let parser = ISO8601DateFormatter()
-        let timeZone = response.hourly.first.flatMap { Self.timeZone(fromFxTime: $0.fxTime) }
+        // fxTime normally omits seconds, which ISO8601DateFormatter's
+        // default format requires. Accept both forms with their offsets.
+        let minuteParser = DateFormatter()
+        minuteParser.locale = Locale(identifier: "en_US_POSIX")
+        minuteParser.dateFormat = "yyyy-MM-dd'T'HH:mmXXXXX"
+        let secondParser = ISO8601DateFormatter()
+        var timeZone: TimeZone?
         let points: [HourPoint] = response.hourly.prefix(24).compactMap { h in
-            guard let date = parser.date(from: h.fxTime) else { return nil }
+            guard let date = minuteParser.date(from: h.fxTime) ?? secondParser.date(from: h.fxTime) else { return nil }
+            timeZone = timeZone ?? Self.timeZone(fromFxTime: h.fxTime)
             return HourPoint(
                 date: date,
                 temperature: Double(h.temp) ?? 0,
-                precipProbability: Int(h.pop),
+                precipProbability: h.pop.flatMap { Int($0) },
                 condition: Self.condition(for: h.icon),
             )
         }
         return (points, timeZone)
     }
 
-    private func fetch7d(_ loc: String, timeZone: TimeZone?) async throws -> [DayForecast] {
+    private func fetch7d(_ loc: String, timeZone: TimeZone) async throws -> [DayForecast] {
         let data = try await get("/v7/weather/7d", query: [URLQueryItem(name: "location", value: loc)])
         let response = try JSONDecoder().decode(DailyResponse.self, from: data)
         guard response.code == "200" else {
@@ -118,7 +130,7 @@ struct QWeatherProvider: WeatherProvider {
         parser.dateFormat = "yyyy-MM-dd"
         // fxDate is the city's calendar day; parsing it in the device
         // timezone would shift it when the two differ.
-        parser.timeZone = timeZone ?? .current
+        parser.timeZone = timeZone
         return response.daily.compactMap { d in
             guard let date = parser.date(from: d.fxDate) else { return nil }
             return DayForecast(
@@ -134,9 +146,11 @@ struct QWeatherProvider: WeatherProvider {
     }
 
     /// The UTC offset embedded in an fxTime string
-    /// ("2026-10-04T06:00+08:00") — the only timezone signal QWeather
-    /// gives for a location.
+    /// ("2026-10-04T06:00+08:00") for locations without geocoder metadata.
     private static func timeZone(fromFxTime fxTime: String) -> TimeZone? {
+        if fxTime.hasSuffix("Z") {
+            return TimeZone(secondsFromGMT: 0)
+        }
         let suffix = fxTime.suffix(6)
         guard let sign = suffix.first, sign == "+" || sign == "-" else { return nil }
         let parts = suffix.dropFirst().split(separator: ":")
@@ -149,17 +163,13 @@ struct QWeatherProvider: WeatherProvider {
 
     /// Combines an "HH:mm" clock string with a day's start **in the
     /// city's timezone** — sunrise/sunset arrive as naive local times,
-    /// so Calendar.current would misplace them whenever the device is
-    /// not in the queried city. Falls back to the device calendar when
-    /// no offset was seen.
-    private static func dayTime(_ clock: String?, on day: Date, timeZone: TimeZone?) -> Date? {
+    /// so the device calendar could misplace them for remote cities.
+    private static func dayTime(_ clock: String?, on day: Date, timeZone: TimeZone) -> Date? {
         guard let clock else { return nil }
         let parts = clock.split(separator: ":").compactMap { Int($0) }
         guard parts.count == 2 else { return nil }
-        var calendar = Calendar.current
-        if let timeZone {
-            calendar.timeZone = timeZone
-        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
         return calendar.date(
             bySettingHour: parts[0],
             minute: parts[1],
@@ -198,6 +208,7 @@ struct QWeatherProvider: WeatherProvider {
             let lon: String
             let adm1: String
             let country: String
+            let tz: String?
         }
 
         let code: String
@@ -222,7 +233,7 @@ struct QWeatherProvider: WeatherProvider {
             let fxTime: String
             let temp: String
             let icon: String
-            let pop: String
+            let pop: String?
         }
 
         let code: String

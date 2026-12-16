@@ -16,8 +16,7 @@ swift_library(
     visibility = ["//visibility:private"],
 )
 
-# bazel test //swift/pl/aurabar/ut:calendar_tests — pure calendar-logic
-# tests (grid math, day keys, solar terms, lunar, holidays).
+# Calendar and forecast time/logic tests, without EventKit or live weather requests.
 swift_test(
     name = "calendar_tests",
     srcs = glob(["calendar/*.swift"]),

@@ -6,6 +6,8 @@ struct WeatherLocation: Equatable, Sendable, Codable, Identifiable {
     var name: String
     var latitude: Double
     var longitude: Double
+    /// Geocoder metadata; older saved locations may not have it.
+    var timeZone: TimeZone?
 
     var id: String {
         "\(latitude),\(longitude)"
@@ -44,6 +46,13 @@ enum WeatherCondition: String, Sendable, Equatable, Codable {
         case .thunder: "雷阵雨"
         case .hail: "冰雹"
         case .unknown: "未知"
+        }
+    }
+
+    var isPrecipitating: Bool {
+        switch self {
+        case .drizzle, .rain, .heavyRain, .sleet, .snow, .thunder, .hail: true
+        case .clear, .partlyCloudy, .overcast, .fog, .haze, .unknown: false
         }
     }
 
@@ -87,6 +96,11 @@ struct HourPoint: Equatable, Sendable, Identifiable {
     var precipProbability: Int?
     var condition: WeatherCondition
 
+    fileprivate var validPrecipProbability: Int? {
+        guard let precipProbability, (0 ... 100).contains(precipProbability) else { return nil }
+        return precipProbability
+    }
+
     var id: Date {
         date
     }
@@ -99,7 +113,7 @@ struct DayForecast: Equatable, Sendable, Identifiable {
     var tempMin: Double
     /// °C.
     var tempMax: Double
-    /// Percent 0-100, when the provider offers it (Open-Meteo only).
+    /// Percent 0-100, when the provider offers it.
     var precipProbability: Int?
     var sunrise: Date?
     var sunset: Date?
@@ -121,12 +135,77 @@ struct AirQuality: Equatable, Sendable {
 /// and a 7-day outlook.
 struct WeatherSnapshot: Equatable, Sendable {
     var location: WeatherLocation
+    var timeZone: TimeZone
     var current: CurrentWeather
     var hourly: [HourPoint]
     var daily: [DayForecast]
     var fetchedAt: Date
     /// Best-effort extra; only Open-Meteo provides it for now.
     var airQuality: AirQuality?
+
+    var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar
+    }
+
+    func dayForecast(on date: Date) -> DayForecast? {
+        let calendar = calendar
+        return daily.first { calendar.isDate($0.date, inSameDayAs: date) }
+    }
+
+    func dayLabel(for date: Date, relativeTo now: Date) -> String {
+        let calendar = calendar
+        if calendar.isDate(date, inSameDayAs: now) {
+            return "今天"
+        }
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)),
+           calendar.isDate(date, inSameDayAs: tomorrow)
+        {
+            return "明天"
+        }
+        let names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        return names[calendar.component(.weekday, from: date) - 1]
+    }
+
+    func clockTime(for date: Date) -> String {
+        let calendar = calendar
+        return String(
+            format: "%02d:%02d",
+            calendar.component(.hour, from: date),
+            calendar.component(.minute, from: date),
+        )
+    }
+
+    func hourLabel(for date: Date) -> String {
+        let calendar = calendar
+        if calendar.component(.minute, from: date) == 0 {
+            return "\(calendar.component(.hour, from: date)) 时"
+        }
+        return clockTime(for: date)
+    }
+
+    /// Keep the nearest actionable hour, not the highest chance later in the day.
+    /// Without a probability, report the forecast condition rather than guessing a percentage.
+    func precipitationHint(relativeTo now: Date) -> String? {
+        let window = now ... now.addingTimeInterval(6 * 60 * 60)
+        let next = hourly.filter { point in
+            guard window.contains(point.date) else { return false }
+            if let probability = point.validPrecipProbability {
+                return probability >= 50
+            }
+            return point.condition.isPrecipitating
+        }.min { $0.date < $1.date }
+        guard let next else { return nil }
+
+        let clock = hourLabel(for: next.date)
+        let time = calendar.isDate(next.date, inSameDayAs: now)
+            ? clock : "\(dayLabel(for: next.date, relativeTo: now)) \(clock)"
+        if let probability = next.validPrecipProbability {
+            return "\(time) · 降水概率 \(probability)%"
+        }
+        return "\(time) · 预报：\(next.condition.label)"
+    }
 
     /// "23°" — the menu-bar label rendering of the current temperature.
     var displayTemperature: String {
