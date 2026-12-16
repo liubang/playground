@@ -22,7 +22,7 @@ struct BatteryPopover: View, StatsPopoverContent {
                 }
             }
             sleepCard
-            if let info = store.info, info.health != nil || info.cycleCount != nil {
+            if let info = store.info {
                 healthCard(info)
             }
         }
@@ -85,8 +85,8 @@ struct BatteryPopover: View, StatsPopoverContent {
                 .font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             HStack {
-                PerformanceDetail(title: "最大容量", value: info.health.map { Formatters.percent($0 * 100) } ?? "—")
-                    .help("当前充满时的容量相对于设计容量的估计值，不是当前电量。")
+                PerformanceDetail(title: "最大容量", value: store.maximumCapacity.map { "\($0)%" } ?? "—")
+                    .help("macOS 电池健康报告中的最大容量，不是当前电量。")
                 Spacer()
                 PerformanceDetail(title: "循环次数", value: info.cycleCount.map { "\($0) 次" } ?? "—", alignment: .trailing)
             }

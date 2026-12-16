@@ -25,6 +25,7 @@ final class SystemStatsStore: ObservableObject {
     /// Default-route interface first, refreshed only while the network popover is open.
     @Published private(set) var interfaces: NetworkInterfaceReading = .sampling
     @Published private(set) var publicIP: String?
+    @Published private(set) var topNetwork: NetworkProcessRanking = .sampling
 
     // MARK: - Processes
 
@@ -41,6 +42,8 @@ final class SystemStatsStore: ObservableObject {
     private var processSampleTask: Task<Void, Never>?
     private var processPopovers = 0
     private var networkPopoverOpen = false
+    private let networkProcessMonitor = NetworkProcessMonitor()
+    private var networkProcessSession: UUID?
     private var interfaceTask: Task<Void, Never>?
     private var lastInterfaceRefresh: ContinuousClock.Instant?
     private var publicIPTask: Task<Void, Never>?
@@ -59,6 +62,7 @@ final class SystemStatsStore: ObservableObject {
 
     deinit {
         processSampleTask?.cancel()
+        networkProcessMonitor.stop()
         interfaceTask?.cancel()
         publicIPTask?.cancel()
     }
@@ -90,8 +94,25 @@ final class SystemStatsStore: ObservableObject {
         networkPopoverOpen = open
         if open {
             refreshInterfaces()
+            let session = UUID()
+            networkProcessSession = session
+            networkProcessMonitor.start { [weak self] ranking in
+                DispatchQueue.main.async {
+                    guard let self, self.networkProcessSession == session, self.topNetwork != ranking else { return }
+                    self.topNetwork = ranking
+                }
+            }
+        } else {
+            networkProcessSession = nil
+            networkProcessMonitor.stop()
+            topNetwork = .sampling
         }
         sampler.popoverVisibilityChanged(open)
+    }
+
+    func stopNetworkMonitorForTermination() {
+        networkProcessSession = nil
+        networkProcessMonitor.shutdown()
     }
 
     private func restartSampling() {
@@ -131,9 +152,7 @@ final class SystemStatsStore: ObservableObject {
 
     private func sample() {
         sampleCPU()
-        if let snapshot = SystemSampler.memory() {
-            memory = snapshot
-        }
+        memory = SystemSampler.memory()
         if processPopovers > 0 {
             sampleMemoryPressure()
         }
@@ -355,15 +374,37 @@ struct CPUReadings {
 }
 
 struct TransferCounters: Equatable {
+    struct Bytes: Equatable {
+        let incoming: UInt64
+        let outgoing: UInt64
+    }
+
     let incoming: UInt64
     let outgoing: UInt64
-    /// Interface indices, when available; a new set means the sums aren't comparable.
-    let sourceIDs: Set<UInt16>
+    /// One cumulative pair per interface index or storage driver registry ID.
+    private let sources: [UInt64: Bytes]
 
-    init(incoming: UInt64, outgoing: UInt64, sourceIDs: Set<UInt16> = []) {
+    init?(sources: [UInt64: Bytes]) {
+        guard !sources.isEmpty else { return nil }
+        var incoming: UInt64 = 0
+        var outgoing: UInt64 = 0
+        for counters in sources.values {
+            let (rx, rxOverflow) = incoming.addingReportingOverflow(counters.incoming)
+            let (tx, txOverflow) = outgoing.addingReportingOverflow(counters.outgoing)
+            guard !rxOverflow, !txOverflow else { return nil }
+            incoming = rx
+            outgoing = tx
+        }
+        self.sources = sources
         self.incoming = incoming
         self.outgoing = outgoing
-        self.sourceIDs = sourceIDs
+    }
+
+    func canDiff(from previous: Self) -> Bool {
+        sources.count == previous.sources.count && sources.allSatisfy { id, counters in
+            guard let old = previous.sources[id] else { return false }
+            return counters.incoming >= old.incoming && counters.outgoing >= old.outgoing
+        }
     }
 }
 
@@ -398,11 +439,7 @@ struct TransferReadings {
             return
         }
         let elapsed = baseline.at.duration(to: time)
-        guard elapsed <= StatsTrend.maximumGap,
-              counters.sourceIDs == baseline.counters.sourceIDs,
-              counters.incoming >= baseline.counters.incoming,
-              counters.outgoing >= baseline.counters.outgoing
-        else {
+        guard elapsed >= .zero, elapsed <= StatsTrend.maximumGap, counters.canDiff(from: baseline.counters) else {
             // A sleep gap or reset needs a new baseline, not a stale point or a false spike.
             self = Self()
             self.baseline = (time, counters)
@@ -415,10 +452,7 @@ struct TransferReadings {
         let seconds = elapsed / .seconds(1)
         let incoming = Double(counters.incoming - baseline.counters.incoming) / seconds
         let outgoing = Double(counters.outgoing - baseline.counters.outgoing) / seconds
-        let next = rates.map {
-            Rates(incoming: $0.incoming * 0.6 + incoming * 0.4, outgoing: $0.outgoing * 0.6 + outgoing * 0.4)
-        } ?? Rates(incoming: incoming, outgoing: outgoing)
-        history.append(next, at: time)
+        history.append(Rates(incoming: incoming, outgoing: outgoing), at: time)
 
         // Share a power-of-two scale between both series. The extra headroom
         // before shrinking prevents the axis from chasing a fading burst.
@@ -429,14 +463,42 @@ struct TransferReadings {
     }
 }
 
+/// A frame-local process row. Sources handle attribution before presenting PID and rate.
+struct ProcessRateSample: Identifiable, Equatable, Sendable {
+    let pid: Int32
+    let name: String
+    let rate: Double
+
+    var id: Int32 {
+        pid
+    }
+}
+
+enum ProcessRateReading: Equatable, Sendable {
+    static let limit = 5
+
+    case sampling
+    case unavailable
+    case ready([ProcessRateSample])
+}
+
+enum NetworkProcessRanking: Equatable, Sendable {
+    case sampling
+    case unavailable
+    case ready(incoming: [ProcessRateSample], outgoing: [ProcessRateSample])
+
+    func reading(outgoing: Bool) -> ProcessRateReading {
+        switch self {
+        case .sampling: .sampling
+        case .unavailable: .unavailable
+        case let .ready(received, sent): .ready(outgoing ? sent : received)
+        }
+    }
+}
+
 /// One row in the popovers' top-10 process lists.
 struct ProcessSample: Identifiable, Equatable {
-    struct ID: Hashable {
-        let pid: Int32
-        let startedAt: UInt64
-    }
-
-    let id: ID
+    let id: ProcessIdentity
     let name: String
     /// 0-100+ (multicore sum, like Activity Monitor).
     let cpuPercent: Double
@@ -493,7 +555,7 @@ struct ProcessRankings {
 
 /// Compact number formatting for the menu bar and the popovers.
 enum Formatters {
-    /// "12G" / "512M" in the menu bar, or "12 GB" / "512 MB" in a detailed readout.
+    /// Compact binary units in the menu bar, explicit IEC units in detailed readouts.
     static func bytes(_ value: UInt64, expanded: Bool = false) -> String {
         let amount = byteAmount(value, expanded: expanded)
         return expanded ? "\(amount.number) \(amount.unit)" : amount.number + amount.unit
@@ -511,7 +573,7 @@ enum Formatters {
             i += 1
         }
         let number = v >= 99.95 || (expanded && i == 0) ? String(Int(v.rounded())) : String(format: "%.1f", v)
-        let unit = expanded && i > 0 ? units[i] + "B" : units[i]
+        let unit = expanded && i > 0 ? units[i] + (base == 1024 ? "iB" : "B") : units[i]
         return (number, unit)
     }
 
@@ -524,12 +586,17 @@ enum Formatters {
         UInt64(exactly: max(0, value.rounded())) ?? .max
     }
 
-    /// "1.2M" for the menu bar, or "1.2 MB/s" with an explicit unit.
+    /// "1.2M" for the menu bar, or "1.2 MiB/s" with an explicit unit.
     static func rate(_ value: Double, expanded: Bool = false) -> String {
-        bytes(roundedRate(value), expanded: expanded) + (expanded ? "/s" : "")
+        guard expanded else { return bytes(roundedRate(value)) }
+        let amount = rateAmount(value)
+        return "\(amount.number) \(amount.unit)"
     }
 
     static func rateAmount(_ value: Double) -> (number: String, unit: String) {
+        if value > 0, value < 1 {
+            return ("<1", "B/s")
+        }
         let amount = byteAmount(roundedRate(value))
         return (amount.number, "\(amount.unit)/s")
     }
@@ -545,8 +612,7 @@ enum Formatters {
         return value >= 10 ? "\(Int(value.rounded()))%" : String(format: "%.1f%%", value)
     }
 
-    /// "23.4 / 32 GB" for the memory card; "3.6 / 4 TB" for large
-    /// disks — the unit follows the total so big numbers stay readable.
+    /// Use one IEC unit for used and total memory, chosen by the total.
     static func usagePair(_ used: UInt64, _ total: UInt64) -> String {
         let amounts = capacityAmounts(used, total)
         return "\(amounts.used) / \(amounts.total)"
@@ -560,7 +626,7 @@ enum Formatters {
         let totalFormat = totalAmount == totalAmount.rounded() ? "%.0f %@" : "%.1f %@"
         return (
             String(format: "%.1f", Double(used) / divisor),
-            String(format: totalFormat, totalAmount, useTB ? "TB" : "GB"),
+            String(format: totalFormat, totalAmount, useTB ? "TiB" : "GiB"),
         )
     }
 }

@@ -11,6 +11,7 @@ struct DiskPopover: View, StatsPopoverContent {
         PerformancePopover(title: "磁盘", symbol: "internaldrive", destination: .storage) {
             volumeCard
             TransferOverview(metric: .disk, readings: store.transfer)
+            DiskProcessLeaderboard(ranking: store.topProcesses)
         }
         .environment(\.theme, theme)
         .preferredColorScheme(pinnedColorScheme)
@@ -69,5 +70,105 @@ struct DiskPopover: View, StatsPopoverContent {
             .foregroundStyle(theme.statsSecondary)
             .accessibilityElement(children: .combine)
         }
+    }
+}
+
+private struct DiskProcessLeaderboard: View {
+    private enum Direction: String, CaseIterable, Identifiable {
+        case read = "读取"
+        case write = "写入"
+
+        var id: Self {
+            self
+        }
+    }
+
+    let ranking: DiskProcessRanking
+    @Environment(\.theme) private var theme
+    @State private var direction: Direction = .read
+    @ScaledMetric(relativeTo: .callout) private var rowHeight: CGFloat = 22
+
+    private var attributionHelp: String {
+        "仅在磁盘面板打开时采样，约每 \(DiskProcessReadings.refreshSeconds) 秒更新。仅统计可读取的进程；系统缓存和后台写回会使进程读写与设备总速率不完全对应。"
+    }
+
+    var body: some View {
+        PerformanceOverview {
+            HStack(spacing: 8) {
+                Text("进程读写速率")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .help(attributionHelp)
+                Spacer(minLength: 0)
+                Picker("排序方向", selection: $direction) {
+                    ForEach(Direction.allCases) { direction in
+                        Text(direction.rawValue).tag(direction)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .fixedSize()
+            }
+            VStack(spacing: 0) {
+                switch ranking {
+                case .sampling:
+                    placeholder("正在采样进程读写…", symbol: "waveform.path")
+                case .unavailable:
+                    placeholder("暂时无法读取进程 I/O", symbol: "exclamationmark.circle")
+                case let .ready(read, write):
+                    let rows = direction == .read ? read : write
+                    if rows.isEmpty {
+                        placeholder("本次未测得\(direction.rawValue)活动", symbol: "minus.circle")
+                    } else {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, process in
+                            row(process, rank: index + 1)
+                        }
+                    }
+                }
+            }
+            .frame(
+                maxWidth: .infinity,
+                minHeight: rowHeight * CGFloat(DiskProcessReadings.limit),
+                alignment: .top,
+            )
+        }
+    }
+
+    private func placeholder(_ text: String, symbol: String) -> some View {
+        Label(text, systemImage: symbol)
+            .font(.caption)
+            .foregroundStyle(theme.statsSecondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: rowHeight * CGFloat(DiskProcessReadings.limit))
+    }
+
+    private func row(_ process: DiskProcessSample, rank: Int) -> some View {
+        let rate = Formatters.rate(process.bytesPerSecond, expanded: true)
+        return HStack(spacing: 7) {
+            Text("\(rank)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(theme.statsSecondary)
+                .frame(width: 14, alignment: .trailing)
+            Text(process.name)
+                .font(.callout)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 7)
+            Text(rate)
+                .font(.system(.callout, design: .rounded).weight(.medium))
+                .monospacedDigit()
+                .fixedSize()
+        }
+        .padding(.horizontal, 6)
+        .frame(height: rowHeight)
+        .background(
+            (direction == .read ? theme.accent : theme.orange).opacity(rank == 1 ? 0.12 : 0),
+            in: RoundedRectangle(cornerRadius: 6),
+        )
+        .help("\(process.name) · PID \(process.id.pid)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("第 \(rank) 位，\(process.name)")
+        .accessibilityValue("\(direction.rawValue) \(rate)")
     }
 }

@@ -14,6 +14,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var gpuController: StatusItemController?
     private var diskController: StatusItemController?
     private var batteryController: StatusItemController?
+    private weak var statsStore: SystemStatsStore?
+
+    func applicationWillTerminate(_: Notification) {
+        statsStore?.stopNetworkMonitorForTermination()
+    }
 
     /// One visibility-driven module = one controller + both visibility
     /// feeds wired to its store. The label binding stays at the call
@@ -106,9 +111,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Stats: one shared sampler feeding three status items — CPU
         // (donut gauge + CPU/percent label), memory (level gauge +
-        // MEM/used label), network (arrow pair + up/down lines). The
-        // label text is drawn into the item's image, Stats-widget style.
+        // MEM/used label), network (up/down rate lines with arrows).
+        // The label text is drawn into the item's image, Stats-widget style.
         let stats = SystemStatsStore()
+        statsStore = stats
 
         let cpuItem = makeModule(
             autosaveName: ModuleVisibility.cpuAutosave,
@@ -157,14 +163,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.imagePosition = .imageOnly
             button.title = ""
             button.toolTip = rates.map {
-                "下行 \(Formatters.rate($0.incoming, expanded: true)) · 上行 \(Formatters.rate($0.outgoing, expanded: true))"
+                "网卡下行 \(Formatters.rate($0.incoming, expanded: true)) · 上行 \(Formatters.rate($0.outgoing, expanded: true))"
             } ?? "暂无网络速率"
         }
         networkController = networkItem
 
-        // GPU: fan glyph + percentage, driven by its own IOKit sampler
-        // (unlike the other stats items the driver read is a single
-        // property fetch, so it doesn't join SystemStatsStore).
+        // GPU: show the busiest driver-reported device in the menu bar.
         let gpu = GPUStore()
         let gpuItem = makeModule(
             autosaveName: ModuleVisibility.gpuAutosave,
@@ -172,13 +176,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store: gpu,
             content: GPUPopover(store: gpu),
         )
-        gpuItem.bindLabel(to: gpu.$readings.map(\.info?.utilization)) { button, usage in
+        gpuItem.bindLabel(to: gpu.$readings.map(\.busiest)) { button, device in
             guard let button else { return }
-            let value = usage.map { "\(Int(($0 * 100).rounded()))%" }
-            button.image = StatsGlyphs.makeGPU(fraction: usage ?? 0, value: value ?? "—")
+            let value = device.map { "\(Int(($0.utilization * 100).rounded()))%" }
+            button.image = StatsGlyphs.makeGPU(fraction: device?.utilization ?? 0, value: value ?? "—")
             button.imagePosition = .imageOnly
             button.title = ""
-            button.toolTip = value.map { "GPU：\($0)" } ?? "暂无 GPU 读数"
+            if let device, let value {
+                button.toolTip = "GPU：\(value) · \(device.name)（负载最高设备）"
+            } else {
+                button.toolTip = "暂无 GPU 读数"
+            }
         }
         gpuController = gpuItem
 

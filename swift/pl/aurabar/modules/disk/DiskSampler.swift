@@ -1,15 +1,13 @@
+import Darwin
 import Foundation
 import IOKit
 
-/// Cumulative disk I/O counters from the kernel's block storage drivers,
-/// plus the boot volume's capacity snapshot. Rates are derived by
-/// diffing consecutive counter snapshots in DiskStore.
+/// Cumulative disk I/O counters for block storage and processes, plus
+/// the boot volume's capacity. DiskStore derives rates from successive snapshots.
 enum DiskSampler {
-    /// (read, write) bytes since boot, summed across every
-    /// IOBlockStorageDriver (internal + external disks). Each driver
-    /// publishes a "Statistics" dictionary with cumulative "Bytes (Read)"
-    /// / "Bytes (Write)" counters. nil when no driver reports both counters.
-    static func bytes() -> (read: UInt64, write: UInt64)? {
+    /// Block-device counters since each driver was attached (not since boot
+    /// for all disks). Keep the registry ID so hot-plugs can't become spikes.
+    static func deviceBytes() -> TransferCounters? {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(
             kIOMainPortDefault,
@@ -18,21 +16,61 @@ enum DiskSampler {
         ) == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(iterator) }
 
-        var read: UInt64 = 0
-        var write: UInt64 = 0
-        var found = false
+        var sources: [UInt64: TransferCounters.Bytes] = [:]
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
-            guard let stats = IORegistryEntryCreateCFProperty(
-                service, "Statistics" as CFString, kCFAllocatorDefault, 0,
-            )?.takeRetainedValue() as? [String: Any],
-                let readBytes = stats["Bytes (Read)"] as? NSNumber,
-                let writtenBytes = stats["Bytes (Write)"] as? NSNumber else { continue }
-            found = true
-            read += readBytes.uint64Value
-            write += writtenBytes.uint64Value
+            var id: UInt64 = 0
+            guard IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS,
+                  let stats = IORegistryEntryCreateCFProperty(
+                      service, "Statistics" as CFString, kCFAllocatorDefault, 0,
+                  )?.takeRetainedValue() as? [String: Any],
+                  let read = (stats["Bytes (Read)"] as? NSNumber).flatMap({ UInt64($0.stringValue) }),
+                  let written = (stats["Bytes (Write)"] as? NSNumber).flatMap({ UInt64($0.stringValue) })
+            else { continue }
+            sources[id] = .init(incoming: read, outgoing: written)
         }
-        return found ? (read, write) : nil
+        guard IOIteratorIsValid(iterator) != 0 else { return nil }
+        return TransferCounters(sources: sources)
+    }
+
+    struct ProcessBytes {
+        let read: UInt64
+        let written: UInt64
+    }
+
+    /// The kernel's cumulative disk I/O attribution for readable processes.
+    /// V2 is the smallest rusage flavor with read/write bytes and start time.
+    /// No path or name lookups here; only the ranked rows need those.
+    static func processBytes() -> [ProcessIdentity: ProcessBytes] {
+        let pids = SystemSampler.processIDs()
+        var counters: [ProcessIdentity: ProcessBytes] = [:]
+        counters.reserveCapacity(pids.count)
+        var usage = rusage_info_v2()
+        for pid in pids where pid > 0 {
+            guard !Task.isCancelled else { return [:] }
+            guard readUsage(pid, into: &usage), usage.ri_proc_start_abstime > 0 else { continue }
+            let id = ProcessIdentity(pid: pid, startedAt: usage.ri_proc_start_abstime)
+            counters[id] = ProcessBytes(read: usage.ri_diskio_bytesread, written: usage.ri_diskio_byteswritten)
+        }
+        return counters
+    }
+
+    static func processName(_ id: ProcessIdentity) -> String {
+        guard !Task.isCancelled else { return "" }
+        let name = SystemSampler.processName(id.pid)
+        guard !name.isEmpty else { return "" }
+        // The PID could have changed hands while looking up the name.
+        var usage = rusage_info_v2()
+        guard readUsage(id.pid, into: &usage), usage.ri_proc_start_abstime == id.startedAt else { return "" }
+        return name
+    }
+
+    private static func readUsage(_ pid: pid_t, into usage: inout rusage_info_v2) -> Bool {
+        withUnsafeMutablePointer(to: &usage) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V2, $0) == 0
+            }
+        }
     }
 
     /// Boot volume capacity in the Finder sense.
@@ -48,10 +86,8 @@ enum DiskSampler {
     }
 
     /// The boot volume's capacity snapshot. Uses
-    /// volumeAvailableCapacityForImportantUsage — the number Finder and
-    /// 关于本机 report — rather than the raw free-block count, so
-    /// purgeable space (caches, deleted-but-held snapshots) reads as
-    /// free like the user expects.
+    /// the OS estimate for important writes, which includes reclaimable
+    /// space. It can differ from instantaneous free blocks (df).
     static func bootVolume() -> VolumeInfo? {
         let keys: Set<URLResourceKey> = [
             .volumeNameKey,

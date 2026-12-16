@@ -2,6 +2,7 @@
 import Darwin
 import Foundation
 import IOKit.ps
+import Metal
 import XCTest
 
 final class BatterySleepPreventionTests: XCTestCase {
@@ -223,6 +224,124 @@ final class BatterySleepPreventionTests: XCTestCase {
     }
 }
 
+final class DiskProcessTests: XCTestCase {
+    func testMeasureDiskProcessSamplingCost() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AURABAR_MEASURE_DISK_IO"] == "1", "Opt-in sampling benchmark")
+        let iterations = 80
+        let listedPIDs = SystemSampler.processIDs().count(where: { $0 > 0 })
+        var readings = DiskProcessReadings()
+        _ = readings.sample(DiskSampler.processBytes(), at: .now)
+        var times: [Double] = []
+        var readablePIDs = 0
+        var nameLookups = 0
+        var before = rusage()
+        var after = rusage()
+        XCTAssertEqual(getrusage(RUSAGE_SELF, &before), 0)
+        for _ in 0 ..< iterations {
+            // Allow counters to change between snapshots rather than timing a hot loop.
+            Thread.sleep(forTimeInterval: 0.05)
+            let start = ContinuousClock.now
+            let counters = DiskSampler.processBytes()
+            _ = readings.sample(counters, at: start) { id in
+                nameLookups += 1
+                return DiskSampler.processName(id)
+            }
+            times.append(start.duration(to: .now) / .milliseconds(1))
+            readablePIDs += counters.count
+        }
+        XCTAssertEqual(getrusage(RUSAGE_SELF, &after), 0)
+        XCTAssertGreaterThan(readablePIDs, 0)
+
+        func milliseconds(_ time: timeval) -> Double {
+            Double(time.tv_sec) * 1000 + Double(time.tv_usec) / 1000
+        }
+        let user = (milliseconds(after.ru_utime) - milliseconds(before.ru_utime)) / Double(iterations)
+        let system = (milliseconds(after.ru_stime) - milliseconds(before.ru_stime)) / Double(iterations)
+        let mean = times.reduce(0, +) / Double(iterations)
+        let p95 = times.sorted()[Int(ceil(Double(iterations) * 0.95)) - 1]
+        print("Disk process sampling: \(iterations) scans; \(listedPIDs) listed PIDs; \(readablePIDs / iterations) readable per scan")
+        print(String(format: "Wall %.3f ms mean, %.3f ms p95; CPU %.3f ms user + %.3f ms system per scan", mean, p95, user, system))
+        print(String(format: "Name lookups %.1f per scan; estimated %.3f%% of one core at %d s cadence",
+                     Double(nameLookups) / Double(iterations), (user + system) / Double(DiskProcessReadings.refreshSeconds * 10),
+                     DiskProcessReadings.refreshSeconds))
+    }
+
+    func testKernelCountersIncludeSelfWithAStableIdentity() throws {
+        let first = DiskSampler.processBytes()
+        let id = try XCTUnwrap(first.keys.first { $0.pid == getpid() })
+        XCTAssertGreaterThan(id.startedAt, 0)
+
+        let second = try XCTUnwrap(DiskSampler.processBytes()[id])
+        let before = try XCTUnwrap(first[id])
+        XCTAssertGreaterThanOrEqual(second.read, before.read)
+        XCTAssertGreaterThanOrEqual(second.written, before.written)
+        XCTAssertFalse(DiskSampler.processName(id).isEmpty)
+        XCTAssertTrue(DiskSampler.processName(.init(pid: id.pid, startedAt: id.startedAt - 1)).isEmpty)
+    }
+
+    func testIndependentTopListsUseElapsedTimeAndResolveOnlyRankedNames() throws {
+        var readings = DiskProcessReadings()
+        let start = ContinuousClock.now
+        let ids = (1 ... 9).map { ProcessIdentity(pid: Int32($0), startedAt: 1) }
+        let baseline = Dictionary(uniqueKeysWithValues: ids.map { ($0, DiskSampler.ProcessBytes(read: 1024, written: 4096)) })
+        var lookups: [Int32] = []
+        func name(_ id: ProcessIdentity) -> String {
+            lookups.append(id.pid)
+            return id.pid == 1 ? "" : "Process \(id.pid)"
+        }
+        XCTAssertEqual(readings.sample(baseline, at: start, nameForProcess: name), .sampling)
+        XCTAssertTrue(lookups.isEmpty)
+
+        var current = baseline
+        for id in ids where id.pid < 9 {
+            current[id] = .init(read: 3072, written: 4096 + UInt64(id.pid) * 1024)
+        }
+        let ranking = readings.sample(current, at: start + .milliseconds(2500), nameForProcess: name)
+        guard case let .ready(read, write) = ranking else { return XCTFail("Expected disk process rankings") }
+        XCTAssertEqual(read.map(\.id.pid), [1, 2, 3, 4, 5])
+        XCTAssertEqual(write.map(\.id.pid), [8, 7, 6, 5, 4])
+        XCTAssertEqual(read.first?.name, "进程 1")
+        XCTAssertEqual(try XCTUnwrap(read.first?.bytesPerSecond), 819.2, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(write.first?.bytesPerSecond), 3276.8, accuracy: 1e-9)
+        XCTAssertEqual(lookups.sorted(), (1 ... 8).map(Int32.init))
+    }
+
+    func testReusedPIDAndResetCountersDoNotProduceSpikes() {
+        var readings = DiskProcessReadings()
+        let start = ContinuousClock.now
+        let reused = ProcessIdentity(pid: 1, startedAt: 1)
+        let reset = ProcessIdentity(pid: 2, startedAt: 1)
+        let baseline: [ProcessIdentity: DiskSampler.ProcessBytes] = [
+            reused: .init(read: 100, written: 100),
+            reset: .init(read: 100, written: 100),
+        ]
+        let current: [ProcessIdentity: DiskSampler.ProcessBytes] = [
+            .init(pid: reused.pid, startedAt: 2): .init(read: 10000, written: 10000),
+            reset: .init(read: 99, written: 10000),
+        ]
+        func unexpectedLookup(_: ProcessIdentity) -> String {
+            XCTFail("No unmeasured or idle process should have its name resolved")
+            return ""
+        }
+        XCTAssertEqual(readings.sample(baseline, at: start, nameForProcess: unexpectedLookup), .sampling)
+        XCTAssertEqual(readings.sample(current, at: start + .seconds(4), nameForProcess: unexpectedLookup), .sampling)
+        XCTAssertEqual(readings.sample(current, at: start + .seconds(8), nameForProcess: unexpectedLookup), .ready(read: [], write: []))
+    }
+
+    func testLongGapAndUnavailableCountersRequireANewBaseline() {
+        var readings = DiskProcessReadings()
+        let start = ContinuousClock.now
+        let id = ProcessIdentity(pid: 1, startedAt: 1)
+        let baseline = [id: DiskSampler.ProcessBytes(read: 100, written: 200)]
+        let afterGap = [id: DiskSampler.ProcessBytes(read: 9000, written: 8000)]
+        XCTAssertEqual(readings.sample(baseline, at: start), .sampling)
+        XCTAssertEqual(readings.sample(afterGap, at: start + .seconds(20)), .sampling)
+        XCTAssertEqual(readings.sample(afterGap, at: start + .seconds(24)), .ready(read: [], write: []))
+        XCTAssertEqual(readings.sample([:], at: start + .seconds(28)), .unavailable)
+        XCTAssertEqual(readings.sample(afterGap, at: start + .seconds(32)), .sampling)
+    }
+}
+
 final class SystemSamplerTests: XCTestCase {
     func testSystemCPUUsesTickWeightedCoreUsage() throws {
         let previous: [SystemSampler.CPUTicks] = [.init(), .init()]
@@ -313,67 +432,81 @@ final class SystemSamplerTests: XCTestCase {
     func testTransferTrendUsesMeasuredIntervalsAndSharedScale() throws {
         let start = ContinuousClock.now
         var transfer = TransferReadings()
-        transfer.sample(.init(incoming: 100, outgoing: 200), at: start)
+        transfer.sample(counters(100, 200), at: start)
         XCTAssertNil(transfer.rates)
         XCTAssertTrue(transfer.history.trend(\.incoming).isEmpty)
 
-        transfer.sample(.init(incoming: 3100, outgoing: 200), at: start + .milliseconds(250))
+        transfer.sample(counters(3100, 200), at: start + .milliseconds(250))
         XCTAssertNil(transfer.rates)
-        transfer.sample(.init(incoming: 6100, outgoing: 200), at: start + .seconds(2))
+        transfer.sample(counters(6100, 200), at: start + .seconds(2))
         XCTAssertEqual(transfer.rates, .init(incoming: 3000, outgoing: 0))
         XCTAssertEqual(transfer.history.trend(\.incoming), [.init(position: 1, value: 3000)])
         XCTAssertEqual(transfer.maxY, 4096)
 
-        transfer.sample(.init(incoming: 6100, outgoing: 18200), at: start + .seconds(5))
-        XCTAssertEqual(transfer.rates, .init(incoming: 1800, outgoing: 2400))
+        transfer.sample(counters(6100, 18200), at: start + .seconds(5))
+        XCTAssertEqual(transfer.rates, .init(incoming: 0, outgoing: 6000))
         let down = transfer.history.trend(\.incoming)
         let up = transfer.history.trend(\.outgoing)
         XCTAssertEqual(down.map(\.position), up.map(\.position))
         XCTAssertEqual(try XCTUnwrap(up.first).position, 0.975, accuracy: 1e-9)
-        XCTAssertEqual(transfer.maxY, 4096)
+        XCTAssertEqual(transfer.maxY, 8192)
     }
 
-    func testNetworkCountersUse64BitValuesAndSkipLoopback() {
-        func message(index: UInt16, flags: Int32 = 0, received: UInt64, sent: UInt64) -> Data {
-            var header = if_msghdr2()
-            header.ifm_msglen = UInt16(MemoryLayout<if_msghdr2>.size)
-            header.ifm_version = UInt8(RTM_VERSION)
-            header.ifm_type = UInt8(RTM_IFINFO2)
-            header.ifm_flags = flags
-            header.ifm_index = index
-            header.ifm_data.ifi_ibytes = received
-            header.ifm_data.ifi_obytes = sent
-            return withUnsafeBytes(of: header) { Data($0) }
+    func testNetworkCountersKeepExact64BitBytesAndExcludeTunnelAndLoopback() {
+        func record(_ name: String, received: UInt64, sent: UInt64) -> ifmibdata {
+            var interface = ifmibdata()
+            withUnsafeMutableBytes(of: &interface.ifmd_name) { $0.copyBytes(from: name.utf8) }
+            interface.ifmd_data.ifi_ibytes = received
+            interface.ifmd_data.ifi_obytes = sent
+            return interface
         }
-
-        let over4GiB: UInt64 = 5 * 1024 * 1024 * 1024
-        let bytes = message(index: 4, received: over4GiB, sent: 400)
-            + message(index: 1, flags: IFF_LOOPBACK, received: 100, sent: 200)
-            + message(index: 9, received: 80, sent: 20)
-        let counters = bytes.withUnsafeBytes { SystemSampler.networkCounters(in: $0) }
-        XCTAssertEqual(counters, .init(incoming: over4GiB + 80, outgoing: 420, sourceIDs: [4, 9]))
-        let truncated = Data(bytes.dropLast())
-        XCTAssertNil(truncated.withUnsafeBytes { SystemSampler.networkCounters(in: $0) })
+        let over4GiB: UInt64 = 5 * 1024 * 1024 * 1024 + 7
+        let interfaces = [
+            record("en0", received: over4GiB, sent: 400),
+            record("lo0", received: 100, sent: 200),
+            record("utun2", received: 100, sent: 200),
+            record("bridge0", received: 100, sent: 200),
+            record("en12", received: 80, sent: 20),
+        ]
+        let ids: [String: UInt32] = ["en0": 4, "en12": 9]
+        let summed = SystemSampler.networkCounters(in: interfaces[...]) { ids[$0] ?? 0 }
+        XCTAssertEqual(summed, .init(sources: [4: .init(incoming: over4GiB, outgoing: 400), 9: .init(incoming: 80, outgoing: 20)]))
+        XCTAssertEqual(summed?.incoming, over4GiB + 80)
+        XCTAssertEqual(summed?.outgoing, 420)
+        XCTAssertNil(SystemSampler.networkCounters(in: interfaces[...]) { _ in 0 })
+        XCTAssertNil(SystemSampler.networkCounters(in: interfaces[...]) { _ in 4 })
     }
 
-    func testTransferDoesNotTreatNewInterfaceCountersAsCurrentTraffic() {
+    func testTransferDoesNotTreatNewSourcesOrMaskedResetsAsCurrentTraffic() {
         let start = ContinuousClock.now
+        let diskID: UInt64 = 0x1_0000_0042
         var transfer = TransferReadings()
-        transfer.sample(.init(incoming: 0, outgoing: 0, sourceIDs: [4]), at: start)
-        transfer.sample(.init(incoming: 20, outgoing: 10, sourceIDs: [4]), at: start + .seconds(2))
+        transfer.sample(counters(0, 0), at: start)
+        transfer.sample(counters(20, 10), at: start + .seconds(2))
         XCTAssertEqual(transfer.rates, .init(incoming: 10, outgoing: 5))
-        let newSources = TransferCounters(incoming: 1_000_000, outgoing: 100, sourceIDs: [4, 9])
+        let newSources = TransferCounters(sources: [4: .init(incoming: 40, outgoing: 20), diskID: .init(incoming: 1_000_000, outgoing: 200)])
         transfer.sample(newSources, at: start + .seconds(4))
         XCTAssertEqual(transfer.counters, newSources)
         XCTAssertNil(transfer.rates)
         XCTAssertTrue(transfer.history.trend(\.incoming).isEmpty)
+
+        let next = TransferCounters(sources: [4: .init(incoming: 60, outgoing: 30), diskID: .init(incoming: 1_000_080, outgoing: 230)])
+        transfer.sample(next, at: start + .seconds(6))
+        XCTAssertEqual(transfer.rates, .init(incoming: 50, outgoing: 20))
+        let oneReset = TransferCounters(sources: [4: .init(incoming: 1, outgoing: 0), diskID: .init(incoming: 1_001_080, outgoing: 1230)])
+        transfer.sample(oneReset, at: start + .seconds(8))
+        XCTAssertNil(transfer.rates)
+        transfer.sample(counters(2, 5), at: start + .seconds(10))
+        XCTAssertNil(transfer.rates)
+        XCTAssertNil(TransferCounters(sources: [:]))
+        XCTAssertNil(TransferCounters(sources: [1: .init(incoming: .max, outgoing: 0), 2: .init(incoming: 1, outgoing: 0)]))
     }
 
     func testTransferScaleKeepsItsRangeUntilTheBurstLeavesTheWindow() {
         let start = ContinuousClock.now
         var transfer = TransferReadings()
-        transfer.sample(.init(incoming: 0, outgoing: 0), at: start)
-        let afterBurst = TransferCounters(incoming: 0, outgoing: 262_144)
+        transfer.sample(counters(0, 0), at: start)
+        let afterBurst = counters(0, 262_144)
         for sample in 1 ... 61 {
             transfer.sample(afterBurst, at: start + .seconds(sample * 2))
         }
@@ -389,42 +522,48 @@ final class SystemSamplerTests: XCTestCase {
     func testTransferRestartsAfterResetLongGapOrMissingCounters() {
         let start = ContinuousClock.now
         var transfer = TransferReadings()
-        transfer.sample(.init(incoming: 100, outgoing: 10), at: start)
-        transfer.sample(.init(incoming: 180, outgoing: 12), at: start + .seconds(2))
+        transfer.sample(counters(100, 10), at: start)
+        transfer.sample(counters(180, 12), at: start + .seconds(2))
         XCTAssertEqual(transfer.rates, .init(incoming: 40, outgoing: 1))
 
-        transfer.sample(.init(incoming: 1, outgoing: 99), at: start + .seconds(4))
+        transfer.sample(counters(1, 99), at: start + .seconds(4))
         XCTAssertFalse(transfer.isUnavailable)
         XCTAssertNil(transfer.rates)
-        transfer.sample(.init(incoming: 1, outgoing: 99), at: start + .seconds(6))
+        transfer.sample(counters(1, 99), at: start + .seconds(6))
         XCTAssertEqual(transfer.rates, .init(incoming: 0, outgoing: 0))
 
-        transfer.sample(.init(incoming: 1000, outgoing: 1000), at: start + .seconds(25))
+        transfer.sample(counters(1000, 1000), at: start + .seconds(25))
         XCTAssertNil(transfer.rates)
         XCTAssertTrue(transfer.history.trend(\.outgoing).isEmpty)
         transfer.sample(nil, at: start + .seconds(27))
         XCTAssertTrue(transfer.isUnavailable)
-        transfer.sample(.init(incoming: 1100, outgoing: 1200), at: start + .seconds(29))
+        transfer.sample(counters(1100, 1200), at: start + .seconds(29))
         XCTAssertFalse(transfer.isUnavailable)
         XCTAssertNil(transfer.rates)
     }
 
-    func testGPUHistoryDoesNotInventValuesOrJoinAcrossDeviceChanges() {
+    func testGPUHistoryKeepsDevicesSeparateAndResetsAfterGaps() {
         let start = ContinuousClock.now
-        let primary = GPUInfo(name: "GPU A", utilization: 0.8, memoryUsed: 4096)
-        let secondary = GPUInfo(name: "GPU B", utilization: 0.2, memoryUsed: nil)
+        let primary = GPUInfo(id: 1, name: "GPU", utilization: 0.8, memoryUsed: 4096)
+        let secondary = GPUInfo(id: 2, name: "GPU", utilization: 0.2, memoryUsed: nil)
         var readings = GPUReadings()
-        readings.sample(primary, at: start)
-        XCTAssertEqual(readings.history.trend(\.utilization), [.init(position: 1, value: 0.8)])
-        readings.sample(secondary, at: start + .seconds(2))
-        XCTAssertEqual(readings.history.peak(\.utilization), 0.2)
-        XCTAssertNil(readings.info?.memoryUsed)
-        readings.sample(nil, at: start + .seconds(4))
-        XCTAssertNil(readings.info)
-        XCTAssertTrue(readings.history.trend(\.utilization).isEmpty)
-        readings.sample(primary, at: start + .seconds(6))
-        readings.sample(.init(name: "GPU A", utilization: 0.1), at: start + .seconds(24))
-        XCTAssertEqual(readings.history.trend(\.utilization), [.init(position: 1, value: 0.1)])
+        readings.sample([primary, secondary], at: start)
+        XCTAssertEqual(readings.busiest, primary)
+        XCTAssertEqual(readings.history(for: 1).peak(\.self), 0.8)
+        XCTAssertEqual(readings.history(for: 2).peak(\.self), 0.2)
+        readings.sample([secondary], at: start + .seconds(2))
+        XCTAssertEqual(readings.busiest, secondary)
+        XCTAssertTrue(readings.history(for: 1).trend(\.self).isEmpty)
+        readings.sample([], at: start + .seconds(4))
+        XCTAssertNil(readings.busiest)
+        XCTAssertTrue(readings.history(for: 2).trend(\.self).isEmpty)
+        readings.sample([primary], at: start + .seconds(6))
+        readings.sample([.init(id: 1, name: "GPU", utilization: 0.1)], at: start + .seconds(24))
+        XCTAssertEqual(readings.history(for: 1).trend(\.self), [.init(position: 1, value: 0.1)])
+    }
+
+    private func counters(_ incoming: UInt64, _ outgoing: UInt64) -> TransferCounters? {
+        .init(sources: [4: .init(incoming: incoming, outgoing: outgoing)])
     }
 
     func testBatteryReadsSystemTimeToFullAndEmpty() throws {
@@ -463,9 +602,10 @@ final class SystemSamplerTests: XCTestCase {
 
     func testTransferAndStorageReadoutsUseExplicitUnits() {
         XCTAssertEqual(Formatters.rate(0, expanded: true), "0 B/s")
-        XCTAssertEqual(Formatters.rate(1536, expanded: true), "1.5 KB/s")
+        XCTAssertEqual(Formatters.rate(0.4, expanded: true), "<1 B/s")
+        XCTAssertEqual(Formatters.rate(1536, expanded: true), "1.5 KiB/s")
         XCTAssertEqual(Formatters.rateAmount(1536).number, "1.5")
-        XCTAssertEqual(Formatters.rateAmount(1536).unit, "KB/s")
+        XCTAssertEqual(Formatters.rateAmount(1536).unit, "KiB/s")
         XCTAssertEqual(Formatters.storageAmount(256_000_000_000).number, "256")
         XCTAssertEqual(Formatters.storageAmount(256_000_000_000).unit, "GB")
     }
@@ -503,10 +643,10 @@ final class SystemSamplerTests: XCTestCase {
 
     func testMemoryReadoutsKeepUnitsAndFractionalCapacity() {
         let gib: UInt64 = 1024 * 1024 * 1024
-        XCTAssertEqual(Formatters.usagePair(16 * gib, 24 * gib), "16.0 / 24 GB")
-        XCTAssertEqual(Formatters.usagePair(512 * gib, 1536 * gib), "0.5 / 1.5 TB")
+        XCTAssertEqual(Formatters.usagePair(16 * gib, 24 * gib), "16.0 / 24 GiB")
+        XCTAssertEqual(Formatters.usagePair(512 * gib, 1536 * gib), "0.5 / 1.5 TiB")
         XCTAssertEqual(Formatters.bytes(0, expanded: true), "0 B")
-        XCTAssertEqual(Formatters.bytes(1536, expanded: true), "1.5 KB")
+        XCTAssertEqual(Formatters.bytes(1536, expanded: true), "1.5 KiB")
         XCTAssertEqual(Formatters.bytes(1536), "1.5K")
         XCTAssertEqual(Formatters.percent(0.04), "<0.1%")
     }
@@ -556,5 +696,168 @@ final class SystemSamplerTests: XCTestCase {
         XCTAssertNil(SystemSampler.MemoryBreakdown(stats: stats, pageSize: pageSize, total: 99 * pageSize))
         XCTAssertNil(SystemSampler.MemoryBreakdown(stats: stats, pageSize: pageSize, total: 0))
         XCTAssertNil(SystemSampler.MemoryBreakdown(stats: stats, pageSize: 0, total: 200 * pageSize))
+    }
+
+    func testBatteryHealthUsesTheReportedPercentageNotAnUnrelatedCapacity() {
+        let report = #"{"SPPowerDataType":[{}, {"sppower_battery_health_info":{"sppower_battery_health_maximum_capacity":"88%"}}]}"#
+        XCTAssertEqual(BatterySampler.maximumCapacity(from: Data(report.utf8)), 88)
+        for value in ["0%", "101%", "7392", "100 mAh", "Unknown"] {
+            let invalid = report.replacingOccurrences(of: "88%", with: value)
+            XCTAssertNil(BatterySampler.maximumCapacity(from: Data(invalid.utf8)))
+        }
+        XCTAssertNil(BatterySampler.maximumCapacity(from: Data(#"{"SPPowerDataType":[{"MaxCapacity":100}]}"#.utf8)))
+    }
+}
+
+final class GPUProcessTests: XCTestCase {
+    private func usage(pid: Int32, start: UInt64 = 1, times: [UInt64]) -> GPUSampler.ProcessUsage {
+        .init(
+            identity: .init(pid: pid, startedAt: start),
+            creatorName: "Driver name",
+            usageByAPI: ["Metal": .init(queueCount: times.count, nanoseconds: times.reduce(0, +))],
+        )
+    }
+
+    func testDriverFieldsDistinguishZeroFromMissingAndAllocatedFromUsed() throws {
+        XCTAssertNil(GPUSampler.memory(from: ["Alloc system memory": 4999]))
+        XCTAssertEqual(GPUSampler.memory(from: ["In use system memory": 0, "Alloc system memory": 4999]), 0)
+        XCTAssertNil(GPUSampler.memory(from: ["In use system memory": true]))
+        XCTAssertNil(GPUSampler.memory(from: ["In use system memory": -1]))
+        XCTAssertEqual(GPUSampler.accumulatedUsage([] as [[String: Any]]), [:])
+        XCTAssertNil(GPUSampler.accumulatedUsage([["API": "Metal", "lastSubmittedTime": 0]]))
+        XCTAssertEqual(
+            GPUSampler.accumulatedUsage([
+                ["API": "Metal", "accumulatedGPUTime": 300],
+                ["API": "Metal", "accumulatedGPUTime": 17],
+                ["API": "GL/CL", "accumulatedGPUTime": 27],
+            ]),
+            ["Metal": .init(queueCount: 2, nanoseconds: 317), "GL/CL": .init(queueCount: 1, nanoseconds: 27)],
+        )
+        let owner = try XCTUnwrap(GPUSampler.creator("pid 42, UI, Helper"))
+        XCTAssertEqual(owner.pid, 42)
+        XCTAssertEqual(owner.name, "UI, Helper")
+        XCTAssertNil(GPUSampler.creator("pid 0, kernel_task"))
+    }
+
+    func testSumsClientDeltasByProcessAndUsesElapsedSecondsWithoutClamping() throws {
+        let start = ContinuousClock.now
+        var readings = GPUProcessReadings()
+        let before: [UInt64: GPUSampler.ProcessUsage] = [
+            1: usage(pid: 7, times: [5000, 9000]),
+            2: usage(pid: 7, times: [3000]),
+            3: usage(pid: 2, times: [8000]),
+        ]
+        let after: [UInt64: GPUSampler.ProcessUsage] = [
+            1: usage(pid: 7, times: [1_000_005_000, 2_000_009_000]),
+            2: usage(pid: 7, times: [2_000_003_000]),
+            3: usage(pid: 2, times: [100_008_000]),
+        ]
+        XCTAssertEqual(readings.sample(before, at: start), .sampling)
+        var lookedUp: [Int32] = []
+        let result = readings.sample(after, at: start + .milliseconds(2500)) { process in
+            lookedUp.append(process.pid)
+            return process.pid == 7 ? "App" : ""
+        }
+        XCTAssertEqual(lookedUp, [7, 2])
+        guard case let .ready(rows) = result else { return XCTFail("Expected measured GPU time") }
+        XCTAssertEqual(rows.map(\.pid), [7, 2])
+        XCTAssertEqual(rows.map(\.name), ["App", "Driver name"])
+        XCTAssertEqual(try XCTUnwrap(rows.first?.rate), 2000, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(rows.last?.rate), 40, accuracy: 1e-6)
+    }
+
+    func testDiscardsReusedPIDsNewClientsQueueChangesAndCounterResets() {
+        let start = ContinuousClock.now
+        var readings = GPUProcessReadings()
+        let before: [UInt64: GPUSampler.ProcessUsage] = [
+            1: usage(pid: 1, times: [200, 100]),
+            2: usage(pid: 2, times: [0]),
+            3: usage(pid: 3, times: [1]),
+            4: usage(pid: 4, times: [1]),
+        ]
+        let after: [UInt64: GPUSampler.ProcessUsage] = [
+            1: usage(pid: 1, times: [1, 100]),
+            2: usage(pid: 2, start: 2, times: [10_000_000]),
+            3: usage(pid: 3, times: [1, 10_000_000]),
+            5: usage(pid: 4, times: [10_000_000]),
+        ]
+        XCTAssertEqual(readings.sample(before, at: start), .sampling)
+        XCTAssertEqual(readings.sample(after, at: start + .seconds(2)), .sampling)
+        XCTAssertEqual(readings.sample(after, at: start + .seconds(4)), .ready([]))
+        XCTAssertEqual(readings.sample(after, at: start + .seconds(20)), .sampling)
+        XCTAssertEqual(readings.sample(nil, at: start + .seconds(22)), .unavailable)
+        XCTAssertEqual(readings.sample([:], at: start + .seconds(24)), .sampling)
+        XCTAssertEqual(readings.sample([:], at: start + .seconds(26)), .ready([]))
+    }
+}
+
+final class NetworkProcessTests: XCTestCase {
+    private let header = "time,,bytes_in,bytes_out,\r\n"
+
+    func testIgnoresFirstTotalsParsesChunkedDeltasAndKeepsClosedFlows() {
+        var parser = NetworkProcessFrames()
+        let start = ContinuousClock.now
+        let baseline = header + "23:59:59.000001,Old.10,50000000,80000000,\r\n"
+        XCTAssertEqual(parser.consume(Data(baseline.utf8), at: start), [.sampling])
+        let next = start + .milliseconds(2500)
+        let reversedHeader = "time,,bytes_out,bytes_in,\r\n"
+        XCTAssertTrue(parser.consume(Data(reversedHeader.prefix(8).utf8), at: next).isEmpty)
+        let closed = #"00:00:01.500001,"app, ""helper"".99",100,5120,"# + "\r\n"
+        let active = "00:00:01.500010,com.example.10,2000,50,\r\n"
+        let system = "00:00:01.500014,system.0,10000000,10000000,\r\n"
+        let split = String(reversedHeader.dropFirst(8)) + closed + active + system
+        XCTAssertEqual(parser.consume(Data(split.utf8), at: next), [.sampling])
+        XCTAssertEqual(parser.consume(Data(header.utf8), at: next + .seconds(2)), [
+            .ready(incoming: [
+                .init(pid: 99, name: "app, \"helper\"", rate: 2048),
+                .init(pid: 10, name: "com.example", rate: 20),
+            ], outgoing: [
+                .init(pid: 10, name: "com.example", rate: 800),
+                .init(pid: 99, name: "app, \"helper\"", rate: 40),
+            ]),
+        ])
+        XCTAssertEqual(parser.consume(Data(header.utf8), at: next + .seconds(4)), [.ready(incoming: [], outgoing: [])])
+    }
+
+    func testDiscardsDuplicatePIDsAndMalformedCountersRatherThanShowingZero() {
+        var parser = NetworkProcessFrames()
+        let start = ContinuousClock.now
+        func sample(_ text: String, seconds: Int) -> [NetworkProcessRanking] {
+            parser.consume(Data((header + text).utf8), at: start + .seconds(seconds))
+        }
+        XCTAssertEqual(sample("", seconds: 0), [.sampling])
+        let duplicate = "12:00:02.0,Before.9,500,0,\n12:00:02.0001,After.9,600,0,\n"
+        XCTAssertEqual(sample(duplicate, seconds: 2), [.sampling])
+        XCTAssertEqual(sample("12:00:04.0,Process.9,12,-1,\n", seconds: 4), [.unavailable])
+        XCTAssertEqual(sample("", seconds: 6), [.unavailable])
+        XCTAssertEqual(sample("", seconds: 8), [.ready(incoming: [], outgoing: [])])
+        XCTAssertEqual(parser.consume(Data(repeating: 65, count: 4097), at: start + .seconds(9)), [.unavailable])
+        XCTAssertEqual(parser.consume(Data("time,,bits_in,bytes_out,\n".utf8), at: start + .seconds(10)), [.unavailable])
+    }
+
+    func testUsesSourceSamplingTimeInsteadOfDispatchJitter() throws {
+        var parser = NetworkProcessFrames()
+        let start = ContinuousClock.now
+        _ = parser.consume(Data((header + "12:00:00.0,App.1,0,0,\n").utf8), at: start)
+        _ = parser.consume(Data((header + "12:00:02.0,App.1,2000000,0,\n").utf8), at: start + .milliseconds(2200))
+        let last = parser.consume(Data(header.utf8), at: start + .seconds(4)).last
+        guard case let .ready(received, _)? = last else { return XCTFail("Expected valid jitter-tolerant interval") }
+        XCTAssertEqual(try XCTUnwrap(received.first?.rate), 1_000_000, accuracy: 1e-6)
+    }
+
+    func testRejectsSleepGapsAndSourceTimestampsThatDisagreeWithDelivery() {
+        var parser = NetworkProcessFrames()
+        let start = ContinuousClock.now
+        func sample(_ time: String, seconds: Int) -> [NetworkProcessRanking] {
+            parser.consume(Data((header + "\(time),Active.1,100,0,\n").utf8), at: start + .seconds(seconds))
+        }
+        XCTAssertEqual(sample("12:00:00.0", seconds: 0), [.sampling])
+        XCTAssertEqual(sample("12:00:01.0", seconds: 2), [.sampling])
+        XCTAssertEqual(sample("12:00:04.0", seconds: 4), [.sampling])
+        XCTAssertEqual(sample("12:00:12.0", seconds: 12), [.sampling])
+        XCTAssertEqual(sample("12:00:14.0", seconds: 14), [.sampling])
+        XCTAssertEqual(sample("12:00:16.0", seconds: 16), [
+            .ready(incoming: [.init(pid: 1, name: "Active", rate: 50)], outgoing: []),
+        ])
     }
 }

@@ -1,22 +1,17 @@
 import AppKit
 
-/// Hand-drawn menu bar icons for the stats items, following Stats'
-/// widget style: a small live gauge on the left and a two-line label on
-/// the right (tiny module caption over the value), composited into one
-/// template image so it adapts to the menu bar's light/dark appearance.
-/// Redrawn every sample (2s) — trivial cost at this size.
+/// Hand-drawn menu bar glyphs and readings, composited into template
+/// images so they adapt to the menu bar's light/dark appearance.
+/// Redrawn when the corresponding module publishes a reading.
 ///
 /// Value strings never contain descenders (digits, %, K/M/G/T, arrows),
 /// so the two text lines can be packed tightly without clipping.
 ///
 /// Glyph sizing: every icon is drawn to a common optical envelope, so
 /// even though the modules occupy identical boxes, no single glyph reads
-/// bigger or smaller than its neighbors — round glyphs (CPU donut, GPU
-/// fan) ink at 14pt diameter, wide glyphs (battery, drive) at ~14×10.5,
-/// the memory vessel and the calendar sheet at ~12.5×13.5. Every icon's
-/// left ink edge sits exactly 2pt from its image edge so the perceived
-/// inter-module spacing is even. makeSymbol normalizes SF Symbols to a
-/// fixed ink height so the weather module joins the family.
+/// bigger or smaller than its neighbors: CPU and GPU span 14pt, the
+/// battery ~14×10.5, and memory and calendar ~12.5×13.5. `makeSymbol`
+/// fits the weather and disk SF Symbols into the same optical envelope.
 enum StatsGlyphs {
     private static let height: CGFloat = 18
     private static let iconBox: CGFloat = 16
@@ -100,12 +95,10 @@ enum StatsGlyphs {
 
     // MARK: - Battery
 
-    /// Battery outline + nub + fill level + "BAT" caption + percentage.
-    /// Charging draws a bolt: punched through the fill when there's
-    /// enough of it, solid on an empty battery.
+    /// Battery outline, level and charging bolt, with a single percentage.
     static func makeBattery(fraction: Double, charging: Bool, value: String) -> NSImage {
         let fraction = min(max(fraction, 0), 1)
-        return makeLabeled(caption: "BAT", value: value, valueWidthReference: "100%") { rect in
+        return makeLabeled(caption: nil, value: value, valueWidthReference: "100%") { rect in
             let body = rect.insetBy(dx: 1.8, dy: 3.5)
             let outline = NSBezierPath(roundedRect: body, xRadius: 2.2, yRadius: 2.2)
             outline.lineWidth = 1.4
@@ -121,6 +114,7 @@ enum StatsGlyphs {
             let inner = body.insetBy(dx: 1.4, dy: 1.4)
             let fillWidth = inner.width * fraction
             if fillWidth > 0.4 {
+                NSColor.black.withAlphaComponent(charging ? 0.32 : 1).setFill()
                 NSBezierPath(
                     roundedRect: NSRect(x: inner.minX, y: inner.minY, width: fillWidth, height: inner.height),
                     xRadius: 1,
@@ -139,89 +133,74 @@ enum StatsGlyphs {
                 bolt.line(to: NSPoint(x: cx + 1.8, y: cy - 0.3))
                 bolt.line(to: NSPoint(x: cx + 0.1, y: cy - 0.3))
                 bolt.close()
-                if let context = NSGraphicsContext.current {
-                    let cg = context.cgContext
-                    cg.saveGState()
-                    // Punch the bolt through as a hole when the fill
-                    // covers it; draw it solid otherwise.
-                    cg.setBlendMode(fraction > 0.25 ? .clear : .normal)
-                    bolt.fill()
-                    cg.restoreGState()
-                }
+                // A muted level fill keeps the bolt legible even when
+                // the edge of the fill crosses the middle of the bolt.
+                NSColor.black.setFill()
+                bolt.fill()
             }
         }
     }
 
     // MARK: - GPU
 
-    /// Fan glyph + "GPU" caption + percentage. The blades' opacity
-    /// follows utilization, so an idle fan reads faint and a busy one
-    /// solid — a live reading even before the eye reaches the value.
+    /// Keep the chip silhouette readable when idle; only the bar inside
+    /// it changes with GPU utilization.
     static func makeGPU(fraction: Double, value: String) -> NSImage {
         let fraction = min(max(fraction, 0), 1)
         return makeLabeled(caption: "GPU", value: value, valueWidthReference: "100%") { rect in
-            let center = NSPoint(x: rect.midX, y: rect.midY)
-            // Radius 7: 14pt ink diameter, left ink edge at 2pt.
-            let radius = min(rect.width, rect.height) / 2 - 1.0
-
-            NSColor.black.withAlphaComponent(0.3 + 0.7 * fraction).setFill()
-            // Three blades: 95° wedges around the hub with 25° gaps.
-            for blade in 0 ..< 3 {
-                let start = CGFloat(blade) * 120 + 12
-                let path = NSBezierPath()
-                path.appendArc(
-                    withCenter: center,
-                    radius: radius,
-                    startAngle: start,
-                    endAngle: start + 95,
-                )
-                path.appendArc(
-                    withCenter: center,
-                    radius: 2.6,
-                    startAngle: start + 95,
-                    endAngle: start,
-                    clockwise: true,
-                )
-                path.close()
-                path.fill()
+            let body = rect.insetBy(dx: 3.1, dy: 3.1)
+            let chip = NSBezierPath(roundedRect: body, xRadius: 2, yRadius: 2)
+            let pinLength: CGFloat = 1.4
+            let pinOffsets: [CGFloat] = [-2.5, 2.5]
+            for offset in pinOffsets {
+                let x = body.midX + offset
+                let y = body.midY + offset
+                chip.move(to: NSPoint(x: body.minX - pinLength, y: y))
+                chip.line(to: NSPoint(x: body.minX, y: y))
+                chip.move(to: NSPoint(x: body.maxX, y: y))
+                chip.line(to: NSPoint(x: body.maxX + pinLength, y: y))
+                chip.move(to: NSPoint(x: x, y: body.minY - pinLength))
+                chip.line(to: NSPoint(x: x, y: body.minY))
+                chip.move(to: NSPoint(x: x, y: body.maxY))
+                chip.line(to: NSPoint(x: x, y: body.maxY + pinLength))
             }
+            chip.lineWidth = 1.4
+            chip.lineCapStyle = .round
+            NSColor.black.setStroke()
+            chip.stroke()
 
-            // Hub, sized to meet the blade roots (inner radius 2.6) so
-            // the fan reads as one mass instead of dot + ring + blades.
-            NSColor.black.setFill()
-            NSBezierPath(ovalIn: NSRect(
-                x: center.x - 2.6,
-                y: center.y - 2.6,
-                width: 5.2,
-                height: 5.2,
-            )).fill()
+            let track = NSRect(x: body.minX + 1.8, y: body.midY - 1.1, width: body.width - 3.6, height: 2.2)
+            let bar = NSBezierPath(roundedRect: track, xRadius: 1.1, yRadius: 1.1)
+            NSColor.black.withAlphaComponent(0.28).setFill()
+            bar.fill()
+            if fraction > 0 {
+                NSGraphicsContext.saveGraphicsState()
+                bar.addClip()
+                NSColor.black.setFill()
+                NSRect(x: track.minX, y: track.minY, width: track.width * fraction, height: track.height).fill()
+                NSGraphicsContext.restoreGraphicsState()
+            }
         }
     }
 
     // MARK: - Network
 
-    /// Two value lines (up over down) — no leading glyph, the ↑/↓ in the
-    /// text already say it. A direction with no traffic right now (<1K/s)
-    /// is dimmed.
+    /// Upload over download. The arrows identify the module and stay
+    /// visible even when the values are muted.
     static func makeNetwork(rates: TransferReadings.Rates?) -> NSImage {
-        let upText = "↑\(rates.map { Formatters.rate($0.outgoing) } ?? "—")"
-        let downText = "↓\(rates.map { Formatters.rate($0.incoming) } ?? "—")"
-        let upAttrs = valueAttributes(size: 8.5, dimmed: (rates?.outgoing ?? 0) < 1024)
-        let downAttrs = valueAttributes(size: 8.5, dimmed: (rates?.incoming ?? 0) < 1024)
-        // Fixed width from the widest possible text. That is "↑99.9M",
-        // not "↑888M": rates between 10 and 99.9 of a unit keep one
-        // decimal ("36.2M"), and the dot makes that shape ~3pt wider
-        // than the integer one — "↑888M" let the ink touch the image's
-        // right edge. Both lines are LEFT-aligned so the ↑/↓ arrows
-        // always share an edge — centering the lines made the arrows
-        // stagger whenever the two widths differed. Hugging the current
-        // text would shift the neighbors as rates cross 10 or 100 of a
-        // unit. Baselines match makeLabeled's rows.
-        let width = edgeMargin + textWidth("↑99.9M", upAttrs) + edgeMargin
+        let upText = rates.map { Formatters.rate($0.outgoing) } ?? "—"
+        let downText = rates.map { Formatters.rate($0.incoming) } ?? "—"
+        let upAttrs = transferValueAttributes(rates?.outgoing)
+        let downAttrs = transferValueAttributes(rates?.incoming)
+        let arrowWidth = max(textWidth("↑", transferLabelAttributes), textWidth("↓", transferLabelAttributes))
+        let valueX = edgeMargin + arrowWidth
+        let width = valueX + transferValueWidth + edgeMargin
 
         let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
-            drawFlipped(upText, topLeft: NSPoint(x: edgeMargin, y: 9.6), attributes: upAttrs)
-            drawFlipped(downText, topLeft: NSPoint(x: edgeMargin, y: 0.2), attributes: downAttrs)
+            drawFlipped("↑", topLeft: NSPoint(x: edgeMargin, y: 9.6), attributes: transferLabelAttributes)
+            drawFlipped("↓", topLeft: NSPoint(x: edgeMargin, y: 0.2), attributes: transferLabelAttributes)
+            drawFlipped(upText, topLeft: NSPoint(x: valueX, y: 9.6), attributes: upAttrs)
+            drawFlipped(downText, topLeft: NSPoint(x: valueX, y: 0.2), attributes: downAttrs)
             return true
         }
         image.isTemplate = true
@@ -230,68 +209,33 @@ enum StatsGlyphs {
 
     // MARK: - Disk
 
-    /// Drive icon + two value lines (write over read). Deliberately
-    /// not the network glyph's ↑/↓ arrows: with both modules visible,
-    /// two arrow pairs read as duplicates, and R/W is the disk
-    /// language (Activity Monitor) rather than a borrowed network
-    /// metaphor. Direction letters render dim like the captions;
-    /// a direction idling below 1K/s dims its value too.
+    /// Normalize the drive outline once, not on every rate update.
+    private static let driveGlyph = makeSymbol("internaldrive")
+
+    /// Drive outline with write over read. The W/R labels distinguish
+    /// disk activity from the network arrows and stay legible at low rates.
     static func makeDisk(rates: TransferReadings.Rates?) -> NSImage {
         let writeText = rates.map { Formatters.rate($0.outgoing) } ?? "—"
         let readText = rates.map { Formatters.rate($0.incoming) } ?? "—"
-        let letterAttrs = valueAttributes(size: 8.5, dimmed: true)
-        let writeAttrs = valueAttributes(size: 8.5, dimmed: (rates?.outgoing ?? 0) < 1024)
-        let readAttrs = valueAttributes(size: 8.5, dimmed: (rates?.incoming ?? 0) < 1024)
-        let letterWidth = textWidth("W ", letterAttrs)
-        // Fixed value column from the widest rate shape — "99.9M", not
-        // "888M": rates between 10 and 99.9 of a unit keep one decimal
-        // ("42.9M"), which is wider than the integer shape (same fix as
-        // the network glyph). Values are right-aligned in the reserved
-        // column, so the module's right ink edge never moves.
-        let valueColumnWidth = textWidth("99.9M", writeAttrs)
-        let width = edgeMargin + iconBox + gap + letterWidth + valueColumnWidth + edgeMargin
+        let writeAttrs = transferValueAttributes(rates?.outgoing)
+        let readAttrs = transferValueAttributes(rates?.incoming)
+        let letterWidth = textWidth("W ", transferLabelAttributes)
+        let width = edgeMargin + iconBox + gap + letterWidth + transferValueWidth + edgeMargin
 
         let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
-            drawDrive(NSRect(
-                x: edgeMargin,
-                y: (height - iconBox) / 2,
-                width: iconBox,
-                height: iconBox,
-            ))
+            driveGlyph.draw(in: NSRect(origin: .zero, size: driveGlyph.size))
             let letterX = edgeMargin + iconBox + gap
             let valueRight = width - edgeMargin
             let writeX = valueRight - textWidth(writeText, writeAttrs)
             let readX = valueRight - textWidth(readText, readAttrs)
-            drawFlipped("W ", topLeft: NSPoint(x: letterX, y: 9.6), attributes: letterAttrs)
+            drawFlipped("W", topLeft: NSPoint(x: letterX, y: 9.6), attributes: transferLabelAttributes)
             drawFlipped(writeText, topLeft: NSPoint(x: writeX, y: 9.6), attributes: writeAttrs)
-            drawFlipped("R ", topLeft: NSPoint(x: letterX, y: 0.2), attributes: letterAttrs)
+            drawFlipped("R", topLeft: NSPoint(x: letterX, y: 0.2), attributes: transferLabelAttributes)
             drawFlipped(readText, topLeft: NSPoint(x: readX, y: 0.2), attributes: readAttrs)
             return true
         }
         image.isTemplate = true
         return image
-    }
-
-    /// Internal-drive silhouette: horizontal rounded rectangle with a
-    /// slot line near the bottom edge.
-    private static func drawDrive(_ rect: NSRect) {
-        let body = rect.insetBy(dx: 1.8, dy: 3.3)
-        let outline = NSBezierPath(roundedRect: body, xRadius: 2.4, yRadius: 2.4)
-        outline.lineWidth = 1.4
-        NSColor.black.setStroke()
-        outline.stroke()
-
-        NSColor.black.setFill()
-        NSBezierPath(
-            roundedRect: NSRect(
-                x: body.minX + 2,
-                y: body.minY + 1.3,
-                width: body.width - 4,
-                height: 1.1,
-            ),
-            xRadius: 0.55,
-            yRadius: 0.55,
-        ).fill()
     }
 
     // MARK: - SF Symbol (shared box)
@@ -312,8 +256,8 @@ enum StatsGlyphs {
         }
         let ink = inkBounds(of: symbol) ?? NSRect(origin: .zero, size: symbol.size)
         // 14pt lands the sun/moon at a rendered ~13.4pt ink — what the
-        // un-normalized rendering produced — matching the donut/fan
-        // (14pt ink). NSSymbolImageRep scales slightly nonlinearly, so
+        // un-normalized rendering produced — matching the CPU and GPU
+        // glyphs. NSSymbolImageRep scales slightly nonlinearly, so
         // the rendered result runs ~5% under the target. The width cap
         // keeps flat shapes like cloud.fill inside the box.
         let targetInkHeight: CGFloat = 14
@@ -333,9 +277,8 @@ enum StatsGlyphs {
         return image
     }
 
-    /// The pixel bounding box of a symbol's ink, in the image's own
-    /// (y-up) coordinate space. Measured by rasterizing at 2x — done
-    /// once per weather-condition change, so the cost is irrelevant.
+    /// The pixel bounding box of a symbol's ink in its own (y-up)
+    /// coordinate space, measured by rasterizing at 2x.
     private static func inkBounds(of image: NSImage) -> NSRect? {
         let scale: CGFloat = 2
         let w = Int((image.size.width * scale).rounded(.up))
@@ -374,7 +317,7 @@ enum StatsGlyphs {
 
     // MARK: - Composite layout
 
-    /// Icon on the left, caption over value on the right. The image
+    /// Icon on the left, optional caption over the value on the right. The image
     /// width follows `valueWidthReference` (the widest value the module
     /// can show), not the current value: with monospaced digits the
     /// value's width changes with its length, and hugging it would make
@@ -384,12 +327,12 @@ enum StatsGlyphs {
     /// column) parks all the slack on the right, where it reads as a
     /// wider gap to the next module; centering splits it evenly.
     private static func makeLabeled(
-        caption: String,
+        caption: String?,
         value: String,
         valueWidthReference: String,
         drawIcon: @escaping (NSRect) -> Void,
     ) -> NSImage {
-        let valueAttrs = valueAttributes(size: 9.5, dimmed: false)
+        let valueAttrs = valueAttributes(size: caption == nil ? 11 : 9.5, dimmed: false)
         let columnWidth = textWidth(valueWidthReference, valueAttrs)
         let width = edgeMargin + iconBox + gap + columnWidth + edgeMargin
         let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
@@ -404,10 +347,16 @@ enum StatsGlyphs {
             let textX = edgeMargin + iconBox + gap
             // Clamped at 0: a value wider than the reference (shouldn't
             // happen) stays left-aligned instead of clipping the icon.
-            let captionX = textX + max(0, (columnWidth - textWidth(caption, captionAttributes)) / 2)
             let valueX = textX + max(0, (columnWidth - textWidth(value, valueAttrs)) / 2)
-            drawFlipped(caption, topLeft: NSPoint(x: captionX, y: 10.2), attributes: captionAttributes)
-            drawFlipped(value, topLeft: NSPoint(x: valueX, y: 0.2), attributes: valueAttrs)
+            let valueY: CGFloat
+            if let caption {
+                let captionX = textX + max(0, (columnWidth - textWidth(caption, captionAttributes)) / 2)
+                drawFlipped(caption, topLeft: NSPoint(x: captionX, y: 10.2), attributes: captionAttributes)
+                valueY = 0.2
+            } else {
+                valueY = (height - (value as NSString).size(withAttributes: valueAttrs).height) / 2
+            }
+            drawFlipped(value, topLeft: NSPoint(x: valueX, y: valueY), attributes: valueAttrs)
             return true
         }
         image.isTemplate = true
@@ -422,10 +371,20 @@ enum StatsGlyphs {
         .kern: 0.6,
     ]
 
+    private static let transferLabelAttributes = valueAttributes(size: 8.5, dimmed: false)
+
+    /// Keep the item width stable across short and long readings, even
+    /// when rounding produces four digits just below the next unit.
+    private static let transferValueWidth = textWidth("1024M", transferLabelAttributes)
+
+    private static func transferValueAttributes(_ rate: Double?) -> [NSAttributedString.Key: Any] {
+        valueAttributes(size: 8.5, dimmed: (rate ?? 0) < 1024)
+    }
+
     private static func valueAttributes(size: CGFloat, dimmed: Bool) -> [NSAttributedString.Key: Any] {
         [
             .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium),
-            .foregroundColor: NSColor.black.withAlphaComponent(dimmed ? 0.35 : 1),
+            .foregroundColor: NSColor.black.withAlphaComponent(dimmed ? 0.52 : 1),
         ]
     }
 

@@ -3,20 +3,21 @@ import IOKit
 
 /// GPU snapshot: display name, live device utilization and — when the
 /// driver reports it — GPU-allocated memory.
-struct GPUInfo: Equatable, Sendable {
+struct GPUInfo: Identifiable, Equatable, Sendable {
+    let id: UInt64
     /// Display title ("Apple M4 Pro", "AMD Radeon Pro 5500M"…).
     var name: String
     /// 0...1, device utilization in the driver sense.
     var utilization: Double
-    /// GPU-allocated memory in bytes when the driver reports it. On
-    /// Apple silicon this is unified memory currently held by the GPU.
+    /// In-use GPU memory in bytes. On Apple silicon this is unified memory,
+    /// not dedicated VRAM or the driver's larger allocation counter.
     var memoryUsed: UInt64?
 }
 
-/// Reads the first GPU with usable metrics through IOKit's IOAccelerator
-/// class. The "PerformanceStatistics" dictionary's keys vary by vendor:
+/// Reads GPUs with usable metrics through IOKit's IOAccelerator class.
+/// The "PerformanceStatistics" dictionary's keys vary by vendor:
 /// - Apple (AGXAccelerator*): "Device Utilization %",
-///   "In use system memory" / "Alloc system memory" (bytes, unified memory)
+///   "In use system memory" (bytes, unified memory)
 /// - Intel: "Utilization %"
 /// - AMD: "GPU Activity(%)"
 ///
@@ -25,27 +26,131 @@ struct GPUInfo: Equatable, Sendable {
 /// IOReportLegend — a several-hundred-kilobyte histogram schema that
 /// copying every sample would brand the menu bar its own benchmark.
 enum GPUSampler {
-    static func info() -> GPUInfo? {
+    static func devices() -> [GPUInfo] {
+        var devices: [GPUInfo] = []
+        guard visitAccelerators({ service in
+            guard let id = registryID(of: service),
+                  let stats = property("PerformanceStatistics", of: service) as? [String: Any],
+                  let utilization = utilization(from: stats)
+            else { return }
+            devices.append(GPUInfo(
+                id: id,
+                name: name(for: service),
+                utilization: min(utilization / 100, 1),
+                memoryUsed: memory(from: stats),
+            ))
+        }) else { return [] }
+        return devices.sorted { $0.id < $1.id }
+    }
+
+    struct APIUsage: Equatable {
+        var queueCount = 0
+        var nanoseconds: UInt64 = 0
+    }
+
+    struct ProcessUsage {
+        let identity: ProcessIdentity
+        let creatorName: String
+        let usageByAPI: [String: APIUsage]
+    }
+
+    /// AGX reports cumulative GPU execution time (ns) per queue. Its user
+    /// clients aren't registered services; enumerate them under the accelerator.
+    /// nil means no driver exposes this accounting. An empty snapshot can be idle.
+    static func processUsage() -> [UInt64: ProcessUsage]? {
+        var counters: [UInt64: ProcessUsage] = [:]
+        var supported = false
+        var valid = true
+        var startTimes: [pid_t: UInt64?] = [:]
+        guard visitAccelerators({ service in
+            var iterator: io_iterator_t = 0
+            guard IORegistryEntryGetChildIterator(service, kIOServicePlane, &iterator) == KERN_SUCCESS else {
+                valid = false
+                return
+            }
+            defer { IOObjectRelease(iterator) }
+            while case let client = IOIteratorNext(iterator), client != 0 {
+                defer { IOObjectRelease(client) }
+                guard !Task.isCancelled else { return }
+                guard IOObjectConformsTo(client, "IOGPUDeviceUserClient") != 0,
+                      let usage = property("AppUsage", of: client) else { continue }
+                guard let usageByAPI = accumulatedUsage(usage) else {
+                    valid = false
+                    continue
+                }
+                supported = true
+                guard !usageByAPI.isEmpty, let id = registryID(of: client),
+                      let creator = creator(property("IOUserClientCreator", of: client))
+                else { continue }
+                let startedAt: UInt64?
+                if let cached = startTimes[creator.pid] {
+                    startedAt = cached
+                } else {
+                    startedAt = SystemSampler.processStartTime(creator.pid)
+                    startTimes.updateValue(startedAt, forKey: creator.pid)
+                }
+                guard let startedAt else { continue }
+                counters[id] = ProcessUsage(
+                    identity: .init(pid: creator.pid, startedAt: startedAt),
+                    creatorName: creator.name,
+                    usageByAPI: usageByAPI,
+                )
+            }
+            valid = valid && IOIteratorIsValid(iterator) != 0
+        }), supported, valid else { return nil }
+        return counters
+    }
+
+    static func accumulatedUsage(_ property: Any?) -> [String: APIUsage]? {
+        guard let entries = property as? [[String: Any]] else { return nil }
+        var totals: [String: APIUsage] = [:]
+        for entry in entries {
+            guard let api = entry["API"] as? String, !api.isEmpty,
+                  let ns = unsigned(entry["accumulatedGPUTime"])
+            else { return nil }
+            var value = totals[api, default: APIUsage()]
+            let (sum, overflow) = value.nanoseconds.addingReportingOverflow(ns)
+            guard !overflow else { return nil }
+            value.queueCount += 1
+            value.nanoseconds = sum
+            totals[api] = value
+        }
+        return totals
+    }
+
+    static func creator(_ property: Any?) -> (pid: pid_t, name: String)? {
+        guard let owner = property as? String, owner.hasPrefix("pid "),
+              let separator = owner.firstIndex(of: ","),
+              let pid = pid_t(owner[owner.index(owner.startIndex, offsetBy: 4) ..< separator]), pid > 0
+        else { return nil }
+        let name = owner[owner.index(after: separator)...].trimmingCharacters(in: .whitespaces)
+        return (pid, name)
+    }
+
+    private static func unsigned(_ value: Any?) -> UInt64? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return UInt64(number.stringValue)
+    }
+
+    private static func visitAccelerators(_ visit: (io_service_t) -> Void) -> Bool {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(
             kIOMainPortDefault,
             IOServiceMatching("IOAccelerator"),
             &iterator,
-        ) == KERN_SUCCESS else { return nil }
+        ) == KERN_SUCCESS else { return false }
         defer { IOObjectRelease(iterator) }
-
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
-            guard let stats = property("PerformanceStatistics", of: service) as? [String: Any],
-                  let utilization = utilization(from: stats)
-            else { continue }
-            return GPUInfo(
-                name: name(for: service),
-                utilization: min(max(utilization / 100, 0), 1),
-                memoryUsed: memory(from: stats),
-            )
+            guard !Task.isCancelled else { return false }
+            visit(service)
         }
-        return nil
+        return !Task.isCancelled && IOIteratorIsValid(iterator) != 0
+    }
+
+    private static func registryID(of entry: io_registry_entry_t) -> UInt64? {
+        var id: UInt64 = 0
+        return IORegistryEntryGetRegistryEntryID(entry, &id) == KERN_SUCCESS ? id : nil
     }
 
     /// Utilization percentage under whichever vendor key the driver
@@ -59,16 +164,8 @@ enum GPUSampler {
         return nil
     }
 
-    /// GPU-allocated memory in bytes. Apple silicon exposes both "In
-    /// use" and "Alloc" unified-memory counters — "In use" is the
-    /// Activity Monitor reading; desktop GPUs may expose neither.
-    private static func memory(from stats: [String: Any]) -> UInt64? {
-        for key in ["In use system memory", "Alloc system memory"] {
-            if let value = (stats[key] as? NSNumber)?.int64Value, value >= 0 {
-                return UInt64(value)
-            }
-        }
-        return nil
+    static func memory(from stats: [String: Any]) -> UInt64? {
+        unsigned(stats["In use system memory"])
     }
 
     /// Display title resolution order: the accelerator's own "model"

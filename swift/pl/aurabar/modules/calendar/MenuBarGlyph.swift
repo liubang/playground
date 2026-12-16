@@ -6,10 +6,8 @@ import AppKit
 /// to the menu bar's light/dark appearance automatically.
 ///
 /// Sized to the stats modules' optical envelope: an 18pt-tall image with
-/// ~12.5×13.5pt of ink whose left edge sits 2pt in — the same numbers
-/// the CPU donut, GPU fan and memory vessel use, so no module reads
-/// bigger than its neighbors. (The previous 20pt image with 17pt of ink
-/// made the calendar the visual giant of the row.)
+/// ~12.5×13.5pt of ink whose left edge sits 2pt in, matching the stats
+/// glyphs so no module reads bigger than its neighbors.
 enum MenuBarGlyph {
     static func make() -> NSImage {
         // Same uniform edge margin the stats glyphs use, so the

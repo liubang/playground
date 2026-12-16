@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import IOKit
 import IOKit.ps
@@ -20,16 +21,12 @@ struct BatteryInfo: Equatable, Sendable {
     /// Minutes to full when charging, to empty on battery power.
     var timeRemaining: Int?
     var cycleCount: Int?
-    /// 0...1, max capacity over design capacity.
-    var health: Double?
-
     var isCharging: Bool {
         powerState == .charging
     }
 }
 
-/// Reads the internal battery via IOPowerSources and IORegistry. Returns
-/// nil when no usable internal battery data is available.
+/// Live charge and cycle count are independent of the system health report.
 enum BatterySampler {
     static func info() -> BatteryInfo? {
         guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -48,33 +45,80 @@ enum BatterySampler {
         }
         guard var info = battery else { return nil }
 
-        // Cycle count and design capacity live in the registry entry.
-        let service = IOServiceGetMatchingService(
-            kIOMainPortDefault,
-            IOServiceMatching("AppleSmartBattery"),
-        )
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         if service != 0 {
-            var props: Unmanaged<CFMutableDictionary>?
-            if IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-               let dict = props?.takeRetainedValue() as? [String: Any]
+            defer { IOObjectRelease(service) }
+            if let cycles = IORegistryEntryCreateCFProperty(service, "CycleCount" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? Int, cycles >= 0
             {
-                if let cycles = dict["CycleCount"] as? Int, cycles >= 0 {
-                    info.cycleCount = cycles
-                }
-                // Health = current max charge / design capacity. On modern
-                // Macs MaxCapacity is a *percentage*, not mAh — the mAh
-                // figures live in AppleRawMaxCapacity /
-                // NominalChargeCapacity.
-                let design = dict["DesignCapacity"] as? Int
-                let rawMax = dict["AppleRawMaxCapacity"] as? Int
-                    ?? dict["NominalChargeCapacity"] as? Int
-                if let design, design > 0, let rawMax, rawMax > 0 {
-                    info.health = min(Double(rawMax) / Double(design), 1)
-                }
+                info.cycleCount = cycles
             }
-            IOObjectRelease(service)
         }
         return info
+    }
+
+    /// Use the maximum capacity reported by macOS, not a ratio of raw
+    /// driver fields (which may have different units or calibration).
+    /// Call off the main actor. The report is not logged or retained.
+    static func maximumCapacity() -> Int? {
+        guard !Task.isCancelled else { return nil }
+        let process = Process()
+        let output = Pipe()
+        let finished = DispatchSemaphore(value: 0)
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+        process.arguments = ["SPPowerDataType", "-json", "-detailLevel", "mini", "-timeout", "3"]
+        process.environment = ProcessInfo.processInfo.environment.merging(["LC_ALL": "C"]) { _, new in new }
+        process.standardOutput = output
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in finished.signal() }
+        guard (try? process.run()) != nil else { return nil }
+        let pid = process.processIdentifier
+        let startedAt = SystemSampler.processStartTime(pid)
+        let file = output.fileHandleForReading
+        defer {
+            try? file.close()
+            if process.isRunning, let startedAt, SystemSampler.processStartTime(pid) == startedAt {
+                // The tool's own timeout only bounds collection of report data.
+                kill(pid, SIGKILL)
+            }
+        }
+        let deadline = DispatchTime.now() + .seconds(5)
+        var pollFD = pollfd(fd: file.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        guard fcntl(pollFD.fd, F_SETFL, O_NONBLOCK) != -1 else { return nil }
+        var report = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while !Task.isCancelled, DispatchTime.now() < deadline {
+            let ready = poll(&pollFD, 1, 200)
+            if ready == 0 || (ready < 0 && errno == EINTR) {
+                continue
+            }
+            guard ready > 0 else { return nil }
+            let count = buffer.withUnsafeMutableBytes { read(pollFD.fd, $0.baseAddress, $0.count) }
+            if count == 0 {
+                guard finished.wait(timeout: deadline) == .success, process.terminationStatus == 0 else { return nil }
+                return maximumCapacity(from: report)
+            }
+            if count < 0, errno == EINTR || errno == EAGAIN {
+                continue
+            }
+            guard count > 0, report.count + count <= 65536 else { return nil }
+            report.append(contentsOf: buffer.prefix(count))
+        }
+        return nil
+    }
+
+    static func maximumCapacity(from data: Data) -> Int? {
+        guard let report = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let sections = report["SPPowerDataType"] as? [[String: Any]] else { return nil }
+        for section in sections {
+            guard let health = section["sppower_battery_health_info"] as? [String: Any],
+                  let value = health["sppower_battery_health_maximum_capacity"] as? String,
+                  value.last == "%", let percent = Int(value.dropLast()), (1 ... 100).contains(percent)
+            else { continue }
+            return percent
+        }
+        return nil
     }
 
     static func powerSource(_ description: [String: Any]) -> BatteryInfo? {
@@ -217,6 +261,7 @@ final class BatterySleepPrevention {
 @MainActor
 final class BatteryStore: ObservableObject {
     @Published private(set) var info: BatteryInfo?
+    @Published private(set) var maximumCapacity: Int?
 
     /// UserDefaults key persisting the sleep-prevention toggle.
     static let preventSleepKey = "AuraBar.battery.preventSleep"
@@ -236,6 +281,9 @@ final class BatteryStore: ObservableObject {
     private let sleepPrevention: BatterySleepPrevention
     private var sessionObservers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var healthLookup: Task<Void, Never>?
+    private var healthLookupAt: ContinuousClock.Instant?
+    private var healthReadAt: ContinuousClock.Instant?
 
     /// Refreshes only matter while the module is visible (status item
     /// inserted or popover open). The 30s fallback timer follows this;
@@ -297,6 +345,7 @@ final class BatteryStore: ObservableObject {
     }
 
     deinit {
+        healthLookup?.cancel()
         for observer in sessionObservers {
             DistributedNotificationCenter.default().removeObserver(observer)
         }
@@ -329,6 +378,36 @@ final class BatteryStore: ObservableObject {
     private func refresh() {
         // A newly reinserted status item also needs the unchanged snapshot.
         info = BatterySampler.info()
+        if sampler.popoverOpen, info != nil {
+            refreshHealthIfNeeded()
+        }
+    }
+
+    private func refreshHealthIfNeeded() {
+        guard healthLookup == nil else { return }
+        let now = ContinuousClock.now
+        if let healthReadAt, healthReadAt.duration(to: now) < .seconds(12 * 3600) {
+            return
+        }
+        if let healthLookupAt, healthLookupAt.duration(to: now) < .seconds(300) {
+            return
+        }
+        healthLookupAt = now
+        healthLookup = Task.detached(priority: .utility) { [weak self] in
+            let capacity = BatterySampler.maximumCapacity()
+            await self?.ingestHealth(capacity)
+        }
+    }
+
+    private func ingestHealth(_ capacity: Int?) {
+        guard !Task.isCancelled else { return }
+        healthLookup = nil
+        if let capacity {
+            maximumCapacity = capacity
+            healthReadAt = .now
+        } else if let healthReadAt, healthReadAt.duration(to: .now) > .seconds(24 * 3600) {
+            maximumCapacity = nil
+        }
     }
 
     /// Locking is not the same as display sleep or session deactivation.

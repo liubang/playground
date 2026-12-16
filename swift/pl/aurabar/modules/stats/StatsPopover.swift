@@ -250,15 +250,37 @@ struct NetworkPopover: View, StatsPopoverContent {
     @AppStorage(AccentColor.key) var accentHex = ""
     @Environment(\.colorScheme) var colorScheme
     @ScaledMetric(relativeTo: .callout) private var interfaceRowHeight: CGFloat = 44
+    @State private var sortByUpload = false
     private let visibleInterfaceCount = 3
 
     var body: some View {
         PerformancePopover(title: "网络", symbol: "network", destination: .network) {
             TransferOverview(metric: .network, readings: store.networkTransfer)
             connectionCard
+            processLeaderboard
         }
         .environment(\.theme, theme)
         .preferredColorScheme(pinnedColorScheme)
+    }
+
+    private var processLeaderboard: some View {
+        ProcessRateLeaderboard(
+            title: "进程网络速率",
+            reading: store.topNetwork.reading(outgoing: sortByUpload),
+            emptyMessage: sortByUpload ? "本次未测得进程发送流量" : "本次未测得进程接收流量",
+            unavailableMessage: "暂时无法读取进程网络流量",
+            attributionHelp: "仅在面板打开时采样。按进程统计 TCP/UDP 连接（含本机连接）的收发字节；与网卡总速率口径不同。",
+            formatRate: { Formatters.rate($0, expanded: true) },
+        ) {
+            Picker("排序方向", selection: $sortByUpload) {
+                Text("下行").tag(false)
+                Text("上行").tag(true)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .fixedSize()
+        }
     }
 
     private var connectionCard: some View {
@@ -631,8 +653,8 @@ struct TransferOverview: View {
 
         var help: String {
             self == .network
-                ? "所有非回环接口的收发速率，约每 2 秒采样并平滑。"
-                : "受支持的块存储设备合计读写速率，约每 2 秒采样并平滑。"
+                ? "只统计 Wi-Fi 和有线网口（en*），不重复叠加 VPN、回环或桥接接口。每点为实际采样区间的平均速率。"
+                : "受支持的块存储设备合计读写速率。每点为实际采样区间的平均速率。"
         }
     }
 
@@ -666,17 +688,17 @@ struct TransferOverview: View {
                 Divider().overlay(theme.cardBorder.opacity(0.65))
                 HStack {
                     PerformanceDetail(
-                        title: "接口累计接收",
+                        title: "网口累计接收",
                         value: readings.counters.map { Formatters.bytes($0.incoming, expanded: true) } ?? "—",
                     )
                     Spacer()
                     PerformanceDetail(
-                        title: "接口累计发送",
+                        title: "网口累计发送",
                         value: readings.counters.map { Formatters.bytes($0.outgoing, expanded: true) } ?? "—",
                         alignment: .trailing,
                     )
                 }
-                .help("当前非回环接口的计数器之和。接口增减会改变总量，VPN 流量可能被多个接口同时计入。")
+                .help("当前 Wi-Fi 和有线网口的累计计数之和。接口增减或计数器重置会改变总量。")
             }
         }
     }
@@ -769,6 +791,104 @@ struct PerformanceBar: View {
     }
 }
 
+struct ProcessRateLeaderboard<Accessory: View>: View {
+    let title: String
+    let reading: ProcessRateReading
+    let emptyMessage: String
+    let unavailableMessage: String
+    let attributionHelp: String
+    let formatRate: (Double) -> String
+    @ViewBuilder let accessory: Accessory
+    @Environment(\.theme) private var theme
+    @ScaledMetric(relativeTo: .callout) private var rowHeight = ProcessLeaderboardRow.defaultHeight
+
+    var body: some View {
+        PerformanceOverview {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .help(attributionHelp)
+                Spacer(minLength: 0)
+                accessory
+            }
+            VStack(spacing: 0) {
+                switch reading {
+                case .sampling:
+                    placeholder("正在采样进程活动…", symbol: "waveform.path")
+                case .unavailable:
+                    placeholder(unavailableMessage, symbol: "exclamationmark.circle")
+                case let .ready(rows):
+                    if rows.isEmpty {
+                        placeholder(emptyMessage, symbol: "minus.circle")
+                    } else {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, process in
+                            ProcessLeaderboardRow(
+                                rank: index + 1,
+                                name: process.name,
+                                pid: process.pid,
+                                value: formatRate(process.rate),
+                                height: rowHeight,
+                            )
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: listHeight, alignment: .top)
+        }
+    }
+
+    private var listHeight: CGFloat {
+        rowHeight * CGFloat(ProcessRateReading.limit)
+    }
+
+    private func placeholder(_ text: String, symbol: String) -> some View {
+        Label(text, systemImage: symbol)
+            .font(.caption)
+            .foregroundStyle(theme.statsSecondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: listHeight)
+    }
+}
+
+private struct ProcessLeaderboardRow: View {
+    static let defaultHeight: CGFloat = 22
+
+    let rank: Int
+    let name: String
+    let pid: Int32
+    let value: String
+    let height: CGFloat
+    @Environment(\.theme) private var theme
+    @ScaledMetric(relativeTo: .caption2) private var rankWidth: CGFloat = 14
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Text("\(rank)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(theme.statsSecondary)
+                .frame(width: rankWidth, alignment: .trailing)
+            Text(name)
+                .font(.callout)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 7)
+            Text(value)
+                .font(.system(.callout, design: .rounded).weight(.medium))
+                .monospacedDigit()
+                .fixedSize()
+        }
+        .padding(.horizontal, 6)
+        .frame(height: height)
+        .background(theme.accent.opacity(rank == 1 ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
+        .help("\(name) · PID \(pid)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("第 \(rank) 位，\(name)")
+        .accessibilityValue(value)
+    }
+}
+
 private struct ProcessLeaderboard: View {
     enum Metric {
         case cpu, memory
@@ -796,7 +916,7 @@ private struct ProcessLeaderboard: View {
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsMore = false
-    @ScaledMetric(relativeTo: .callout) private var rowHeight: CGFloat = 24
+    @ScaledMetric(relativeTo: .callout) private var rowHeight = ProcessLeaderboardRow.defaultHeight
     private let previewCount = 5
 
     var body: some View {
@@ -806,13 +926,13 @@ private struct ProcessLeaderboard: View {
             []
         }
         let shown = Array(showsMore ? processes[...] : processes.prefix(previewCount))
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
+        return PerformanceOverview {
+            HStack(spacing: 8) {
                 Text(metric.title)
                     .font(.subheadline.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                     .help(metric.help)
-                Spacer()
+                Spacer(minLength: 0)
                 if processes.count > previewCount || showsMore {
                     Button {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.20)) { showsMore.toggle() }
@@ -849,8 +969,14 @@ private struct ProcessLeaderboard: View {
                 placeholder.frame(height: rowHeight * CGFloat(previewCount))
             } else {
                 ForEach(Array(processes.enumerated()), id: \.element.id) { index, process in
-                    processRow(process, rank: index + 1)
-                        .transition(.opacity)
+                    ProcessLeaderboardRow(
+                        rank: index + 1,
+                        name: process.name,
+                        pid: process.id.pid,
+                        value: metric.value(for: process),
+                        height: rowHeight,
+                    )
+                    .transition(.opacity)
                 }
             }
         }
@@ -868,32 +994,5 @@ private struct ProcessLeaderboard: View {
             .font(.caption)
             .foregroundStyle(theme.statsSecondary)
             .frame(maxWidth: .infinity)
-    }
-
-    private func processRow(_ process: ProcessSample, rank: Int) -> some View {
-        let value = metric.value(for: process)
-        return HStack(spacing: 7) {
-            Text("\(rank)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(theme.statsSecondary)
-                .frame(width: 17, alignment: .trailing)
-            Text(process.name)
-                .font(.callout)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer(minLength: 7)
-            Text(value)
-                .font(.system(.callout, design: .rounded).weight(.medium))
-                .monospacedDigit()
-                .fixedSize()
-        }
-        .padding(.horizontal, 6)
-        .frame(height: rowHeight)
-        .background(theme.accent.opacity(rank == 1 ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
-        .contentShape(Rectangle())
-        .help("\(process.name) · PID \(process.id.pid)")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("第 \(rank) 位，\(process.name)")
-        .accessibilityValue(value)
     }
 }
