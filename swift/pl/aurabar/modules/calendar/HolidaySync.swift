@@ -93,7 +93,9 @@ final class HolidaySync: ObservableObject {
     }
 
     private func refresh(force: Bool) async {
-        if case .syncing = status { return }
+        if case .syncing = status {
+            return
+        }
         let last = defaults.object(forKey: Self.lastFetchKey) as? Date ?? .distantPast
         guard force || now().timeIntervalSince(last) >= Self.minimumInterval else { return }
 
@@ -141,7 +143,7 @@ final class HolidaySync: ObservableObject {
 
     private func fetchYear(_ year: Int) async throws -> Payload {
         let (data, response) = try await session.data(from: Self.dataURL(for: year))
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+        if let http = response as? HTTPURLResponse, !(200 ... 299).contains(http.statusCode) {
             throw SyncError.httpStatus(http.statusCode)
         }
         let payload = try JSONDecoder().decode(Payload.self, from: data)
@@ -177,7 +179,7 @@ final class HolidaySync: ObservableObject {
 
         var errorDescription: String? {
             switch self {
-            case .httpStatus(let code): "HTTP 状态码 \(code)"
+            case let .httpStatus(code): "HTTP 状态码 \(code)"
             case .emptyData: "返回空数据"
             }
         }

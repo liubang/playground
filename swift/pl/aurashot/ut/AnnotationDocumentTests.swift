@@ -1298,8 +1298,8 @@ final class TranslationEngineTests: XCTestCase {
             response: response(200),
         )
         let source = "https://example.com/status\n请勿在恢复完成前重启设备。"
-        let client = OpenAICompatibleTranslationClient(
-            baseURL: URL(string: "http://127.0.0.1:8311")!, model: model.id, apiKey: "", timeout: 120,
+        let client = try OpenAICompatibleTranslationClient(
+            baseURL: XCTUnwrap(URL(string: "http://127.0.0.1:8311")), model: model.id, apiKey: "", timeout: 120,
             prompt: model.prompt(for: source),
         )
         let request = try client.makeRequest(text: "worker-17", target: .automatic, protected: false)
@@ -1322,7 +1322,7 @@ final class TranslationEngineTests: XCTestCase {
     }
 
     func testDefaultTranslationModelPrefersHyMTAndKeepsExplicitOverride() throws {
-        // Directory enumeration can return /private/var for a file under /var.
+        /// Directory enumeration can return /private/var for a file under /var.
         func fileIdentifier(_ url: URL) throws -> NSObject {
             let values = try url.resourceValues(forKeys: [.fileResourceIdentifierKey])
             return try XCTUnwrap(values.fileResourceIdentifier as? NSObject)

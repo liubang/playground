@@ -1,9 +1,8 @@
 diff --git a/BUILD.bazel b/BUILD.bazel
 new file mode 100644
-index 0000000..29054bc
 --- /dev/null
 +++ b/BUILD.bazel
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,322 @@
 +load("@rules_cc//cc:defs.bzl", "cc_library")
 +load(":bazel/duckdb.bzl", "duckdb_library", "duckdb_unity_sources")
 +
@@ -139,10 +138,15 @@ index 0000000..29054bc
 +    ],
 +)
 +
++# The wrapper calls MD5Context, whose FinishHex calls the wrapper's ToBase16.
++# Keep both in the same library so static linkers can resolve both references.
++DUCKDB_MD5_SRC = "src/common/crypto/md5.cpp"
++
 +duckdb_library(
 +    name = "duckdb_mbedtls",
 +    srcs = glob(["third_party/mbedtls/library/*.cpp"]) + [
 +        "third_party/mbedtls/mbedtls_wrapper.cpp",
++        DUCKDB_MD5_SRC,
 +    ],
 +    hdrs = glob([
 +        "third_party/mbedtls/include/**/*.h",
@@ -233,10 +237,15 @@ index 0000000..29054bc
 +    ":duckdb_zstd",
 +]
 +
++DUCKDB_CORE_SRCS = glob(
++    ["src/**/*.cpp"],
++    exclude = [DUCKDB_MD5_SRC],
++)
++
 +cc_library(
 +    name = "duckdb_core",
-+    srcs = duckdb_unity_sources(glob(["src/**/*.cpp"])),
-+    textual_hdrs = glob(["src/**/*.cpp"]),
++    srcs = duckdb_unity_sources(DUCKDB_CORE_SRCS),
++    textual_hdrs = DUCKDB_CORE_SRCS,
 +    includes = ["src/include"],
 +    copts = DUCKDB_SYSTEM_COPTS,
 +    linkopts = DUCKDB_SYSTEM_LINKOPTS,

@@ -101,8 +101,8 @@ LayerProfiler& layer_profiler() {
 
 // Q/K are stored as contiguous [tokens, heads*head_dim] activations. The
 // per-head affine weights apply to every row after flattening tokens and heads.
-Status normalize_heads(Backend& backend, TensorView x, TensorView weight, int32_t head_dim,
-                       float eps) {
+Status normalize_heads(
+    Backend& backend, TensorView x, TensorView weight, int32_t head_dim, float eps) {
     if (!weight.valid()) {
         return {};
     }

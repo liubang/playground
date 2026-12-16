@@ -191,17 +191,20 @@ enum TranslationPrompt: Sendable {
         switch self {
         case let .hyMT(chineseSource):
             let names = target.languageNames ?? (chineseSource ? ("English", "英语") : ("Simplified Chinese", "简体中文"))
-            let instruction: String
-            if protected {
-                instruction = "Translate only the text fields in the following JSON array into \(names.english). Return only the JSON array, preserving the same indices, order and keys. Do not add any fields or explanations."
+            let instruction = if protected {
+                "Translate only the text fields in the following JSON array into \(names.english). Return only the JSON array, preserving the same indices, order and keys. Do not add any fields or explanations."
             } else if chineseSource {
-                instruction = "将以下文本翻译为\(names.chinese)，注意只需要输出翻译后的结果，不要额外解释："
+                "将以下文本翻译为\(names.chinese)，注意只需要输出翻译后的结果，不要额外解释："
             } else {
-                instruction = "Translate the following text into \(names.english). Note that you should only output the translated result without any additional explanation:"
+                "Translate the following text into \(names.english). Note that you should only output the translated result without any additional explanation:"
             }
             return [["role": "user", "content": instruction + "\n\n" + text]]
         case .standard, .qwen3:
-            let userText = if case .qwen3 = self { "/no_think\n" + text } else { text }
+            let userText = if case .qwen3 = self {
+                "/no_think\n" + text
+            } else {
+                text
+            }
             return [
                 ["role": "system", "content": Self.system(target: target, protected: protected)],
                 ["role": "user", "content": userText],
@@ -689,7 +692,9 @@ final class MllmTranslationEngine {
             warmedTarget = target
             return translated
         } catch let error as TranslationError {
-            if case .transport = error { server.noteTransportFailure() }
+            if case .transport = error {
+                server.noteTransportFailure()
+            }
             throw error
         }
     }
@@ -735,7 +740,9 @@ final class MllmTranslationEngine {
         for directory in directories {
             for location in [directory.appendingPathComponent("hy-mt3-1.8b"), directory] {
                 let candidate = location.appendingPathComponent(recommended)
-                if isModel(candidate) { return candidate.path }
+                if isModel(candidate) {
+                    return candidate.path
+                }
             }
         }
         for directory in directories {
@@ -748,7 +755,9 @@ final class MllmTranslationEngine {
                 let bIsQ8 = b.localizedCaseInsensitiveContains("q8_0")
                 return aIsQ8 == bIsQ8 ? a < b : aIsQ8
             }
-            if let model = models.first { return model.path }
+            if let model = models.first {
+                return model.path
+            }
         }
         throw TranslationError.missingModel("请在设置中选择 \(recommended) 或 Qwen2.5/Qwen3 Instruct 的 GGUF 文件")
     }
@@ -801,7 +810,9 @@ enum TranslationService {
         provider: TranslationProvider,
     ) async throws -> String {
         let protection = try prepare(text, kind: kind)
-        if let protection, !protection.hasTranslatableSegments { return text }
+        if let protection, !protection.hasTranslatableSegments {
+            return text
+        }
         switch provider {
         case .local:
             return try await MllmTranslationEngine.shared.withClient(source: text, target: target) { client in

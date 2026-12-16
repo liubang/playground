@@ -385,8 +385,8 @@ TEST(GgufLoaderTest, HunyuanDenseConfigUsesExportedRopeBaseAndPostNorm) {
 }
 
 TEST(GgufLoaderTest, HunyuanDenseRejectsUnsupportedRopeOrAttention) {
-    for (const std::string_view key : {"rope.dimension_count", "attention.value_length",
-                                       "attention.shared_kv_layers"}) {
+    for (const std::string_view key :
+         {"rope.dimension_count", "attention.value_length", "attention.shared_kv_layers"}) {
         SCOPED_TRACE(key);
         auto w = make_arch_writer("hunyuan-dense");
         w.meta_f32("hunyuan-dense.rope.freq_base", 11158840.0f);

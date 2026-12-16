@@ -640,13 +640,19 @@ private struct HolidaySyncSettings: View {
     @State private var showManualResult = false
 
     private var isSyncing: Bool {
-        if manualSyncInFlight { return true }
-        if case .syncing = sync.status { return true }
+        if manualSyncInFlight {
+            return true
+        }
+        if case .syncing = sync.status {
+            return true
+        }
         return false
     }
 
     private var statusText: String {
-        if isSyncing { return "正在同步今年及明年…" }
+        if isSyncing {
+            return "正在同步今年及明年…"
+        }
         return switch sync.status {
         case .idle: sync.remoteYears.isEmpty ? "尚未同步" : "已加载缓存"
         case .syncing: "正在同步今年及明年…"
@@ -657,7 +663,9 @@ private struct HolidaySyncSettings: View {
     }
 
     private var statusColor: Color {
-        if isSyncing { return theme.accent }
+        if isSyncing {
+            return theme.accent
+        }
         return switch sync.status {
         case .idle: theme.textSecondary
         case .syncing: theme.accent
@@ -669,13 +677,15 @@ private struct HolidaySyncSettings: View {
 
     private var errorMessage: String? {
         switch sync.status {
-        case .partialSuccess(let message), .failure(let message): message
+        case let .partialSuccess(message), let .failure(message): message
         default: nil
         }
     }
 
     private var errorColor: Color {
-        if case .failure = sync.status { return theme.rest }
+        if case .failure = sync.status {
+            return theme.rest
+        }
         return theme.warning
     }
 

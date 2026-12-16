@@ -749,8 +749,8 @@ Result<ModelConfig> GGUFFile::model_config() const {
             return Status::Error(ErrorCode::kInvalidFormat,
                                  "hunyuan-dense requires an explicit RoPE frequency base");
         }
-        const auto hd = static_cast<uint32_t>(
-            cfg.num_attention_heads > 0 ? cfg.effective_head_dim() : 0);
+        const auto hd =
+            static_cast<uint32_t>(cfg.num_attention_heads > 0 ? cfg.effective_head_dim() : 0);
         if (mrope != nullptr ||
             (metadata(p + "rope.scaling.type") != nullptr &&
              (!scaling.ok() || scaling.value() != "none")) ||

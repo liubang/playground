@@ -359,8 +359,12 @@ Result<std::vector<std::string_view>> pre_tokenize_hunyuan(std::string_view text
         const auto compile = [](const char* pattern) {
             int error = 0;
             PCRE2_SIZE error_offset = 0;
-            return Regex(pcre2_compile(reinterpret_cast<PCRE2_SPTR>(pattern), PCRE2_ZERO_TERMINATED,
-                                       PCRE2_UTF | PCRE2_UCP, &error, &error_offset, nullptr),
+            return Regex(pcre2_compile(reinterpret_cast<PCRE2_SPTR>(pattern),
+                                       PCRE2_ZERO_TERMINATED,
+                                       PCRE2_UTF | PCRE2_UCP,
+                                       &error,
+                                       &error_offset,
+                                       nullptr),
                          pcre2_code_free);
         };
         return std::array{compile(patterns[0]), compile(patterns[1]), compile(patterns[2])};
@@ -383,15 +387,21 @@ Result<std::vector<std::string_view>> pre_tokenize_hunyuan(std::string_view text
             size_t cursor = 0;
             uint32_t flags = 0;
             while (cursor < part.size()) {
-                const int result = pcre2_match(regex.get(), reinterpret_cast<PCRE2_SPTR>(part.data()),
-                                               part.size(), cursor, flags, match.get(), nullptr);
+                const int result = pcre2_match(regex.get(),
+                                               reinterpret_cast<PCRE2_SPTR>(part.data()),
+                                               part.size(),
+                                               cursor,
+                                               flags,
+                                               match.get(),
+                                               nullptr);
                 if (result == PCRE2_ERROR_NOMATCH) {
                     split.push_back(part.substr(cursor));
                     break;
                 }
                 if (result < 0) {
-                    return Status::Error(ErrorCode::kInvalidArgument,
-                                         "Hunyuan pre-tokenizer: invalid input or regex match limit");
+                    return Status::Error(
+                        ErrorCode::kInvalidArgument,
+                        "Hunyuan pre-tokenizer: invalid input or regex match limit");
                 }
                 // The first match checks UTF-8 for this whole span; all
                 // following offsets are codepoint boundaries from PCRE2.
