@@ -48,6 +48,7 @@ struct DayCellData: Equatable, Identifiable, Sendable {
 struct CalendarPalette: Equatable {
     let primary: Color
     let secondary: Color
+    let annotation: Color
     let accent: Color
     let rest: Color
     let work: Color
@@ -83,8 +84,9 @@ struct CalendarPalette: Equatable {
         }
 
         primary = ink(theme.textPrimary)
-        let secondaryInk = ink(theme.textSecondary).resolve(in: environment)
-        secondary = Color(Self.blend(secondaryInk, toward: primary.resolve(in: environment), by: 0.18))
+        let annotationInk = ink(theme.textSecondary)
+        annotation = annotationInk
+        secondary = Color(Self.blend(annotationInk.resolve(in: environment), toward: primary.resolve(in: environment), by: 0.18))
         let accentInk = ink(theme.accent)
         accent = accentInk
         rest = ink(theme.rest)
@@ -150,14 +152,14 @@ struct DayCell: View, Equatable {
         if let holiday = data.holiday {
             return holiday.kind == .rest ? palette.rest : palette.primary
         }
-        return data.day.isWeekend ? palette.rest : palette.primary
+        return data.day.isWeekend ? palette.secondary : palette.primary
     }
 
     private var annotationColor: Color {
         switch data.annotation {
         case .festival: palette.rest
         case .solarTerm: palette.accent
-        default: palette.secondary
+        default: palette.annotation
         }
     }
 
@@ -191,7 +193,13 @@ struct DayCell: View, Equatable {
                     .monospacedDigit()
                     .foregroundStyle(numberColor)
                     .frame(width: 24, height: 24)
-                    .background(isSelected ? palette.selectedFill : .clear, in: Circle())
+                    .background {
+                        if isSelected {
+                            Circle().fill(palette.selectedFill)
+                        } else if data.day.isToday {
+                            Circle().strokeBorder(palette.accent, lineWidth: 1)
+                        }
+                    }
                 Text(data.annotation?.text ?? "")
                     .font(.system(size: 9))
                     .foregroundStyle(annotationColor)

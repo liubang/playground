@@ -41,6 +41,54 @@ struct CalendarEvent: Identifiable, Sendable {
     }
 }
 
+/// Presentation order for a single day, derived without re-querying EventKit.
+enum CalendarAgenda {
+    enum Highlight: Equatable {
+        case inProgress
+        case next
+    }
+
+    struct Row: Identifiable {
+        let event: CalendarEvent
+        let highlight: Highlight?
+
+        var id: CalendarEvent.ID {
+            event.id
+        }
+    }
+
+    /// The day bucket is already ordered by EventStore (all-day first, then by start).
+    static func rows(
+        for events: [CalendarEvent],
+        on day: Date,
+        relativeTo now: Date? = nil,
+        calendar: Calendar = CalendarModel.calendar,
+    ) -> [Row] {
+        guard let now, calendar.isDate(day, inSameDayAs: now) else {
+            return events.map { Row(event: $0, highlight: nil) }
+        }
+
+        var inProgress: [Row] = []
+        var next: Row?
+        var remaining: [Row] = []
+        for event in events {
+            if !event.isAllDay, event.start <= now, now < event.end {
+                inProgress.append(Row(event: event, highlight: .inProgress))
+            } else if !event.isAllDay, next == nil, now < event.start {
+                next = Row(event: event, highlight: .next)
+            } else {
+                remaining.append(Row(event: event, highlight: nil))
+            }
+        }
+
+        // Reserve one of the first two rows for the next appointment, even when several overlap now.
+        if let next {
+            inProgress.insert(next, at: min(inProgress.count, 1))
+        }
+        return inProgress + remaining
+    }
+}
+
 /// EventKit access is serialized on a background queue. One month query
 /// supplies both the grid's markers and the selected day's agenda.
 final class EventStore: ObservableObject, @unchecked Sendable {

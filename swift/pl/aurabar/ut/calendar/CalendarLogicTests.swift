@@ -148,7 +148,7 @@ final class CalendarLogicTests: XCTestCase {
         )
         XCTAssertEqual(
             Holidays.entry(for: date(2026, 9, 20)),
-            Holidays.Entry(name: "中秋调休", kind: .work),
+            Holidays.Entry(name: "国庆调休", kind: .work),
         )
         XCTAssertNil(Holidays.entry(for: date(2026, 9, 24)))
     }
@@ -179,6 +179,37 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(block.start, date(2026, 9, 25))
         XCTAssertEqual(block.end, date(2026, 9, 27))
         XCTAssertEqual(block.days, 3)
+    }
+
+    func testUpcomingWorkdaysIncludeHolidayShiftsBeforeAndAfterTheBreak() throws {
+        let early = date(2026, 1, 30)
+        XCTAssertTrue(Holidays.upcomingWorkdays(from: early, for: Holidays.nextHoliday(from: early)).isEmpty)
+
+        let lastDayBeforeTheHolidayWindow = date(2026, 1, 31)
+        let before = date(2026, 2, 1)
+        let holiday = try XCTUnwrap(Holidays.nextHoliday(from: before))
+        XCTAssertEqual(
+            Holidays.upcomingWorkdays(from: lastDayBeforeTheHolidayWindow, for: holiday).map(\.date),
+            [date(2026, 2, 14)],
+        )
+        let workdays = Holidays.upcomingWorkdays(from: before, for: holiday)
+        XCTAssertEqual(workdays.map(\.date), [date(2026, 2, 14), date(2026, 2, 28)])
+        XCTAssertTrue(workdays.allSatisfy { $0.belongs(to: holiday) })
+
+        let firstShift = date(2026, 2, 14)
+        XCTAssertEqual(Holidays.upcomingWorkdays(from: firstShift, for: holiday).first?.date, firstShift)
+        XCTAssertEqual(Holidays.upcomingWorkdays(from: date(2026, 2, 15), for: holiday).map(\.date), [date(2026, 2, 28)])
+    }
+
+    func testNearbyShiftKeepsItsOwnHolidayInsteadOfTheNearestBreak() throws {
+        let before = date(2026, 9, 15)
+        let midAutumn = try XCTUnwrap(Holidays.nextHoliday(from: before))
+        let workdays = Holidays.upcomingWorkdays(from: before, for: midAutumn)
+        XCTAssertEqual(workdays, [.init(date: date(2026, 9, 20), holidayName: "国庆")])
+        XCTAssertFalse(try XCTUnwrap(workdays.first).belongs(to: midAutumn))
+
+        let afterNationalDay = date(2026, 10, 8)
+        XCTAssertEqual(Holidays.upcomingWorkdays(from: afterNationalDay, for: nil).map(\.date), [date(2026, 10, 10)])
     }
 
     func testIsStatutoryFestival() {
@@ -246,6 +277,56 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(event("instant", start: end, end: end).timing(on: last), .range(end, end))
     }
 
+    func testTodayAgendaKeepsNextInTheFirstTwoRowsEvenWithOverlaps() {
+        let day = date(2026, 9, 6)
+        func at(_ hour: Int) -> Date {
+            day.addingTimeInterval(TimeInterval(hour * 3600))
+        }
+        let events = [
+            event("all-day", start: day, end: date(2026, 9, 7), allDay: true),
+            event("overnight", start: at(-1), end: at(13)),
+            event("ended", start: at(8), end: at(12)),
+            event("ongoing-1", start: at(9), end: at(14)),
+            event("ongoing-2", start: at(10), end: at(14)),
+            event("ongoing-3", start: at(11), end: at(14)),
+            event("starts-now", start: at(12), end: at(13)),
+            event("next", start: at(13), end: at(14)),
+            event("later", start: at(15), end: at(16)),
+        ]
+        let rows = CalendarAgenda.rows(for: events, on: day, relativeTo: at(12))
+        XCTAssertEqual(rows.map(\.event.identifier), [
+            "overnight", "next", "ongoing-1", "ongoing-2", "ongoing-3", "starts-now", "all-day", "ended", "later",
+        ])
+        XCTAssertEqual(rows.map(\.highlight), [.inProgress, .next, .inProgress, .inProgress, .inProgress, .inProgress, nil, nil, nil])
+    }
+
+    func testTodayAgendaTransitionsAtEventBoundaries() {
+        let day = date(2026, 9, 6)
+        let instant = day.addingTimeInterval(3600)
+        let start = instant.addingTimeInterval(3600)
+        let end = start.addingTimeInterval(3600)
+        let events = [event("instant", start: instant, end: instant), event("meeting", start: start, end: end)]
+        XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: day).map(\.highlight), [.next, nil])
+        XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: instant).map(\.event.identifier), ["meeting", "instant"])
+        XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: start).map(\.highlight), [.inProgress, nil])
+        XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: end).map(\.highlight), [nil, nil])
+    }
+
+    func testAgendaOnAnotherDayKeepsItsOriginalOrder() {
+        let day = date(2026, 9, 6)
+        let start = day.addingTimeInterval(3600)
+        let following = date(2026, 9, 7)
+        let events = [
+            event("all-day", start: day, end: following, allDay: true),
+            event("meeting", start: start, end: start.addingTimeInterval(3600)),
+        ]
+        for now in [date(2026, 9, 5), following] {
+            let rows = CalendarAgenda.rows(for: events, on: day, relativeTo: now)
+            XCTAssertEqual(rows.map(\.event.identifier), ["all-day", "meeting"])
+            XCTAssertEqual(rows.map(\.highlight), [nil, nil])
+        }
+    }
+
     func testCalendarInkStaysLegibleAcrossPalettesAndCustomAccents() {
         let environment = EnvironmentValues()
         let palettes = ThemeKind.allCases.flatMap { [$0.darkTheme, $0.lightTheme ?? $0.darkTheme] }
@@ -254,7 +335,8 @@ final class CalendarLogicTests: XCTestCase {
                 var theme = base
                 theme.accent = accent
                 let palette = CalendarPalette(theme: theme)
-                for ink in [palette.primary, palette.secondary, palette.accent, palette.rest, palette.work] {
+                let inks = [palette.primary, palette.secondary, palette.annotation, palette.accent, palette.rest, palette.work]
+                for ink in inks {
                     let foreground = luminance(ink.resolve(in: environment))
                     for color in [theme.background, palette.monthSelection] {
                         let background = luminance(color.resolve(in: environment))
@@ -487,6 +569,25 @@ final class HolidaySyncTests: XCTestCase {
         XCTAssertEqual(sync.revision, 1)
         XCTAssertEqual(HolidaySync.sourceURL.host, "github.com")
         XCTAssertEqual(HolidaySync.dataURL(for: 2027).lastPathComponent, "2027.json")
+    }
+
+    func testCachedRemoteShiftsWithFullHolidayNamesAreAssociated() throws {
+        let json = """
+        [
+          {"name":"国庆节、中秋节","date":"2027-09-26","isOffDay":false},
+          {"name":"国庆节、中秋节","date":"2027-10-01","isOffDay":true},
+          {"name":"国庆节、中秋节","date":"2027-10-09","isOffDay":false}
+        ]
+        """
+        defaults.set(Data(json.utf8), forKey: "AuraBar.calendar.holidayCache")
+        let sync = HolidaySync(defaults: defaults, automaticallyRefresh: false)
+        XCTAssertEqual(sync.remoteYears, [2027])
+
+        let today = try XCTUnwrap(CalendarModel.date(forDayKey: 20_270_920))
+        let holiday = try XCTUnwrap(Holidays.nextHoliday(from: today))
+        let workdays = Holidays.upcomingWorkdays(from: today, for: holiday)
+        XCTAssertEqual(workdays.map { CalendarModel.dayKey(for: $0.date) }, [20_270_926, 20_271_009])
+        XCTAssertTrue(workdays.allSatisfy { $0.belongs(to: holiday) })
     }
 
     private func makeSync() -> HolidaySync {

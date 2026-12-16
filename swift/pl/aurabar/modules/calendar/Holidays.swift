@@ -87,6 +87,46 @@ enum Holidays {
         }
     }
 
+    struct ShiftedWorkday: Equatable, Sendable {
+        let date: Date
+        let holidayName: String
+
+        func belongs(to holiday: HolidayBlock) -> Bool {
+            // The embedded table may omit 节 before 调休; the remote table uses the full name.
+            let stem = holiday.name.hasSuffix("节") ? String(holiday.name.dropLast()) : holiday.name
+            return holidayName == holiday.name || holidayName == stem
+        }
+    }
+
+    /// List confirmed shifts in the next two weeks. Once the shown holiday is
+    /// that close, also include its later shifts through two weeks after it ends.
+    static func upcomingWorkdays(from date: Date, for holiday: HolidayBlock?) -> [ShiftedWorkday] {
+        let today = CalendarModel.dayKey(for: date)
+        guard let soon = CalendarModel.dayKeyShifted(from: today, by: 14) else { return [] }
+        let holidayLimit = holiday.flatMap { block in
+            CalendarModel.dayKey(for: block.start) <= soon
+                ? CalendarModel.dayKeyShifted(from: CalendarModel.dayKey(for: block.end), by: 14)
+                : nil
+        }
+        lock.lock()
+        let table = merged().table
+        lock.unlock()
+
+        return table.compactMap { key, entry -> ShiftedWorkday? in
+            guard key >= today, key <= max(soon, holidayLimit ?? soon), entry.kind == .work,
+                  let workDate = CalendarModel.date(forDayKey: key)
+            else { return nil }
+            let name = entry.name.hasSuffix("调休") ? String(entry.name.dropLast(2)) : entry.name
+            let workday = ShiftedWorkday(date: workDate, holidayName: name)
+            if key <= soon {
+                return workday
+            }
+            // Date proximity alone doesn't associate a shift with a holiday.
+            guard let holiday, workday.belongs(to: holiday) else { return nil }
+            return workday
+        }.sorted { $0.date < $1.date }
+    }
+
     /// The holiday block `date` falls inside of, or the next one after
     /// it. Rest-kind entries only — shifted workdays are ignored.
     static func nextHoliday(from date: Date) -> HolidayBlock? {
@@ -186,7 +226,7 @@ extension Holidays {
         range(2026, 6, 19, 2026, 6, 21, "端午节")
         range(2026, 9, 25, 2026, 9, 27, "中秋节")
         range(2026, 10, 1, 2026, 10, 7, "国庆节")
-        put(2026, 9, 20, "中秋调休", .work)
+        put(2026, 9, 20, "国庆调休", .work)
         put(2026, 10, 10, "国庆调休", .work)
 
         return table
