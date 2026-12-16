@@ -88,7 +88,7 @@ struct ComposerTextView: NSViewRepresentable {
         )
         textView.insertionPointColor = Theme.AppKit.fg
         textView.selectedTextAttributes = [
-            .backgroundColor: Theme.AppKit.fg.withAlphaComponent(0.3),
+            .backgroundColor: Theme.AppKit.fgSelection,
         ]
         // A chat composer, not Mail: substitutions must never rewrite
         // what the user typed (smart quotes break pasted code).
@@ -116,6 +116,7 @@ struct ComposerTextView: NSViewRepresentable {
         guard let textView = nsView.composerTextView else { return }
         context.coordinator.parent = self
         textView.onSubmit = onSubmit
+        textView.onFocusChange = onFocusChange
 
         if textView.placeholder != placeholder {
             textView.placeholder = placeholder
@@ -136,10 +137,13 @@ struct ComposerTextView: NSViewRepresentable {
             nsView.invalidateIntrinsicContentSize()
         }
 
-        nsView.desiredFocus = nsView.lastFocusRequest != focusRequest
-        if nsView.desiredFocus {
+        if nsView.lastFocusRequest != focusRequest {
             nsView.lastFocusRequest = focusRequest
-            if let window = nsView.window, window.firstResponder !== textView {
+            nsView.desiredFocus = true
+        }
+        if nsView.desiredFocus, let window = nsView.window {
+            nsView.desiredFocus = false
+            if window.firstResponder !== textView {
                 // makeFirstResponder inside a view update is re-entrant; defer.
                 DispatchQueue.main.async {
                     window.makeFirstResponder(textView)
@@ -170,14 +174,6 @@ struct ComposerTextView: NSViewRepresentable {
             // — per-keystroke invalidation for same-line typing is pure
             // churn (the caret stuttered under it).
             scrollView.invalidateIntrinsicContentSizeIfContentHeightChanged()
-        }
-
-        func textDidBeginEditing(_: Notification) {
-            parent.onFocusChange(true)
-        }
-
-        func textDidEndEditing(_: Notification) {
-            parent.onFocusChange(false)
         }
     }
 }
@@ -242,16 +238,17 @@ final class ComposerScrollView: NSScrollView {
 
     override func layout() {
         super.layout()
-        // A width change re-wraps the text, which changes the height.
+        // A width change re-wraps the text, which may change the height.
         if bounds.width != lastLayoutWidth {
             lastLayoutWidth = bounds.width
-            invalidateIntrinsicContentSize()
+            invalidateIntrinsicContentSizeIfContentHeightChanged()
         }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil, desiredFocus, let textView = composerTextView else { return }
+        desiredFocus = false
         DispatchQueue.main.async { [weak self] in
             self?.window?.makeFirstResponder(textView)
         }
@@ -266,6 +263,8 @@ final class ComposerNSTextView: NSTextView {
 
     /// See ComposerTextView.onSubmit.
     var onSubmit: (() -> Bool)?
+    /// See ComposerTextView.onFocusChange.
+    var onFocusChange: ((Bool) -> Void)?
 
     var contentFont: NSFont = .systemFont(ofSize: 14) {
         didSet { applyContentAttributes() }
@@ -320,6 +319,37 @@ final class ComposerNSTextView: NSTextView {
                 range: NSRange(location: 0, length: storage.length),
             )
         }
+        needsDisplay = true
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            let callback = onFocusChange
+            DispatchQueue.main.async {
+                callback?(true)
+            }
+        }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            let callback = onFocusChange
+            DispatchQueue.main.async {
+                callback?(false)
+            }
+        }
+        return resigned
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        insertionPointColor = Theme.AppKit.fg
+        selectedTextAttributes = [
+            .backgroundColor: Theme.AppKit.fgSelection,
+        ]
         needsDisplay = true
     }
 
@@ -440,7 +470,7 @@ final class ComposerNSTextView: NSTextView {
     /// A Return that CONFIRMS an IME candidate is untouched (hasMarkedText).
     override func keyDown(with event: NSEvent) {
         let isReturn = event.keyCode == 36 || event.keyCode == 76 // return + keypad enter
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
         if isReturn, !hasMarkedText() {
             switch modifiers {
             case []:

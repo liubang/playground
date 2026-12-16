@@ -206,6 +206,57 @@ private struct MazeHitFrame {
     let rect: CGRect
 }
 
+private struct MazeHoverCard {
+    let title: String
+    let lines: [String]
+}
+
+/// Isolated observable holder for hover card state so per-pixel pointer
+/// movement only re-renders `MazeHoverOverlay` instead of rebuilding
+/// `MazeScene`, `dimSet`, and the canvas in `SessionMazeView.body`.
+@MainActor
+@Observable
+private final class MazeHoverState {
+    var current: (point: CGPoint, card: MazeHoverCard)?
+}
+
+/// Exact rendered width of a maze label, for the overflow-critical
+/// fits (lane header, sub-agent title, hover card) where mazeEstTextWidth's
+/// guess is not safe.
+private func mazeMeasure(_ s: String, size: CGFloat,
+                         weight: NSFont.Weight = .regular) -> CGFloat
+{
+    let font = NSFont.systemFont(ofSize: size, weight: weight)
+    return ceil((s as NSString).size(withAttributes: [.font: font]).width)
+}
+
+/// Longest prefix of `s` (plus "…") whose MEASURED width fits the
+/// budget; returns `s` untouched when it already fits.
+private func mazeFitText(_ s: String, budget: CGFloat, size: CGFloat,
+                         weight: NSFont.Weight = .regular) -> String
+{
+    if budget <= 0 {
+        return ""
+    }
+    if mazeMeasure(s, size: size, weight: weight) <= budget {
+        return s
+    }
+    let ellW = mazeMeasure("…", size: size, weight: weight)
+    guard ellW <= budget else { return "" }
+    var lo = 0
+    var hi = s.count
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let prefix = String(s.prefix(mid))
+        if mazeMeasure(prefix, size: size, weight: weight) + ellW <= budget {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    return String(s.prefix(lo)) + "…"
+}
+
 // MARK: - SessionMazeView
 
 @MainActor
@@ -213,6 +264,7 @@ struct SessionMazeView: View {
     let store: SessionStore
     let locateInTrace: (Int) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mazeStore: MazeStore
     @State private var mazeSessionId: String
     @State private var observedActivity: Int
@@ -225,11 +277,7 @@ struct SessionMazeView: View {
     @State private var brush: (x0: CGFloat, x1: CGFloat)?
     @State private var dragState: DragState?
     @State private var pinchLast: CGFloat = 1
-    @State private var hover: (point: CGPoint, card: HoverCard)?
-    /// Measured hover-card size: the position clamp needs the REAL size
-    /// (the old code hardcoded a 240px width guess while the card can be
-    /// ~320px wide — so it overflowed the window's right edge).
-    @State private var hoverCardSize: CGSize = .zero
+    @State private var hoverState = MazeHoverState()
     /// Vertical scroll offset of the maze content (wheel-driven; the
     /// content is taller than the viewport only on dense maps).
     @State private var scrollY: CGFloat = 0
@@ -252,11 +300,6 @@ struct SessionMazeView: View {
         let mode: DragMode
         let startX: CGFloat
         let window: ClosedRange<Double>
-    }
-
-    private struct HoverCard {
-        let title: String
-        let lines: [String]
     }
 
     var body: some View {
@@ -307,7 +350,7 @@ struct SessionMazeView: View {
             defer { projection.cancel(lifecycle: lifecycle) }
             window = nil
             selected = nil
-            hover = nil
+            hoverState.current = nil
             scrollY = 0
             firstSeen = [:]
             applySnapshot()
@@ -381,14 +424,21 @@ struct SessionMazeView: View {
             MiniSearchField(placeholder: "Search commands/results…", text: $query,
                             externalFocus: $searchFocused)
                 .layoutPriority(1)
-            if filtering, hitCount(data) >= 0 {
-                Text("\(hitCount(data)) hits")
-                    .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.primary)
-                    .lineLimit(1)
-                    .layoutPriority(1)
+            if filtering {
+                let hits = hitCount(data)
+                if hits >= 0 {
+                    Text("\(hits) hits")
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.primary)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                }
             }
-            MazeButton(title: "⤢ Full view", help: "Reset zoom") { window = nil }
+            MazeButton(
+                title: "Full view",
+                systemImage: "arrow.up.left.and.arrow.down.right",
+                help: "Reset zoom",
+            ) { window = nil }
                 .layoutPriority(1)
         }
         .padding(.horizontal, 12)
@@ -469,12 +519,20 @@ struct SessionMazeView: View {
 
     // MARK: Canvas
 
+    private func currentScene(data: MazeData, width: CGFloat, hasLive: Bool, fallback: MazeScene) -> MazeScene {
+        guard hasLive else { return fallback }
+        let elapsed = mazeStore.fetchedAt.map { Date().timeIntervalSince($0) } ?? 0
+        return MazeScene(data: data, width: width, window: window, liveElapsed: elapsed)
+    }
+
     private func mazeBody(_ data: MazeData) -> some View {
         GeometryReader { geo in
-            let scene = MazeScene(data: data, width: max(geo.size.width, 80), window: window)
+            let width = max(geo.size.width, 80)
+            let scene = MazeScene(data: data, width: width, window: window)
             let frames = hitFrames(scene)
             let dimmed = dimSet(data)
             let hasLive = data.lanes.contains { ($0.main + $0.detours).contains { $0.live == true } }
+            let resolveScene = { currentScene(data: data, width: width, hasLive: hasLive, fallback: scene) }
             let overflow = max(0, scene.totalH - geo.size.height)
             let offsetY = min(max(scrollY, 0), overflow)
             ZStack(alignment: .topLeading) {
@@ -487,27 +545,33 @@ struct SessionMazeView: View {
                 ZStack(alignment: .topLeading) {
                     canvasLayer(data: data, scene: scene, dimmed: dimmed, hasLive: hasLive)
                     if let brush {
-                        brushView(brush, scene: scene)
+                        brushView(brush, scene: resolveScene())
                     }
-                    if let hover {
-                        hoverCardView(hover, scene: scene,
-                                      viewportH: geo.size.height, offsetY: offsetY)
-                    }
+                    MazeHoverOverlay(
+                        hoverState: hoverState,
+                        sceneWidth: scene.width,
+                        viewportH: geo.size.height,
+                        offsetY: offsetY,
+                    )
                 }
                 .frame(width: scene.width, height: max(scene.totalH, geo.size.height),
                        alignment: .topLeading)
                 .contentShape(Rectangle())
-                .gesture(dragGesture(scene: scene))
-                .gesture(magnifyGesture(scene: scene))
+                .gesture(dragGesture(resolveScene: resolveScene))
+                .gesture(magnifyGesture(resolveScene: resolveScene))
                 .onTapGesture(count: 2) { window = nil }
-                .onTapGesture(count: 1) { point in handleTap(point, frames: frames) }
+                .onTapGesture(count: 1) { point in
+                    let activeFrames = hasLive ? hitFrames(resolveScene()) : frames
+                    handleTap(point, frames: activeFrames)
+                }
                 .onContinuousHover(coordinateSpace: .local) { phase in
-                    handleHover(phase, frames: frames)
+                    let activeFrames = hasLive ? hitFrames(resolveScene()) : frames
+                    handleHover(phase, frames: activeFrames)
                 }
                 .offset(y: -offsetY)
 
                 WheelCaptureView { event, point in
-                    handleWheel(event, at: point, scene: scene, viewportH: geo.size.height)
+                    handleWheel(event, at: point, scene: resolveScene(), viewportH: geo.size.height)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -518,12 +582,12 @@ struct SessionMazeView: View {
 
                 if let selected {
                     detailPanel(selected)
-                        .frame(maxHeight: .infinity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
             .clipped()
-            .animation(.easeInOut(duration: 0.15), value: selected?.step)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: selected?.step)
             .background {
                 // ⌘0 reset zoom / ⌘F focus search (browser conventions).
                 Button("Reset zoom") { window = nil }
@@ -911,48 +975,12 @@ struct SessionMazeView: View {
         }
     }
 
-    /// Exact rendered width of a maze label, for the overflow-critical
-    /// fits (lane header, sub-agent title) where mazeEstTextWidth's
-    /// guess is not safe.
-    private func mazeMeasure(_ s: String, size: CGFloat,
-                             weight: NSFont.Weight = .regular) -> CGFloat
-    {
-        let font = NSFont.systemFont(ofSize: size, weight: weight)
-        return ceil((s as NSString).size(withAttributes: [.font: font]).width)
-    }
-
-    /// Longest prefix of `s` (plus "…") whose MEASURED width fits the
-    /// budget; returns `s` untouched when it already fits.
-    private func mazeFitText(_ s: String, budget: CGFloat, size: CGFloat,
-                             weight: NSFont.Weight = .regular) -> String
-    {
-        if budget <= 0 {
-            return ""
-        }
-        if mazeMeasure(s, size: size, weight: weight) <= budget {
-            return s
-        }
-        let ellW = mazeMeasure("…", size: size, weight: weight)
-        guard ellW <= budget else { return "" }
-        var lo = 0
-        var hi = s.count
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2
-            let prefix = String(s.prefix(mid))
-            if mazeMeasure(prefix, size: size, weight: weight) + ellW <= budget {
-                lo = mid
-            } else {
-                hi = mid - 1
-            }
-        }
-        return String(s.prefix(lo)) + "…"
-    }
-
     // MARK: Gestures — brush zoom / Shift-drag pan / wheel / pinch
 
-    private func dragGesture(scene: MazeScene) -> some Gesture {
+    private func dragGesture(resolveScene: @escaping () -> MazeScene) -> some Gesture {
         DragGesture(minimumDistance: 3, coordinateSpace: .local)
             .onChanged { value in
+                let scene = resolveScene()
                 if dragState == nil {
                     let panning = NSEvent.modifierFlags.contains(.shift)
                     dragState = DragState(
@@ -961,7 +989,7 @@ struct SessionMazeView: View {
                         window: scene.dStart ... scene.dEnd,
                     )
                     if !panning {
-                        hover = nil
+                        hoverState.current = nil
                     }
                 }
                 guard let dragState else { return }
@@ -984,6 +1012,7 @@ struct SessionMazeView: View {
                 let lo = min(drag.startX, value.location.x)
                 let hi = max(drag.startX, value.location.x)
                 guard hi - lo >= 4 else { return } // micro-drag: keep the window
+                let scene = resolveScene()
                 let dLo = scene.domain(atX: lo)
                 let dHi = scene.domain(atX: hi)
                 guard dHi - dLo >= 0.5 else { return }
@@ -991,12 +1020,13 @@ struct SessionMazeView: View {
             }
     }
 
-    private func magnifyGesture(scene: MazeScene) -> some Gesture {
+    private func magnifyGesture(resolveScene: @escaping () -> MazeScene) -> some Gesture {
         MagnifyGesture()
             .onChanged { value in
                 let delta = value.magnification / pinchLast
                 pinchLast = value.magnification
                 guard delta != 1 else { return }
+                let scene = resolveScene()
                 zoomWindow(scene: scene, scale: 1 / delta, centerX: scene.width / 2)
             }
             .onEnded { _ in pinchLast = 1 }
@@ -1090,18 +1120,20 @@ struct SessionMazeView: View {
         case let .active(point):
             guard brush == nil else { return } // no tooltip stuck under the selection
             if let hit = frames.last(where: { $0.rect.insetBy(dx: -3, dy: -3).contains(point) }) {
-                hover = (point: point, card: hoverCard(for: hit.node))
-            } else {
-                hover = nil
+                hoverState.current = (point: point, card: hoverCard(for: hit.node))
+            } else if hoverState.current != nil {
+                hoverState.current = nil
             }
         case .ended:
-            hover = nil
+            if hoverState.current != nil {
+                hoverState.current = nil
+            }
         }
     }
 
     // MARK: Hover card (.maze-tip)
 
-    private func hoverCard(for node: MazeNode) -> HoverCard {
+    private func hoverCard(for node: MazeNode) -> MazeHoverCard {
         var lines: [String] = []
         if node.sub == true {
             lines.append("Subagent branch · \(node.tools.count) tool calls · \(mazeFormatDur(node.e - node.s))")
@@ -1122,76 +1154,7 @@ struct SessionMazeView: View {
         if let why = node.why, !why.isEmpty {
             lines.append(why)
         }
-        return HoverCard(title: "\(nodeTitle(node)) · \(node.v.title)", lines: lines)
-    }
-
-    private func hoverCardView(_ hover: (point: CGPoint, card: HoverCard), scene: MazeScene,
-                               viewportH: CGFloat, offsetY: CGFloat) -> some View
-    {
-        // Clamp into the canvas using the card's measured size: hug the
-        // left edge on horizontal overflow, flip above the cursor when
-        // the card would cross the visible bottom. hover.point is in
-        // CONTENT coordinates, so the visible band is
-        // [offsetY, offsetY + viewportH].
-        // Before the first measurement lands (hoverCardSize == .zero)
-        // clamp against the card's max possible width — an unclamped
-        // point.x + 10 flashed the card past the right edge for a frame.
-        let cardW = hoverCardSize.width > 0 ? hoverCardSize.width : 320
-        let maxX = max(4, scene.width - cardW - 8)
-        let x = min(hover.point.x + 10, maxX)
-        let bottomLimit = offsetY + viewportH - 8
-        var y = hover.point.y + 12
-        if hoverCardSize.height > 0, y + hoverCardSize.height > bottomLimit {
-            y = max(offsetY + 4, hover.point.y - hoverCardSize.height - 8)
-        }
-        // .fixedSize() measures the IDEAL height with every Text on a
-        // single line; a title/line that then wraps inside its 300pt
-        // cap renders one line TALLER than the measured card, and the
-        // last line spills past the card's bottom edge (verified with
-        // an offscreen NSHostingView render). When any line must wrap,
-        // pin the card to the 320pt cap so the wrapped height is
-        // computed in a real layout pass; otherwise fixedSize hugs the
-        // single-line content as before.
-        // 298, not 300: bias toward the fixed-width branch — a false
-        // trigger only widens the card slightly, a miss re-opens the
-        // bottom spill.
-        let needsWrap = mazeMeasure(hover.card.title, size: Theme.textXs, weight: .semibold) > 298
-            || hover.card.lines.contains { mazeMeasure($0, size: Theme.textXs) > 298 }
-        let card = VStack(alignment: .leading, spacing: 2) {
-            Text(hover.card.title)
-                .font(.system(size: Theme.textXs, weight: .semibold))
-                .foregroundStyle(Theme.fg)
-                // Same cap as the body lines: long sub-agent titles used
-                // to size the card unboundedly (no clamp could save it).
-                .frame(maxWidth: 300, alignment: .leading)
-            ForEach(hover.card.lines, id: \.self) { line in
-                Text(line)
-                    .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.muted)
-                    .frame(maxWidth: 300, alignment: .leading)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Theme.bg2, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radiusMd).strokeBorder(Theme.bg0, lineWidth: 1))
-        .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
-        return Group {
-            if needsWrap {
-                card.frame(width: 320)
-            } else {
-                card.fixedSize()
-            }
-        }
-        .background(
-            GeometryReader { proxy in
-                Color.clear
-                    .onAppear { hoverCardSize = proxy.size }
-                    .onChange(of: proxy.size) { _, size in hoverCardSize = size }
-            },
-        )
-        .offset(x: x, y: y)
-        .allowsHitTesting(false)
+        return MazeHoverCard(title: "\(nodeTitle(node)) · \(node.v.title)", lines: lines)
     }
 
     // MARK: Brush (.maze-brush)
@@ -1344,6 +1307,86 @@ struct SessionMazeView: View {
     }
 }
 
+// MARK: - Isolated hover card overlay
+
+private struct MazeHoverOverlay: View {
+    let hoverState: MazeHoverState
+    let sceneWidth: CGFloat
+    let viewportH: CGFloat
+    let offsetY: CGFloat
+
+    @State private var cardSize: CGSize = .zero
+
+    var body: some View {
+        if let hover = hoverState.current {
+            // Clamp into the canvas using the card's measured size: hug the
+            // left edge on horizontal overflow, flip above the cursor when
+            // the card would cross the visible bottom. hover.point is in
+            // CONTENT coordinates, so the visible band is
+            // [offsetY, offsetY + viewportH].
+            // Before the first measurement lands (cardSize == .zero)
+            // clamp against the card's max possible width — an unclamped
+            // point.x + 10 flashed the card past the right edge for a frame.
+            let cardW = cardSize.width > 0 ? cardSize.width : 320
+            let maxX = max(4, sceneWidth - cardW - 8)
+            let x = min(hover.point.x + 10, maxX)
+            let bottomLimit = offsetY + viewportH - 8
+            let rawY = hover.point.y + 12
+            let y = (cardSize.height > 0 && rawY + cardSize.height > bottomLimit)
+                ? max(offsetY + 4, hover.point.y - cardSize.height - 8)
+                : rawY
+            // .fixedSize() measures the IDEAL height with every Text on a
+            // single line; a title/line that then wraps inside its 300pt
+            // cap renders one line TALLER than the measured card, and the
+            // last line spills past the card's bottom edge (verified with
+            // an offscreen NSHostingView render). When any line must wrap,
+            // pin the card to the 320pt cap so the wrapped height is
+            // computed in a real layout pass; otherwise fixedSize hugs the
+            // single-line content as before.
+            // 298, not 300: bias toward the fixed-width branch — a false
+            // trigger only widens the card slightly, a miss re-opens the
+            // bottom spill.
+            let needsWrap = mazeMeasure(hover.card.title, size: Theme.textXs, weight: .semibold) > 298
+                || hover.card.lines.contains { mazeMeasure($0, size: Theme.textXs) > 298 }
+            let card = VStack(alignment: .leading, spacing: 2) {
+                Text(hover.card.title)
+                    .font(.system(size: Theme.textXs, weight: .semibold))
+                    .foregroundStyle(Theme.fg)
+                    // Same cap as the body lines: long sub-agent titles used
+                    // to size the card unboundedly (no clamp could save it).
+                    .frame(maxWidth: 300, alignment: .leading)
+                ForEach(Array(hover.card.lines.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.muted)
+                        .frame(maxWidth: 300, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Theme.bg2, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
+            .overlay(RoundedRectangle(cornerRadius: Theme.radiusMd).strokeBorder(Theme.bg0, lineWidth: 1))
+            .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+            Group {
+                if needsWrap {
+                    card.frame(width: 320)
+                } else {
+                    card.fixedSize()
+                }
+            }
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { cardSize = proxy.size }
+                        .onChange(of: proxy.size) { _, size in cardSize = size }
+                },
+            )
+            .offset(x: x, y: y)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
 // MARK: - Wheel capture (non-passive wheel listener equivalent)
 
 /// Transparent overlay that claims ONLY scroll-wheel events — every other
@@ -1368,8 +1411,9 @@ private struct WheelCaptureView: NSViewRepresentable {
 private final class WheelCaptureNSView: NSView {
     var onScroll: ((NSEvent, CGPoint) -> Void)?
 
-    override func hitTest(_: NSPoint) -> NSView? {
-        NSApp.currentEvent?.type == .scrollWheel ? self : nil
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard super.hitTest(point) != nil else { return nil }
+        return NSApp.currentEvent?.type == .scrollWheel ? self : nil
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -1468,8 +1512,7 @@ private struct MazeToolBlock: View {
                     .font(.system(size: Theme.textXs))
                     .foregroundStyle(Theme.muted)
                 Spacer()
-                GhostButton(size: 11, action: copy) { Image(systemName: "doc.on.doc") }
-                    .frame(width: 22, height: 22)
+                GhostButton(size: 11, minWidth: 22, minHeight: 22, action: copy) { Image(systemName: "doc.on.doc") }
                     .help("Copy \(title.lowercased())")
                     .accessibilityLabel("Copy \(title.lowercased())")
             }

@@ -65,6 +65,7 @@ struct SettingsView: View {
         // window root's, so it renders the dialog while the sheet is up
         // (ConfirmCenter: topmost host wins).
         .overlay { ConfirmDialogHost() }
+        .interactiveDismissDisabled(store.dirty)
         .environment(
             \.secretIdentity,
             [store.revision, String(store.dirty)] + store.draft.providers.flatMap { card in
@@ -203,9 +204,12 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity)
             }
             .id(store.activeTab)
-            .onChange(of: store.invalid) { _, fieldId in
-                // WebUI locate: scroll the failing field into view.
-                guard let fieldId else { return }
+            .task(id: store.locateNonce) {
+                // WebUI locate: yield once so tab mount and card/advanced
+                // expansion settle before scrolling the failing field into view.
+                guard store.locateNonce > 0, let fieldId = store.invalid else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
                 withAnimation {
                     proxy.scrollTo(fieldId, anchor: .center)
                 }
@@ -240,7 +244,7 @@ struct SettingsView: View {
             }
             Button("取消", action: attemptClose)
                 .buttonStyle(SettingsSecondaryButtonStyle())
-                .keyboardShortcut(.cancelAction)
+                .keyboardShortcut(ConfirmCenter.shared.current == nil ? .cancelAction : nil)
             Button { Task { await store.save() } } label: {
                 Label("保存设置", systemImage: "checkmark")
             }
@@ -262,6 +266,7 @@ struct SettingsView: View {
     }
 
     private func attemptClose() {
+        guard ConfirmCenter.shared.current == nil else { return }
         if store.dirty {
             confirmDiscard(.close)
         } else {
@@ -457,25 +462,27 @@ struct FieldRow: View {
     @ViewBuilder private var control: some View {
         switch spec.type {
         case .bool, .flagList:
-            Toggle("", isOn: flagBinding)
+            Toggle(spec.label ?? spec.key, isOn: flagBinding)
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .tint(Theme.primary)
         case .tristate:
-            Picker("", selection: textBinding) {
+            Picker(spec.label ?? spec.key, selection: textBinding) {
                 Text("开").tag("true")
                 Text("关").tag("false")
                 Text("自动").tag("")
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .frame(width: 210)
         case .select:
             // .set-input.sel: dropdowns don't span the full row.
-            Picker("", selection: textBinding) {
+            Picker(spec.label ?? spec.key, selection: textBinding) {
                 ForEach(spec.options ?? [], id: \.0) { option in
                     Text(option.1).tag(option.0)
                 }
             }
+            .labelsHidden()
             .pickerStyle(.menu)
             .frame(maxWidth: 320, alignment: .leading)
         case .textarea, .listText, .kvText, .pairList:
@@ -498,6 +505,7 @@ struct FieldRow: View {
                     guard let revealed = self.revealed else { return }
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(revealed, forType: .string)
+                    ToastCenter.shared.post("已复制密钥", info: true)
                 } label: {
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 11))
@@ -671,29 +679,69 @@ struct SettingsSection<Content: View, Trailing: View>: View {
 /// panel with a bg2 border; nested cards (models inside a provider)
 /// use a solid bg0 (.set-card.is-nested). The header shows the summary
 /// line and the delete action; expanding reveals the fields.
-struct SettingsCard<Header: View, Content: View>: View {
+struct SettingsCard<Header: View, Trailing: View, Content: View>: View {
     let isOpen: Bool
     var nested = false
     let onToggle: () -> Void
     @ViewBuilder var header: Header
+    @ViewBuilder var trailing: Trailing
     @ViewBuilder var content: Content
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var headerHovered = false
 
+    init(
+        isOpen: Bool,
+        nested: Bool = false,
+        onToggle: @escaping () -> Void,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content,
+    ) where Trailing == EmptyView {
+        self.isOpen = isOpen
+        self.nested = nested
+        self.onToggle = onToggle
+        self.header = header()
+        trailing = EmptyView()
+        self.content = content()
+    }
+
+    init(
+        isOpen: Bool,
+        nested: Bool = false,
+        onToggle: @escaping () -> Void,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder trailing: () -> Trailing,
+        @ViewBuilder content: () -> Content,
+    ) {
+        self.isOpen = isOpen
+        self.nested = nested
+        self.onToggle = onToggle
+        self.header = header()
+        self.trailing = trailing()
+        self.content = content()
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(headerHovered ? Theme.fg : Theme.muted)
-                    .rotationEffect(.degrees(isOpen ? 90 : 0))
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: isOpen)
-                header
+                Button(action: onToggle) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(headerHovered ? Theme.fg : Theme.muted)
+                            .rotationEffect(.degrees(isOpen ? 90 : 0))
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: isOpen)
+                        header
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
+                trailing
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
-            .contentShape(Rectangle())
             // Whisper-quiet hover wash clipped to the card's top
             // corners, telegraphing that the whole row toggles.
             .background(
@@ -704,7 +752,6 @@ struct SettingsCard<Header: View, Content: View>: View {
                 .fill(headerHovered ? Theme.fg.opacity(0.035) : .clear),
             )
             .onHover { headerHovered = $0 }
-            .onTapGesture(perform: onToggle)
 
             if isOpen {
                 VStack(alignment: .leading, spacing: 10) {

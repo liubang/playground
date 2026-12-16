@@ -119,9 +119,11 @@ struct MazeAxis: Sendable {
                 return t <= s ? spans[i].dStart : t + (spans[i].dStart - s)
             }
             if i + 1 < merged.count, t < merged[i + 1].0 {
-                // Inside a gap: spread linearly across the seam's display width.
+                // Inside a gap: spread linearly across the gap's display width
+                // (foldToSecs for folded seams, real duration for unfolded gaps).
                 let frac = (t - e) / (merged[i + 1].0 - e)
-                return spans[i].dEnd + frac * Self.foldToSecs
+                let gapDisplayWidth = spans[i + 1].dStart - spans[i].dEnd
+                return spans[i].dEnd + frac * gapDisplayWidth
             }
         }
         return t + offset
@@ -249,7 +251,8 @@ struct MazeAxis: Sendable {
                 } else if cursor + 1 < spans.count {
                     let frac = (t - current.realEnd)
                         / (spans[cursor + 1].realStart - current.realEnd)
-                    d = current.dEnd + frac * Self.foldToSecs
+                    let gapDisplayWidth = spans[cursor + 1].dStart - current.dEnd
+                    d = current.dEnd + frac * gapDisplayWidth
                 } else {
                     d = t + offset
                 }
@@ -271,35 +274,43 @@ struct MazeAxis: Sendable {
 
 /// axis.ts formatTick: "34s" / "1m34s" / "2h5m".
 func mazeFormatTick(_ t: Double) -> String {
-    if t < 60 {
-        return "\(Int(t.rounded()))s"
+    let totalS = Int(t.rounded())
+    if totalS < 60 {
+        return "\(totalS)s"
     }
-    if t < 3600 {
-        let m = Int(t / 60)
-        let s = Int(t.truncatingRemainder(dividingBy: 60).rounded())
+    if totalS < 3600 {
+        let m = totalS / 60
+        let s = totalS % 60
         return s != 0 ? "\(m)m\(s)s" : "\(m)m"
     }
-    let h = Int(t / 3600)
-    let m = Int((t.truncatingRemainder(dividingBy: 3600) / 60).rounded())
+    let totalM = Int((t / 60).rounded())
+    let h = totalM / 60
+    let m = totalM % 60
     return m != 0 ? "\(h)h\(m)m" : "\(h)h"
 }
 
 /// axis.ts formatDur (nodes and stats): "340ms" / "1.5s" / "1m34s" / "2h5m".
 func mazeFormatDur(_ t: Double) -> String {
     if t < 1 {
-        return "\(Int((t * 1000).rounded()))ms"
+        let ms = Int((t * 1000).rounded())
+        return ms < 1000 ? "\(ms)ms" : "1s"
     }
     if t < 60 {
         let v = (t * 10).rounded() / 10
-        return v == v.rounded() ? "\(Int(v))s" : String(format: "%.1fs", v)
+        if v < 60 {
+            return v == v.rounded() ? "\(Int(v))s" : String(format: "%.1fs", v)
+        }
+        return "1m"
     }
-    if t < 3600 {
-        let m = Int(t / 60)
-        let s = Int(t.truncatingRemainder(dividingBy: 60).rounded())
+    let totalS = Int(t.rounded())
+    if totalS < 3600 {
+        let m = totalS / 60
+        let s = totalS % 60
         return s != 0 ? "\(m)m\(s)s" : "\(m)m"
     }
-    let h = Int(t / 3600)
-    let m = Int((t.truncatingRemainder(dividingBy: 3600) / 60).rounded())
+    let totalM = Int((t / 60).rounded())
+    let h = totalM / 60
+    let m = totalM % 60
     return m != 0 ? "\(h)h\(m)m" : "\(h)h"
 }
 

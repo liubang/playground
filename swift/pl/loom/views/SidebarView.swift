@@ -16,7 +16,7 @@ import AppKit
 import SwiftUI
 
 /// Sidebar (shell.css, tuned for native): a bg1 column holding the
-/// WORKSPACES bar, the New session / filter pair (⌘F focuses the
+/// WORKSPACES bar, the New session / filter pair (⌥⌘F focuses the
 /// filter; filtering hides empty groups and force-expands collapsed
 /// ones), per-workspace session groups (caret + name + count badge —
 /// hidden at zero; new/delete fade into a fixed trailing slot on
@@ -42,9 +42,11 @@ struct SidebarView: View {
     /// footer acts on the set). Sidebar-local: `selection` stays the
     /// single session shown in the main column.
     @State private var markedSessions: Set<String> = []
-    /// Session filter (title / id substring), focused with ⌘F.
+    /// Session filter (title / id substring), focused with ⌥⌘F.
     @State private var filter = ""
     @FocusState private var filterFocused: Bool
+    @State private var newSessionHovered = false
+    @State private var archiveToggleHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var filterQuery: String {
@@ -96,7 +98,7 @@ struct SidebarView: View {
                 text: $filter,
                 width: nil,
                 prominent: true,
-                trailingHint: "⌘F",
+                trailingHint: "⌥⌘F",
                 externalFocus: $filterFocused,
             )
             .padding(.horizontal, 10)
@@ -114,10 +116,10 @@ struct SidebarView: View {
         }
         .background(Theme.bg1)
         .background {
-            // ⌘F focuses the filter; a zero-frame button carries the
+            // ⌥⌘F focuses the filter; a zero-frame button carries the
             // shortcut (ConfirmDialogView's Esc pattern).
             Button("Filter") { filterFocused = true }
-                .keyboardShortcut("f", modifiers: .command)
+                .keyboardShortcut("f", modifiers: [.option, .command])
                 .opacity(0)
                 .frame(width: 0, height: 0)
         }
@@ -188,10 +190,15 @@ struct SidebarView: View {
             message: "The directory on disk is left untouched.",
             confirmTitle: "Delete Workspace",
         ) {
-            if list.sessions(for: target.id).contains(where: { $0.id == selection }) {
-                selection = nil
+            let affectedSessionIds = Set(list.sessions(for: target.id).map(\.id))
+            Task {
+                await list.deleteWorkspace(target.id)
+                guard !list.workspaces.contains(where: { $0.id == target.id }) else { return }
+                if let selected = selection, affectedSessionIds.contains(selected) {
+                    selection = nil
+                }
+                markedSessions.subtract(affectedSessionIds)
             }
-            Task { await list.deleteWorkspace(target.id) }
         })
     }
 
@@ -240,17 +247,23 @@ struct SidebarView: View {
             .foregroundStyle(Theme.fg)
             .padding(.horizontal, 12)
             .padding(.vertical, 7) // matches the filter row's height
-            .background(Theme.bg2, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HoverFillButtonStyle(
+            hovered: newSessionHovered,
+            idleBackground: Theme.bg2,
+            hoverBackground: Theme.bg3,
+            cornerRadius: Theme.radiusMd,
+        ))
+        .onHover { newSessionHovered = $0 }
         .help("New session (⌘N)")
     }
 
     // MARK: Session tree (.ws-group / .ws-node / .ws-sessions)
 
     private var sessionTree: some View {
-        ScrollView {
+        let collapsed = collapsedGroups
+        return ScrollView {
             // spacing 0: the inter-group rhythm lives on WorkspaceGroup
             // itself (8pt bottom), so collapsed runs still read as
             // sections instead of one undifferentiated list.
@@ -270,7 +283,7 @@ struct SidebarView: View {
                     let sessions = visibleSessions(for: workspace.id)
                     // Filtering hides groups with no matches outright.
                     if !filtering || !sessions.isEmpty {
-                        workspaceGroup(for: workspace, sessions: sessions)
+                        workspaceGroup(for: workspace, sessions: sessions, collapsed: collapsed)
                     }
                 }
                 // Dangling sessions whose workspace was deleted render
@@ -278,7 +291,7 @@ struct SidebarView: View {
                 // workspace id (WebUI Sidebar: ordered = workspace ids
                 // ++ orphan buckets; no new/delete actions there).
                 ForEach(orphanGroups, id: \.id) { group in
-                    orphanGroup(group)
+                    orphanGroup(group, collapsed: collapsed)
                 }
                 if filtering, !anyMatch {
                     Text("No sessions match the filter")
@@ -295,14 +308,18 @@ struct SidebarView: View {
 
     /// A registered workspace's group (broken out of the tree builder —
     /// the full call-site expression blew the type-checker's budget).
-    private func workspaceGroup(for workspace: Workspace, sessions: [SessionSummary]) -> some View {
+    private func workspaceGroup(
+        for workspace: Workspace,
+        sessions: [SessionSummary],
+        collapsed: Set<String>,
+    ) -> some View {
         WorkspaceGroup(
             name: workspace.name,
             sessions: sessions,
             selection: $selection,
             // Filtering force-expands: collapsed groups would swallow
             // their own matches.
-            isCollapsed: collapsedGroups.contains(workspace.id) && !filtering,
+            isCollapsed: collapsed.contains(workspace.id) && !filtering,
             onToggle: { toggleGroup(workspace.id) },
             onNewSession: {
                 Task {
@@ -324,12 +341,15 @@ struct SidebarView: View {
         )
     }
 
-    private func orphanGroup(_ group: (id: String, sessions: [SessionSummary])) -> some View {
+    private func orphanGroup(
+        _ group: (id: String, sessions: [SessionSummary]),
+        collapsed: Set<String>,
+    ) -> some View {
         WorkspaceGroup(
             name: "Deleted workspace",
             sessions: group.sessions,
             selection: $selection,
-            isCollapsed: collapsedGroups.contains(group.id),
+            isCollapsed: collapsed.contains(group.id) && !filtering,
             onToggle: { toggleGroup(group.id) },
             onNewSession: nil,
             onDeleteWorkspace: nil,
@@ -462,12 +482,22 @@ struct SidebarView: View {
                     Text(list.showArchived ? "Back" : "Archive")
                 }
                 .font(.system(size: Theme.textXs))
-                .foregroundStyle(list.showArchived ? Theme.primary : Theme.muted)
+                .foregroundStyle(
+                    list.showArchived
+                        ? Theme.primary
+                        : (archiveToggleHovered ? Theme.fg : Theme.muted),
+                )
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(HoverFillButtonStyle(
+                hovered: archiveToggleHovered,
+                idleBackground: .clear,
+                hoverBackground: Theme.bg3,
+                cornerRadius: Theme.radiusSm,
+            ))
+            .onHover { archiveToggleHovered = $0 }
             .help(list.showArchived ? "Back to sessions" : "View archived sessions")
 
             Spacer()
@@ -542,6 +572,24 @@ struct SidebarView: View {
     }
 }
 
+/// Stateless fill-on-hover + dim-on-press style for sidebar buttons
+/// whose hover state lives on the owning View.
+private struct HoverFillButtonStyle: ButtonStyle {
+    let hovered: Bool
+    let idleBackground: Color
+    let hoverBackground: Color
+    let cornerRadius: CGFloat
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                (hovered || configuration.isPressed) ? hoverBackground : idleBackground,
+                in: RoundedRectangle(cornerRadius: cornerRadius),
+            )
+            .opacity(configuration.isPressed ? 0.75 : 1)
+    }
+}
+
 /// The batch bar's text actions: xs medium, primary (danger = error),
 /// dimmed on press.
 private struct BatchActionStyle: ButtonStyle {
@@ -611,11 +659,19 @@ private struct WorkspaceGroup: View {
             }
         }
         var items: [(session: SessionSummary, isChild: Bool)] = []
-        for top in tops {
-            items.append((session: top, isChild: false))
-            for child in childrenOf[top.id] ?? [] {
-                items.append((session: child, isChild: true))
+        var visited: Set<String> = []
+        func visit(_ session: SessionSummary, isChild: Bool) {
+            guard visited.insert(session.id).inserted else { return }
+            items.append((session: session, isChild: isChild))
+            for child in childrenOf[session.id] ?? [] {
+                visit(child, isChild: true)
             }
+        }
+        for top in tops {
+            visit(top, isChild: false)
+        }
+        for session in sessions where !visited.contains(session.id) {
+            visit(session, isChild: false)
         }
         return items
     }
@@ -805,7 +861,7 @@ private struct GroupActionButtonStyle: ButtonStyle {
             .padding(.vertical, 1)
             .background(
                 configuration.isPressed ? Theme.bg1 : Color.clear,
-                in: RoundedRectangle(cornerRadius: 4),
+                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
             )
             .contentShape(Rectangle())
     }
@@ -1055,7 +1111,7 @@ private struct RowActionButtonStyle: ButtonStyle {
             .padding(.vertical, 2)
             .background(
                 configuration.isPressed ? Theme.bg1 : Color.clear,
-                in: RoundedRectangle(cornerRadius: 4),
+                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
             )
             .contentShape(Rectangle())
     }

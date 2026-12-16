@@ -35,6 +35,7 @@ struct RootView: View {
     /// persisted like the sidebar's.
     @AppStorage("loom.explorerCollapsed") private var explorerCollapsed = true
     @AppStorage("loom.explorerWidth") private var explorerWidth = Theme.explorerWidth
+    @State private var isFullScreen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -55,6 +56,7 @@ struct RootView: View {
         .overlay {
             if let image = lightboxImage {
                 ImageLightboxView(image: image) { lightboxImage = nil }
+                    .ignoresSafeArea()
             }
         }
         // Global toasts (WebUI ToastHost at the App root), top-right
@@ -66,7 +68,7 @@ struct RootView: View {
         }
         // The window-level confirm-dialog host; a sheet mounts its own
         // host on top and wins while presented (ConfirmCenter).
-        .overlay { ConfirmDialogHost() }
+        .overlay { ConfirmDialogHost().ignoresSafeArea() }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: lightboxImage != nil)
         .onReceive(NotificationCenter.default.publisher(for: .loomZoomImage)) { note in
             lightboxImage = note.object as? NSImage
@@ -86,12 +88,16 @@ struct RootView: View {
             moveSelection(by: 1)
         }
         .task { appState.start() }
-        // Warm the hljs JSContext up front: it is created lazily on
-        // the first highlighted code block, where parsing+evaluating
-        // the highlight.js bundle would stall the main thread in the
-        // middle of a transcript render.
+        // Warm the hljs JSContext up front after the first frame paints.
         .task {
+            await Task.yield()
             _ = SyntaxHighlighter.attributed(" ", language: "swift")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
+            isFullScreen = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
+            isFullScreen = false
         }
         // WebUI parity: regaining focus refreshes the session list —
         // other clients may have advanced sessions in the meantime.
@@ -191,115 +197,125 @@ struct RootView: View {
     }
 
     private func shell(list: SessionListStore, version: String) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                // The sidebar title region is empty when expanded: the
-                // toggle belongs beside the chat title, not the traffic lights.
-                HStack(spacing: 0) {
-                    if !sidebarVisible {
-                        sidebarToggle
-                            .padding(.leading, 116)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .frame(width: sidebarVisible ? sidebarWidth : 156)
-                .frame(height: Theme.toolbarHeight)
-                .background(sidebarVisible ? Theme.bg1 : Theme.bg0)
-                .windowDragSurface()
-
-                if sidebarVisible {
-                    Hairline(axis: .vertical)
-                        .frame(height: Theme.toolbarHeight)
-                }
-
-                HStack(spacing: 0) {
-                    if sidebarVisible {
-                        sidebarToggle
-                            .padding(.leading, 12)
-                    }
-                    if let sessionId = selection {
-                        ChatHeaderView(
-                            store: list.store(for: sessionId),
-                            sessionTitle: list.sessions.first { $0.id == sessionId }?.title,
-                            workspaceName: list.workspace(
-                                for: list.sessions.first { $0.id == sessionId }?.workspaceId,
-                            )?.name,
-                            archived: list.showArchived,
-                            explorer: list.explorer,
-                            explorerCollapsed: $explorerCollapsed,
-                        )
-                        .id(sessionId)
-                    } else {
-                        HStack(spacing: 0) {
-                            Text("Loom")
-                                .font(.system(size: Theme.textMd, weight: .semibold))
-                                .foregroundStyle(Theme.fg)
-                                .padding(.leading, sidebarVisible ? 10 : 4)
-                            Spacer(minLength: 0)
-                            explorerToggle(list: list)
-                                .padding(.trailing, 16)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: Theme.toolbarHeight)
-                        .windowDragSurface()
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .background(Theme.bg0)
-
-                if explorerVisible {
-                    Hairline(axis: .vertical)
-                        .frame(height: Theme.toolbarHeight)
-                    ExplorerTabStrip(store: list.explorer) {
-                        explorerCollapsed = true
-                    }
-                    .frame(width: explorerWidth)
-                }
+        GeometryReader { geo in
+            let dividerCount = (sidebarVisible ? 1 : 0) + (explorerVisible ? 1 : 0)
+            let availableForSides = max(0, geo.size.width - CGFloat(dividerCount) - 360)
+            let effWidths = effectivePanelWidths(available: availableForSides)
+            let effSidebar = effWidths.sidebar
+            let effExplorer = effWidths.explorer
+            let collapsedLeading: CGFloat = isFullScreen ? 12 : 78
+            let selectedSession = selection.flatMap { id in
+                list.sessions.first { $0.id == id }
             }
-            .frame(height: Theme.toolbarHeight)
-            .zIndex(1) // The share confirmation floats below the toolbar.
-            Hairline(axis: .horizontal)
 
-            HStack(spacing: 0) {
-                // The empty state also offers New Session when the sidebar is hidden.
-                if sidebarVisible {
-                    SidebarView(
-                        list: list,
-                        selection: $selection,
-                        onDisconnect: {
-                            appState.disconnect()
-                            selection = nil
-                        },
-                        onOpenSettings: { openSettings(list: list) },
-                    )
-                    .frame(width: sidebarWidth)
-                    .transition(.move(edge: .leading))
-                    PanelDivider(width: $sidebarWidth)
-                }
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    // The sidebar title region is empty when expanded: the
+                    // toggle belongs beside the chat title, not the traffic lights.
+                    HStack(spacing: 0) {
+                        if !sidebarVisible {
+                            sidebarToggle
+                                .padding(.leading, collapsedLeading)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(width: sidebarVisible ? effSidebar : collapsedLeading + 40)
+                    .frame(height: Theme.toolbarHeight)
+                    .background(sidebarVisible ? Theme.bg1 : Theme.bg0)
+                    .windowDragSurface()
 
-                Group {
-                    if let sessionId = selection {
-                        ChatView(
-                            store: list.store(for: sessionId),
-                            version: version,
-                            models: list.models,
-                        )
-                        .id(sessionId)
-                    } else {
-                        emptyState(list: list)
+                    if sidebarVisible {
+                        Hairline(axis: .vertical)
+                            .frame(height: Theme.toolbarHeight)
+                    }
+
+                    HStack(spacing: 0) {
+                        if sidebarVisible {
+                            sidebarToggle
+                                .padding(.leading, 12)
+                        }
+                        if let sessionId = selection {
+                            ChatHeaderView(
+                                store: list.store(for: sessionId),
+                                sessionTitle: selectedSession?.title,
+                                workspaceName: list.workspace(for: selectedSession?.workspaceId)?.name,
+                                archived: list.showArchived,
+                                explorer: list.explorer,
+                                explorerCollapsed: $explorerCollapsed,
+                            )
+                            .id(sessionId)
+                        } else {
+                            HStack(spacing: 0) {
+                                Text("Loom")
+                                    .font(.system(size: Theme.textMd, weight: .semibold))
+                                    .foregroundStyle(Theme.fg)
+                                    .padding(.leading, sidebarVisible ? 10 : 4)
+                                Spacer(minLength: 0)
+                                explorerToggle(list: list)
+                                    .padding(.trailing, 16)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: Theme.toolbarHeight)
+                            .windowDragSurface()
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .background(Theme.bg0)
+
+                    if explorerVisible {
+                        Hairline(axis: .vertical)
+                            .frame(height: Theme.toolbarHeight)
+                        ExplorerTabStrip(store: list.explorer) {
+                            explorerCollapsed = true
+                        }
+                        .frame(width: effExplorer)
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(height: Theme.toolbarHeight)
+                .zIndex(1) // The share confirmation floats below the toolbar.
+                Hairline(axis: .horizontal)
 
-                if explorerVisible {
-                    PanelDivider(
-                        width: $explorerWidth,
-                        range: Theme.explorerMinWidth ... Theme.explorerMaxWidth,
-                        inverted: true,
-                    )
-                    WorkspaceExplorerView(store: list.explorer)
-                        .frame(width: explorerWidth)
-                        .transition(.move(edge: .trailing))
+                HStack(spacing: 0) {
+                    // The empty state also offers New Session when the sidebar is hidden.
+                    if sidebarVisible {
+                        SidebarView(
+                            list: list,
+                            selection: $selection,
+                            onDisconnect: {
+                                appState.disconnect()
+                                selection = nil
+                            },
+                            onOpenSettings: { openSettings(list: list) },
+                        )
+                        .frame(width: effSidebar)
+                        .transition(.move(edge: .leading))
+                        PanelDivider(width: $sidebarWidth)
+                    }
+
+                    Group {
+                        if let sessionId = selection {
+                            ChatView(
+                                store: list.store(for: sessionId),
+                                version: version,
+                                models: list.models,
+                            )
+                            .id(sessionId)
+                        } else {
+                            emptyState(list: list)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if explorerVisible {
+                        PanelDivider(
+                            width: $explorerWidth,
+                            range: Theme.explorerMinWidth ... Theme.explorerMaxWidth,
+                            inverted: true,
+                        )
+                        WorkspaceExplorerView(store: list.explorer)
+                            .frame(width: effExplorer)
+                            .transition(.move(edge: .trailing))
+                    }
                 }
             }
         }
@@ -335,6 +351,19 @@ struct RootView: View {
                 SettingsView(store: store) { settingsStore = nil }
             }
         }
+    }
+
+    /// Clamps side-panel widths when the window is narrow so the center
+    /// chat column always keeps at least 360pt of usable width.
+    private func effectivePanelWidths(available: CGFloat) -> (sidebar: CGFloat, explorer: CGFloat) {
+        let s = sidebarVisible ? CGFloat(sidebarWidth) : 0
+        let e = explorerVisible ? CGFloat(explorerWidth) : 0
+        let total = s + e
+        guard total > available, total > 0 else {
+            return (s, e)
+        }
+        let scale = available / total
+        return ((s * scale).rounded(.down), (e * scale).rounded(.down))
     }
 
     /// The WebUI's .empty-state: centered brand + hint + the primary
@@ -381,15 +410,8 @@ private struct PanelDivider: View {
                 NonDraggableStrip()
                     .frame(width: 9)
                     .contentShape(Rectangle())
-                    .onHover { inside in
-                        if inside {
-                            NSCursor.resizeLeftRight.push()
-                        } else {
-                            NSCursor.pop()
-                        }
-                    }
                     .gesture(
-                        DragGesture(minimumDistance: 1)
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
                             .updating($dragStart) { _, state, _ in
                                 if state == nil {
                                     state = width
@@ -429,6 +451,10 @@ private struct NonDraggableStrip: NSViewRepresentable {
     final class StripView: NSView {
         override var mouseDownCanMoveWindow: Bool {
             false
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .resizeLeftRight)
         }
     }
 }

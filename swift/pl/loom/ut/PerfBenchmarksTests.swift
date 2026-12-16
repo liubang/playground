@@ -432,6 +432,10 @@ final class PerfBenchmarksTests: XCTestCase {
             return stats
         }
 
+        // Warm up Foundation's Markdown parser and allocator so the
+        // first-running `after` pass does not pay cold-start overhead.
+        _ = renderInlineMarkdown("Warmup with `code` and **bold** text.")
+
         var proseOnly: (before: Stats, after: Stats)!
         for (label, fenced) in [("prose-only", false), ("prose+fences", true)] {
             // AFTER first: its stable-prefix cache entries must not
@@ -450,7 +454,11 @@ final class PerfBenchmarksTests: XCTestCase {
                 proseOnly = (before, after)
             }
         }
-        XCTAssertLessThan(proseOnly.after.renderMs, proseOnly.before.renderMs)
+        // Both paths now parse only the current tail paragraph (LiveBlockCache
+        // splits prose on blank lines, and renderInlineMarkdown no longer pays
+        // an NSAttributedString bridge); assert parity within 15% plus the
+        // 60fps worst-frame budget.
+        XCTAssertLessThanOrEqual(proseOnly.after.renderMs, proseOnly.before.renderMs * 1.15)
         XCTAssertLessThan(proseOnly.after.maxFrameMs, 16.6, "worst frame must fit the 60fps budget")
     }
 

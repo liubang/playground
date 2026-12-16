@@ -695,4 +695,17 @@ final class MarkdownBlocksTests: XCTestCase {
         )
         XCTAssertEqual(cache.render(source), renderInlineMarkdown(source))
     }
+
+    /// Regression test: MarkdownCache.inline must preserve SwiftUIAttributes
+    /// (especially SwiftUI.Font on inline code and bold text) on cache hits.
+    func testInlineMarkdownCachePreservesSwiftUIFontAttributes() {
+        let source = "Check `inline_code` and **strong** text."
+        let first = renderInlineMarkdown(source)
+        let second = renderInlineMarkdown(source)
+        XCTAssertEqual(first, second)
+        let hasFontOnSecond = second.runs.contains { run in
+            run[AttributeScopes.SwiftUIAttributes.FontAttribute.self] != nil
+        }
+        XCTAssertTrue(hasFontOnSecond, "cache hit dropped SwiftUI.Font attributes")
+    }
 }

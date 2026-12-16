@@ -57,6 +57,7 @@ private final class HighlightBridge {
 
     init() {
         cache.countLimit = 200
+        cache.totalCostLimit = 16 * 1024 * 1024
         guard let url = Bundle.main.url(forResource: "highlight.min", withExtension: "js"),
               let source = try? String(contentsOf: url, encoding: .utf8),
               let context = JSContext()
@@ -70,7 +71,10 @@ private final class HighlightBridge {
     }
 
     func attributed(_ code: String, language: String?) -> AttributedString {
-        guard let context, let language = Self.normalizedLanguage(language) else {
+        guard code.utf8.count <= 64_000,
+              let context,
+              let language = Self.normalizedLanguage(language)
+        else {
             return Self.plain(code)
         }
         let key = "\(language)\u{1}\(code)" as NSString
@@ -81,7 +85,8 @@ private final class HighlightBridge {
             return Self.plain(code)
         }
         let highlighted = HLJSHTMLConverter.convert(html)
-        cache.setObject(highlighted, forKey: key)
+        let cost = code.utf8.count + highlighted.length * 8
+        cache.setObject(highlighted, forKey: key, cost: cost)
         return AttributedString(highlighted)
     }
 
@@ -127,7 +132,7 @@ private final class HighlightBridge {
     static func plain(_ code: String) -> AttributedString {
         AttributedString(NSAttributedString(string: code, attributes: [
             .font: NSFont.monospacedSystemFont(ofSize: Theme.textSm, weight: .regular),
-            .foregroundColor: Palette.fg,
+            .foregroundColor: Theme.AppKit.fg,
         ]))
     }
 }
@@ -162,7 +167,7 @@ private enum HLJSHTMLConverter {
                     stack.removeLast()
                 }
             } else {
-                stack.append(style(forTag: tag))
+                stack.append(style(forTag: tag, inheriting: stack.last ?? Style()))
             }
             rest = afterOpen[afterOpen.index(after: close)...]
         }
@@ -170,47 +175,51 @@ private enum HLJSHTMLConverter {
         return out
     }
 
-    private static func style(forTag tag: Substring) -> Style {
+    private static func style(forTag tag: Substring, inheriting parent: Style) -> Style {
         guard let classStart = tag.range(of: "class=\"")?.upperBound,
               let classEnd = tag[classStart...].firstIndex(of: "\"")
-        else { return Style() }
+        else { return parent }
         let classes = tag[classStart ..< classEnd].split(separator: " ")
-        var style = Style()
+        var style = parent
+        var matchedColor: NSColor?
         // hljs v11 emits e.g. class="hljs-title class_": the CSS in
         // code.css styles .hljs-title.class_ more specifically than
         // .hljs-title, so the sub-scope tokens win the first pass.
         for name in classes {
             switch name {
-            case "class_": style.color = Palette.warning
-            case "function_": style.color = Palette.primary
+            case "class_": matchedColor = Theme.AppKit.warning
+            case "function_": matchedColor = Theme.AppKit.primary
             default: break
             }
         }
-        for name in classes where style.color == nil {
+        for name in classes where matchedColor == nil {
             switch name {
             case "hljs-comment", "hljs-quote":
-                style.color = Palette.muted
+                matchedColor = Theme.AppKit.muted
                 style.italic = true
             case "hljs-keyword", "hljs-selector-tag", "hljs-meta":
-                style.color = Palette.purple
+                matchedColor = Theme.AppKit.purple
             case "hljs-string", "hljs-regexp":
-                style.color = Palette.success
+                matchedColor = Theme.AppKit.success
             case "hljs-number", "hljs-literal":
-                style.color = Palette.highlight
+                matchedColor = Theme.AppKit.highlight
             case "hljs-title", "hljs-section":
-                style.color = Palette.primary
+                matchedColor = Theme.AppKit.primary
             case "hljs-type":
-                style.color = Palette.warning
+                matchedColor = Theme.AppKit.warning
             case "hljs-built_in", "hljs-attr", "hljs-attribute",
                  "hljs-variable", "hljs-template-variable":
-                style.color = Palette.info
+                matchedColor = Theme.AppKit.info
             case "hljs-name", "hljs-selector-id", "hljs-selector-class":
-                style.color = Palette.error
+                matchedColor = Theme.AppKit.error
             case "hljs-symbol", "hljs-bullet", "hljs-link":
-                style.color = Palette.info
+                matchedColor = Theme.AppKit.info
             default:
                 break
             }
+        }
+        if let matchedColor {
+            style.color = matchedColor
         }
         for name in classes {
             switch name {
@@ -233,7 +242,7 @@ private enum HLJSHTMLConverter {
             : base
         out.append(NSAttributedString(string: decodeEntities(raw), attributes: [
             .font: font,
-            .foregroundColor: style.color ?? Palette.fg,
+            .foregroundColor: style.color ?? Theme.AppKit.fg,
         ]))
     }
 
@@ -260,34 +269,5 @@ private enum HLJSHTMLConverter {
             i = text.index(after: semi)
         }
         return out
-    }
-}
-
-// MARK: - Palette
-
-/// tokens.css palette as appearance-adaptive NSColors — the hex pairs
-/// mirror Theme.swift (keep in sync); SwiftUI's Color can't be stored
-/// inside an NSAttributedString.
-private enum Palette {
-    static let fg = adaptive(dark: 0xD3C6AA, light: 0x4F5B63)
-    static let muted = adaptive(dark: 0x9DA9A0, light: 0x576B59)
-    static let primary = adaptive(dark: 0x7FBBB3, light: 0x2273A8)
-    static let success = adaptive(dark: 0xA7C080, light: 0x8DA101)
-    static let info = adaptive(dark: 0x83C092, light: 0x35A77C)
-    static let warning = adaptive(dark: 0xDBBC7F, light: 0xDFA000)
-    static let error = adaptive(dark: 0xE67E80, light: 0xF85552)
-    static let highlight = adaptive(dark: 0xE69875, light: 0xF57D26)
-    static let purple = adaptive(dark: 0xD699B6, light: 0xDF69BA)
-
-    private static func adaptive(dark: UInt32, light: UInt32) -> NSColor {
-        NSColor(name: nil) { appearance in
-            let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-            return NSColor(
-                red: CGFloat((hex >> 16) & 0xFF) / 255,
-                green: CGFloat((hex >> 8) & 0xFF) / 255,
-                blue: CGFloat(hex & 0xFF) / 255,
-                alpha: 1,
-            )
-        }
     }
 }

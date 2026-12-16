@@ -81,9 +81,14 @@ struct ChatView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if viewMode == .chat {
-                ComposerView(store: store, models: models)
-            }
+            // Keep ComposerView mounted when switching Chat ↔ Trace/Maze so
+            // PlanPanel state (expanded/retired/elapsed) survives tab switches.
+            ComposerView(store: store, models: models)
+                .opacity(viewMode == .chat ? 1 : 0)
+                .frame(height: viewMode == .chat ? nil : 0)
+                .clipped()
+                .allowsHitTesting(viewMode == .chat)
+                .accessibilityHidden(viewMode != .chat)
             Hairline(axis: .horizontal)
             StatusBarView(store: store, version: version)
         }
@@ -259,12 +264,45 @@ struct ChatHeaderView: View {
     }
 
     private var compactStatus: some View {
-        Image(systemName: "circle.fill")
-            .font(.system(size: 7))
-            .foregroundStyle(Theme.warning)
-            .frame(width: 28, height: 28)
-            .help(statusSummary)
-            .accessibilityLabel(statusSummary)
+        let style = compactStatusStyle
+        return Group {
+            if style.pulses {
+                PulsingDot(color: style.color, size: 7)
+            } else {
+                Circle()
+                    .fill(style.color)
+                    .frame(width: 7, height: 7)
+            }
+        }
+        .frame(width: 28, height: 28)
+        .help(statusSummary)
+        .accessibilityLabel(statusSummary)
+    }
+
+    /// Highest-severity active condition drives the compact dot's color
+    /// and pulse so running/error/warning states remain distinguishable.
+    private var compactStatusStyle: (color: Color, pulses: Bool) {
+        if store.state == .fatal || store.connection == .drained {
+            return (Theme.errorText, false)
+        }
+        switch store.connection {
+        case .connecting, .offline:
+            return (Theme.warningText, true)
+        case .live, .drained:
+            break
+        }
+        switch store.state {
+        case .awaitingApproval, .cancelling:
+            return (Theme.warningText, true)
+        case .running:
+            return (Theme.successText, true)
+        default:
+            break
+        }
+        if store.readOnly || archived {
+            return (Theme.warningText, false)
+        }
+        return (Theme.muted, false)
     }
 
     private var statusSummary: String {
@@ -335,14 +373,14 @@ struct ChatHeaderView: View {
 
     /// The WebUI's unshare confirm dialog (shareSession shift-click).
     private func confirmUnshare() {
-        let alert = NSAlert()
-        alert.messageText = "Unshare"
-        alert.informativeText = "The shared link stops working immediately (sharing again creates a new link)."
-        alert.addButton(withTitle: "Unshare")
-        alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn {
-            Task { await store.revokeShare() }
-        }
+        ConfirmCenter.shared.ask(ConfirmRequest(
+            title: "Unshare",
+            message: "The shared link stops working immediately (sharing again creates a new link).",
+            confirmTitle: "Unshare",
+            action: {
+                Task { await store.revokeShare() }
+            },
+        ))
     }
 
     /// Turn state, exceptional cases only (idle is the default and
@@ -552,6 +590,11 @@ private struct TranscriptView: View {
                             // evaluation entirely.
                             .equatable()
                             .id("chat-row-\(row.id)")
+                            .background(alignment: .top) {
+                                if model.message.role == .user {
+                                    Color.clear.frame(height: 0).id("chat-turn-\(row.id)")
+                                }
+                            }
                         case let .delivery(model):
                             DeliveryRow(
                                 row: model,
@@ -588,6 +631,7 @@ private struct TranscriptView: View {
                                     }
                                 },
                             )
+                            .equatable()
                             .id("chat-row-\(row.id)")
                         case let .turnSummary(summary):
                             // .block-turn-summary: the turn's closing
@@ -602,9 +646,7 @@ private struct TranscriptView: View {
                                     ? nil
                                     : { runId in await store.revertRun(runId: runId) },
                             )
-                        }
-                        if case let .message(model) = row, model.message.role == .user {
-                            Color.clear.frame(height: 0).id("chat-turn-\(row.id)")
+                            .equatable()
                         }
                     }
 
@@ -633,7 +675,10 @@ private struct TranscriptView: View {
                     // composer severed the question from the
                     // conversation it belongs to.
                     ForEach(store.pendingApprovals, id: \.approvalId) { approval in
-                        ApprovalCard(approval: approval) { decision, always, trust in
+                        ApprovalCard(
+                            approval: approval,
+                            shortcutsEnabled: isReading && store.pendingApprovals.count == 1,
+                        ) { decision, always, trust in
                             Task {
                                 await store.resolveApproval(
                                     approval, decision: decision, always: always, trust: trust,
@@ -745,7 +790,9 @@ private struct TranscriptView: View {
                         tailWindow += Self.backfillBatch
                     }
                 }
-                backfilling = false
+                if !Task.isCancelled {
+                    backfilling = false
+                }
             }
             .overlay {
                 if !store.hasLoaded, store.transcript.rows.isEmpty, store.lastError == nil {

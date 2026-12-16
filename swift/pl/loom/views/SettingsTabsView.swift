@@ -29,26 +29,40 @@ struct ProvidersTabView: View {
     @State private var advancedOpen: Set<UUID> = []
 
     var body: some View {
-        SettingsSection("默认模型") {
-            // Single-field section: the section title already says
-            // "默认模型", so the row drops its (duplicated) label and
-            // the control spans the full card width.
-            FieldRow(
-                spec: defaultModelRowSpec,
-                value: store.draft.globals[defaultModelField.key] ?? .text(""),
-                invalid: store.invalid == defaultModelField.key,
-                onChange: { store.setGlobal(defaultModelField.key, $0) },
-            )
-            .id(defaultModelField.key)
-        }
-
-        SettingsSection("模型 Provider（至少一个）") {
-            ForEach(store.draft.providers) { card in
-                providerCard(card)
+        Group {
+            SettingsSection("默认模型") {
+                // Single-field section: the section title already says
+                // "默认模型", so the row drops its (duplicated) label and
+                // the control spans the full card width.
+                FieldRow(
+                    spec: defaultModelRowSpec,
+                    value: store.draft.globals[defaultModelField.key] ?? .text(""),
+                    invalid: store.invalid == defaultModelField.key,
+                    onChange: { store.setGlobal(defaultModelField.key, $0) },
+                )
+                .id(defaultModelField.key)
             }
-            SettingsAddButton(title: "添加 Provider") { store.addProvider() }
-                .id("add-provider")
+
+            SettingsSection("模型 Provider（至少一个）") {
+                ForEach(store.draft.providers) { card in
+                    providerCard(card)
+                }
+                SettingsAddButton(title: "添加 Provider") { store.addProvider() }
+                    .id("add-provider")
+            }
         }
+        .onAppear { revealInvalidAdvanced() }
+        .onChange(of: store.locateNonce) { _, _ in revealInvalidAdvanced() }
+    }
+
+    private func revealInvalidAdvanced() {
+        guard let invalid = store.invalid, let colon = invalid.firstIndex(of: ":") else { return }
+        let idPrefix = String(invalid[..<colon])
+        let key = String(invalid[invalid.index(after: colon)...])
+        guard providerAdvFields.contains(where: { $0.key == key }),
+              let cardId = UUID(uuidString: idPrefix)
+        else { return }
+        advancedOpen.insert(cardId)
     }
 
     /// defaultModelField minus the label (the section title covers it).
@@ -101,27 +115,25 @@ struct ProvidersTabView: View {
                 }
             },
         ) {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(summary.name)
-                        .font(.system(size: Theme.textMd, weight: .semibold))
-                        .foregroundStyle(summary.named ? Theme.fg : Theme.muted)
-                    Text(summary.meta)
-                        .font(.system(size: Theme.textXs))
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                Spacer()
-                GhostButton(
-                    hoverColor: Theme.error,
-                    hoverBackground: Theme.error.opacity(0.12),
-                ) { confirmDeleteProvider(card) } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11))
-                }
-                .help("删除该 provider")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(summary.name)
+                    .font(.system(size: Theme.textMd, weight: .semibold))
+                    .foregroundStyle(summary.named ? Theme.fg : Theme.muted)
+                Text(summary.meta)
+                    .font(.system(size: Theme.textXs))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
+        } trailing: {
+            GhostButton(
+                hoverColor: Theme.error,
+                hoverBackground: Theme.error.opacity(0.12),
+            ) { confirmDeleteProvider(card) } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 11))
+            }
+            .help("删除该 provider")
         } content: {
             FieldRow(
                 spec: FieldSpec(
@@ -215,16 +227,16 @@ struct ProvidersTabView: View {
                         .truncationMode(.tail)
                 }
                 SettingsCardTag("模型")
-                Spacer()
-                GhostButton(
-                    hoverColor: Theme.error,
-                    hoverBackground: Theme.error.opacity(0.12),
-                ) { confirmDeleteModel(card, modelId: model.id) } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11))
-                }
-                .help("删除该模型")
             }
+        } trailing: {
+            GhostButton(
+                hoverColor: Theme.error,
+                hoverBackground: Theme.error.opacity(0.12),
+            ) { confirmDeleteModel(card, modelId: model.id) } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 11))
+            }
+            .help("删除该模型")
         } content: {
             ForEach(modelFields, id: \.key) { spec in
                 FieldRow(
@@ -267,28 +279,28 @@ struct McpTabView: View {
 
     private func mcpCard(_ card: McpDraft) -> some View {
         let isOpen = store.openMcpId == card.id
-        let status = store.mcpStatus.first { $0.name == card.name }
+        let trimmedName = card.name.trimmingCharacters(in: .whitespaces)
+        let status = store.mcpStatus.first { $0.name == trimmedName }
         return SettingsCard(
             isOpen: isOpen,
             onToggle: { store.openMcpId = isOpen ? nil : card.id },
         ) {
             HStack(spacing: 8) {
-                Text(card.name.trimmingCharacters(in: .whitespaces).isEmpty
-                    ? "（未命名服务器）" : card.name)
+                Text(trimmedName.isEmpty ? "（未命名服务器）" : trimmedName)
                     .font(.system(size: Theme.textMd, weight: .semibold))
-                    .foregroundStyle(card.name.isEmpty ? Theme.muted : Theme.fg)
+                    .foregroundStyle(trimmedName.isEmpty ? Theme.muted : Theme.fg)
                 SettingsCardTag(card.transport.rawValue)
                 statusBadge(status)
-                Spacer()
-                GhostButton(
-                    hoverColor: Theme.error,
-                    hoverBackground: Theme.error.opacity(0.12),
-                ) { confirmDelete(card) } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11))
-                }
-                .help("删除该服务器")
             }
+        } trailing: {
+            GhostButton(
+                hoverColor: Theme.error,
+                hoverBackground: Theme.error.opacity(0.12),
+            ) { confirmDelete(card) } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 11))
+            }
+            .help("删除该服务器")
         } content: {
             FieldRow(
                 spec: FieldSpec("name", label: "名称", ph: "服务器名称（全局唯一，必填）", required: true),
@@ -303,13 +315,14 @@ struct McpTabView: View {
                     .font(.system(size: Theme.textMd))
                     .foregroundStyle(Theme.fg)
                     .frame(width: FieldRow.labelWidth, alignment: .leading)
-                Picker("", selection: Binding(
+                Picker("传输方式", selection: Binding(
                     get: { card.transport },
                     set: { store.patchMcpTransport(card.id, $0) },
                 )) {
                     Text("stdio（本地命令）").tag(McpDraft.Transport.stdio)
                     Text("http（远程服务）").tag(McpDraft.Transport.http)
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 280)
             }
@@ -335,10 +348,10 @@ struct McpTabView: View {
                 .id("\(card.id.uuidString):\(spec.key)")
             }
 
-            if !card.name.trimmingCharacters(in: .whitespaces).isEmpty {
+            if !trimmedName.isEmpty {
                 HStack(spacing: 8) {
                     Button("重新连接") {
-                        Task { await store.reconnectMcpServer(card.name) }
+                        Task { await store.reconnectMcpServer(trimmedName) }
                     }
                     .buttonStyle(OutlineButtonStyle())
                     .help("保存配置后手动重新连接该服务器")
@@ -377,6 +390,7 @@ struct McpTabView: View {
 
 struct SkillsTabView: View {
     @Bindable var store: SettingsStore
+    @State private var busySkills: Set<String> = []
 
     var body: some View {
         SettingsSection("技能设置") {
@@ -441,7 +455,7 @@ struct SkillsTabView: View {
                     Text(group.shared == true ? "用户级（共享）" : group.workspaceName)
                         .font(.system(size: Theme.textSm, weight: .semibold))
                         .foregroundStyle(Theme.fg)
-                    ForEach(group.issues ?? [], id: \.self) { issue in
+                    ForEach(Array((group.issues ?? []).enumerated()), id: \.offset) { _, issue in
                         Label(issue, systemImage: "exclamationmark.triangle")
                             .font(.system(size: Theme.textXs))
                             .foregroundStyle(Theme.warningText)
@@ -496,11 +510,17 @@ struct SkillsTabView: View {
             Toggle("禁用", isOn: Binding(
                 get: { skill.disabled == true },
                 set: { disabled in
-                    Task { await store.setSkillDisabled(skill.name, disabled: disabled) }
+                    guard !busySkills.contains(skill.name) else { return }
+                    busySkills.insert(skill.name)
+                    Task {
+                        defer { busySkills.remove(skill.name) }
+                        await store.setSkillDisabled(skill.name, disabled: disabled)
+                    }
                 },
             ))
             .toggleStyle(.checkbox)
             .font(.system(size: Theme.textSm))
+            .disabled(busySkills.contains(skill.name))
             GhostButton(
                 hoverColor: Theme.error,
                 hoverBackground: Theme.error.opacity(0.12),
@@ -526,6 +546,7 @@ struct SkillsTabView: View {
 
 struct RulePacksView: View {
     @Bindable var store: SettingsStore
+    @State private var busyPacks: Set<String> = []
 
     var body: some View {
         SettingsSection("规则包") {
@@ -595,11 +616,15 @@ struct RulePacksView: View {
             }
             Spacer()
             Button(pack.installed == true ? "卸载" : "安装") {
+                guard !busyPacks.contains(pack.id) else { return }
+                busyPacks.insert(pack.id)
                 Task {
+                    defer { busyPacks.remove(pack.id) }
                     await store.installRulePack(pack.id, name: pack.name, install: pack.installed != true)
                 }
             }
             .buttonStyle(OutlineButtonStyle())
+            .disabled(busyPacks.contains(pack.id))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -696,7 +721,11 @@ struct SystemExtrasView: View {
                             .textSelection(.enabled)
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
+                            .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: Theme.radiusSm)
+                                    .strokeBorder(Theme.bg2, lineWidth: 1),
+                            )
                     }
                 }
             } else if store.environmentError == nil {

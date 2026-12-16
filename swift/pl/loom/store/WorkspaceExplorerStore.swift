@@ -108,6 +108,7 @@ final class WorkspaceExplorerStore {
         searchTruncated = false
         git = nil
         gitError = nil
+        rootError = nil
         guard workspaceId != nil else { return }
         let generation = bindingGeneration
         loadDir("")
@@ -202,6 +203,7 @@ final class WorkspaceExplorerStore {
     private var dirRequests: [String: RequestIdentity] = [:]
     private(set) var loadingDirs: Set<String> = []
     private(set) var expanded: Set<String> = []
+    private(set) var rootError: String?
 
     private func dirKey(_ path: String) -> String {
         "\(workspaceId ?? "")\u{0}\(path)"
@@ -234,6 +236,9 @@ final class WorkspaceExplorerStore {
         guard dirRequests[key] == nil, let request = nextRequest() else { return }
         dirRequests[key] = request
         loadingDirs.insert(path)
+        if path.isEmpty {
+            rootError = nil
+        }
         let cachedEtag = directories[key]?.etag
         Task { [weak self] in
             defer {
@@ -248,6 +253,9 @@ final class WorkspaceExplorerStore {
                     request.workspaceId, path: path, ifNoneMatch: cachedEtag,
                 )
                 guard isCurrent(request, dirRequests[key]) else { return }
+                if path.isEmpty {
+                    rootError = nil
+                }
                 if case let .modified(response, etag) = result {
                     directories[key] = DirectoryState(
                         entries: response.entries, etag: etag,
@@ -255,7 +263,11 @@ final class WorkspaceExplorerStore {
                     )
                 }
             } catch {
-                // A directory deleted between expand and fetch collapses
+                guard let self, isCurrent(request, dirRequests[key]) else { return }
+                if path.isEmpty, directories[key] == nil {
+                    rootError = error.localizedDescription
+                }
+                // A subdirectory deleted between expand and fetch collapses
                 // quietly; the next file-activity revalidation retries.
             }
         }

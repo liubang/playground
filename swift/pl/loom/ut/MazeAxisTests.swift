@@ -416,6 +416,23 @@ final class MazeAxisTests: XCTestCase {
         XCTAssertEqual(mazeFormatDur(94), "1m34s")
         XCTAssertEqual(mazeFormatDur(3600), "1h")
         XCTAssertEqual(mazeFormatDur(7500), "2h5m")
+        // Rounding boundary regressions (never emit 1000ms, 1m60s, or 1h60m).
+        XCTAssertEqual(mazeFormatDur(0.9996), "1s")
+        XCTAssertEqual(mazeFormatTick(119.6), "2m")
+        XCTAssertEqual(mazeFormatDur(119.6), "2m")
+        XCTAssertEqual(mazeFormatTick(7190), "2h")
+        XCTAssertEqual(mazeFormatDur(7190), "2h")
+    }
+
+    /// Regression test: unfolded gaps (<= 20s) must map continuously and
+    /// linearly rather than compressing into 3.0s and jumping at the next span.
+    func testUnfoldedGapMapsContinuously() {
+        let axis = MazeAxis(ranges: [(0, 10), (25, 35)], tmax: 35)
+        XCTAssertEqual(axis.gaps.count, 0)
+        XCTAssertEqual(axis.map(10), 10, accuracy: 1e-9)
+        XCTAssertEqual(axis.map(15), 15, accuracy: 1e-9)
+        XCTAssertEqual(axis.map(20), 20, accuracy: 1e-9)
+        XCTAssertEqual(axis.map(25), 25, accuracy: 1e-9)
     }
 
     func testEstTextWidthAndFitLabel() {

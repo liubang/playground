@@ -24,8 +24,11 @@ import SwiftUI
 /// else gets 409 binding_mismatch (SERVE_DESIGN §4.6).
 struct ApprovalCard: View {
     let approval: ApprovalRequestedPayload
+    var shortcutsEnabled = true
     /// (decision, always, trust) — mirrors the WebUI's onResolve.
     let onResolve: (ApprovalDecision, _ always: Bool, _ trust: String?) -> Void
+
+    @State private var submitting = false
 
     /// An empty rule_preview means this call cannot be remembered
     /// (backend ApprovalRulePreview); hide "Always allow" in that case
@@ -166,7 +169,7 @@ struct ApprovalCard: View {
     private var titleRow: some View {
         HStack(spacing: 8) {
             Label("Approval required", systemImage: "exclamationmark.shield")
-                .font(.system(size: 13.5, weight: .bold))
+                .font(.system(size: Theme.textMd, weight: .bold))
 
             // .risk pill: text-xs 600, 1px border, full radius. The
             // label spells out the level ("R2 · write") so the pill is
@@ -215,33 +218,27 @@ struct ApprovalCard: View {
         // The rule/trust memo sits on its own line: squeezed in beside
         // the buttons it compressed them on narrow windows.
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                // ⌥Return, NOT ⌘Return: the composer's send button owns
-                // ⌘Return window-wide, and a ⌘Return here would shadow
-                // (or be shadowed by) it whenever the card and the
-                // composer are both visible.
-                Button("Allow") { onResolve(.allow, false, nil) }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .keyboardShortcut(.return, modifiers: .option)
-                    .help("Allow (⌥Return)")
-
-                if !rulePreview.isEmpty {
-                    Button("Always allow") { onResolve(.allow, true, nil) }
-                        .buttonStyle(OutlineButtonStyle())
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    actionButtons
+                    Spacer(minLength: 0)
                 }
-
-                if !trustPreview.isEmpty {
-                    Button("Trust (no sandbox)") { onResolve(.allow, true, "unsandboxed") }
-                        .buttonStyle(OutlineButtonStyle(color: Theme.errorText))
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        allowButton
+                        denyButton
+                        Spacer(minLength: 0)
+                    }
+                    if !rulePreview.isEmpty || !trustPreview.isEmpty {
+                        HStack(spacing: 10) {
+                            alwaysAllowButton
+                            trustButton
+                            Spacer(minLength: 0)
+                        }
+                    }
                 }
-
-                Button("Deny") { onResolve(.deny, false, nil) }
-                    .buttonStyle(OutlineButtonStyle(color: Theme.errorText))
-                    .keyboardShortcut(.delete, modifiers: .command)
-                    .help("Deny (⌘⌫)")
-
-                Spacer(minLength: 0)
             }
+            .disabled(submitting)
 
             if !rulePreview.isEmpty {
                 Text("\"Always allow\" remembers \"\(rulePreview)\" as a rule for this workspace")
@@ -255,5 +252,54 @@ struct ApprovalCard: View {
                     .lineLimit(2)
             }
         }
+    }
+
+    @ViewBuilder private var actionButtons: some View {
+        allowButton
+        alwaysAllowButton
+        trustButton
+        denyButton
+    }
+
+    private var allowButton: some View {
+        // ⌥Return, NOT ⌘Return: the composer's send button owns
+        // ⌘Return window-wide, and a ⌘Return here would shadow
+        // (or be shadowed by) it whenever the card and the
+        // composer are both visible.
+        Button("Allow") { submit(.allow, always: false, trust: nil) }
+            .lineLimit(1)
+            .buttonStyle(PrimaryButtonStyle())
+            .keyboardShortcut(shortcutsEnabled && !submitting ? KeyboardShortcut(.return, modifiers: .option) : nil)
+            .help("Allow (⌥Return)")
+    }
+
+    @ViewBuilder private var alwaysAllowButton: some View {
+        if !rulePreview.isEmpty {
+            Button("Always allow") { submit(.allow, always: true, trust: nil) }
+                .lineLimit(1)
+                .buttonStyle(OutlineButtonStyle())
+        }
+    }
+
+    @ViewBuilder private var trustButton: some View {
+        if !trustPreview.isEmpty {
+            Button("Trust (no sandbox)") { submit(.allow, always: true, trust: "unsandboxed") }
+                .lineLimit(1)
+                .buttonStyle(OutlineButtonStyle(color: Theme.errorText))
+        }
+    }
+
+    private var denyButton: some View {
+        Button("Deny") { submit(.deny, always: false, trust: nil) }
+            .lineLimit(1)
+            .buttonStyle(OutlineButtonStyle(color: Theme.errorText))
+            .keyboardShortcut(shortcutsEnabled && !submitting ? KeyboardShortcut(.delete, modifiers: .option) : nil)
+            .help("Deny (⌥⌫)")
+    }
+
+    private func submit(_ decision: ApprovalDecision, always: Bool, trust: String?) {
+        guard !submitting else { return }
+        submitting = true
+        onResolve(decision, always, trust)
     }
 }

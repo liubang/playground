@@ -55,6 +55,12 @@ enum Theme {
     // base accents (already AA there), so text usages can pick the
     // *Text grade unconditionally. Swift-side addition; tokens.css has
     // no twin (the WebUI's text usages live on darker surfaces).
+    /// Text-grade light-mode accents for syntax highlighting & text on light surfaces.
+    static let infoText = adaptive(dark: 0x83C092, light: 0x257A58)
+    static let highlightText = adaptive(dark: 0xE69875, light: 0xB8510A)
+    static let purpleText = adaptive(dark: 0xD699B6, light: 0x9B357A)
+    static let primaryText = adaptive(dark: 0x7FBBB3, light: 0x1D6594)
+
     static let successText = adaptive(dark: 0xA7C080, light: 0x5C7501)
     static let warningText = adaptive(dark: 0xDBBC7F, light: 0x8A6100)
     static let errorText = adaptive(dark: 0xE67E80, light: 0xC7281F)
@@ -146,24 +152,33 @@ private func adaptive(dark: UInt32, light: UInt32) -> Color {
 /// The NSColor twin of `adaptive(dark:light:)`, for the AppKit-side
 /// drawing SwiftUI Color can't reach (the composer editor's caret,
 /// selection, and placeholder — see ComposerTextView).
-private func adaptiveNS(dark: UInt32, light: UInt32) -> NSColor {
+private func adaptiveNS(dark: UInt32, light: UInt32, alpha: CGFloat = 1) -> NSColor {
     NSColor(name: nil) { appearance in
         let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
         return NSColor(
             red: CGFloat((hex >> 16) & 0xFF) / 255,
             green: CGFloat((hex >> 8) & 0xFF) / 255,
             blue: CGFloat(hex & 0xFF) / 255,
-            alpha: 1,
+            alpha: alpha,
         )
     }
 }
 
 extension Theme {
-    /// Appearance-adaptive NSColor twins of the text tokens — same hex
-    /// pairs as the Color tokens above.
+    /// Appearance-adaptive NSColor twins of the text & syntax tokens —
+    /// single source of truth shared by ComposerTextView and SyntaxHighlighter.
+    /// Light-mode syntax accents use text-grade deepened hues (≥4.5:1 on bg1).
     enum AppKit {
         static let fg = adaptiveNS(dark: fgHex.dark, light: fgHex.light)
         static let muted = adaptiveNS(dark: mutedHex.dark, light: mutedHex.light)
+        static let fgSelection = adaptiveNS(dark: fgHex.dark, light: fgHex.light, alpha: 0.3)
+        static let primary = adaptiveNS(dark: 0x7FBBB3, light: 0x1D6594)
+        static let success = adaptiveNS(dark: 0xA7C080, light: 0x5C7501)
+        static let info = adaptiveNS(dark: 0x83C092, light: 0x257A58)
+        static let warning = adaptiveNS(dark: 0xDBBC7F, light: 0x8A6100)
+        static let error = adaptiveNS(dark: 0xE67E80, light: 0xC7281F)
+        static let highlight = adaptiveNS(dark: 0xE69875, light: 0xB8510A)
+        static let purple = adaptiveNS(dark: 0xD699B6, light: 0x9B357A)
     }
 }
 
@@ -287,10 +302,14 @@ struct HScrollFade<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     @State private var cutOff = false
-    @State private var contentMaxX: CGFloat = 0
-    // Start "infinite" so the fade never flashes on first layout,
-    // before the container width is known.
-    @State private var containerWidth: CGFloat = .greatestFiniteMagnitude
+    /// Mutable scratchpad stored outside @State tracking so per-pixel
+    /// scroll geometry callbacks do not re-evaluate `body` unless
+    /// `cutOff` actually flips.
+    private final class BoundsBox {
+        var contentMaxX: CGFloat = 0
+        var containerWidth: CGFloat = .greatestFiniteMagnitude
+    }
+    @State private var bounds = BoundsBox()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -299,7 +318,7 @@ struct HScrollFade<Content: View>: View {
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .named("HScrollFade"))
                 } action: { frame in
-                    contentMaxX = frame.maxX
+                    bounds.contentMaxX = frame.maxX
                     updateCutOff()
                 }
         }
@@ -307,7 +326,7 @@ struct HScrollFade<Content: View>: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            containerWidth = width
+            bounds.containerWidth = width
             updateCutOff()
         }
         .overlay(alignment: .trailing) {
@@ -329,7 +348,10 @@ struct HScrollFade<Content: View>: View {
     /// right edge (+1pt tolerance for fractional layouts) means more
     /// content is hidden, so the fade shows.
     private func updateCutOff() {
-        cutOff = contentMaxX > containerWidth + 1
+        let next = bounds.contentMaxX > bounds.containerWidth + 1
+        if next != cutOff {
+            cutOff = next
+        }
     }
 }
 
@@ -356,8 +378,8 @@ struct ThinkingDots: View {
             Circle()
                 .fill(Theme.muted)
                 .frame(width: 7, height: 7)
-                .opacity(crest && !reduceMotion ? 1 : 0.3)
-                .offset(y: crest && !reduceMotion ? -2 : 0)
+                .opacity(reduceMotion ? 0.75 : (crest ? 1 : 0.3))
+                .offset(y: reduceMotion ? 0 : (crest ? -2 : 0))
                 .onAppear {
                     guard !reduceMotion else { return }
                     withAnimation(
@@ -437,7 +459,17 @@ struct MiniSearchField: View {
                 .font(.system(size: prominent ? Theme.textSm : Theme.textXs))
                 .foregroundStyle(Theme.fg)
                 .focused(externalFocus ?? $focused)
-            if let trailingHint {
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: prominent ? 11 : 10))
+                        .foregroundStyle(Theme.muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            } else if let trailingHint {
                 Text(trailingHint)
                     .font(.system(size: 10))
                     .foregroundStyle(Theme.muted.opacity(0.8))
@@ -556,6 +588,7 @@ struct ConfirmDialogView: View {
             // Backdrop: clicking it cancels (system behavior), and it
             // swallows every hit so the content below stays inert.
             Color.black.opacity(0.35)
+                .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture { dismiss() }
 
@@ -638,6 +671,8 @@ struct GhostButton<Label: View>: View {
     /// so the danger is telegraphed before the click.
     var hoverColor: Color = Theme.fg
     var hoverBackground: Color = Theme.bg2
+    var minWidth: CGFloat = 32
+    var minHeight: CGFloat = 28
     @ViewBuilder let label: Label
 
     @Environment(\.isEnabled) private var isEnabled
@@ -647,6 +682,8 @@ struct GhostButton<Label: View>: View {
         size: CGFloat = 15,
         hoverColor: Color = Theme.fg,
         hoverBackground: Color = Theme.bg2,
+        minWidth: CGFloat = 32,
+        minHeight: CGFloat = 28,
         action: @escaping () -> Void,
         @ViewBuilder label: () -> Label,
     ) {
@@ -654,6 +691,8 @@ struct GhostButton<Label: View>: View {
         self.size = size
         self.hoverColor = hoverColor
         self.hoverBackground = hoverBackground
+        self.minWidth = minWidth
+        self.minHeight = minHeight
         self.label = label()
     }
 
@@ -664,12 +703,12 @@ struct GhostButton<Label: View>: View {
                 .foregroundStyle(
                     isEnabled ? (hovered ? hoverColor : Theme.muted) : Theme.muted.opacity(0.4),
                 )
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .frame(minWidth: 32, minHeight: 28)
+                .padding(.horizontal, minWidth < 28 ? 3 : 6)
+                .padding(.vertical, minHeight < 24 ? 2 : 4)
+                .frame(minWidth: minWidth, minHeight: minHeight)
                 .contentShape(Rectangle())
                 .background(
-                    hovered ? hoverBackground : Color.clear,
+                    (isEnabled && hovered) ? hoverBackground : Color.clear,
                     in: RoundedRectangle(cornerRadius: Theme.radiusSm),
                 )
         }

@@ -238,6 +238,12 @@ struct DeliveryRow: View {
     }
 }
 
+extension DeliveryRow: Equatable {
+    static func == (lhs: DeliveryRow, rhs: DeliveryRow) -> Bool {
+        lhs.row == rhs.row
+    }
+}
+
 // MARK: - Message actions (.msg-actions)
 
 /// The action row under a finished message: ghost copy button + short
@@ -270,7 +276,7 @@ struct MessageActionsView: View {
     private var copyButton: some View {
         Button(action: copy) {
             Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 11))
+                .font(.system(size: Theme.textXs))
                 // .msg-action:hover: fg glyph on a bg2 wash.
                 .foregroundStyle(copied ? Theme.successText : (hovered ? Theme.fg : Theme.muted))
                 .frame(width: 26, height: 24)
@@ -315,13 +321,18 @@ private struct LightbulbIcon: View {
 
     var body: some View {
         Image(systemName: active ? "lightbulb.fill" : "lightbulb")
-            .font(.system(size: 12))
+            .font(.system(size: Theme.textSm))
             .foregroundStyle(active ? Theme.primary : Theme.muted)
             .opacity(active && dim && !reduceMotion ? 0.4 : 1)
-            .onAppear {
-                guard active, !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
-                    dim = true
+            .onChange(of: active, initial: true) { _, isActive in
+                if isActive, !reduceMotion {
+                    withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
+                        dim = true
+                    }
+                } else {
+                    withAnimation(nil) {
+                        dim = false
+                    }
                 }
             }
     }
@@ -332,6 +343,7 @@ struct ReasoningBlock: View {
     var durationMs: Int64?
     var live: Bool
     @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// active = live and no finalized duration (WebUI's is-live gate).
     private var active: Bool {
@@ -341,7 +353,7 @@ struct ReasoningBlock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Button {
-                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
@@ -368,7 +380,7 @@ struct ReasoningBlock: View {
             // Streaming tail preview: last line while collapsed.
             if active, !expanded, let tail = tailLine {
                 Text(tail)
-                    .font(.system(size: 12).italic())
+                    .font(.system(size: Theme.textSm).italic())
                     .foregroundStyle(Theme.muted)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -376,22 +388,18 @@ struct ReasoningBlock: View {
             }
 
             if expanded {
-                ScrollViewReader { proxy in
+                let reasoningText = Text(text)
+                    .font(.system(size: Theme.textSm))
+                    .lineSpacing(5) // ≈ the WebUI's 1.6 line-height (.block-reasoning .body)
+                    .foregroundStyle(Theme.muted)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                ViewThatFits(in: .vertical) {
+                    reasoningText
                     ScrollView {
-                        Text(text)
-                            .font(.system(size: Theme.textSm))
-                            .lineSpacing(5) // ≈ the WebUI's 1.6 line-height (.block-reasoning .body)
-                            .foregroundStyle(Theme.muted)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Color.clear.frame(height: 1).id("reasoning-bottom")
+                        reasoningText
                     }
                     .defaultScrollAnchor(.bottom)
-                    .onChange(of: text.count) { _, _ in
-                        if active {
-                            proxy.scrollTo("reasoning-bottom", anchor: .bottom)
-                        }
-                    }
                 }
                 .frame(maxHeight: 320)
                 .padding(.leading, 12)
@@ -504,9 +512,9 @@ struct ToolGroupView: View {
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             .accessibilityHint("Toggle tool details")
             if expanded {
-                ForEach(group.tools, id: \.callId) { tool in
+                ForEach(Array(group.tools.enumerated()), id: \.offset) { index, tool in
                     ToolBlock(model: tool, artifactLoader: artifactLoader)
-                        .id(ToolRevealRequest.scrollId(callId: tool.callId!))
+                        .id(ToolRevealRequest.scrollId(callId: tool.callId ?? "\(group.id)-\(index)"))
                 }
             }
         }
@@ -583,6 +591,7 @@ struct ToolBlock: View {
     @State private var targetExpanded = false
     @State private var outputExpanded = false
     @State private var copied = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -615,8 +624,8 @@ struct ToolBlock: View {
                 .padding(.top, 8)
             }
             if let artifactLoader {
-                ForEach(model.artifacts.indices, id: \.self) { index in
-                    ArtifactBlockView(artifact: model.artifacts[index], loader: artifactLoader)
+                ForEach(model.artifacts, id: \.id) { artifact in
+                    ArtifactBlockView(artifact: artifact, loader: artifactLoader)
                         .padding(.top, 8)
                 }
             }
@@ -638,7 +647,7 @@ struct ToolBlock: View {
     private var header: some View {
         HStack(spacing: 10) {
             Image(systemName: ToolMeta.icon(for: model.name))
-                .font(.system(size: 12))
+                .font(.system(size: Theme.textSm))
                 .foregroundStyle(Theme.muted)
                 .help(model.name)
 
@@ -685,7 +694,7 @@ struct ToolBlock: View {
             .foregroundStyle(Theme.successText)
         case .success:
             Image(systemName: "checkmark")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: Theme.textXs, weight: .semibold))
                 .foregroundStyle(Theme.successText)
                 .help("Succeeded")
         case .failed:
@@ -711,7 +720,7 @@ struct ToolBlock: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { outputExpanded.toggle() }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { outputExpanded.toggle() }
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: outputExpanded ? "chevron.down" : "chevron.right")
@@ -719,7 +728,7 @@ struct ToolBlock: View {
                         Text(model.commandOutputFormatted
                             ? "Output · preview\(model.commandOutputTruncated ? " · truncated" : "")"
                             : "Output · \(output.count) chars\(output.hasSuffix("\n…") ? " · truncated" : "")")
-                            .font(.system(size: 12))
+                            .font(.system(size: Theme.textSm))
                         Spacer()
                     }
                     .foregroundStyle(Theme.muted)
@@ -735,7 +744,7 @@ struct ToolBlock: View {
                         .padding(.vertical, 1)
                         .contentShape(Rectangle())
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5)
+                            RoundedRectangle(cornerRadius: Theme.radiusSm)
                                 .strokeBorder(copied ? Theme.successText : Theme.bg2, lineWidth: 1),
                         )
                 }
@@ -744,15 +753,19 @@ struct ToolBlock: View {
             }
 
             if outputExpanded {
-                ScrollView {
-                    Text(output)
-                        .font(Theme.monoSm)
-                        .lineSpacing(4.5) // ≈ the WebUI's 1.55 line-height (.tool-preview)
-                        .foregroundStyle(Theme.fg)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
+                let outputText = Text(output)
+                    .font(Theme.monoSm)
+                    .lineSpacing(4.5) // ≈ the WebUI's 1.55 line-height (.tool-preview)
+                    .foregroundStyle(Theme.fg)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                ViewThatFits(in: .vertical) {
+                    outputText
+                    ScrollView {
+                        outputText
+                    }
                 }
                 .frame(maxHeight: 200)
                 .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
@@ -803,6 +816,7 @@ private struct RunCmdAttachmentView: View {
     let loader: (ContentPart.Artifact) async -> (data: Data, mediaType: String?)?
 
     @State private var data: Data?
+    @State private var loading = false
     @State private var expanded = false
     @State private var failed = false
     @State private var copied = false
@@ -829,6 +843,10 @@ private struct RunCmdAttachmentView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(String(decoding: bytes, as: UTF8.self), forType: .string)
                         copied = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copied = false
+                        }
                     }
                 }
                 .buttonStyle(.plain)
@@ -849,11 +867,15 @@ private struct RunCmdAttachmentView: View {
                 Text("Output attachment failed to load").foregroundStyle(Theme.warningText)
             }
             if expanded, let data {
-                ScrollView {
-                    Text(String(decoding: data, as: UTF8.self).prefix(8000))
-                        .font(Theme.monoSm)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                let attachmentText = Text(String(decoding: data, as: UTF8.self).prefix(8000))
+                    .font(Theme.monoSm)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                ViewThatFits(in: .vertical) {
+                    attachmentText
+                    ScrollView {
+                        attachmentText
+                    }
                 }
                 .frame(maxHeight: 200)
             }
@@ -867,8 +889,13 @@ private struct RunCmdAttachmentView: View {
         if let data {
             onSuccess?(data); return
         }
+        guard !loading else { return }
+        loading = true
+        failed = false
         Task {
-            if let entry = await loader(artifact) {
+            let entry = await loader(artifact)
+            loading = false
+            if let entry {
                 data = entry.data
                 onSuccess?(entry.data)
             } else {
@@ -944,6 +971,7 @@ struct ArtifactBlockView: View {
     let loader: (ContentPart.Artifact) async -> (data: Data, mediaType: String?)?
 
     @State private var entry: (data: Data, mediaType: String?)?
+    @State private var decodedImage: NSImage?
     @State private var failed = false
     @State private var expanded = false
 
@@ -961,10 +989,17 @@ struct ArtifactBlockView: View {
 
     var body: some View {
         content
-            .task {
-                guard entry == nil, !failed else { return }
+            .task(id: artifact.id) {
+                entry = nil
+                decodedImage = nil
+                failed = false
+                expanded = false
                 if let loaded = await loader(artifact) {
                     entry = loaded
+                    let resolvedType = artifact.mediaType ?? loaded.mediaType ?? ""
+                    if resolvedType.hasPrefix("image/") {
+                        decodedImage = NSImage(data: loaded.data)
+                    }
                 } else {
                     failed = true
                 }
@@ -982,9 +1017,9 @@ struct ArtifactBlockView: View {
     // MARK: image/* → inline image (+ zoom sheet)
 
     @ViewBuilder private var imageContent: some View {
-        if failed {
+        if failed || (entry != nil && decodedImage == nil) {
             ArtifactNotice(text: "Image failed to load")
-        } else if let data = entry?.data, let image = NSImage(data: data) {
+        } else if let image = decodedImage {
             Button {
                 NotificationCenter.default.post(name: .loomZoomImage, object: image)
             } label: {
@@ -1136,8 +1171,11 @@ struct ImageLightboxView: View {
 
     @State private var copied = false
     @State private var zoom: CGFloat = 1
+    @State private var zoomBase: CGFloat = 1
     @State private var pan: CGSize = .zero
+    @State private var panBase: CGSize = .zero
     @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { proxy in
@@ -1161,29 +1199,31 @@ struct ImageLightboxView: View {
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .frame(width: imageSize.width * scale, height: imageSize.height * scale)
-                    .scaleEffect(zoom)
-                    .offset(pan)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusSm))
                     .overlay(
                         RoundedRectangle(cornerRadius: Theme.radiusSm)
-                            .strokeBorder(Theme.bg2, lineWidth: 1)
-                            .scaleEffect(zoom)
-                            .offset(pan),
+                            .strokeBorder(Theme.bg2, lineWidth: 1),
                     )
+                    .scaleEffect(zoom)
+                    .offset(pan)
                     .shadow(color: .black.opacity(0.5), radius: 24)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .gesture(
                         MagnifyGesture()
                             .onChanged { value in
-                                zoom = min(max(value.magnification, 0.5), 4)
+                                zoom = min(max(zoomBase * value.magnification, 0.5), 4)
                             }
                             .onEnded { _ in
                                 if zoom <= 1 {
-                                    withAnimation(.easeOut(duration: 0.15)) {
+                                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                                         zoom = 1
+                                        zoomBase = 1
                                         pan = .zero
+                                        panBase = .zero
                                     }
+                                } else {
+                                    zoomBase = zoom
                                 }
                             },
                     )
@@ -1191,16 +1231,26 @@ struct ImageLightboxView: View {
                         DragGesture()
                             .onChanged { value in
                                 guard zoom > 1 else { return }
-                                pan = value.translation
+                                pan = CGSize(
+                                    width: panBase.width + value.translation.width,
+                                    height: panBase.height + value.translation.height,
+                                )
+                            }
+                            .onEnded { _ in
+                                guard zoom > 1 else { return }
+                                panBase = pan
                             },
                     )
                     .onTapGesture(count: 2) {
-                        withAnimation(.easeOut(duration: 0.15)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                             if zoom > 1 {
                                 zoom = 1
+                                zoomBase = 1
                                 pan = .zero
+                                panBase = .zero
                             } else {
                                 zoom = 2
+                                zoomBase = 2
                             }
                         }
                     }
@@ -1213,6 +1263,7 @@ struct ImageLightboxView: View {
                 HStack(spacing: 8) {
                     Button(action: copy) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .foregroundStyle(copied ? Theme.successText : Theme.muted)
                             .padding(8)
                             .contentShape(Rectangle())
                     }
@@ -1221,14 +1272,14 @@ struct ImageLightboxView: View {
 
                     Button(action: close) {
                         Image(systemName: "xmark")
+                            .foregroundStyle(Theme.muted)
                             .padding(8)
                             .contentShape(Rectangle())
                     }
                     .help("Close (Esc)")
                     .accessibilityLabel("Close image preview")
                 }
-                .font(.system(size: 13))
-                .foregroundStyle(copied ? Theme.successText : Theme.muted)
+                .font(.system(size: Theme.textMd))
                 .buttonStyle(.plain)
                 .background(Theme.bg1, in: Capsule())
                 .overlay(Capsule().strokeBorder(Theme.bg2, lineWidth: 1))
@@ -1314,6 +1365,7 @@ struct DiffView: View {
     private static let collapseLines = 30
 
     @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var parsed: ParsedDiff {
         DiffParseCache.parse(diff)
@@ -1324,7 +1376,7 @@ struct DiffView: View {
         VStack(alignment: .leading, spacing: 0) {
             if parsed.lines.count > Self.collapseLines {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { expanded.toggle() }
                 } label: {
                     head(parsed, collapsible: true)
                 }
@@ -1362,7 +1414,7 @@ struct DiffView: View {
                     .fixedSize()
             }
         }
-        .font(.system(size: 12, design: .monospaced))
+        .font(Theme.monoSm)
         .foregroundStyle(Theme.muted)
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
@@ -1374,8 +1426,8 @@ struct DiffView: View {
     @ViewBuilder
     private func bodyLines(_ parsed: ParsedDiff) -> some View {
         if parsed.lines.count > Self.collapseLines {
-            HScrollFade(color: Theme.bg1) {
-                ScrollView(.vertical) {
+            ScrollView(.vertical) {
+                HScrollFade(color: Theme.bg1) {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(parsed.lines.indices, id: \.self) { index in
                             DiffLineView(line: parsed.lines[index])
@@ -1383,8 +1435,9 @@ struct DiffView: View {
                     }
                     .padding(.vertical, 6)
                 }
-                .frame(maxHeight: 400)
             }
+            .frame(maxHeight: 400)
+            .textSelection(.enabled)
         } else {
             HScrollFade(color: Theme.bg1) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -1394,6 +1447,7 @@ struct DiffView: View {
                 }
                 .padding(.vertical, 6)
             }
+            .textSelection(.enabled)
         }
     }
 }
@@ -1519,6 +1573,7 @@ struct TurnSummaryView: View {
     @State private var reverting = false
     @State private var revertNote: String?
     @State private var revertWarn = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var changes: [TurnFileChange] {
         summary.changes ?? []
@@ -1546,7 +1601,7 @@ struct TurnSummaryView: View {
     }
 
     private var statByPath: [String: RunFileStat] {
-        Dictionary(uniqueKeysWithValues: (stats ?? []).map { ($0.path, $0) })
+        Dictionary((stats ?? []).map { ($0.path, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
     /// Aggregate only comparable entries; when none can be compared,
@@ -1585,7 +1640,7 @@ struct TurnSummaryView: View {
 
     private var head: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.15)) {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
                 open.toggle()
                 if !open {
                     openFiles.removeAll()
@@ -1610,7 +1665,7 @@ struct TurnSummaryView: View {
                             Text("−\(totals.removed)").foregroundStyle(Theme.errorText)
                         }
                     }
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(Theme.monoSm)
                 }
                 if summary.cancelled == true {
                     tag("已取消", icon: "nosign", tint: Theme.muted, border: Theme.fg.opacity(0.18))
@@ -1629,7 +1684,7 @@ struct TurnSummaryView: View {
     /// .tsm-tag: 11px chip, radius 10px, padding 0/8, hairline border.
     private func tag(_ text: String, icon: String, tint: Color, border: Color) -> some View {
         Label(text, systemImage: icon)
-            .font(.system(size: 11))
+            .font(.system(size: Theme.textXs))
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 1)
@@ -1662,7 +1717,7 @@ struct TurnSummaryView: View {
     }
 
     private func toggleFile(_ path: String) {
-        withAnimation(.easeInOut(duration: 0.15)) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
             if openFiles.contains(path) {
                 openFiles.remove(path)
             } else {
@@ -1679,7 +1734,7 @@ struct TurnSummaryView: View {
             // A successful result replaces the footer; failed requests
             // retain the action so the user can retry.
             Label(revertNote, systemImage: revertWarn ? "exclamationmark.triangle" : "checkmark")
-                .font(.system(size: 12))
+                .font(.system(size: Theme.textSm))
                 .foregroundStyle(revertWarn ? Theme.warningText : Theme.successText)
         }
         if revertNote == nil || revertFailed {
@@ -1692,7 +1747,7 @@ struct TurnSummaryView: View {
                     // note carries a real limitation (run_cmd edits aren't
                     // revertable), it must stay readable at 11px.
                     Text(footnote)
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.textXs))
                         .foregroundStyle(Theme.hint)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -1712,46 +1767,35 @@ struct TurnSummaryView: View {
         return text
     }
 
-    /// .tsm-btn.danger: bg2 chip; the border and hover tint are
-    /// owned by TurnSummaryButtonStyle (one stroke, not two).
+    /// .tsm-btn.danger: bg2 chip with hover feedback owned by a dedicated View.
     private var revertButton: some View {
-        Button(action: confirmRevert) {
-            Label(reverting ? "撤销中…" : "撤销本轮改动", systemImage: "arrow.counterclockwise")
-                .font(.system(size: 12))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 3)
-                .background(Theme.bg2, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-        }
-        .buttonStyle(TurnSummaryButtonStyle())
-        .disabled(reverting)
-        .opacity(reverting ? 0.55 : 1)
-        .help("将本轮写入的文件恢复到改动前的内容（本轮之后的外部修改会被覆盖并报告）")
+        TurnSummaryRevertButton(reverting: reverting, action: confirmRevert)
+            .help("将本轮写入的文件恢复到改动前的内容（本轮之后的外部修改会被覆盖并报告）")
     }
 
     /// The WebUI confirms each externally-modified file one by one;
-    /// the native app collapses that into a single alert naming the
+    /// the native app collapses that into a single confirmation naming the
     /// overwrite semantics before the server does the same checks.
     private func confirmRevert() {
         guard !reverting, let runId, let reverter else { return }
-        let alert = NSAlert()
-        alert.messageText = "撤销本轮改动"
-        alert.informativeText =
-            "将本轮写入的文件恢复到改动前的内容。"
-                + "本轮之后产生的外部修改将被覆盖并报告。"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "撤销")
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        reverting = true
-        Task {
-            let result = await reverter(runId)
-            reverting = false
-            revertNote = result.note
-            revertWarn = result.warn
-            if !revertFailed {
-                await loadStats(forceRefresh: true)
-            }
-        }
+        ConfirmCenter.shared.ask(ConfirmRequest(
+            title: "撤销本轮改动",
+            message: "将本轮写入的文件恢复到改动前的内容。本轮之后产生的外部修改将被覆盖并报告。",
+            confirmTitle: "撤销",
+            cancelTitle: "取消",
+            action: {
+                reverting = true
+                Task {
+                    let result = await reverter(runId)
+                    reverting = false
+                    revertNote = result.note
+                    revertWarn = result.warn
+                    if !revertFailed {
+                        await loadStats(forceRefresh: true)
+                    }
+                }
+            },
+        ))
     }
 
     private func loadStats(forceRefresh: Bool = false) async {
@@ -1764,22 +1808,41 @@ struct TurnSummaryView: View {
     }
 }
 
-/// .tsm-btn hover feedback (the plain style draws a pressed dim, which
-/// the WebUI button never does): border/glyph tint toward error on
-/// hover for the revert action, primary otherwise — .plain gives no
-/// hover hook, so a custom style tracks it.
-private struct TurnSummaryButtonStyle: ButtonStyle {
-    @State private var hovering = false
+extension TurnSummaryView: Equatable {
+    static func == (lhs: TurnSummaryView, rhs: TurnSummaryView) -> Bool {
+        lhs.summary == rhs.summary
+            && (lhs.statsLoader != nil) == (rhs.statsLoader != nil)
+            && (lhs.reverter != nil) == (rhs.reverter != nil)
+    }
+}
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(hovering ? Theme.errorText : Theme.fg)
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusMd)
-                    .strokeBorder(hovering ? Theme.error : Theme.fg.opacity(0.16), lineWidth: 1),
-            )
-            .onHover { hovering = $0 }
-            .animation(.easeInOut(duration: 0.12), value: hovering)
+/// .tsm-btn.danger as a dedicated View (SwiftUI does not guarantee stable
+/// @State storage inside ButtonStyle): border/glyph tint toward error on hover.
+private struct TurnSummaryRevertButton: View {
+    let reverting: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: action) {
+            Label(reverting ? "撤销中…" : "撤销本轮改动", systemImage: "arrow.counterclockwise")
+                .font(.system(size: Theme.textSm))
+                .foregroundStyle(hovering ? Theme.errorText : Theme.fg)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .background(Theme.bg2, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.radiusMd)
+                        .strokeBorder(hovering ? Theme.error : Theme.fg.opacity(0.16), lineWidth: 1),
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(reverting)
+        .opacity(reverting ? 0.55 : 1)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: hovering)
     }
 }
 
@@ -1817,7 +1880,7 @@ private struct TurnSummaryFileRow: View {
                 .padding(.horizontal, 4)
                 .padding(.vertical, 6)
                 .background(
-                    RoundedRectangle(cornerRadius: 6)
+                    RoundedRectangle(cornerRadius: Theme.radiusSm)
                         .fill(hovering && expandable ? Theme.fg.opacity(0.06) : .clear),
                 )
                 .contentShape(Rectangle())
@@ -1840,12 +1903,12 @@ private struct TurnSummaryFileRow: View {
     /// M: warning on warning 20%.
     private var badge: some View {
         Text(change.created == true ? "A" : "M")
-            .font(.system(size: 11, weight: .bold))
+            .font(.system(size: Theme.textXs, weight: .bold))
             .foregroundStyle(change.created == true ? Theme.successText : Theme.warningText)
             .frame(width: 20, height: 20)
             .background(
                 change.created == true ? Theme.success.opacity(0.18) : Theme.warning.opacity(0.20),
-                in: RoundedRectangle(cornerRadius: 5),
+                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
             )
     }
 
@@ -1895,7 +1958,7 @@ private struct TurnSummaryFileRow: View {
                     .font(.system(size: 9, weight: .bold))
             }
         }
-        .font(.system(size: 11, design: .monospaced))
+        .font(Theme.monoXs)
         .foregroundStyle(Theme.muted)
     }
 
@@ -1925,12 +1988,12 @@ private struct TurnSummaryFileRow: View {
     /// .tsm-diff-note: 11px muted on a bg0 rounded box.
     private func note(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11))
+            .font(.system(size: Theme.textXs))
             .foregroundStyle(Theme.muted)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.bg0, in: RoundedRectangle(cornerRadius: 8))
+            .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
     }
 
     /// TurnSummaryBlock splitPath: the final component renders bold-fg,
@@ -1964,23 +2027,26 @@ private struct TurnSummaryInlineDiff: View {
     var body: some View {
         let lines = parsed.lines
         let shown = lines.count > Self.maxLines ? Array(lines.prefix(Self.maxLines)) : lines
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(shown.enumerated()), id: \.offset) { _, line in
-                row(line)
-            }
-            if lines.count > shown.count {
-                Text("⋯ \(lines.count - shown.count) more lines folded")
-                    .foregroundStyle(Theme.muted)
-                    .font(.system(size: 11))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        HScrollFade(color: Theme.bg0) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(shown.enumerated()), id: \.offset) { _, line in
+                    row(line)
+                }
+                if lines.count > shown.count {
+                    Text("⋯ \(lines.count - shown.count) more lines folded")
+                        .foregroundStyle(Theme.muted)
+                        .font(.system(size: Theme.textXs))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         .font(Theme.monoSm)
         .lineSpacing(4.5) // .tsm-diff line-height 1.55 at 13px
+        .textSelection(.enabled)
         .background(Theme.bg0)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.radiusMd))
     }
 
     @ViewBuilder

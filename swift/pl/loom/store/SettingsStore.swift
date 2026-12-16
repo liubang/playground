@@ -104,6 +104,9 @@ final class SettingsStore {
     /// Currently highlighted field after a failed validation
     /// (globals: spec.key; cards: "cardId:key").
     var invalid: String?
+    /// Monotonic counter incremented on every `locate(_:)` call so views
+    /// re-scroll even when the same field fails validation twice in a row.
+    private(set) var locateNonce: Int = 0
     var activeTab = "providers"
     /// Accordion state survives tab switches (WebUI keeps it in the
     /// panel, which stays mounted while open).
@@ -571,6 +574,7 @@ final class SettingsStore {
             openMcpId = mcpCardId
         }
         invalid = target.fieldId
+        locateNonce += 1
     }
 
     // MARK: Save
@@ -853,14 +857,16 @@ final class SettingsStore {
     }
 
     func reconnectMcpServer(_ name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
         do {
-            try await api.reconnectMcpServer(name)
+            try await api.reconnectMcpServer(trimmed)
             await loadMcpStatus()
-            if let status = mcpStatus.first(where: { $0.name == name }) {
+            if let status = mcpStatus.first(where: { $0.name == trimmed }) {
                 if status.connected == true {
-                    ToastCenter.shared.post("MCP 服务器 \(name) 已连接", info: true)
+                    ToastCenter.shared.post("MCP 服务器 \(trimmed) 已连接", info: true)
                 } else {
-                    ToastCenter.shared.post("MCP 服务器 \(name) 连接失败：\(status.error ?? "unknown")")
+                    ToastCenter.shared.post("MCP 服务器 \(trimmed) 连接失败：\(status.error ?? "unknown")")
                 }
             }
         } catch {

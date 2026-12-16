@@ -24,6 +24,8 @@ struct QuestionCard: View {
 
     @State private var selected: Set<String> = []
     @State private var customText = ""
+    @State private var submitting = false
+    @State private var hoveredOption: String?
     @FocusState private var customFocused: Bool
     @ScaledMetric(relativeTo: .body) private var inputFontSize: CGFloat = Theme.textMd
 
@@ -39,12 +41,12 @@ struct QuestionCard: View {
         VStack(alignment: .leading, spacing: 0) {
             // .card-title
             HStack(spacing: 6) {
-                Text("? Loom asks")
-                    .font(.system(size: 13.5, weight: .bold))
+                Label("Loom asks", systemImage: "questionmark.circle")
+                    .font(.system(size: Theme.textMd, weight: .bold))
                     .foregroundStyle(Theme.primary)
                 if allowMultiple {
                     Text("(multi-select)")
-                        .font(.system(size: 12))
+                        .font(.system(size: Theme.textSm))
                         .foregroundStyle(Theme.muted)
                 }
                 Spacer(minLength: 0)
@@ -54,11 +56,12 @@ struct QuestionCard: View {
             Text(question.text)
                 .font(.system(size: Theme.textMd))
                 .foregroundStyle(Theme.fg)
+                .textSelection(.enabled)
                 .padding(.top, 8)
                 .padding(.bottom, 10)
 
             // .opt rows
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(question.options, id: \.label) { option in
                     Button {
                         toggle(option.label)
@@ -72,10 +75,18 @@ struct QuestionCard: View {
                             Spacer(minLength: 0)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 5)
+                        .background(
+                            hoveredOption == option.label ? Theme.bg2.opacity(0.6) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: Theme.radiusSm),
+                        )
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .onHover { hovering in
+                        hoveredOption = hovering ? option.label : (hoveredOption == option.label ? nil : hoveredOption)
+                    }
                     .accessibilityLabel(option.label)
                     .accessibilityValue(isSelected(option.label) ? "Selected" : "Not selected")
                     .accessibilityHint(option.description ?? (allowMultiple ? "Toggle option" : "Select option"))
@@ -105,14 +116,17 @@ struct QuestionCard: View {
             HStack(spacing: 10) {
                 Button("Submit", action: submit)
                     .buttonStyle(PrimaryButtonStyle())
-                    .disabled(!canSubmit)
+                    .disabled(!canSubmit || submitting)
                 // Multiple pending cards can be enabled at once; Return belongs
                 // only to the focused custom-answer field above.
 
                 Button("Skip") {
+                    guard !submitting else { return }
+                    submitting = true
                     onAnswer([], nil, true)
                 }
                 .buttonStyle(OutlineButtonStyle())
+                .disabled(submitting)
 
                 Spacer(minLength: 0)
             }
@@ -123,6 +137,7 @@ struct QuestionCard: View {
         // Same 720 cap as ApprovalCard: the two cards share the
         // pending area and must align when both are pending at once.
         .frame(maxWidth: 720, alignment: .leading)
+        .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.radiusMd)
                 .strokeBorder(Theme.primary, lineWidth: 2),
@@ -132,7 +147,7 @@ struct QuestionCard: View {
     /// label + optional inline " — description" (desc: muted, text-sm).
     private func optionLabel(_ option: QuestionAskedPayload.Option) -> some View {
         var text = Text(option.label)
-            .font(.system(size: 13.5))
+            .font(.system(size: Theme.textMd))
             .foregroundStyle(Theme.fg)
         if let description = option.description, !description.isEmpty {
             text = text + Text(" — \(description)")
@@ -160,7 +175,8 @@ struct QuestionCard: View {
     }
 
     private func submit() {
-        guard canSubmit else { return }
+        guard canSubmit, !submitting else { return }
+        submitting = true
         let custom = customText.trimmingCharacters(in: .whitespacesAndNewlines)
         let orderedSelection = question.options.map(\.label).filter { selected.contains($0) }
         onAnswer(orderedSelection, custom.isEmpty ? nil : custom, false)

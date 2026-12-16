@@ -85,6 +85,7 @@ struct SessionTraceView: View {
     let locateInChat: (Int, String?) -> Void
     @Binding var targetTurn: Int?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var debouncedQuery = ""
     @State private var expanded: Set<String> = []
@@ -112,24 +113,31 @@ struct SessionTraceView: View {
     }
 
     var body: some View {
-        let groups = visibleGroups
+        let rawGroups = self.groups
+        let visible = visibleGroups(from: rawGroups)
+        let totalRows = rawGroups.reduce(0) { $0 + $1.rows.count }
+        let m = computeMetrics(from: rawGroups)
+        let hits = searching ? visible.reduce(0) { $0 + $1.rows.count } : -1
         VStack(spacing: 0) {
-            toolbar
+            toolbar(metrics: m, hitCount: hits)
             Hairline(axis: .horizontal)
             if let maze = mazeStore.data, let lane = maze.lanes.first, lane.stats.steps > 0 {
                 // Turn anchors come from the unfiltered groups (TraceView.tsx
                 // inputs): searching must not shift the strip's seek targets.
-                RhythmStrip(data: maze, inputs: self.groups.map(\.inputTs).filter { $0 >= 0 }) { turn in
+                let stripInputs: [(turn: Int, ts: Double)] = rawGroups.compactMap { group in
+                    group.inputTs >= 0 ? (turn: group.turn, ts: group.inputTs) : nil
+                }
+                RhythmStrip(data: maze, inputs: stripInputs) { turn in
                     following = false
                     scrollToTurn?(turn)
                 }
                 Hairline(axis: .horizontal)
             }
-            if allRows.isEmpty {
+            if totalRows == 0 {
                 ContentUnavailableView("No trace yet", systemImage: "waveform.path",
                                        description: Text("Start a conversation and the full execution appears here."))
             } else {
-                eventList(groups)
+                eventList(visible, totalRows: totalRows)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -159,6 +167,8 @@ struct SessionTraceView: View {
             let projection = mazeStore
             let lifecycle = projection.activate()
             defer { projection.cancel(lifecycle: lifecycle) }
+            detachArbiter?.cancel()
+            detachArbiter = nil
             expanded = []
             following = true
             refreshMaze()
@@ -183,7 +193,11 @@ struct SessionTraceView: View {
             observedActivity = activity
             refreshMaze()
         }
-        .onDisappear { mazeStore.cancel() }
+        .onDisappear {
+            detachArbiter?.cancel()
+            detachArbiter = nil
+            mazeStore.cancel()
+        }
     }
 
     private func refreshMaze() {
@@ -304,10 +318,6 @@ struct SessionTraceView: View {
         return groups
     }
 
-    private var allRows: [TraceRow] {
-        groups.flatMap(\.rows)
-    }
-
     // MARK: Filtering (TraceView.tsx rowHaystack / visible)
 
     private var trimmedQuery: String {
@@ -327,27 +337,23 @@ struct SessionTraceView: View {
         return row.text.lowercased()
     }
 
-    private var visibleGroups: [TraceTurnGroup] {
-        guard searching else { return groups }
-        return groups.compactMap { group in
-            let rows = group.rows.filter { haystack($0).contains(trimmedQuery) }
+    private func visibleGroups(from rawGroups: [TraceTurnGroup]) -> [TraceTurnGroup] {
+        guard searching else { return rawGroups }
+        let q = trimmedQuery
+        return rawGroups.compactMap { group in
+            let rows = group.rows.filter { haystack($0).contains(q) }
             return rows.isEmpty ? nil : TraceTurnGroup(turn: group.turn, inputTs: group.inputTs, rows: rows)
         }
     }
 
-    private var hitCount: Int {
-        guard searching else { return -1 }
-        return visibleGroups.reduce(0) { $0 + $1.rows.count }
-    }
-
     // MARK: Metrics (.trace-metrics)
 
-    private var metrics: (turns: Int, calls: Int, duration: Double) {
+    private func computeMetrics(from rawGroups: [TraceTurnGroup]) -> (turns: Int, calls: Int, duration: Double) {
         var turns = 0
         var calls = 0
         var minTs = -1.0
         var maxTs = -1.0
-        for group in groups {
+        for group in rawGroups {
             for row in group.rows {
                 if row.kind == .user {
                     turns += 1
@@ -366,16 +372,26 @@ struct SessionTraceView: View {
         return (turns, calls, minTs >= 0 ? maxTs - minTs : -1)
     }
 
-    private var toolbar: some View {
+    private func toolbar(metrics m: (turns: Int, calls: Int, duration: Double), hitCount: Int) -> some View {
         HStack(spacing: 14) {
-            let m = metrics
             HStack(spacing: 14) {
-                Text("⏱ \(m.duration >= 0 ? mazeFormatDur(m.duration) : "—")")
-                    .help("From the first message to the latest activity")
-                Text("⚇ \(m.turns) turns")
-                Text("⌗ \(m.calls) calls")
+                HStack(spacing: 4) {
+                    Image(systemName: "clock")
+                    Text(m.duration >= 0 ? mazeFormatDur(m.duration) : "—")
+                }
+                .help("From the first message to the latest activity")
+                HStack(spacing: 4) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                    Text("\(m.turns) turns")
+                }
+                HStack(spacing: 4) {
+                    Image(systemName: "wrench")
+                    Text("\(m.calls) calls")
+                }
             }
             .font(.system(size: Theme.textXs))
+            .monospacedDigit()
+            .lineLimit(1)
             .foregroundStyle(Theme.muted)
             Spacer(minLength: 8)
             MiniSearchField(placeholder: "Search trace…", text: $query,
@@ -411,25 +427,18 @@ struct SessionTraceView: View {
                 let data = try await store.exportSessionLog()
                 let panel = NSSavePanel()
                 panel.nameFieldStringValue = "loom-session-\(store.sessionId).jsonl"
-                guard panel.runModal() == .OK, let url = panel.url else { return }
+                let response = await panel.begin()
+                guard response == .OK, let url = panel.url else { return }
                 do {
                     try data.write(to: url)
+                    ToastCenter.shared.post("Saved session log to \(url.lastPathComponent)", info: true)
                 } catch {
-                    exportError("Failed to save session log: \(error.localizedDescription)")
+                    ToastCenter.shared.post("Failed to save session log: \(error.localizedDescription)")
                 }
             } catch {
-                exportError("Failed to export session log: \(error.localizedDescription)")
+                ToastCenter.shared.post("Failed to export session log: \(error.localizedDescription)")
             }
         }
-    }
-
-    @MainActor
-    private func exportError(_ message: String) {
-        let alert = NSAlert()
-        alert.messageText = "Export failed"
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
     }
 
     // MARK: Event list (.trace-list)
@@ -438,7 +447,7 @@ struct SessionTraceView: View {
     /// can seek turns (TraceView.tsx seekTurn).
     @State private var scrollToTurn: ((Int) -> Void)?
 
-    private func eventList(_ groups: [TraceTurnGroup]) -> some View {
+    private func eventList(_ groups: [TraceTurnGroup], totalRows: Int) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -480,8 +489,12 @@ struct SessionTraceView: View {
                 if !following {
                     Button {
                         following = true
-                        withAnimation(.easeOut(duration: 0.2)) {
+                        if reduceMotion {
                             proxy.scrollTo(Self.bottomId, anchor: .bottom)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(Self.bottomId, anchor: .bottom)
+                            }
                         }
                     } label: {
                         HStack(spacing: 5) {
@@ -501,7 +514,7 @@ struct SessionTraceView: View {
                     .transition(.opacity)
                 }
             }
-            .animation(.easeInOut(duration: 0.15), value: following)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: following)
             .onAppear {
                 scrollToTurn = { turn in
                     // Turn-group ids ARE the turn numbers (turn 0 = the
@@ -537,7 +550,7 @@ struct SessionTraceView: View {
             .onChange(of: store.streamRevision) { _, _ in
                 snapToBottom(proxy)
             }
-            .onChange(of: allRows.count) { _, _ in
+            .onChange(of: totalRows) { _, _ in
                 snapToBottom(proxy)
             }
         }
@@ -596,8 +609,8 @@ struct SessionTraceView: View {
 /// painted from the maze payload; click jumps to the matching turn.
 private struct RhythmStrip: View {
     let data: MazeData
-    /// Turn input times, seconds since the first prompt.
-    let inputs: [Double]
+    /// Turn input times with their real turn numbers, seconds since the first prompt.
+    let inputs: [(turn: Int, ts: Double)]
     let onSeek: (Int) -> Void
 
     var body: some View {
@@ -623,7 +636,7 @@ private struct RhythmStrip: View {
                         return CGRect(x: x0, y: 0, width: max(x(e) - x0, 4), height: 9)
                     }
                     for input in inputs {
-                        var rect = bar(input, input + total * 0.004)
+                        var rect = bar(input.ts, input.ts + total * 0.004)
                         rect.origin.y = 2
                         ctx.fill(Path(rect), with: .color(Theme.info))
                     }
@@ -653,17 +666,17 @@ private struct RhythmStrip: View {
     /// Strip click → the turn owning that moment (TraceView.tsx onClick).
     private func seek(atX x: CGFloat, width: CGFloat) {
         let total = max(data.tmax, 1)
-        guard width > 0 else { return }
+        guard width > 0, let first = inputs.first else { return }
         let t = Double(x / width) * total
-        var turn = 0
+        var target = first.turn
         for input in inputs {
-            if input <= t {
-                turn += 1
+            if input.ts <= t {
+                target = input.turn
             } else {
                 break
             }
         }
-        onSeek(turn)
+        onSeek(target)
     }
 }
 
@@ -787,7 +800,7 @@ private struct TraceRowView: View {
     }
 
     static func firstLine(_ s: String) -> String {
-        s.components(separatedBy: "\n").first ?? ""
+        s.firstIndex(of: "\n").map { String(s[..<$0]) } ?? s
     }
 
     /// TraceView.tsx fmtMs: sub-second in ms, then formatDur.

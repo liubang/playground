@@ -38,8 +38,16 @@ private enum MarkdownCache {
         return cache
     }()
 
-    static let inline: NSCache<NSString, NSAttributedString> = {
-        let cache = NSCache<NSString, NSAttributedString>()
+    final class AttributedBox: NSObject {
+        let value: AttributedString
+
+        init(_ value: AttributedString) {
+            self.value = value
+        }
+    }
+
+    static let inline: NSCache<NSString, AttributedBox> = {
+        let cache = NSCache<NSString, AttributedBox>()
         cache.countLimit = 800
         cache.totalCostLimit = 64 * 1024 * 1024
         return cache
@@ -759,6 +767,7 @@ final class LiveInlineCache {
 /// attributes as the whole (link-reference definitions are the known
 /// exception — live-only, resolved by the sealed whole-parse).
 func stableProsePrefixSplit(_ markdown: String) -> String.Index? {
+    guard markdown.contains("\n") else { return nil }
     var split: String.Index?
     var lineStart = markdown.startIndex
     while lineStart < markdown.endIndex {
@@ -781,15 +790,14 @@ func stableProsePrefixSplit(_ markdown: String) -> String.Index? {
 func renderInlineMarkdown(_ source: String, size: CGFloat = Theme.textLg) -> AttributedString {
     let key = "\(size)|\(source)" as NSString
     if let cached = MarkdownCache.inline.object(forKey: key) {
-        return AttributedString(cached)
+        return cached.value
     }
     let rendered = parseInlineMarkdown(source, size: size)
-    let attributed = NSAttributedString(rendered)
     // Include the full key and the attributed characters. Runs and
     // attributes add overhead, so charge a conservative multiple.
-    let cost = source.utf8.count + attributed.length * 8
+    let cost = source.utf8.count + rendered.characters.count * 8
     if cost <= 64 * 1024 * 1024 {
-        MarkdownCache.inline.setObject(attributed, forKey: key, cost: cost)
+        MarkdownCache.inline.setObject(MarkdownCache.AttributedBox(rendered), forKey: key, cost: cost)
     }
     return rendered
 }
@@ -1048,7 +1056,7 @@ private struct MarkdownTableView: View {
     var body: some View {
         let numeric = numericColumns
         return HScrollFade(color: Theme.bg0) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+            Grid(alignment: .leading, horizontalSpacing: -1, verticalSpacing: -1) {
                 GridRow {
                     ForEach(0 ..< columnCount, id: \.self) { col in
                         cell(text: col < header.count ? header[col] : "", isHeader: true,
@@ -1100,6 +1108,7 @@ struct CodeBlockView: View {
 
     @State private var copied = false
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// hljs-highlighted code (same engine and code.css theme as the
     /// WebUI); plain mono text when the language is unknown or the
@@ -1123,22 +1132,23 @@ struct CodeBlockView: View {
             RoundedRectangle(cornerRadius: Theme.radiusMd)
                 .strokeBorder(Theme.bg2, lineWidth: 1),
         )
-        // WebUI pre has no chrome; copy appears on hover, top-right.
+        // Keep the language/copy pill mounted for discoverability and
+        // VoiceOver/keyboard access; brighten on hover or copy confirmation.
         .overlay(alignment: .topTrailing) {
-            if hovering {
-                Button(action: copy) {
-                    Label(copied ? "Copied" : (language ?? "Copy"),
-                          systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: Theme.textXs))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Theme.bg2, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(copied ? Theme.successText : Theme.muted)
-                .padding(6)
-                .transition(.opacity)
+            Button(action: copy) {
+                Label(copied ? "Copied" : (language ?? "Copy"),
+                      systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: Theme.textXs))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Theme.bg2, in: Capsule())
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(copied ? Theme.successText : Theme.muted)
+            .opacity(hovering || copied ? 1 : 0.55)
+            .padding(6)
+            .accessibilityLabel(copied ? "Copied" : "Copy \(language ?? "code")")
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: hovering || copied)
         }
         .onHover { hovering = $0 }
     }

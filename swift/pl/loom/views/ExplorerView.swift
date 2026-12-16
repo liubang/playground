@@ -70,8 +70,10 @@ struct ExplorerTabStrip: View {
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(store.tab == tab ? .isSelected : [])
             }
-            Spacer(minLength: 0)
-            GhostButton(size: 11, action: onClose) {
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .windowDragSurface()
+            GhostButton(size: 11, minWidth: 22, minHeight: 22, action: onClose) {
                 Image(systemName: "xmark")
             }
             .help("Close workspace panel (⌥⌘0)")
@@ -80,7 +82,6 @@ struct ExplorerTabStrip: View {
         }
         .frame(height: Theme.toolbarHeight)
         .background(Theme.bg1)
-        .windowDragSurface()
     }
 }
 
@@ -170,12 +171,11 @@ private struct ChangesListView: View {
                     .foregroundStyle(Theme.successText)
                 Text("−\(git.dels ?? 0)")
                     .foregroundStyle(Theme.errorText)
-                GhostButton(size: 10) {
+                GhostButton(size: 10, minWidth: 22, minHeight: 22) {
                     Task { await store.refreshGit() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .frame(minWidth: 22, minHeight: 20)
                 .help("Refresh")
                 .accessibilityLabel("Refresh changes")
             }
@@ -268,7 +268,7 @@ private struct FilesListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ExplorerSearchField(text: $store.searchQuery)
+            MiniSearchField(placeholder: "Search files", text: $store.searchQuery, width: nil)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
             Hairline(axis: .horizontal)
@@ -308,6 +308,13 @@ private struct FilesListView: View {
                     .padding(.vertical, 4)
                 }
             }
+        } else if let error = store.rootError {
+            ExplorerPlaceholder(
+                systemImage: "exclamationmark.triangle",
+                title: "Could not load files",
+                detail: error,
+                retryAction: { store.loadDir("") },
+            )
         } else {
             ProgressView()
                 .controlSize(.small)
@@ -319,7 +326,11 @@ private struct FilesListView: View {
 
     @ViewBuilder
     private var searchResultsList: some View {
-        if store.searchResults.isEmpty, !store.searching {
+        if store.searching, store.searchResults.isEmpty {
+            ProgressView()
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if store.searchResults.isEmpty {
             ExplorerPlaceholder(
                 systemImage: "magnifyingglass", title: "No matches",
                 detail: store.searchQuery,
@@ -387,7 +398,7 @@ private struct TreeRow: View {
                         .frame(width: 10, height: 10)
                 }
             }
-            .padding(.leading, 4 + CGFloat(node.depth) * 13)
+            .padding(.leading, 4 + CGFloat(min(node.depth, 10)) * 13)
             .padding(.trailing, 6)
             .frame(height: 25)
             .contentShape(Rectangle())
@@ -457,42 +468,6 @@ private struct SearchResultRow: View {
     }
 }
 
-/// The files-tab search box: MiniSearchField styling, but fluid width
-/// (the panel is user-resizable, so a fixed-width field would drift).
-private struct ExplorerSearchField: View {
-    @Binding var text: String
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 10))
-                .foregroundStyle(Theme.muted)
-            TextField("Search files", text: $text)
-                .textFieldStyle(.plain)
-                .font(.system(size: Theme.textXs))
-                .foregroundStyle(Theme.fg)
-                .focused($focused)
-            if !text.isEmpty {
-                Button { text = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.muted)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusSm)
-                .strokeBorder(focused ? Theme.primary : Theme.bg2, lineWidth: 1),
-        )
-    }
-}
-
 // MARK: - Diff detail (drill-down)
 
 private struct ExplorerDiffDetail: View {
@@ -558,15 +533,13 @@ private struct ExplorerDiffDetail: View {
             .padding(.horizontal, 12)
             .frame(height: 26)
             Hairline(axis: .horizontal)
-            ScrollView(.horizontal, showsIndicators: false) {
-                ScrollView(.vertical) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(parsed.lines.indices, id: \.self) { index in
-                            DiffLineView(line: parsed.lines[index])
-                        }
+            ScrollView([.horizontal, .vertical]) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(parsed.lines.indices, id: \.self) { index in
+                        DiffLineView(line: parsed.lines[index])
                     }
-                    .padding(.vertical, 6)
                 }
+                .padding(.vertical, 6)
             }
         }
     }
@@ -609,14 +582,13 @@ private struct ExplorerPreviewDetail: View {
                         .foregroundStyle(Theme.muted)
                         .fixedSize()
                 }
-                GhostButton(size: 11) {
+                GhostButton(size: 11, minWidth: 22, minHeight: 22) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(path, forType: .string)
                     ToastCenter.shared.post("Path copied", info: true)
                 } label: {
                     Image(systemName: "doc.on.doc")
                 }
-                .frame(minWidth: 24, minHeight: 22)
                 .help("Copy workspace-relative path")
                 .accessibilityLabel("Copy path")
             }
@@ -703,17 +675,15 @@ private struct ExplorerPreviewDetail: View {
                         .padding(.vertical, 10)
                 }
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    ScrollView(.vertical) {
-                        Text(PreviewHighlight.attributed(
-                            preview.content ?? "", path: preview.path,
-                        ))
-                        .textSelection(.enabled)
-                        .lineSpacing(4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                    }
+                ScrollView([.horizontal, .vertical]) {
+                    Text(PreviewHighlight.attributed(
+                        preview.content ?? "", path: preview.path,
+                    ))
+                    .textSelection(.enabled)
+                    .lineSpacing(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
                 }
             }
         }
@@ -770,10 +740,9 @@ private struct ExplorerDetailHeader<Trailing: View>: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            GhostButton(size: 12, action: onBack) {
+            GhostButton(size: 12, minWidth: 22, minHeight: 22, action: onBack) {
                 Image(systemName: "chevron.left")
             }
-            .frame(minWidth: 26, minHeight: 24)
             .help("Back")
             .accessibilityLabel("Back")
             VStack(alignment: .leading, spacing: 0) {
@@ -788,6 +757,7 @@ private struct ExplorerDetailHeader<Trailing: View>: View {
                     .lineLimit(1)
                     .truncationMode(.head)
             }
+            .layoutPriority(1)
             Spacer(minLength: 6)
             trailing
         }
@@ -819,11 +789,18 @@ private struct ExplorerPlaceholder: View {
     let systemImage: String
     let title: String
     var detail: String?
+    var retryAction: (() -> Void)?
 
-    init(systemImage: String, title: String, detail: String? = nil) {
+    init(
+        systemImage: String,
+        title: String,
+        detail: String? = nil,
+        retryAction: (() -> Void)? = nil,
+    ) {
         self.systemImage = systemImage
         self.title = title
         self.detail = detail
+        self.retryAction = retryAction
     }
 
     var body: some View {
@@ -840,6 +817,10 @@ private struct ExplorerPlaceholder: View {
                     .foregroundStyle(Theme.muted.opacity(0.7))
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
+            }
+            if let retryAction {
+                MazeButton(title: "Retry", systemImage: "arrow.clockwise", action: retryAction)
+                    .padding(.top, 4)
             }
         }
         .padding(24)

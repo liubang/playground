@@ -76,7 +76,7 @@ struct ComposerView: View {
 
             if let plan = store.plan, !plan.items.isEmpty {
                 PlanPanel(plan: plan)
-                    .id("\(store.planIdentity.uuidString):\(([plan.title ?? ""] + plan.items.map(\.goal)).joined(separator: "\u{1f}"))")
+                    .id(store.planIdentity)
                     .frame(maxWidth: Theme.contentWidth)
                     .frame(maxWidth: .infinity)
                     .padding(.bottom, 6)
@@ -182,37 +182,32 @@ struct ComposerView: View {
                 color: editorFocused ? Theme.primary.opacity(0.08) : .clear,
                 radius: editorFocused ? 10 : 0,
             )
-            .animation(.easeInOut(duration: 0.18), value: editorFocused)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: editorFocused)
             // composer.css .composer-box: max-width --content-width, margin
             // 0 auto — the box shares the transcript's column clamp.
             .frame(maxWidth: Theme.contentWidth)
+            .overlay(alignment: .bottomTrailing) {
+                if gaugeCardShown, store.occupancyFraction != nil {
+                    // Anchored to the 840pt composer box's bottom-trailing so
+                    // it stays aligned above CtxGauge on wide windows (10 bar
+                    // padding + 32 send + 8 spacing = 50pt trailing) and never
+                    // gets clipped by the statusbar below. Hit-testing stays
+                    // off so the insert transition cannot retrigger hover.
+                    GaugeDetailCard(facts: gaugeFacts)
+                        .accessibilityHidden(true)
+                        .padding(.trailing, 50)
+                        .padding(.bottom, 46)
+                        .allowsHitTesting(false)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: gaugeCardShown)
             .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, Theme.conversationGutter)
         .padding(.top, 12)
         .padding(.bottom, 14)
         .background(Theme.bg0)
-        .overlay(alignment: .bottomTrailing) {
-            if gaugeCardShown, store.occupancyFraction != nil {
-                // Anchored to the COMPOSER's bottom-trailing, not the
-                // 32px gauge: it floats just above the composer bar,
-                // trailing edge aligned with the gauge's (20 outer +
-                // 6 box + 10 bar padding + 32 send + 8 spacing), and
-                // stays entirely inside the composer's own bounds —
-                // so the statusbar (a later sibling painting an
-                // opaque bg over whatever sticks out) can never clip
-                // it. Purely presentational: hit-testing off, or the
-                // insert transition sweeping the gauge would retrigger
-                // the hover and flap.
-                GaugeDetailCard(facts: gaugeFacts)
-                    .accessibilityHidden(true)
-                    .padding(.trailing, 76)
-                    .padding(.bottom, 46)
-                    .allowsHitTesting(false)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-        }
-        .animation(.easeInOut(duration: 0.12), value: gaugeCardShown)
         .onAppear { focusToken += 1 }
         .onChange(of: store.composerFocusRequest) { _, _ in focusToken += 1 }
         .onChange(of: store.pendingSteers.isEmpty) { _, empty in
@@ -230,13 +225,13 @@ struct ComposerView: View {
     private var steerQueue: some View {
         VStack(spacing: 0) {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                     steerQueueExpanded.toggle()
                 }
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "arrow.turn.down.right")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: Theme.textSm, weight: .semibold))
                         .foregroundStyle(Theme.primary)
                         .frame(width: 16)
 
@@ -365,13 +360,13 @@ struct ComposerView: View {
                 Task { await store.cancel() }
             } label: {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.textXs))
                     .foregroundStyle(Theme.onAccent)
                     .frame(width: 32, height: 32)
                     .background(Theme.error, in: Circle())
             }
             .buttonStyle(.plain)
-            .keyboardShortcut(.escape, modifiers: [])
+            .keyboardShortcut(ConfirmCenter.shared.current == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
             .help("Stop the current turn (⎋)")
             .accessibilityLabel("Stop the current turn")
         } else {
@@ -392,7 +387,7 @@ struct ComposerView: View {
             .buttonStyle(.plain)
             .onHover { sendHovered = $0 }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: canSend)
-            .animation(.easeInOut(duration: 0.12), value: sendHovered)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: sendHovered)
             .disabled(!canSend)
             .keyboardShortcut(.return, modifiers: .command)
             .help("Send (Return — ⇧Return for a newline)")
@@ -417,20 +412,25 @@ struct ComposerView: View {
                 isActive: false,
                 help: "Switch model (current: \(currentModelRef))",
             ) { close in
-                ForEach(models, id: \.self) { model in
-                    let ref = "\(model.provider)/\(model.name)"
-                    PickerMenuItem(
-                        // Always qualify with the provider: a bare name hides
-                        // ownership, and conditional qualification flips form
-                        // whenever a duplicate name appears or disappears.
-                        title: "\(model.provider) / \(model.name)",
-                        detail: model.contextWindow.map { formatContextWindow($0) },
-                        isCurrent: ref == currentModelRef,
-                    ) {
-                        close()
-                        Task { await store.pickModel(ref) }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(models, id: \.self) { model in
+                            let ref = "\(model.provider)/\(model.name)"
+                            PickerMenuItem(
+                                // Always qualify with the provider: a bare name hides
+                                // ownership, and conditional qualification flips form
+                                // whenever a duplicate name appears or disappears.
+                                title: "\(model.provider) / \(model.name)",
+                                detail: model.contextWindow.map { formatContextWindow($0) },
+                                isCurrent: ref == currentModelRef,
+                            ) {
+                                close()
+                                Task { await store.pickModel(ref) }
+                            }
+                        }
                     }
                 }
+                .frame(maxHeight: 320)
             }
         }
     }
@@ -465,6 +465,7 @@ struct ComposerView: View {
                 ? nil
                 : (ApprovalOption(rawValue: store.approvalMode)?.short ?? store.approvalMode),
             isWarn: store.approvalMode != "on-request",
+            maxPopoverWidth: 320,
             help: "Switch approval baseline (workspace-level; takes effect next turn)",
         ) { close in
             ForEach(ApprovalOption.all, id: \.rawValue) { option in
@@ -597,6 +598,7 @@ private struct PickerCapsule<Content: View>: View {
     var isActive = false
     var isOn = false
     var isWarn = false
+    var maxPopoverWidth: CGFloat?
     var help: String
     @ViewBuilder var content: (_ close: @escaping () -> Void) -> Content
 
@@ -610,11 +612,13 @@ private struct PickerCapsule<Content: View>: View {
             HStack(spacing: 4) {
                 if let icon {
                     Image(systemName: icon)
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.textXs))
                 }
                 if let label {
                     Text(label)
                         .font(.system(size: Theme.textSm, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8))
                         .foregroundStyle(Theme.muted)
@@ -647,7 +651,7 @@ private struct PickerCapsule<Content: View>: View {
                 content { open = false }
             }
             .padding(6)
-            .frame(minWidth: 220, alignment: .leading)
+            .frame(minWidth: 220, maxWidth: maxPopoverWidth, alignment: .leading)
             .background(Theme.bg1)
             .presentationCompactAdaptation(.popover)
         }
@@ -688,7 +692,7 @@ private struct PickerMenuItem: View {
                     Spacer()
                     if let detail {
                         Text(detail)
-                            .font(.system(size: 11))
+                            .font(.system(size: Theme.textXs))
                             .foregroundStyle(Theme.hint)
                     }
                     Image(systemName: "checkmark")
@@ -698,7 +702,7 @@ private struct PickerMenuItem: View {
                 }
                 if let desc {
                     Text(desc)
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.textXs))
                         .foregroundStyle(Theme.hint)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -749,6 +753,7 @@ struct PlanPanel: View {
     /// Panel birth / completion: the base of the "total" line.
     @State private var startedAt = Date()
     @State private var finishedAt: Date?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var items: [PlanPayload.Item] {
         plan.items
@@ -805,8 +810,8 @@ struct PlanPanel: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: expanded ? Theme.radiusLg : Theme.radiusMd))
                 .opacity(retiring ? 0 : 1)
-                .offset(y: retiring ? 3 : 0)
-                .animation(.easeInOut(duration: 0.3), value: retiring)
+                .offset(y: retiring && !reduceMotion ? 3 : 0)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: retiring)
             }
         }
         .onAppear {
@@ -820,7 +825,7 @@ struct PlanPanel: View {
         .onChange(of: allDone) { _, done in
             if done {
                 finishedAt = Date()
-                withAnimation(.easeInOut(duration: 0.18)) { expanded = false }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { expanded = false }
             }
             updateRetirement()
         }
@@ -833,7 +838,7 @@ struct PlanPanel: View {
                 flashTask = Task {
                     try? await Task.sleep(for: .milliseconds(120))
                     guard !Task.isCancelled else { return }
-                    withAnimation(.easeOut(duration: 0.7)) { flashedStep = nil }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.7)) { flashedStep = nil }
                 }
             }
             updateRetirement()
@@ -876,7 +881,7 @@ struct PlanPanel: View {
 
     private var headerRow: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { expanded.toggle() }
         } label: {
             HStack(spacing: 10) {
                 PlanStepNode(status: allDone ? "done" : currentIndex != nil ? "in_progress" : "todo")
@@ -920,7 +925,7 @@ struct PlanPanel: View {
                 autoCollapseTask?.cancel() // reading the plan: don't fold it away
             }
         }
-        .animation(.easeInOut(duration: 0.18), value: currentIndex)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: currentIndex)
         .accessibilityLabel("\(headerText), \(doneCount) of \(items.count) steps complete")
         .accessibilityHint(expanded ? "Collapse plan" : "Show plan steps")
     }
@@ -964,7 +969,7 @@ struct PlanPanel: View {
                 .id(index)
             }
         }
-        .animation(.easeOut(duration: 0.5), value: flashedStep)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.5), value: flashedStep)
         .background(alignment: .topLeading) {
             // Trunk stitching the header node to the first row, colored by
             // the progress INTO step 1. The 7pt above the list top reaches
@@ -1011,7 +1016,7 @@ struct PlanPanel: View {
             do {
                 try await Task.sleep(for: .seconds(6))
                 guard !Task.isCancelled, !hovered, !allDone else { return }
-                withAnimation(.easeInOut(duration: 0.22)) { expanded = false }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { expanded = false }
             } catch {
                 // Toggled or hovered first: the user owns the state now.
             }
@@ -1054,6 +1059,7 @@ private struct PlanStepNode: View {
     var base: Color?
 
     @State private var breathing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -1072,13 +1078,13 @@ private struct PlanStepNode: View {
                 Circle()
                     .fill(Theme.primary)
                     .frame(width: 6, height: 6)
-                    .scaleEffect(breathing ? 1.25 : 0.8)
-                    .opacity(breathing ? 1 : 0.55)
+                    .scaleEffect(reduceMotion ? 1 : (breathing ? 1.25 : 0.8))
+                    .opacity(reduceMotion ? 1 : (breathing ? 1 : 0.55))
             default:
                 Circle().strokeBorder(Theme.muted.opacity(0.42), lineWidth: 1)
             }
         }
-        .animation(.spring(duration: 0.34, bounce: 0.45), value: status)
+        .animation(reduceMotion ? nil : .spring(duration: 0.34, bounce: 0.45), value: status)
         .onAppear { startBreathing(if: status) }
         .onChange(of: status) { _, new in
             if new == "in_progress" {
@@ -1090,7 +1096,7 @@ private struct PlanStepNode: View {
     }
 
     private func startBreathing(if status: String) {
-        guard status == "in_progress", !breathing else { return }
+        guard !reduceMotion, status == "in_progress", !breathing else { return }
         withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
             breathing = true
         }
@@ -1193,6 +1199,7 @@ struct CtxGauge: View {
     /// cap at these trims renders as a stray floating DOT instead
     /// (a loading-artifact look, not information).
     private static let tickCeiling = 0.06
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -1211,7 +1218,7 @@ struct CtxGauge: View {
                         lineCap: fraction < Self.tickCeiling ? .butt : .round,
                     ))
                     .rotationEffect(.degrees(-90))
-                    .animation(.easeOut(duration: 0.35), value: fraction)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: fraction)
             }
             if fraction >= Self.showPercent {
                 Text("\(Int(fraction * 100))%")
