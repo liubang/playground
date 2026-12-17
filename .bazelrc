@@ -44,6 +44,12 @@ build --//cpp:asan=True
 build:release --compilation_mode=opt
 build:release --//cpp:asan=False
 
+# brpc profiling (/pprof/profile, /pprof/heap): links gperftools tcmalloc +
+# cpu profiler. Mutually exclusive with ASan, so opt builds with asan off.
+build:profiler --compilation_mode=opt
+build:profiler --//cpp:profiler=True
+build:profiler --//cpp:asan=False
+
 # for llvm
 build:llvm --repo_env=CC=/opt/app/llvm/bin/clang
 build:llvm --repo_env=CXX=/opt/app/llvm/bin/clang++

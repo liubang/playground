@@ -27,10 +27,10 @@ outgoing edge transition on the wrapped executable target.
 
 def _opt_transition_impl(settings, attr):
     _ = settings  # unused
-    _ = attr  # unused
     return {
         "//command_line_option:compilation_mode": "opt",
         "//cpp:asan": False,
+        "//cpp:profiler": attr.profiler,
     }
 
 _opt_transition = transition(
@@ -39,6 +39,7 @@ _opt_transition = transition(
     outputs = [
         "//command_line_option:compilation_mode",
         "//cpp:asan",
+        "//cpp:profiler",
     ],
 )
 
@@ -63,6 +64,12 @@ opt_binary = rule(
             mandatory = True,
         ),
         "output_name": attr.string(mandatory = True),
+        "profiler": attr.bool(
+            default = True,
+            doc = "Link gperftools tcmalloc + cpu profiler into the wrapped " +
+                  "binary so brpc's /pprof/{profile,heap} builtin services work.",
+        ),
     },
-    doc = "Re-exposes an executable built with -c opt and //cpp:asan=False.",
+    doc = "Re-exposes an executable built with -c opt, //cpp:asan=False and " +
+          "(by default) //cpp:profiler=True.",
 )

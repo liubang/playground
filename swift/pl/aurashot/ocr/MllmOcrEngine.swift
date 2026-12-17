@@ -293,10 +293,20 @@ final class MllmServerClient: @unchecked Sendable {
         // redirected to a SEPARATE file for stray non-sink writes (abort
         // messages and such) — sharing one path from two independent
         // writers without O_APPEND would corrupt the log.
-        let logURL = URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/Application Support/AuraShot/\(logName).log")
-        let errURL = logURL.deletingLastPathComponent()
-            .appendingPathComponent("\(logName).err.log")
+        let home = NSHomeDirectory()
+        let supportDir = URL(fileURLWithPath: home)
+            .appendingPathComponent("Library/Application Support/AuraShot")
+        let logURL = supportDir.appendingPathComponent("\(logName).log")
+        let errURL = supportDir.appendingPathComponent("\(logName).err.log")
+        // brpc writes collected profiles under ./rpc_data/profiling by
+        // default; a LaunchServices-launched GUI app's cwd is not
+        // writable, so move it under Library/Caches. NOTE: the path MUST
+        // NOT contain spaces — brpc builds its pprof shell command by
+        // plain string concatenation (hotspots_service.cpp:505, no
+        // quoting), and "Application Support" would split the profile
+        // path in half (".../Application: stat ... no such file").
+        let profilingDir = URL(fileURLWithPath: home)
+            .appendingPathComponent("Library/Caches/AuraShot/profiling")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binary)
         proc.arguments = [
@@ -307,7 +317,47 @@ final class MllmServerClient: @unchecked Sendable {
             "--listen", "127.0.0.1",
             "--port", String(port),
             "--log_file", logURL.path,
+            "--rpc_profiling_dir", profilingDir.path,
         ]
+        // The bundled mllm_server is built with gperftools (brpc's
+        // /pprof/profile + /pprof/heap + /hotspots/*). Heap sampling is off
+        // unless TCMALLOC_SAMPLE_PARAMETER is set (512 KiB, brpc's recommended
+        // value); the overhead is negligible and keeps the heap profiler usable.
+        var env = ProcessInfo.processInfo.environment
+        if env["TCMALLOC_SAMPLE_PARAMETER"] == nil {
+            env["TCMALLOC_SAMPLE_PARAMETER"] = "524288"
+        }
+        // On macOS brpc's /hotspots/{cpu,heap} HTML pages shell out to the
+        // standalone google/pprof binary and refuse to run without
+        // GOOGLE_PPROF_BINARY_PATH; the raw /pprof/* endpoints don't need it.
+        // LaunchServices hands the app a minimal environment, so probe the
+        // usual install locations. pprof also spawns llvm-symbolizer/addr2line
+        // via PATH, which is equally minimal — widen it with the same dirs.
+        let pprofPath = env["GOOGLE_PPROF_BINARY_PATH"] ?? ""
+        if pprofPath.isEmpty || !FileManager.default.isExecutableFile(atPath: pprofPath) {
+            let candidates = [
+                "\(home)/.go/bin/pprof",
+                "/opt/homebrew/bin/pprof",
+                "/usr/local/bin/pprof",
+            ]
+            if let found = candidates.first(where: {
+                FileManager.default.isExecutableFile(atPath: $0)
+            }) {
+                env["GOOGLE_PPROF_BINARY_PATH"] = found
+            }
+        }
+        let extraDirs = [
+            "\(home)/.go/bin",
+            "/opt/homebrew/opt/llvm/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+        let currentPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        var seenDirs = Set<String>()
+        let pathDirs = (currentPath.split(separator: ":").map(String.init) + extraDirs)
+            .filter { seenDirs.insert($0).inserted }
+        env["PATH"] = pathDirs.joined(separator: ":")
+        proc.environment = env
         FileManager.default.createFile(atPath: errURL.path, contents: nil)
         if let errHandle = try? FileHandle(forWritingTo: errURL) {
             errHandle.seekToEndOfFile()

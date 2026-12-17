@@ -18,7 +18,15 @@
 load("@protobuf//bazel:proto_library.bzl", "proto_library")
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("@rules_proto_grpc_cpp//:defs.bzl", "cpp_proto_library")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS", "TEST_COPTS")
+load(
+    "//cpp:copts/configure_copts.bzl",
+    "COPTS",
+    "LINKOPTS",
+    "PROFILER_COPTS",
+    "PROFILER_DEFINES",
+    "PROFILER_DEPS",
+    "TEST_COPTS",
+)
 
 package(default_visibility = ["//visibility:public"])
 
@@ -82,7 +90,8 @@ cc_library(
 cc_binary(
     name = "mllm_server",
     srcs = ["server_main.cpp"],
-    copts = COPTS,
+    copts = COPTS + PROFILER_COPTS,
+    defines = PROFILER_DEFINES,
     linkopts = LINKOPTS,
     deps = [
         ":http_service",
@@ -90,7 +99,7 @@ cc_binary(
         "//cpp/pl/mllm/engine",
         "@brpc",
         "@gflags",
-    ],
+    ] + PROFILER_DEPS,
 )
 
 cc_test(

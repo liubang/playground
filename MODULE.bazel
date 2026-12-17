@@ -166,6 +166,11 @@ archive_override(
     urls = ["https://github.com/apache/brpc/archive/refs/tags/1.18.0.tar.gz"],
 )
 
+# gperftools (tcmalloc + cpu profiler): backs brpc's /pprof/profile and
+# /pprof/heap builtin services. Opt-in via `--config=profiler` (see .bazelrc);
+# it is mutually exclusive with ASan.
+bazel_dep(name = "gperftools", version = "2.18.1")
+
 # braft (Raft consensus library based on brpc)
 bazel_dep(name = "braft", version = "1.1.2")
 archive_override(

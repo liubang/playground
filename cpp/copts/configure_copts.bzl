@@ -44,3 +44,26 @@ TEST_COPTS = select({
     "//cpp:gcc_compiler": GCC_TEST_FLAGS,
     "//conditions:default": GCC_TEST_FLAGS,
 })
+
+# brpc CPU/heap profiler support (enabled by `--config=profiler`, which also
+# turns ASan off). brpc requires BRPC_ENABLE_CPU_PROFILER in the translation
+# units that include brpc/server.h or brpc/channel.h; tcmalloc and the
+# gperftools cpu profiler are linked together (brpc docs/cn/{cpu,heap}_profiler.md).
+PROFILER_DEFINES = select({
+    "//cpp:profiler_enabled": ["BRPC_ENABLE_CPU_PROFILER"],
+    "//conditions:default": [],
+})
+
+# Frame pointers keep profiler stack traces complete in optimized builds.
+PROFILER_COPTS = select({
+    "//cpp:profiler_enabled": ["-fno-omit-frame-pointer"],
+    "//conditions:default": [],
+})
+
+PROFILER_DEPS = select({
+    "//cpp:profiler_enabled": [
+        "@gperftools//:tcmalloc",
+        "@gperftools//:cpu_profiler",
+    ],
+    "//conditions:default": [],
+})

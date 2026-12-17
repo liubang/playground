@@ -29,6 +29,24 @@ config_setting(
     visibility = [":__subpackages__"],
 )
 
+# Links gperftools tcmalloc + cpu profiler and defines BRPC_ENABLE_CPU_PROFILER
+# so brpc's /pprof/profile and /pprof/heap builtin services work. tcmalloc
+# replaces malloc, so it cannot be combined with ASan.
+bool_flag(
+    name = "profiler",
+    build_setting_default = False,
+    visibility = [":__subpackages__"],
+)
+
+config_setting(
+    name = "profiler_enabled",
+    flag_values = {
+        ":profiler": "True",
+        ":asan": "False",
+    },
+    visibility = [":__subpackages__"],
+)
+
 config_setting(
     name = "clang_compiler",
     flag_values = {

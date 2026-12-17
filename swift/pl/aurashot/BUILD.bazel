@@ -62,7 +62,10 @@ filegroup(
 # The OCR engine, bundled into Contents/Resources (spawned per OCR
 # session; see swift/pl/aurashot/ocr/MllmOcrEngine.swift). Wrapped in
 # opt_binary: the repo's default C++ config is debug+ASan, and a bundled
-# inference engine must always be a release build. Model GGUFs are NOT
+# inference engine must always be a release build. opt_binary also
+# enables //cpp:profiler by default, so the bundled binary exposes brpc's
+# /pprof/profile and /pprof/heap builtin services (the engine sets
+# TCMALLOC_SAMPLE_PARAMETER when spawning it). Model GGUFs are NOT
 # bundled (multi-GB); they stay under the configured model directory.
 opt_binary(
     name = "mllm_server_bundled",
