@@ -465,3 +465,109 @@ final class AutoSnapPolicyTests: XCTestCase {
         XCTAssertEqual(policy.descend(at: CGPoint(x: 100, y: 100))?.name, "Small")
     }
 }
+
+/// Profiling output sweeper: brpc never deletes its /hotspots/* dumps, so
+/// AuraShot prunes them by age while always keeping the newest few.
+final class ProfilingStorageTests: XCTestCase {
+    private var root: URL!
+
+    override func setUpWithError() throws {
+        root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("aurashot-profiling-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    /// Creates a fake profile pair (`<stamp>.cpu` file + `.cache` dir) and
+    /// stamps both with `date` as their modification time.
+    private func makeProfile(in dir: URL, stamp: String, date: Date) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let profile = dir.appendingPathComponent("\(stamp).cpu")
+        let cache = dir.appendingPathComponent("\(stamp).cpu.cache")
+        fm.createFile(atPath: profile.path, contents: Data("profile".utf8))
+        try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+        fm.createFile(atPath: cache.appendingPathComponent("cache.dot").path, contents: Data("dot".utf8))
+        try fm.setAttributes([.modificationDate: date], ofItemAtPath: profile.path)
+        try fm.setAttributes([.modificationDate: date], ofItemAtPath: cache.path)
+    }
+
+    private func exists(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func testKeepsNewestProfilesAndDeletesOldOnes() throws {
+        let dir = root.appendingPathComponent("checksum1")
+        let now = Date()
+        // 8 profiles: stamps 100001..100008, 1 minute apart, one hour old.
+        // 3 of them are older than the 7-day retention window.
+        for i in 1...8 {
+            let stamp = String(format: "20261201.1000%02d", i)
+            let age: TimeInterval = i <= 3 ? 30 * 24 * 3600 : 3600
+            try makeProfile(in: dir, stamp: stamp, date: now.addingTimeInterval(-age))
+        }
+        // Files brpc writes at the root (pprof.pl) must never be touched.
+        let pprof = root.appendingPathComponent("pprof.pl")
+        FileManager.default.createFile(atPath: pprof.path, contents: Data())
+
+        ProfilingStorage.prune(
+            in: root,
+            retention: 7 * 24 * 3600,
+            keepNewest: 5,
+            now: now,
+        )
+
+        for i in 4...8 {
+            let stamp = String(format: "20261201.1000%02d", i)
+            XCTAssertTrue(exists(dir.appendingPathComponent("\(stamp).cpu")), "kept \(stamp)")
+            XCTAssertTrue(exists(dir.appendingPathComponent("\(stamp).cpu.cache")), "kept \(stamp) cache")
+        }
+        for i in 1...3 {
+            let stamp = String(format: "20261201.1000%02d", i)
+            XCTAssertFalse(exists(dir.appendingPathComponent("\(stamp).cpu")), "pruned \(stamp)")
+            XCTAssertFalse(exists(dir.appendingPathComponent("\(stamp).cpu.cache")), "pruned \(stamp) cache")
+        }
+        XCTAssertTrue(exists(pprof))
+    }
+
+    func testRecentProfilesBeyondNewestAreKept() throws {
+        let dir = root.appendingPathComponent("checksum1")
+        let now = Date()
+        // All 8 within retention: newest 5 are kept by count, the other 3
+        // by age — nothing may be deleted.
+        for i in 1...8 {
+            let stamp = String(format: "20261201.1000%02d", i)
+            try makeProfile(in: dir, stamp: stamp, date: now.addingTimeInterval(-3600))
+        }
+
+        ProfilingStorage.prune(in: root, retention: 7 * 24 * 3600, keepNewest: 5, now: now)
+
+        for i in 1...8 {
+            let stamp = String(format: "20261201.1000%02d", i)
+            XCTAssertTrue(exists(dir.appendingPathComponent("\(stamp).cpu")), "kept \(stamp)")
+            XCTAssertTrue(exists(dir.appendingPathComponent("\(stamp).cpu.cache")), "kept \(stamp)")
+        }
+    }
+
+    func testEmptiedChecksumDirectoryIsRemoved() throws {
+        let dir = root.appendingPathComponent("checksum1")
+        let now = Date()
+        // 6 old profiles, keepNewest=5: one profile (2 entries) is deleted,
+        // but 5 remain, so the directory survives.
+        for i in 1...6 {
+            let stamp = String(format: "20261201.1000%02d", i)
+            try makeProfile(in: dir, stamp: stamp, date: now.addingTimeInterval(-30 * 24 * 3600))
+        }
+        ProfilingStorage.prune(in: root, retention: 7 * 24 * 3600, keepNewest: 5, now: now)
+        XCTAssertTrue(exists(dir), "directory with kept profiles survives")
+
+        // keepNewest=0 and everything stale → all entries pruned → dir gone.
+        let staleDir = root.appendingPathComponent("checksum2")
+        try makeProfile(in: staleDir, stamp: "20261201.100001", date: now.addingTimeInterval(-30 * 24 * 3600))
+        ProfilingStorage.prune(in: root, retention: 7 * 24 * 3600, keepNewest: 0, now: now)
+        XCTAssertFalse(exists(staleDir), "empty checksum dir is removed")
+    }
+}

@@ -24,6 +24,105 @@ enum OcrError: LocalizedError {
     }
 }
 
+/// Lifecycle of the brpc profiling output directory (--rpc_profiling_dir).
+///
+/// Every /hotspots/* or /pprof/* request drops a new `<timestamp>.{cpu,heap}`
+/// file plus a `<timestamp>.{cpu,heap}.cache` directory under a per-binary
+/// checksum subdir, and brpc never removes them. Sweep them here: keep the
+/// newest few profiles unconditionally and drop anything older than the
+/// retention window, both on launch and every few hours while running.
+enum ProfilingStorage {
+    /// Retention window for old profiles.
+    static let retention: TimeInterval = 7 * 24 * 60 * 60
+    /// Newest profiles always kept regardless of age.
+    static let keepNewest = 5
+    /// How often the running app sweeps the directory.
+    static let sweepInterval: TimeInterval = 6 * 60 * 60
+
+    static var defaultDirectory: URL {
+        URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Caches/AuraShot/profiling")
+    }
+
+    static func startPeriodicCleanup() {
+        _ = scheduler
+    }
+
+    /// Static-lazy: initialized once, thread-safe, the timer self-retains
+    /// through this property for the lifetime of the process.
+    private static let scheduler: DispatchSourceTimer = {
+        // Immediate first sweep runs on the timer's own queue, not in init.
+        sweepNow()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(
+            deadline: .now() + sweepInterval,
+            repeating: sweepInterval,
+            leeway: .seconds(300),
+        )
+        timer.setEventHandler { sweepNow() }
+        timer.resume()
+        return timer
+    }()
+
+    static func sweepNow() {
+        prune(in: defaultDirectory, retention: retention, keepNewest: keepNewest, now: Date())
+    }
+
+    /// Prunes `root`: for each immediate subdirectory (one per binary
+    /// checksum), sort entries by name — brpc timestamps make the name
+    /// order chronological — keep the newest `keepNewest` profiles (a
+    /// profile is the `.cpu`/`.heap` file plus its `.cache` sibling), and
+    /// delete anything else older than `now - retention`. Emptied
+    /// checksum directories are removed too.
+    static func prune(
+        in root: URL,
+        retention: TimeInterval = ProfilingStorage.retention,
+        keepNewest: Int = ProfilingStorage.keepNewest,
+        now: Date = Date(),
+    ) {
+        let fm = FileManager.default
+        let cutoff = now.addingTimeInterval(-retention)
+        guard let subdirs = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [],
+        ) else {
+            return
+        }
+        for dir in subdirs {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  let entries = try? fm.contentsOfDirectory(
+                      at: dir,
+                      includingPropertiesForKeys: [.contentModificationDateKey],
+                      options: [],
+                  )
+            else { continue }
+            let sorted = entries.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            var keptBases = Set<String>()
+            for entry in sorted.reversed() {
+                let name = entry.lastPathComponent
+                let base = name.hasSuffix(".cache")
+                    ? String(name.dropLast(".cache".count))
+                    : name
+                if keptBases.count < keepNewest || keptBases.contains(base) {
+                    if keptBases.count < keepNewest {
+                        keptBases.insert(base)
+                    }
+                    continue
+                }
+                let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey])
+                    .contentModificationDate) ?? .distantPast
+                if modified < cutoff {
+                    try? fm.removeItem(at: entry)
+                }
+            }
+            if (try? fm.contentsOfDirectory(atPath: dir.path))?.isEmpty == true {
+                try? fm.removeItem(at: dir)
+            }
+        }
+    }
+}
+
 /// Supervised mllm_server (cpp/pl/mllm/server) child process + HTTP client.
 ///
 /// The server keeps the model warm across requests: the one-shot CLI pays
@@ -105,6 +204,10 @@ final class MllmServerClient: @unchecked Sendable {
         self.logName = logName
         self.contextSize = contextSize
         baseURL = URL(string: "http://127.0.0.1:\(port)")!
+        // Profiles written by /hotspots/* accumulate under
+        // ~/Library/Caches/AuraShot/profiling and nothing else prunes
+        // them; sweep once now and then periodically while running.
+        ProfilingStorage.startPeriodicCleanup()
         // Don't orphan the daemon when the app quits.
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -305,8 +408,7 @@ final class MllmServerClient: @unchecked Sendable {
         // plain string concatenation (hotspots_service.cpp:505, no
         // quoting), and "Application Support" would split the profile
         // path in half (".../Application: stat ... no such file").
-        let profilingDir = URL(fileURLWithPath: home)
-            .appendingPathComponent("Library/Caches/AuraShot/profiling")
+        let profilingDir = ProfilingStorage.defaultDirectory
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binary)
         proc.arguments = [
