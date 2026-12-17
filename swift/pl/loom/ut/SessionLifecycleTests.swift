@@ -907,17 +907,28 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "final"])
     }
 
-    func testRepeatedToolRevealForcesProcessOpenAfterManualCollapse() async throws {
+    func testRepeatedFailureRevealForcesProcessOpenAfterManualCollapse() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
         let store = SessionStore(sessionId: "s", api: api)
         defer { store.stop() }
-        LifecycleURLProtocol.respond(body: Data(#"{"state":"idle","session_id":"s","model_name":"m","turn_count":1,"event_seq":1,"turn_closures":[{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"]}],"messages":[{"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"tool_call","tool_call":{"id":"c","name":"read_file"}},{"kind":"tool_result","tool_result":{"call_id":"c","status":"success","content":[{"kind":"text","text":"ok"}]}}]},{"id":"final","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"done"}]}]}"#.utf8))
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"idle","session_id":"s","model_name":"m","turn_count":1,"event_seq":1,
+         "turn_closures":[{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"]}],
+         "messages":[{"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[
+           {"kind":"tool_call","tool_call":{"id":"c","name":"run_cmd"}},
+           {"kind":"tool_result","tool_result":{"call_id":"c","status":"error",
+            "error":{"code":"prepare_failed","message":"unknown field workdir"}}}]},
+          {"id":"final","role":"assistant","status":"final","metadata":{"run_id":"r"},
+           "parts":[{"kind":"text","text":"done"}]}]}
+        """#.utf8))
         await store.refresh()
+        XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "final"])
+        let callId = try XCTUnwrap(store.transcript.processSummaries["r"]?.firstIssue?.id)
         for _ in 0 ..< 2 {
             store.setProcessExpanded(runId: "r", expanded: false)
             XCTAssertFalse(store.projectedRows.contains { $0.id == "tools" })
-            let location = store.revealTool(callId: "c", runId: "r")
+            let location = store.revealTool(callId: callId, runId: "r")
             XCTAssertTrue(store.projectedRows.contains { $0.id == "tools" })
             XCTAssertEqual(location?.scrollId, ToolRevealRequest.scrollId(callId: "c", rowId: "tools"))
         }

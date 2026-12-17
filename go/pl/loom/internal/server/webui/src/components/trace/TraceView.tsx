@@ -21,6 +21,7 @@ import type { MazeData } from '../../protocol/types'
 import { useMazeData } from '../maze/useMazeData'
 import { formatDur } from '../maze/axis'
 import { seekToAnchor } from '../../lib/jump'
+import { toolOutcome } from '../../lib/toolGroups'
 import { MarkdownView } from '../blocks/MarkdownView'
 import { Icon } from '../../lib/icons'
 import { toast } from '../ui/Toast'
@@ -591,7 +592,7 @@ const TraceRowView = memo(function TraceRowView({
 
 const RowText = memo(function RowText({ row }: { row: TraceRow }) {
   if (row.kind === 'tool') {
-    const failed = row.completion?.status === 'error'
+    const failed = toolOutcome(row) === 'failed'
     const result = row.completion
       ? firstLine(row.completion.error_message || row.completion.preview || '')
       : ''

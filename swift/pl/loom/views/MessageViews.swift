@@ -587,7 +587,7 @@ struct ToolBlock: View {
     /// Success is icon-only (the common case — repeated "Succeeded"
     /// labels are noise); failure and cancellation keep icon + label.
     @ViewBuilder private var statusView: some View {
-        switch model.status {
+        switch model.displayStatus {
         case .pending:
             Text("Pending").foregroundStyle(Theme.muted)
         case .awaitingResult:

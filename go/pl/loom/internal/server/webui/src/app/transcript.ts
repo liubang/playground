@@ -110,6 +110,7 @@ export type BlockModel = Base &
         diffArgs?: { name: string; args: unknown }
         diffSuppressed?: boolean // during approval the diff moves into the approval card
         completion?: ToolCompletion
+        completionUnverified?: boolean // no unique, final same-run result in the snapshot
       }
     | { kind: 'approval'; payload: ApprovalRequestedPayload; diff?: string; resolving?: boolean }
     | { kind: 'question'; payload: QuestionPayload; resolving?: boolean }
@@ -530,7 +531,10 @@ export class TranscriptController {
   }
 
   private buildFromSnapshot(snap: Snapshot) {
-    const histTools = new Map<string, string>() // call_id → block id
+    const histTools = new Map<
+      string,
+      { id: string; runId?: string; final: boolean; paired: boolean }
+    >()
     let lastAssistantId: string | null = null
     let lastAssistantText = ''
     let lastTs = ''
@@ -675,7 +679,12 @@ export class TranscriptController {
                 diffArgs: { name: p.tool_call.name || '', args: p.tool_call.arguments },
               })
               if (p.tool_call.id) {
-                histTools.set(p.tool_call.id, id)
+                histTools.set(p.tool_call.id, {
+                  id,
+                  runId: this.sourceContext.runId,
+                  final: m.role === 'assistant' && m.status === 'final',
+                  paired: false,
+                })
                 // Mirror into the instance map: a pending approval card pulls
                 // the diff out of the tool block (dedup), and when a reconnect
                 // lands mid-run the later tool.completed must pair with this
@@ -688,8 +697,18 @@ export class TranscriptController {
           case 'tool_result':
             flushText()
             if (p.tool_result) {
-              const id = histTools.get(p.tool_result.call_id || '')
-              if (id) this.patchBlock(id, { completion: histCompletion(p.tool_result) })
+              const call = histTools.get(p.tool_result.call_id || '')
+              if (call) {
+                this.patchBlock(call.id, {
+                  completion: histCompletion(p.tool_result),
+                  completionUnverified:
+                    call.paired ||
+                    !call.final ||
+                    !this.sourceContext.sourceBodyComplete ||
+                    call.runId !== this.sourceContext.runId,
+                })
+                call.paired = true
+              }
             }
             break
           case 'image':
@@ -1755,8 +1774,6 @@ export function histTarget(call: { arguments?: Record<string, unknown> }): strin
 // histCompletion maps a ToolResult to a tool completion payload.
 // preview is bounded (600 chars) for display; full_text is kept whole for copying.
 export function histCompletion(r: ToolResult): ToolCompletion {
-  const status =
-    r.status === 'success' ? 'success' : r.status === 'cancelled' ? 'canceled' : 'error'
   const content = r.content || []
   const texts = content.filter((c) => c.kind === 'text' && c.text).map((c) => c.text as string)
   const fullText = texts.join('\n')
@@ -1780,11 +1797,12 @@ export function histCompletion(r: ToolResult): ToolCompletion {
     )
     .map((c) => c.artifact) as ArtifactRef[]
   return {
-    status,
+    // Preserve unknown statuses: historical rows must not imply a terminal result.
+    status: r.status,
     duration_ms: durationMs,
     preview,
     full_text: fullText,
-    error_message: r.error?.message || '',
+    error_message: r.error ? r.error.message || 'Tool returned an error' : '',
     images,
     artifacts,
   }

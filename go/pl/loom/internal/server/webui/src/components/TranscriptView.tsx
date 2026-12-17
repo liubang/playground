@@ -282,6 +282,50 @@ function ToolGroupView({
   )
 }
 
+function ProcessDisclosure({
+  item,
+  onToggle,
+  onLocate,
+}: {
+  item: Extract<RenderItem, { kind: 'process-head' }>
+  onToggle: () => void
+  onLocate: (id: string) => void
+}) {
+  const { total, failed, cancelled, firstIssueId } = item.toolSummary
+  const issues = [failed ? `${failed} failed` : '', cancelled ? `${cancelled} cancelled` : '']
+    .filter(Boolean)
+    .join(' · ')
+  return (
+    <div className="process-disclosure">
+      <button
+        type="button"
+        className="process-toggle"
+        aria-expanded={!item.hidden}
+        onClick={onToggle}
+      >
+        <span aria-hidden="true">{item.hidden ? '▸' : '▾'}</span>
+        {item.hidden ? 'View processing details' : 'Hide processing details'}
+        {total > 0 && (
+          <span>
+            · {total} tool {total === 1 ? 'call' : 'calls'}
+          </span>
+        )}
+      </button>
+      {firstIssueId && (
+        <button
+          type="button"
+          className="process-toggle process-issues"
+          aria-label={`${issues}. Jump to the first unsuccessful tool call`}
+          title="Jump to the first unsuccessful tool call"
+          onClick={() => onLocate(firstIssueId)}
+        >
+          <Icon name="triangle-exclamation" /> {issues}
+        </button>
+      )}
+    </div>
+  )
+}
+
 // MeasuredBlock wraps a rendered block and reports its height via ResizeObserver
 // so the virtualizer can maintain per-block offsets. The wrapper carries the
 // flex-column context (so .block-user's align-self:flex-end still works) and the
@@ -315,7 +359,12 @@ function MeasuredBlock({
     return () => ro.disconnect()
   }, [id, measure, seenIds])
   return (
-    <div ref={ref} className={seen ? 'block-wrap seen' : 'block-wrap'} data-block-id={id}>
+    <div
+      ref={ref}
+      className={seen ? 'block-wrap seen' : 'block-wrap'}
+      data-block-id={id}
+      tabIndex={-1}
+    >
       {children}
     </div>
   )
@@ -822,6 +871,7 @@ export function TranscriptView({
             if (target) corrections++
           } else if (target) settled++
           if (target && (settled >= 2 || corrections >= 3)) {
+            target.focus({ preventScroll: true })
             finish()
             return
           }
@@ -1024,21 +1074,14 @@ export function TranscriptView({
                 }}
               />
             ) : b.kind === 'process-head' ? (
-              <button
-                type="button"
-                className="process-toggle"
-                aria-expanded={!b.hidden}
-                aria-label={b.hidden ? 'View processing details' : 'Hide processing details'}
-                onClick={() => toggleProcess(b.runId, b.hidden)}
-              >
-                <span aria-hidden="true">{b.hidden ? '▸' : '▾'}</span>
-                {b.hidden ? 'View processing details' : 'Hide processing details'}
-                {b.members.some((member) => member.kind === 'tool') && (
-                  <span>
-                    · {b.members.filter((member) => member.kind === 'tool').length} tool calls
-                  </span>
-                )}
-              </button>
+              <ProcessDisclosure
+                item={b}
+                onToggle={() => toggleProcess(b.runId, b.hidden)}
+                onLocate={(id) => {
+                  toggleProcess(b.runId, true)
+                  requestAnchor(id)
+                }}
+              />
             ) : (
               <ToolGroupView
                 item={b}

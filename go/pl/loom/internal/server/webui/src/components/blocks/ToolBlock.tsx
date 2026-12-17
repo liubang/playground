@@ -4,7 +4,13 @@
 
 import { memo, useMemo, useState } from 'react'
 import type { ToolCompletion } from '../../app/transcript'
-import { combinedToolTime, runCmdResult, toolDelivery, type ToolModel } from '../../lib/toolGroups'
+import {
+  combinedToolTime,
+  runCmdResult,
+  toolDelivery,
+  toolOutcome,
+  type ToolModel,
+} from '../../lib/toolGroups'
 import { fmtDuration, copyText } from '../../lib/format'
 import { diffForToolCall } from '../../lib/diff'
 import { Icon, type IconName } from '../../lib/icons'
@@ -13,13 +19,12 @@ import { ArtifactBlock, InlineImage, RunCmdAttachment } from './images'
 import type { ArtifactRef } from '../../protocol/events'
 import { useBlocksIO } from './context'
 
-// st → [icon, label]; className uses English short codes (err/canceled).
-// The ok label is only used as the icon's tooltip; err/canceled render it inline.
-const TOOL_STATUS: Record<string, ['check' | 'xmark' | 'ban', string]> = {
-  ok: ['check', 'Succeeded'],
-  err: ['xmark', 'Failed'],
-  canceled: ['ban', 'Cancelled'],
-}
+const TOOL_STATUS = {
+  success: ['ok', 'check', 'Succeeded'],
+  failed: ['err', 'xmark', 'Failed'],
+  cancelled: ['canceled', 'ban', 'Cancelled'],
+  unknown: ['unknown', 'circle-question', 'Result unknown'],
+} as const
 
 // Tool kind → [icon, plain-language verb]: the header row shows verb + target
 // (what the agent is doing at a glance); the raw toolName goes into the tooltip
@@ -129,28 +134,20 @@ export const ToolBlock = memo(function ToolBlock({
     [diff, diffArgs, presentation],
   )
 
+  const outcome = toolOutcome({ toolName, completion })
   let statusEl
-  if (!completion) {
+  if (outcome === 'pending') {
     statusEl = <span className="tool-status running">Running</span>
   } else {
-    const st =
-      completion.status === 'success' ? 'ok' : completion.status === 'error' ? 'err' : 'canceled'
-    const meta = TOOL_STATUS[st]
-    // Success is the common case: icon only, with the label kept as tooltip for
-    // a11y — the repeated "Succeeded" text is noise in a long transcript. Failure
-    // and cancellation keep icon + label so anomalies stand out while scanning.
-    statusEl = meta ? (
-      st === 'ok' ? (
-        <span className={'tool-status ' + st} title={meta[1]}>
-          <Icon name={meta[0]} />
-        </span>
-      ) : (
-        <span className={'tool-status ' + st}>
-          <Icon name={meta[0]} /> {meta[1]}
-        </span>
-      )
-    ) : (
-      <span className={'tool-status ' + st}>{completion.status || 'done'}</span>
+    const [className, icon, label] = TOOL_STATUS[outcome]
+    // Success is icon-only; keep a visible label for anything that needs attention.
+    statusEl = (
+      <span
+        className={`tool-status ${className}`}
+        title={outcome === 'success' ? label : undefined}
+      >
+        <Icon name={icon} /> {outcome !== 'success' && label}
+      </span>
     )
   }
 

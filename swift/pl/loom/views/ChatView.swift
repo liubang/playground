@@ -1154,11 +1154,34 @@ private struct ProcessDisclosure: View {
             .accessibilityLabel("Process: \(summary?.label ?? "Processing details")")
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
 
+            if let summary, let issue = summary.firstIssue {
+                Button { onLocate(issue.id) } label: {
+                    Label(summary.issueLabel, systemImage: "exclamationmark.triangle")
+                        .font(.system(size: Theme.textSm, weight: .medium))
+                        .foregroundStyle(Theme.warningText)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 26)
+                        .background(Theme.warningText.opacity(0.10), in: .rect(cornerRadius: Theme.radiusSm))
+                }
+                .buttonStyle(.plain)
+                .help("Jump to the first unsuccessful tool call")
+                .accessibilityLabel("\(summary.issueLabel). Jump to the first unsuccessful tool call")
+                .fixedSize()
+            }
+
             if let tools = summary?.tools, !tools.isEmpty {
                 Menu {
                     ForEach(tools) { tool in
                         Button { onLocate(tool.id) } label: {
-                            Label(tool.target.map { "\(tool.name) · \($0)" } ?? tool.name, systemImage: ToolMeta.icon(for: tool.name))
+                            let name = tool.target.map { "\(tool.name) · \($0)" } ?? tool.name
+                            switch tool.status {
+                            case .failed:
+                                Label("Failed: \(name)", systemImage: "exclamationmark.triangle")
+                            case .cancelled:
+                                Label("Cancelled: \(name)", systemImage: "nosign")
+                            default:
+                                Label(name, systemImage: ToolMeta.icon(for: tool.name))
+                            }
                         }
                     }
                 } label: {

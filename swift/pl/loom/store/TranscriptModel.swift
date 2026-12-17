@@ -124,6 +124,7 @@ struct ProcessSummary: Equatable {
         let id: String
         let name: String
         let target: String?
+        let status: ToolRenderModel.Status
     }
 
     private enum Kind: CaseIterable {
@@ -153,9 +154,25 @@ struct ProcessSummary: Equatable {
 
     let tools: [Tool]
     let label: String
+    let issueLabel: String
+    let firstIssue: Tool?
 
     init(tools: [Tool]) {
         self.tools = tools
+        var failed = 0
+        var cancelled = 0
+        var firstIssue: Tool?
+        for tool in tools {
+            switch tool.status {
+            case .failed: failed += 1
+            case .cancelled: cancelled += 1
+            default: continue
+            }
+            firstIssue = firstIssue ?? tool
+        }
+        self.firstIssue = firstIssue
+        issueLabel = [failed > 0 ? "\(failed) failed" : nil, cancelled > 0 ? "\(cancelled) cancelled" : nil]
+            .compactMap(\.self).joined(separator: " · ")
         let counts = tools.reduce(into: [Kind: Int]()) { $0[Kind(toolName: $1.name), default: 0] += 1 }
         label = tools.isEmpty ? "Processing details" : Kind.allCases.compactMap { kind in
             counts[kind].map { kind.label(count: $0) }
@@ -494,7 +511,6 @@ struct TranscriptModel: Equatable {
         var rows: [Row] = []
         rows.reserveCapacity(messages.count + summariesByRun.count)
         var renderableProcessRuns: Set<String> = []
-        var runsWithCommandFailures: Set<String> = []
         var processTools: [String: [ProcessSummary.Tool]] = [:]
         // Preserve the immediate next assistant's run (including nil metadata)
         // without repeatedly scanning suffixes containing only user/system rows.
@@ -567,11 +583,10 @@ struct TranscriptModel: Equatable {
                         renderableProcessRuns.insert(run)
                     }
                     for case let .tool(tool) in items {
-                        if tool.commandFailed {
-                            runsWithCommandFailures.insert(run)
-                        }
                         if let callId = tool.callId {
-                            processTools[run, default: []].append(.init(id: callId, name: tool.name, target: tool.target))
+                            processTools[run, default: []].append(.init(
+                                id: callId, name: tool.name, target: tool.target, status: tool.displayStatus,
+                            ))
                         }
                     }
                 }
@@ -586,14 +601,16 @@ struct TranscriptModel: Equatable {
         }
         emitSummary()
         // Require actual renderable process content, not whitespace/model-only parts.
-        processes = processes.filter { renderableProcessRuns.contains($0.key) && !runsWithCommandFailures.contains($0.key) }
-        let processSummaries = processes.mapValues { _ in ProcessSummary(tools: []) }
-            .merging(processTools.filter { processes[$0.key] != nil }.mapValues(ProcessSummary.init)) { _, withTools in withTools }
+        processes = processes.filter { renderableProcessRuns.contains($0.key) }
+        var processSummaries: [String: ProcessSummary] = [:]
+        for run in processes.keys {
+            processSummaries[run] = ProcessSummary(tools: processTools[run] ?? [])
+        }
         return TranscriptModel(rows: rows, processes: processes, processSummaries: processSummaries)
     }
 
-    /// Any missing, ambiguous or non-success result blocks folding the entire
-    /// run, including earlier errors subsequently recovered by another call.
+    /// Folding needs exactly one known, terminal, same-run result per call.
+    /// Failures/cancellations remain navigable in the process summary.
     private static func toolsAreComplete(
         messages: [Message], results: [String: [ContentPart.ToolResult]],
     ) -> Bool {
@@ -603,15 +620,12 @@ struct TranscriptModel: Equatable {
                 if case let .toolCall(call) = part {
                     guard !call.id.isEmpty, callIds.insert(call.id).inserted,
                           let matches = results[call.id], matches.count == 1,
-                          matches[0].status == "success", matches[0].error == nil
+                          ["success", "error", "timeout", "cancelled", "canceled"].contains(matches[0].status)
                     else { return false }
                 }
             }
         }
-        return results.allSatisfy { id, matches in
-            callIds.contains(id) && matches.count == 1
-                && matches[0].status == "success" && matches[0].error == nil
-        }
+        return results.count == callIds.count // Reject orphaned results, too.
     }
 
     /// A bounded, lossless projection within one source message. Row identity,
@@ -792,9 +806,10 @@ struct ToolRenderModel: Equatable, Sendable {
         "web_fetch", "web_search", "kb_search", "kb_read", "read_skill",
     ]
 
-    /// No diff derivation here: unsupported/oversized/absent diffs still offer source review.
+    /// Unsupported/oversized/absent diffs still offer source review on success.
     var needsReview: Bool {
-        diff != nil || ["write", "edit", "apply_patch", "multi_edit", "MultiEdit", "write_file"].contains(name)
+        displayStatus == .success
+            && (diff != nil || ["write", "edit", "apply_patch", "multi_edit", "MultiEdit", "write_file"].contains(name))
     }
 
     /// Automatic command logs stay in process. A clipped live JSON preview
@@ -811,8 +826,18 @@ struct ToolRenderModel: Equatable, Sendable {
         !images.isEmpty || !deliveryArtifacts.isEmpty || (showsReview && needsReview)
     }
 
+    var displayStatus: Status {
+        if status == .success, commandFailed || errorMessage?.isEmpty == false {
+            return .failed
+        }
+        return status
+    }
+
     var needsAttention: Bool {
-        commandFailed || status == .failed || status == .cancelled || status == .unknown
+        switch displayStatus {
+        case .failed, .cancelled, .unknown: true
+        default: commandFailed
+        }
     }
 
     var isVisibleDuringWork: Bool {
@@ -839,15 +864,11 @@ struct ToolRenderModel: Equatable, Sendable {
         name = item.name
         callId = item.call?.id ?? item.result?.callId
         if let result = item.result {
-            if result.error != nil {
-                status = .failed
-            } else {
-                switch result.status {
-                case "success", "ok", "done": status = .success
-                case "cancelled", "canceled": status = .cancelled
-                case "error", "timeout", "failed": status = .failed
-                default: status = .unknown
-                }
+            switch result.status {
+            case "success", "ok", "done": status = result.error == nil ? .success : .failed
+            case "cancelled", "canceled": status = .cancelled
+            case "error", "timeout", "failed": status = .failed
+            default: status = .unknown
             }
             errorMessage = result.error?.message
             // WebUI histCompletion: duration = finished_at − started_at.

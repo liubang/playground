@@ -461,7 +461,8 @@
 .tool-status.err {
   color: var(--error);
 }
-.tool-status.canceled {
+.tool-status.canceled,
+.tool-status.unknown {
   color: var(--muted);
 }
 .tool-status.running {

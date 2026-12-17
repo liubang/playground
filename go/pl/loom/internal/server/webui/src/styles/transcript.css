@@ -1,4 +1,10 @@
 /* Flat process disclosure; uses the existing theme palette. */
+.process-disclosure {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 10px;
+}
 .process-toggle {
   align-self: flex-start;
   display: inline-flex;
@@ -19,6 +25,16 @@
 .process-toggle:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 4px;
+}
+.process-issues {
+  min-height: 24px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  color: color-mix(in srgb, var(--warning) 22%, var(--fg));
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+}
+.process-issues:hover {
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
 }
 
 .delivery-caption {

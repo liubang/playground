@@ -3,10 +3,26 @@ import type { Message, TurnClosure } from '../protocol/types'
 
 // View-only projection: never replace or mutate the controller's block model.
 export type ToolModel = Extract<BlockModel, { kind: 'tool' }>
+type ToolResultView = Pick<ToolModel, 'toolName' | 'completion'>
+
+interface ProcessToolSummary {
+  total: number
+  failed: number
+  cancelled: number
+  firstIssueId?: string
+}
+
 export type RenderItem =
   | { kind: 'block'; id: string; block: BlockModel }
   | { kind: 'tool-group'; id: string; firstCallId: string; tools: ToolModel[] }
-  | { kind: 'process-head'; id: string; runId: string; members: BlockModel[]; hidden: boolean }
+  | {
+      kind: 'process-head'
+      id: string
+      runId: string
+      members: BlockModel[]
+      toolSummary: ProcessToolSummary
+      hidden: boolean
+    }
   | { kind: 'delivery-tool'; id: string; runId: string; tool: ToolModel; review: boolean }
 
 export function shouldHoldProcessOpen(
@@ -98,6 +114,49 @@ export function continuesSnapshotRun(
   return messages.slice(index + 1).find((m) => m.role === 'assistant')?.metadata?.run_id === runId
 }
 
+// A tool's outcome is independent of the turn's outcome. In particular,
+// run_cmd can report a successful tool invocation with a nonzero exit code.
+export function toolOutcome({ toolName, completion }: ToolResultView) {
+  if (!completion) return 'pending'
+  switch (completion.status) {
+    case 'cancelled':
+    case 'canceled':
+      return 'cancelled'
+    case 'error':
+    case 'timeout':
+      return 'failed'
+    case 'success':
+      return completion.error ||
+        completion.error_message ||
+        (toolName === 'run_cmd' && commandCompletionFlags(completion).failed)
+        ? 'failed'
+        : 'success'
+    default:
+      return 'unknown'
+  }
+}
+
+function hasTerminalToolResult(tool: ToolModel): boolean {
+  const outcome = toolOutcome(tool)
+  return (
+    !!tool.callId && !tool.completionUnverified && outcome !== 'pending' && outcome !== 'unknown'
+  )
+}
+
+function summarizeProcessTools(members: readonly BlockModel[]): ProcessToolSummary {
+  const summary: ProcessToolSummary = { total: 0, failed: 0, cancelled: 0 }
+  for (const block of members) {
+    if (block.kind !== 'tool') continue
+    summary.total++
+    const outcome = toolOutcome(block)
+    if (outcome === 'failed' || outcome === 'cancelled') {
+      summary[outcome]++
+      summary.firstIssueId ??= block.id
+    }
+  }
+  return summary
+}
+
 // No positional inference: only canonical message/run attribution can hide rows.
 export function processMembers(
   blocks: readonly BlockModel[],
@@ -144,10 +203,7 @@ export function processMembers(
           b.kind === 'fatal' ||
           b.kind === 'interrupted' ||
           (b.kind === 'turn_summary' && (b.failed || b.cancelled)) ||
-          (b.kind === 'tool' &&
-            (b.completion?.status !== 'success' ||
-              b.completion.error ||
-              b.completion.error_message)),
+          (b.kind === 'tool' && !hasTerminalToolResult(b)),
       )
     )
       continue
@@ -163,7 +219,7 @@ export function processMembers(
           ['goal_continue', 'plan_reconcile'].includes(b.sourcePromptKind || '')
         )
       }
-      // Explicit run ownership is sufficient for successful live tools and
+      // Explicit run ownership is sufficient for completed live tools and
       // same-run lifecycle rows, but never infer an assistant message's identity.
       if (b.kind === 'tool' || b.kind === 'reasoning') return true
       if (b.kind === 'resolved') return b.ok
@@ -272,7 +328,7 @@ export function isReviewTool(tool: ToolModel): boolean {
 
 // Share the original completion references with delivery rendering. Command
 // attachments must pass the same complete-JSON and text-ref checks as process.
-export function toolDelivery(tool: Pick<ToolModel, 'toolName' | 'completion'>) {
+export function toolDelivery(tool: ToolResultView) {
   const completion = tool.completion
   const artifacts = completion?.artifacts || []
   const command =
@@ -301,24 +357,29 @@ export function toolDelivery(tool: Pick<ToolModel, 'toolName' | 'completion'>) {
 
 // Immutable completion objects survive streaming updates to other blocks.
 // Cache only classification, not output strings; WeakMap cannot retain old sessions.
-const commandDeliveryCache = new WeakMap<ToolCompletion, boolean>()
+const commandFlagsCache = new WeakMap<ToolCompletion, { failed: boolean; delivers: boolean }>()
+
+function commandCompletionFlags(completion: ToolCompletion) {
+  const cached = commandFlagsCache.get(completion)
+  if (cached) return cached
+  const { command, deliveryMedia } = toolDelivery({ toolName: 'run_cmd', completion })
+  const flags = { failed: command?.failed ?? false, delivers: deliveryMedia.length > 0 }
+  commandFlagsCache.set(completion, flags)
+  return flags
+}
 
 export function hasToolDelivery(tool: ToolModel): boolean {
   const completion = tool.completion
   if (completion?.images?.length) return true
   if (!completion?.artifacts?.length) return false
-  if (tool.toolName !== 'run_cmd') return true
-  const cached = commandDeliveryCache.get(completion)
-  if (cached !== undefined) return cached
-  const delivers = toolDelivery(tool).deliveryMedia.length > 0
-  commandDeliveryCache.set(completion, delivers)
-  return delivers
+  return tool.toolName !== 'run_cmd' || commandCompletionFlags(completion).delivers
 }
 
 // Only complete command JSON can identify stdout/stderr attachments.
 export function runCmdResult(text: string): {
   text: string
   truncated: boolean
+  failed: boolean
   attachments: { name: 'stdout' | 'stderr'; id: string }[]
 } | null {
   try {
@@ -335,8 +396,10 @@ export function runCmdResult(text: string): {
       }
     }
     const status: string[] = []
-    if (typeof r.exit_code === 'number') status.push(`exit code: ${r.exit_code}`)
-    if (typeof r.signal === 'string' && r.signal) status.push(`signal: ${r.signal}`)
+    const exitCode = typeof r.exit_code === 'number' ? r.exit_code : undefined
+    const signal = typeof r.signal === 'string' ? r.signal : ''
+    if (exitCode !== undefined) status.push(`exit code: ${exitCode}`)
+    if (signal) status.push(`signal: ${signal}`)
     if (r.timed_out === true) status.push('timed out')
     if (r.cancelled === true) status.push('cancelled')
     if (status.length) lines.push(status.join(' · '))
@@ -361,6 +424,11 @@ export function runCmdResult(text: string): {
         r.truncated === true ||
         r.stdout_preview_truncated === true ||
         r.stderr_preview_truncated === true,
+      failed:
+        (exitCode !== undefined && exitCode !== 0) ||
+        !!signal ||
+        r.timed_out === true ||
+        r.cancelled === true,
       attachments,
     }
   } catch {
@@ -404,7 +472,7 @@ export function projectRenderItems(
         if (b.kind === 'image' || b.kind === 'artifact') {
           delivery.push({ kind: 'block', id: b.id, block: b })
         } else if (b.kind === 'tool') {
-          const review = isReviewTool(b) && !hasReview
+          const review = !hasReview && isReviewTool(b) && toolOutcome(b) === 'success'
           if (review || hasToolDelivery(b))
             delivery.push({ kind: 'delivery-tool', id: `delivery:${b.id}`, runId, tool: b, review })
         }
@@ -436,6 +504,7 @@ export function projectRenderItems(
             id: `process:${b.runId}`,
             runId: b.runId,
             members: runMembers,
+            toolSummary: summarizeProcessTools(runMembers),
             hidden,
           })
         }

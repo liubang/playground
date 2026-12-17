@@ -519,10 +519,77 @@ for (const badFinal of [
   })
 }
 
+test('completed tool errors, timeouts and cancellations are summarized without hiding the answer', () => {
+  const input = [
+    owned(tool('before')),
+    owned(
+      tool('failed-edit', {
+        toolName: 'edit',
+        diff: '+not applied',
+        completion: { status: 'error' },
+      }),
+    ),
+    owned(tool('timeout', { completion: { status: 'timeout' } })),
+    owned(tool('error-field', { completion: { status: 'success', error: 'bad' } })),
+    owned(tool('error-message', { completion: { status: 'success', error_message: 'bad' } })),
+    owned(tool('cancelled', { completion: { status: 'cancelled', error_message: 'stop' } })),
+    owned(tool('retry')),
+    finalBody(),
+    owned(tool('other-run', { completion: { status: 'error' } }), 'other'),
+  ]
+  const folded = processProjection(input)
+  assert.deepEqual(
+    folded.map((i) => i.id),
+    ['process:r', 'final', 'other-run'],
+  )
+  const head = folded[0]
+  assert.equal(head.hidden, true)
+  assert.deepEqual(head.toolSummary, {
+    total: 7,
+    failed: 4,
+    cancelled: 1,
+    firstIssueId: 'failed-edit',
+  })
+  assert.equal(head.members[1], input[1])
+  const expanded = processProjection(input, {}, new Set([head.toolSummary.firstIssueId]))
+  assert.equal(expanded[0].hidden, false)
+  assert.deepEqual(expanded[0].toolSummary, head.toolSummary)
+  assertRefs(expanded.slice(1), input)
+  assertRefs(processProjection(input, { closures: [closure('r', 'failed')] }), input)
+})
+
+test('command exit and signal failures are counted without treating stderr or clipped output as failure', () => {
+  const input = [
+    ...[
+      '{"stdout":"","stderr":"expected warning","exit_code":0}',
+      '{"stdout":"","stderr":"error","exit_code":1}',
+      '{"stdout":"","stderr":"","signal":"SIGTERM"}',
+      '{"stdout":"clipped',
+    ].map((preview, i) =>
+      owned(tool(`cmd-${i}`, { toolName: 'run_cmd', completion: { status: 'success', preview } })),
+    ),
+    finalBody(),
+  ]
+  const folded = processProjection(input)
+  assert.deepEqual(
+    folded.map((i) => i.id),
+    ['process:r', 'final'],
+  )
+  assert.deepEqual(folded[0].toolSummary, {
+    total: 4,
+    failed: 2,
+    cancelled: 0,
+    firstIssueId: 'cmd-1',
+  })
+})
+
 for (const unsafe of [
   tool('pending', { completion: undefined }),
-  tool('failed', { completion: { status: 'error' } }),
-  tool('error', { completion: { status: 'success', error: 'bad' } }),
+  tool('missing status', { completion: {} }),
+  tool('running', { completion: { status: 'running' } }),
+  tool('unknown', { completion: { status: 'unknown' } }),
+  tool('missing id', { callId: '' }),
+  tool('unverified result', { completionUnverified: true, completion: { status: 'error' } }),
   block('thinking'),
   { ...block('reasoning'), live: true },
   block('approval'),
@@ -1585,6 +1652,93 @@ const finishEvent = (terminal = closure('r', 'succeeded', ['M']), sequence = 11)
   run_id: terminal.run_id,
   sequence,
   payload: { closure: terminal, changes: [{ path: 'file', created: true }] },
+})
+
+controllerTest('prepare failures fold consistently in live and shared snapshots', (controller) => {
+  const error = { code: 'prepare_failed', message: 'unknown field "workdir"' }
+  const calls = ['bad-1', 'bad-2', 'retry']
+  for (const call_id of calls) {
+    controller.handleEvent({
+      kind: 'tool.prepared',
+      run_id: 'r',
+      payload: { call_id, tool_name: 'run_cmd' },
+    })
+    controller.handleEvent({
+      kind: 'tool.completed',
+      run_id: 'r',
+      payload:
+        call_id === 'retry'
+          ? { call_id, status: 'success' }
+          : { call_id, status: 'error', error_message: error.message },
+    })
+  }
+  assert.ok(controllerProjection(controller).every((i) => i.kind === 'block'))
+  controller.handleEvent(completedEvent())
+  controller.handleEvent(finishEvent())
+  const live = controllerProjection(controller).find((i) => i.kind === 'process-head')
+  assert.equal(live.hidden, true)
+  assert.deepEqual(live.toolSummary, {
+    total: 3,
+    failed: 2,
+    cancelled: 0,
+    firstIssueId: live.members[0].id,
+  })
+
+  const snap = canonicalSnapshot()
+  const messages = calls
+    .flatMap((id) => [
+      { id: `call-${id}`, parts: [{ kind: 'tool_call', tool_call: { id, name: 'run_cmd' } }] },
+      {
+        id: `result-${id}`,
+        parts: [
+          {
+            kind: 'tool_result',
+            tool_result:
+              id === 'retry'
+                ? { call_id: id, status: 'success' }
+                : { call_id: id, status: 'error', error },
+          },
+        ],
+      },
+    ])
+    .map((message) => ({
+      ...message,
+      role: 'assistant',
+      status: 'final',
+      metadata: { run_id: 'r' },
+    }))
+  controller.applySnapshot({ ...snap, state: 'closed', messages: [...messages, ...snap.messages] })
+  const shared = controllerProjection(controller)
+  assert.deepEqual(
+    shared.map((item) => item.kind),
+    ['process-head', 'block'],
+  )
+  assert.equal(shared[0].hidden, true)
+  assert.deepEqual(shared[0].toolSummary, {
+    ...live.toolSummary,
+    firstIssueId: shared[0].members[0].id,
+  })
+  const expanded = controllerProjection(controller, new Set(['r']))
+  assert.deepEqual(
+    expanded.filter((i) => i.block?.kind === 'tool').map((i) => i.block.callId),
+    calls,
+  )
+  assert.equal(expanded[1].block.completion.error_message, error.message)
+  assert.equal(shared[1].block.text, 'Canonical final')
+
+  // A valid error differs from an unknown result or one paired across runs.
+  const result = messages[1].parts[0].tool_result
+  for (const metadata of [undefined, { run_id: 'other' }, { run_id: 'r' }]) {
+    const carrier =
+      metadata?.run_id === 'r'
+        ? {
+            ...messages[1],
+            parts: [{ kind: 'tool_result', tool_result: { ...result, status: 'running' } }],
+          }
+        : { ...messages[1], metadata }
+    controller.applySnapshot({ ...snap, messages: [messages[0], carrier, ...snap.messages] })
+    assert.ok(controllerProjection(controller).every((item) => item.kind === 'block'))
+  }
 })
 
 controllerTest(
