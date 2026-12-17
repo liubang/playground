@@ -12,16 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import AppKit
 import SwiftUI
 
 /// Message composer, after the WebUI's composer.css: the plan panel
 /// pinned above, then a bg1 composer box (radius 12) holding the
 /// textarea, and a quiet bottom bar without a divider, with the
 /// model/reasoning/approval picker capsules on the left, and on the
-/// right a quiet 28px ctx-gauge ring next to the 32px send/stop button
-/// — deliberately NOT a twin pair: the gauge is ambient information,
-/// send is the bar's only primary action, and equals-in-shape would
-/// read as equals-in-rank.
+/// right a quiet context gauge, a secondary Stop button during a turn,
+/// and a labeled Send/Queue primary action.
 /// Return sends, ⇧Return inserts a newline (⌘Return also sends). While
 /// a turn is busy the prompt is steered into the session queue by the
 /// server. The input text lives in SessionStore.composerDraft so an
@@ -31,8 +30,11 @@ struct ComposerView: View {
     @Bindable var store: SessionStore
     /// Model catalog for the picker (from SessionListStore).
     var models: [MetaModels.ModelInfo] = []
-
-    @State private var editorFocused = false
+    var gutter: CGFloat = Theme.conversationGutter
+    var isActive = true
+    @Binding var editorFocused: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var sendFocused: Bool
     /// Increment to focus the editor (appear, composerFocusRequest) —
     /// see ComposerTextView.focusRequest for why this isn't a FocusState.
     @State private var focusToken = 0
@@ -48,9 +50,7 @@ struct ComposerView: View {
     var body: some View {
         VStack(spacing: 8) {
             if let error = store.lastError {
-                feedbackCard(title: "Action couldn't complete", detail: error, icon: "exclamationmark.circle", tint: Theme.warning) {
-                    store.dismissError()
-                }
+                feedbackCard(message: error)
             }
 
             if !store.notices.isEmpty {
@@ -71,21 +71,19 @@ struct ComposerView: View {
                 .font(.system(size: Theme.textXs))
                 .foregroundStyle(Theme.muted)
                 .padding(.horizontal, 4)
-                .frame(maxWidth: Theme.contentWidth)
             }
 
             if let plan = store.plan, !plan.items.isEmpty {
                 PlanPanel(plan: plan)
                     .id(store.planIdentity)
-                    .frame(maxWidth: Theme.contentWidth)
                     .frame(maxWidth: .infinity)
-                    .padding(.bottom, 6)
+                    .padding(.bottom, 4)
             }
 
             VStack(spacing: 0) {
                 if !store.pendingSteers.isEmpty {
                     steerQueue
-                        .padding(.horizontal, -6)
+                        .clipShape(.rect(topLeadingRadius: Theme.radiusXl, topTrailingRadius: Theme.radiusXl))
                 }
 
                 // Textarea (composer.css .composer textarea): a
@@ -100,12 +98,10 @@ struct ComposerView: View {
                     fontSize: inputFontSize,
                     placeholder: placeholder,
                     focusRequest: focusToken,
+                    isActive: editorActive,
                     onFocusChange: { editorFocused = $0 },
-                    onSubmit: {
-                        guard canSend else { return false }
-                        send()
-                        return true
-                    },
+                    onSubmit: send,
+                    onStop: stop,
                 )
                 // The REAL clamp lives in the scroll view's
                 // intrinsicContentSize (a platform view's frame follows
@@ -113,108 +109,126 @@ struct ComposerView: View {
                 // only keeps the SwiftUI-side layout in agreement.
                 .frame(minHeight: ComposerScrollView.minHeight, maxHeight: ComposerScrollView.maxHeight)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 15)
                 .padding(.vertical, 4)
                 .padding(.top, 6)
                 .accessibilityLabel("Message")
-                .accessibilityHint("Return to send, Shift-Return for a new line")
+                .accessibilityHint(store.isBusy
+                    ? "Return to queue a follow-up, Shift-Return for a new line"
+                    : "Return to send, Shift-Return for a new line")
 
-                // Quiet composer toolbar; negative margins retain its full-width
-                // alignment within the editor's horizontal inset.
-                HStack(spacing: 8) {
-                    modelPicker
-                    reasoningPicker
-                    approvalPicker
-
-                    Spacer()
-
-                    if let fraction = store.occupancyFraction {
-                        CtxGauge(fraction: fraction, hotThreshold: store.compactTriggerRatio)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("Context occupancy")
-                            .accessibilityValue(gaugeFacts.joined(separator: ". "))
-                            .onHover { inside in
-                                // Hysteresis both ways: a passing
-                                // cursor must not flash the card,
-                                // and a jittery edge-crossing must
-                                // not flap it.
-                                gaugeHoverTask?.cancel()
-                                gaugeHoverTask = Task { @MainActor in
-                                    try? await Task.sleep(
-                                        for: .milliseconds(inside ? 150 : 200),
-                                    )
-                                    guard !Task.isCancelled else { return }
-                                    gaugeCardShown = inside
-                                }
-                            }
-                            .onDisappear {
-                                gaugeHoverTask?.cancel()
-                                gaugeHoverTask = nil
-                                gaugeCardShown = false
-                            }
-                    }
-
-                    sendStopButton
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .padding(.horizontal, -6)
+                Hairline(axis: .horizontal)
+                    .padding(.horizontal, 12)
+                controlBar
             }
-            // Keep the queue flush with the box edge while the editor and
-            // toolbar retain their 6px horizontal inset.
-            .padding(.horizontal, 6)
-            .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusLg))
-            .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLg))
-            // Restore the theme's focus border and subtle outer halo.
+            .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusXl))
+            // Keep the hover card unclipped and out of the bar's layout.
             .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusLg)
-                    .strokeBorder(
-                        editorFocused ? Theme.primary.opacity(0.5) : Theme.bg3,
-                        lineWidth: 1,
-                    ),
+                RoundedRectangle(cornerRadius: Theme.radiusXl)
+                    .strokeBorder(editorFocused ? Theme.primary.opacity(0.65) : Theme.line, lineWidth: 1)
+                    .allowsHitTesting(false),
             )
             .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusLg + 1.5)
+                RoundedRectangle(cornerRadius: Theme.radiusXl + 1.5)
                     .strokeBorder(Theme.primary.opacity(editorFocused ? 0.12 : 0), lineWidth: 3)
-                    .padding(-1.5),
+                    .padding(-1.5)
+                    .allowsHitTesting(false),
             )
             .shadow(
                 color: editorFocused ? Theme.primary.opacity(0.08) : .clear,
                 radius: editorFocused ? 10 : 0,
             )
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: editorFocused)
-            // composer.css .composer-box: max-width --content-width, margin
-            // 0 auto — the box shares the transcript's column clamp.
-            .frame(maxWidth: Theme.contentWidth)
-            .overlay(alignment: .bottomTrailing) {
-                if gaugeCardShown, store.occupancyFraction != nil {
-                    // Anchored to the 840pt composer box's bottom-trailing so
-                    // it stays aligned above CtxGauge on wide windows (10 bar
-                    // padding + 32 send + 8 spacing = 50pt trailing) and never
-                    // gets clipped by the statusbar below. Hit-testing stays
-                    // off so the insert transition cannot retrigger hover.
-                    GaugeDetailCard(facts: gaugeFacts)
-                        .accessibilityHidden(true)
-                        .padding(.trailing, 50)
-                        .padding(.bottom, 46)
-                        .allowsHitTesting(false)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
+            if editorActive {
+                keyboardHint
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: gaugeCardShown)
-            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, Theme.conversationGutter)
-        .padding(.top, 12)
-        .padding(.bottom, 14)
+        .conversationColumn(gutter: gutter)
+        .padding(.top, 10)
+        .padding(.bottom, 9)
         .background(Theme.bg0)
-        .onAppear { focusToken += 1 }
-        .onChange(of: store.composerFocusRequest) { _, _ in focusToken += 1 }
+        .onAppear {
+            if editorActive {
+                focusToken += 1
+            }
+        }
+        .onChange(of: editorActive) { _, active in
+            if !active {
+                editorFocused = false
+                gaugeHoverTask?.cancel()
+                gaugeCardShown = false
+            }
+        }
+        .onChange(of: store.composerFocusRequest) { _, _ in
+            if editorActive {
+                focusToken += 1
+            }
+        }
         .onChange(of: store.pendingSteers.isEmpty) { _, empty in
             if empty {
                 steerQueueExpanded = false
             }
         }
+    }
+
+    // MARK: Composer controls
+
+    private var controlBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                modelPicker
+                // Compress the model name first; keep the approval mode legible longest.
+                reasoningPicker.layoutPriority(1)
+                approvalPicker.layoutPriority(2)
+            }
+
+            Spacer(minLength: 0)
+
+            HStack(spacing: 6) {
+                if let fraction = store.occupancyFraction {
+                    contextGauge(fraction: fraction)
+                }
+                if store.isBusy || store.requestingStop {
+                    stopButton
+                }
+                submitButton
+            }
+            .fixedSize()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+
+    private func contextGauge(fraction: Double) -> some View {
+        CtxGauge(fraction: fraction, hotThreshold: store.compactTriggerRatio)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Context occupancy")
+            .accessibilityValue(gaugeFacts.joined(separator: ". "))
+            .overlay(alignment: .topTrailing) {
+                if gaugeCardShown {
+                    GaugeDetailCard(facts: gaugeFacts)
+                        .alignmentGuide(.top) { $0[.bottom] + 12 }
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: gaugeCardShown)
+            .onHover { inside in
+                // Debounce in both directions so passing over the gauge doesn't flash the card.
+                gaugeHoverTask?.cancel()
+                gaugeHoverTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(inside ? 150 : 200))
+                    guard !Task.isCancelled else { return }
+                    gaugeCardShown = inside
+                }
+            }
+            .onDisappear {
+                gaugeHoverTask?.cancel()
+                gaugeHoverTask = nil
+                gaugeCardShown = false
+            }
+            .zIndex(1)
     }
 
     // MARK: Queued steering
@@ -309,90 +323,121 @@ struct ComposerView: View {
 
     // MARK: Contextual feedback
 
-    private func feedbackCard(
-        title: String, detail: String, icon: String, tint: Color,
-        dismiss: @escaping () -> Void,
-    ) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: icon)
+    private func feedbackCard(message: String) -> some View {
+        let summary = message.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.circle")
                 .font(.system(size: 15))
-                .foregroundStyle(tint)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
+                .foregroundStyle(Theme.warningText)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(summary.first.map(String.init) ?? message)
                     .font(.system(size: Theme.textSm, weight: .medium))
                     .foregroundStyle(Theme.fg)
-                DisclosureGroup("Details") {
-                    Text(detail)
-                        .font(Theme.monoXs)
-                        .foregroundStyle(Theme.muted)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 4)
+                    .lineLimit(2)
+                DisclosureGroup("Error details") {
+                    ScrollView {
+                        Text(message)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 92)
+                    .padding(.top, 4)
                 }
                 .font(.system(size: Theme.textXs))
                 .foregroundStyle(Theme.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Button(action: dismiss) {
+            GhostButton(size: 10, minWidth: 22, minHeight: 22, action: store.dismissError) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .frame(width: 20, height: 20)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(Theme.muted)
-            .help("Dismiss")
-            .accessibilityLabel("Dismiss \(title)")
+            .help("Dismiss error")
+            .accessibilityLabel("Dismiss error")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusLg))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radiusLg)
-            .strokeBorder(Theme.bg3, lineWidth: 1))
-        .frame(maxWidth: Theme.contentWidth)
+        .padding(10)
+        .background(Theme.warning.opacity(0.07), in: .rect(cornerRadius: Theme.radiusMd))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusMd)
+                .strokeBorder(Theme.warningText.opacity(0.27))
+                .allowsHitTesting(false)
+        }
     }
 
-    // MARK: Send / stop (the bar's sole primary action)
+    // MARK: Send, queue and stop
 
-    @ViewBuilder private var sendStopButton: some View {
-        if store.isBusy {
-            Button {
-                Task { await store.cancel() }
-            } label: {
+    private var stopButton: some View {
+        let stopping = store.requestingStop || store.state == .cancelling
+        return GhostButton(size: 11, hoverColor: Theme.errorText, minWidth: 28, minHeight: 30) {
+            _ = stop()
+        } label: {
+            if stopping {
+                ProgressView().controlSize(.mini)
+            } else {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.onAccent)
-                    .frame(width: 32, height: 32)
-                    .background(Theme.error, in: Circle())
+                    .foregroundStyle(Theme.errorText)
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(ConfirmCenter.shared.current == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
-            .help("Stop the current turn (⎋)")
-            .accessibilityLabel("Stop the current turn")
-        } else {
-            // Quiet-but-present: the disabled button keeps its circular
-            // shape — a bg2 disc one notch above the composer's bg1,
-            // muted glyph — so the primary action stays discoverable
-            // without competing with the gauge. Typing enables its primary fill.
-            Button(action: send) {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(canSend ? Theme.onAccent : Theme.muted)
-                    .frame(width: 32, height: 32)
-                    .background(
-                        canSend ? (sendHovered ? Theme.primaryHover : Theme.primary) : Theme.bg2,
-                        in: Circle(),
-                    )
-            }
-            .buttonStyle(.plain)
-            .onHover { sendHovered = $0 }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: canSend)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: sendHovered)
-            .disabled(!canSend)
-            .keyboardShortcut(.return, modifiers: .command)
-            .help("Send (Return — ⇧Return for a newline)")
-            .accessibilityLabel("Send message")
         }
+        .disabled(!store.canStopTurn || !editorActive)
+        .keyboardShortcut(windowShortcutsEnabled ? KeyboardShortcut(.escape, modifiers: []) : nil)
+        .help(stopping ? "Stopping this turn…" : "Stop the current turn (⎋)")
+        .accessibilityLabel(stopping ? "Stopping this turn" : "Stop the current turn")
+    }
+
+    private var submitButton: some View {
+        Button { _ = send() } label: {
+            HStack(spacing: 5) {
+                if store.sendingPrompt {
+                    ProgressView().controlSize(.mini)
+                        .frame(width: 12, height: 12)
+                } else {
+                    Image(systemName: store.isBusy ? "arrow.turn.down.right" : "arrow.up")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                Text(store.sendingPrompt ? "Sending…" : store.isBusy ? "Queue" : "Send")
+                    .font(.system(size: Theme.textSm, weight: .semibold))
+            }
+            .fixedSize()
+            .padding(.horizontal, 10)
+            .frame(minWidth: 66, minHeight: 30)
+            .foregroundStyle(canSend ? Theme.onAccent : Theme.muted)
+            .background(canSend ? (sendHovered ? Theme.primaryHover : Theme.primary) : Theme.bg2,
+                        in: .rect(cornerRadius: Theme.radiusMd))
+            .contentShape(Rectangle())
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusMd)
+                    .strokeBorder(sendFocused ? Theme.primaryText : .clear, lineWidth: 2)
+                    .padding(-2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .focused($sendFocused)
+        .onHover { sendHovered = $0 }
+        .disabled(!canSend)
+        // When the editor is focused it handles the shortcuts itself, including IME preedit.
+        .keyboardShortcut(windowShortcutsEnabled ? KeyboardShortcut(.return, modifiers: .command) : nil)
+        .help(store.isBusy ? "Queue a follow-up (Return)" : "Send message (Return)")
+        .accessibilityLabel(store.sendingPrompt ? "Sending message" : store.isBusy ? "Queue follow-up" : "Send message")
+    }
+
+    private var keyboardHint: some View {
+        HStack(spacing: 4) {
+            if store.acceptsPrompt {
+                Text(store.isBusy ? "↵ Queue follow-up" : "↵ Send")
+                Text("·")
+                Text("⇧↵ New line")
+            } else if store.state == .cancelling {
+                Text("Stopping the current turn…")
+            } else if store.hasLoaded {
+                Text("Sending is unavailable. Your draft is kept.")
+            } else {
+                Text("Getting this session ready…")
+            }
+        }
+        .font(.system(size: Theme.textXs))
+        .foregroundStyle(Theme.muted)
+        .accessibilityHidden(true)
     }
 
     // MARK: Pickers (.picker-btn)
@@ -407,10 +452,10 @@ struct ComposerView: View {
     @ViewBuilder private var modelPicker: some View {
         if !models.isEmpty {
             PickerCapsule(
+                title: "Model",
                 icon: "square.3.layers.3d",
-                label: currentModelRef.isEmpty ? "model" : currentModelRef,
-                isActive: false,
-                help: "Switch model (current: \(currentModelRef))",
+                label: currentModelRef.isEmpty ? "Select model" : currentModelRef,
+                help: currentModelRef.isEmpty ? "Switch model" : "Switch model (current: \(currentModelRef))",
             ) { close in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
@@ -436,11 +481,14 @@ struct ComposerView: View {
     }
 
     private var reasoningPicker: some View {
-        PickerCapsule(
+        let effort = store.reasoningEffort.capitalized
+        return PickerCapsule(
+            title: "Reasoning effort",
             icon: "lightbulb",
-            label: store.reasoningEffort == "default" ? "reasoning" : store.reasoningEffort,
+            label: effort,
+            labelPrefix: "Reasoning",
             isOn: store.reasoningEffort != "default",
-            help: "Set reasoning (current: \(store.reasoningEffort))",
+            help: "Reasoning: \(effort)",
         ) { close in
             ForEach(ReasoningOption.all, id: \.value) { option in
                 PickerMenuItem(
@@ -454,19 +502,17 @@ struct ComposerView: View {
         }
     }
 
-    /// Approval baseline: the default (standard) shows only the shield
-    /// icon; non-default modes expand a short name with an amber tint —
-    /// a deliberate "guardrails changed" signal, with the shield glyph
-    /// spelling out HOW (full / half / slashed for ask-more to ask-never).
     private var approvalPicker: some View {
-        PickerCapsule(
-            icon: ApprovalOption(rawValue: store.approvalMode)?.icon ?? "shield",
-            label: store.approvalMode == "on-request"
-                ? nil
-                : (ApprovalOption(rawValue: store.approvalMode)?.short ?? store.approvalMode),
+        let mode = ApprovalOption(rawValue: store.approvalMode)
+        let label = mode?.short ?? store.approvalMode
+        return PickerCapsule(
+            title: "Approval mode",
+            icon: mode?.icon ?? "shield",
+            label: label,
+            labelPrefix: "Approval",
             isWarn: store.approvalMode != "on-request",
             maxPopoverWidth: 320,
-            help: "Switch approval baseline (workspace-level; takes effect next turn)",
+            help: "Approval: \(label) (workspace-level; changes take effect next turn)",
         ) { close in
             ForEach(ApprovalOption.all, id: \.rawValue) { option in
                 // One name per mode in the UI: the friendly short name
@@ -489,26 +535,37 @@ struct ComposerView: View {
 
     // MARK: Submit
 
-    /// One stable hint, focused or not (diverges from the WebUI's
-    /// focus-switched key-hint placeholder on purpose): the shortcut
-    /// docs already live in the send/stop button tooltips, and a hint
-    /// that rewrites itself on focus reads as UI noise. The busy/idle
-    /// wording is the information worth keeping — it tells the user
-    /// the input will steer the running turn.
     private var placeholder: String {
-        store.isBusy ? "Steer this turn…" : "Message loom…"
+        store.isBusy ? "Add a follow-up…" : "Message Loom…"
+    }
+
+    private var editorActive: Bool {
+        isActive && isEnabled
     }
 
     private var canSend: Bool {
-        !store.sendingPrompt
-            && !store.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && store.state != .closed
-            && store.state != .booting
+        editorActive && store.canSendDraft
     }
 
-    private func send() {
-        guard canSend else { return }
-        store.sendComposerDraft()
+    private var windowShortcutsEnabled: Bool {
+        editorActive && !editorFocused && ConfirmCenter.shared.current == nil
+    }
+
+    private var canHandleComposerAction: Bool {
+        guard editorActive, ConfirmCenter.shared.current == nil else { return false }
+        let editor = NSApp.keyWindow?.firstResponder as? ComposerNSTextView
+        return editor?.hasMarkedText() != true
+    }
+
+    private func send() -> Bool {
+        guard canHandleComposerAction else { return false }
+        return store.sendComposerDraft() != nil
+    }
+
+    private func stop() -> Bool {
+        guard canHandleComposerAction, store.canStopTurn else { return false }
+        Task { await store.cancel() }
+        return true
     }
 
     private func formatContextWindow(_ value: Int) -> String {
@@ -559,9 +616,9 @@ private enum ApprovalOption: String, CaseIterable {
 
     var short: String {
         switch self {
-        case .onRequest: "standard"
-        case .dangerOnly: "dev"
-        case .never: "auto"
+        case .onRequest: "Standard"
+        case .dangerOnly: "Dev"
+        case .never: "Auto"
         }
     }
 
@@ -588,14 +645,12 @@ private enum ApprovalOption: String, CaseIterable {
 
 // MARK: - Picker capsule (.picker-btn) + popover menu (.menu)
 
-/// The 26px capsule buttons in the composer bar; opens a bg1 popover
-/// styled after the WebUI's .menu overlay. The content receives a
-/// `close` action so picking an item dismisses the popover (macOS
-/// menu behavior — popovers do not close on their own).
+/// Composer setting button with a popover that closes when an option is selected.
 private struct PickerCapsule<Content: View>: View {
-    var icon: String?
-    var label: String?
-    var isActive = false
+    let title: String
+    let icon: String
+    let label: String
+    var labelPrefix: String?
     var isOn = false
     var isWarn = false
     var maxPopoverWidth: CGFloat?
@@ -604,48 +659,40 @@ private struct PickerCapsule<Content: View>: View {
 
     @State private var open = false
     @State private var hovered = false
+    @FocusState private var focused: Bool
 
     var body: some View {
         Button {
             open.toggle()
         } label: {
-            HStack(spacing: 4) {
-                if let icon {
-                    Image(systemName: icon)
-                        .font(.system(size: Theme.textXs))
-                }
-                if let label {
-                    Text(label)
-                        .font(.system(size: Theme.textSm, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8))
-                        .foregroundStyle(Theme.muted)
-                }
+            HStack(spacing: 5) {
+                settingLabel
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(Theme.hint)
+                    .fixedSize()
             }
+            .font(.system(size: Theme.textSm, weight: .medium))
             .foregroundStyle(foreground)
-            .padding(.horizontal, 10)
-            .frame(height: 26)
+            .padding(.horizontal, 8)
+            .frame(height: 28)
             .background(
-                isWarn ? Theme.warning.opacity(0.12) : Theme.bg2,
-                in: RoundedRectangle(cornerRadius: Theme.radiusMd),
+                isWarn ? Theme.warning.opacity(hovered ? 0.2 : 0.12) : hovered ? Theme.bg3 : Theme.bg2,
+                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
             )
-            // .picker-btn: 1px transparent border at rest, muted on
-            // hover, primary while the menu is open.
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusMd)
-                    .strokeBorder(
-                        open || isActive ? Theme.primary : (hovered ? Theme.muted : Color.clear),
-                        lineWidth: 1,
-                    ),
-            )
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusSm)
+                    .strokeBorder(open || focused ? Theme.primaryText : .clear)
+                    .allowsHitTesting(false)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focused($focused)
         .onHover { hovered = $0 }
         .help(help)
-        .accessibilityLabel(help)
+        .accessibilityLabel(title)
+        .accessibilityValue(label)
         .popover(isPresented: $open, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
                 content { open = false }
@@ -657,12 +704,45 @@ private struct PickerCapsule<Content: View>: View {
         }
     }
 
+    @ViewBuilder private var settingLabel: some View {
+        if let labelPrefix {
+            let qualifiedLabel = "\(labelPrefix): \(label)"
+            // Preserve the setting name at smaller widths by dropping the icon first.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 5) {
+                    settingIcon
+                    Text(qualifiedLabel)
+                }
+                Text(qualifiedLabel)
+                compactLabel
+            }
+            .lineLimit(1)
+        } else {
+            compactLabel
+        }
+    }
+
+    private var compactLabel: some View {
+        HStack(spacing: 5) {
+            settingIcon
+            Text(label)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+
+    private var settingIcon: some View {
+        Image(systemName: icon)
+            .font(.system(size: Theme.textXs, weight: .medium))
+            .fixedSize()
+    }
+
     private var foreground: Color {
         if isWarn {
             return Theme.warningText
         }
-        if isOn || isActive {
-            return Theme.primary
+        if isOn {
+            return Theme.primaryText
         }
         return Theme.fg
     }

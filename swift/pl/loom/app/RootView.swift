@@ -15,13 +15,12 @@
 import AppKit
 import SwiftUI
 
-/// App shell (webui shell.css): a bg1 sidebar (default 288px,
-/// drag-resizable via its hairline edge, width persisted) and the main
-/// column (header / transcript / composer / statusbar) — all flat
-/// --bg0, no native split-view chrome.
+/// Window chrome above the session sidebar, conversation, and workspace inspector.
 struct RootView: View {
     @Bindable var appState: AppState
     @State private var selection: String?
+    @State private var selectedFromArchive = false
+    @State private var viewMode: SessionViewMode = .chat
     /// The singleton image lightbox (WebUI lightbox): any zoomable
     /// image posts .loomZoomImage; the overlay lives at window level
     /// so it covers the sidebar + transcript + composer alike.
@@ -29,6 +28,7 @@ struct RootView: View {
     /// Non-nil while the settings panel (config.yaml editor) is up;
     /// a fresh store per open keeps stale state out of the sheet.
     @State private var settingsStore: SettingsStore?
+    @AppStorage("loom.theme") private var theme = "dark"
     @AppStorage("loom.sidebarCollapsed") private var sidebarCollapsed = false
     @AppStorage("loom.sidebarWidth") private var sidebarWidth = Theme.sidebarWidth
     /// Right workspace-explorer panel: collapsed by default, width
@@ -63,7 +63,7 @@ struct RootView: View {
         // under the toolbar. The settings sheet mounts its own host.
         .overlay(alignment: .topTrailing) {
             ToastHost()
-                .padding(.top, Theme.toolbarHeight + 12)
+                .padding(.top, Theme.windowToolbarHeight + 12)
                 .padding(.trailing, 16)
         }
         // The window-level confirm-dialog host; a sheet mounts its own
@@ -75,7 +75,7 @@ struct RootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .loomNewSession)) { _ in
             guard let list = appState.sessionList else { return }
-            Task { await newSession(in: list) }
+            createSession(in: list, workspace: destination(in: list))
         }
         .onReceive(NotificationCenter.default.publisher(for: .loomOpenSettings)) { _ in
             guard let list = appState.sessionList else { return }
@@ -113,16 +113,30 @@ struct RootView: View {
         }
     }
 
-    /// Creates a session in the current selection's workspace and
-    /// selects it (shared by ⌘N, the sidebar button, and the empty
-    /// state's call-to-action).
-    private func newSession(in list: SessionListStore) async {
-        let workspaceId = selection.flatMap { id in
-            list.sessions.first { $0.id == id }?.workspaceId
+    private func destination(in list: SessionListStore) -> Workspace? {
+        list.workspace(for: list.workspaceId(forSession: selection)) ?? list.defaultWorkspace
+    }
+
+    private func createSession(in list: SessionListStore, workspace: Workspace?) {
+        Task {
+            do {
+                guard let id = try await list.newSession(workspaceId: workspace?.id),
+                      appState.sessionList === list else { return }
+                selectSession(id, archived: false)
+            } catch {
+                guard appState.sessionList === list else { return }
+                let name = workspace?.name ?? "the default workspace"
+                ToastCenter.shared.post("Couldn’t create a session in \(name). \(error.localizedDescription)", sticky: true)
+            }
         }
-        if let id = await list.newSession(workspaceId: workspaceId) {
-            selection = id
-        }
+    }
+
+    private func selectSession(_ id: String?, archived: Bool) {
+        let wasArchived = selectedFromArchive
+        selectedFromArchive = archived && id != nil
+        guard id != selection || selectedFromArchive != wasArchived else { return }
+        viewMode = .chat
+        selection = id
     }
 
     /// Opens the settings panel (config.yaml editor); a fresh store
@@ -145,7 +159,7 @@ struct RootView: View {
         let ids = list.sessions.map(\.id)
         let current = selection.flatMap { ids.firstIndex(of: $0) } ?? (delta > 0 ? -1 : 0)
         let next = (current + delta + ids.count) % ids.count
-        selection = ids[next]
+        selectSession(ids[next], archived: list.sessionsAreArchived)
     }
 
     private var sidebarVisible: Bool {
@@ -160,10 +174,7 @@ struct RootView: View {
     /// selection it falls back to the default workspace (WebUI
     /// RightPanel usePanelWorkspace).
     private func bindExplorer(_ list: SessionListStore) {
-        let workspaceId = selection
-            .flatMap { id in list.sessions.first { $0.id == id }?.workspaceId }
-            ?? list.workspaces.first { $0.isDefault == true }?.id
-            ?? list.workspaces.first?.id
+        let workspaceId = list.workspaceId(forSession: selection) ?? list.defaultWorkspace?.id
         list.explorer.bind(workspaceId: workspaceId)
     }
 
@@ -175,15 +186,16 @@ struct RootView: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "sidebar.right")
+                    .foregroundStyle(explorerVisible ? Theme.primaryText : Theme.muted)
                 if list.explorer.changeCount > 0 {
                     Text("\(list.explorer.changeCount)")
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                        .foregroundStyle(Theme.warning)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Theme.warningText)
                 }
             }
         }
-        .help(explorerCollapsed ? "Show workspace panel (⌥⌘0)" : "Hide workspace panel (⌥⌘0)")
-        .accessibilityLabel("Toggle workspace panel")
+        .help(explorerVisible ? "Hide workspace panel (⌥⌘0)" : "Show workspace panel (⌥⌘0)")
+        .accessibilityLabel(explorerVisible ? "Hide workspace panel" : "Show workspace panel")
     }
 
     private var sidebarToggle: some View {
@@ -192,135 +204,16 @@ struct RootView: View {
         } label: {
             Image(systemName: "sidebar.left")
         }
-        .help("Toggle sidebar (⌃⌘S)")
-        .accessibilityLabel("Toggle sidebar")
+        .help(sidebarVisible ? "Hide sidebar (⌃⌘S)" : "Show sidebar (⌃⌘S)")
+        .accessibilityLabel(sidebarVisible ? "Hide sidebar" : "Show sidebar")
     }
 
     private func shell(list: SessionListStore, version: String) -> some View {
         GeometryReader { geo in
-            let dividerCount = (sidebarVisible ? 1 : 0) + (explorerVisible ? 1 : 0)
-            let availableForSides = max(0, geo.size.width - CGFloat(dividerCount) - 360)
-            let effWidths = effectivePanelWidths(available: availableForSides)
-            let effSidebar = effWidths.sidebar
-            let effExplorer = effWidths.explorer
-            let collapsedLeading: CGFloat = isFullScreen ? 12 : 78
-            let selectedSession = selection.flatMap { id in
-                list.sessions.first { $0.id == id }
-            }
-
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    // The sidebar title region is empty when expanded: the
-                    // toggle belongs beside the chat title, not the traffic lights.
-                    HStack(spacing: 0) {
-                        if !sidebarVisible {
-                            sidebarToggle
-                                .padding(.leading, collapsedLeading)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .frame(width: sidebarVisible ? effSidebar : collapsedLeading + 40)
-                    .frame(height: Theme.toolbarHeight)
-                    .background(sidebarVisible ? Theme.bg1 : Theme.bg0)
-                    .windowDragSurface()
-
-                    if sidebarVisible {
-                        Hairline(axis: .vertical)
-                            .frame(height: Theme.toolbarHeight)
-                    }
-
-                    HStack(spacing: 0) {
-                        if sidebarVisible {
-                            sidebarToggle
-                                .padding(.leading, 12)
-                        }
-                        if let sessionId = selection {
-                            ChatHeaderView(
-                                store: list.store(for: sessionId),
-                                sessionTitle: selectedSession?.title,
-                                workspaceName: list.workspace(for: selectedSession?.workspaceId)?.name,
-                                archived: list.showArchived,
-                                explorer: list.explorer,
-                                explorerCollapsed: $explorerCollapsed,
-                            )
-                            .id(sessionId)
-                        } else {
-                            HStack(spacing: 0) {
-                                Text("Loom")
-                                    .font(.system(size: Theme.textMd, weight: .semibold))
-                                    .foregroundStyle(Theme.fg)
-                                    .padding(.leading, sidebarVisible ? 10 : 4)
-                                Spacer(minLength: 0)
-                                explorerToggle(list: list)
-                                    .padding(.trailing, 16)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: Theme.toolbarHeight)
-                            .windowDragSurface()
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .background(Theme.bg0)
-
-                    if explorerVisible {
-                        Hairline(axis: .vertical)
-                            .frame(height: Theme.toolbarHeight)
-                        ExplorerTabStrip(store: list.explorer) {
-                            explorerCollapsed = true
-                        }
-                        .frame(width: effExplorer)
-                    }
-                }
-                .frame(height: Theme.toolbarHeight)
-                .zIndex(1) // The share confirmation floats below the toolbar.
-                Hairline(axis: .horizontal)
-
-                HStack(spacing: 0) {
-                    // The empty state also offers New Session when the sidebar is hidden.
-                    if sidebarVisible {
-                        SidebarView(
-                            list: list,
-                            selection: $selection,
-                            onDisconnect: {
-                                appState.disconnect()
-                                selection = nil
-                            },
-                            onOpenSettings: { openSettings(list: list) },
-                        )
-                        .frame(width: effSidebar)
-                        .transition(.move(edge: .leading))
-                        PanelDivider(width: $sidebarWidth)
-                    }
-
-                    Group {
-                        if let sessionId = selection {
-                            ChatView(
-                                store: list.store(for: sessionId),
-                                version: version,
-                                models: list.models,
-                            )
-                            .id(sessionId)
-                        } else {
-                            emptyState(list: list)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    if explorerVisible {
-                        PanelDivider(
-                            width: $explorerWidth,
-                            range: Theme.explorerMinWidth ... Theme.explorerMaxWidth,
-                            inverted: true,
-                        )
-                        WorkspaceExplorerView(store: list.explorer)
-                            .frame(width: effExplorer)
-                            .transition(.move(edge: .trailing))
-                    }
-                }
-            }
+            shellLayout(list: list, version: version, width: geo.size.width)
         }
         .background(Theme.bg0)
-        // The split toolbar takes the place of the hidden titlebar.
+        // The custom toolbar takes the place of the hidden titlebar.
         .ignoresSafeArea(.container, edges: .top)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: sidebarCollapsed)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: explorerCollapsed)
@@ -338,6 +231,9 @@ struct RootView: View {
         .onChange(of: list.workspaces) { _, _ in
             bindExplorer(list)
         }
+        .onChange(of: list.workspaceId(forSession: selection)) { _, _ in
+            bindExplorer(list)
+        }
         .onAppear { bindExplorer(list) }
         .sheet(isPresented: Binding(
             get: { settingsStore != nil },
@@ -353,44 +249,204 @@ struct RootView: View {
         }
     }
 
-    /// Clamps side-panel widths when the window is narrow so the center
-    /// chat column always keeps at least 360pt of usable width.
-    private func effectivePanelWidths(available: CGFloat) -> (sidebar: CGFloat, explorer: CGFloat) {
-        let s = sidebarVisible ? CGFloat(sidebarWidth) : 0
-        let e = explorerVisible ? CGFloat(explorerWidth) : 0
-        let total = s + e
-        guard total > available, total > 0 else {
-            return (s, e)
+    private func shellLayout(list: SessionListStore, version: String, width: CGFloat) -> some View {
+        let sidebarMinimum = sidebarVisible ? Theme.sidebarMinWidth + 1 : 0
+        let dockedExplorer = explorerVisible && width >=
+            Theme.minConversationWidth + sidebarMinimum + Theme.explorerMinWidth + 1
+        let dividerWidth: CGFloat = (sidebarVisible ? 1 : 0) + (dockedExplorer ? 1 : 0)
+        let contentWidth = width - dividerWidth
+        let widths = effectivePanelWidths(
+            available: max(0, contentWidth - Theme.minConversationWidth), dockedExplorer: dockedExplorer,
+        )
+        let gutter = contentWidth - widths.sidebar - widths.explorer < 640
+            ? Theme.compactConversationGutter : Theme.conversationGutter
+        let drawerWidth: CGFloat? = explorerVisible && !dockedExplorer ? min(explorerWidth, width * 0.45) : nil
+
+        return VStack(spacing: 0) {
+            windowToolbar(list: list)
+            Hairline(axis: .horizontal)
+            HStack(spacing: 0) {
+                if sidebarVisible {
+                    sessionSidebar(list: list)
+                        .frame(width: widths.sidebar)
+                        .transition(.move(edge: .leading))
+                    PanelDivider(width: $sidebarWidth)
+                }
+
+                sessionPane(list: list, version: version, gutter: gutter, drawerWidth: drawerWidth)
+
+                if dockedExplorer {
+                    PanelDivider(
+                        width: $explorerWidth,
+                        range: Theme.explorerMinWidth ... Theme.explorerMaxWidth,
+                        inverted: true,
+                    )
+                    inspector(list: list)
+                        .frame(width: widths.explorer)
+                        .transition(.move(edge: .trailing))
+                }
+            }
         }
-        let scale = available / total
-        return ((s * scale).rounded(.down), (e * scale).rounded(.down))
     }
 
-    /// The WebUI's .empty-state: centered brand + hint + the primary
-    /// call-to-action (the sidebar is force-shown here, but a visible
-    /// button beats discovering ⌘N or the sidebar's New session row).
-    private func emptyState(list: SessionListStore) -> some View {
-        VStack(spacing: 8) {
-            Text("◆ loom")
-                .font(.system(size: 22, weight: .bold))
-                .foregroundStyle(Theme.primary)
-            Text("Pick a session on the left, or start a new one.")
-                .font(.system(size: Theme.textMd))
-                .foregroundStyle(Theme.muted)
-            Button {
-                Task { await newSession(in: list) }
-            } label: {
-                Label("New Session", systemImage: "plus")
+    private func sessionSidebar(list: SessionListStore) -> some View {
+        SidebarView(
+            list: list,
+            selection: Binding(
+                get: { selection }, set: { selectSession($0, archived: list.sessionsAreArchived) },
+            ),
+            destination: destination(in: list),
+            onNewSession: { createSession(in: list, workspace: $0) },
+            onDisconnect: {
+                appState.disconnect()
+                selectSession(nil, archived: false)
+            },
+            onOpenSettings: { openSettings(list: list) },
+        )
+    }
+
+    private func sessionPane(list: SessionListStore, version: String, gutter: CGFloat, drawerWidth: CGFloat?) -> some View {
+        Group {
+            if let selection {
+                let title = list.sessions.first { $0.id == selection }?.title
+                let workspace = list.workspace(for: list.workspaceId(forSession: selection))
+                ChatView(
+                    store: list.store(for: selection), sessionTitle: title, workspaceName: workspace?.name,
+                    version: version, models: list.models, gutter: gutter, archived: selectedFromArchive,
+                    viewMode: $viewMode,
+                    onReviewRequests: {
+                        if drawerWidth != nil {
+                            explorerCollapsed = true
+                        }
+                    },
+                )
+                .id(selection)
+            } else {
+                emptyState(list: list)
             }
-            .buttonStyle(PrimaryButtonStyle())
-            .padding(.top, 10)
-            Text("⌘N")
-                .font(Theme.monoXs)
-                .foregroundStyle(Theme.muted.opacity(0.7))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .trailing) {
+            if let drawerWidth {
+                inspector(list: list)
+                    .frame(width: drawerWidth)
+                    .overlay(alignment: .leading) { Hairline(axis: .vertical) }
+                    .shadow(color: .black.opacity(0.24), radius: 14, x: -5)
+                    // Keep navigation and pending-request actions reachable above the drawer.
+                    .padding(.top, selection == nil ? 0 : Theme.sessionHeaderHeight)
+                    .transition(.move(edge: .trailing))
+            }
+        }
+    }
+
+    private func windowToolbar(list: SessionListStore) -> some View {
+        HStack(spacing: 6) {
+            if !isFullScreen {
+                Color.clear
+                    .frame(width: 68)
+                    .contentShape(Rectangle())
+                    .windowDragSurface()
+                    .accessibilityHidden(true)
+            }
+            sidebarToggle
+            HStack {
+                Text("Loom")
+                    .font(.system(size: Theme.textSm, weight: .semibold))
+                    .foregroundStyle(Theme.hint)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 3)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .windowDragSurface()
+            appearanceToggle
+            explorerToggle(list: list)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: Theme.windowToolbarHeight)
+        .background(Theme.bg1)
+    }
+
+    private var appearanceToggle: some View {
+        let isLight = theme == "light"
+        let label = isLight ? "Switch to Dark Appearance" : "Switch to Light Appearance"
+        return GhostButton(size: 14) {
+            theme = isLight ? "dark" : "light"
+        } label: {
+            Image(systemName: isLight ? "moon" : "sun.max")
+        }
+        .help(label)
+        .accessibilityLabel(label)
+    }
+
+    private func inspector(list: SessionListStore) -> some View {
+        WorkspaceExplorerView(store: list.explorer) { explorerCollapsed = true }
+    }
+
+    /// Preserve both panel minima before distributing the remaining room by preference.
+    private func effectivePanelWidths(available: CGFloat, dockedExplorer: Bool) -> (sidebar: CGFloat, explorer: CGFloat) {
+        let sidebarMin = sidebarVisible ? Theme.sidebarMinWidth : 0
+        let explorerMin = dockedExplorer ? Theme.explorerMinWidth : 0
+        let sidebarExtra = sidebarVisible ? max(0, sidebarWidth - sidebarMin) : 0
+        let explorerExtra = dockedExplorer ? max(0, explorerWidth - explorerMin) : 0
+        let requestedExtra = sidebarExtra + explorerExtra
+        let extra = max(0, available - sidebarMin - explorerMin)
+        let scale = requestedExtra > 0 ? min(1, extra / requestedExtra) : 1
+        return (sidebarMin + floor(sidebarExtra * scale), explorerMin + floor(explorerExtra * scale))
+    }
+
+    private func emptyState(list: SessionListStore) -> some View {
+        let workspace = destination(in: list)
+        return VStack(spacing: 10) {
+            Image(systemName: "diamond.fill")
+                .font(.system(size: 21, weight: .medium))
+                .foregroundStyle(Theme.primaryText)
+                .frame(width: 52, height: 52)
+                .background(Theme.primary.opacity(0.11), in: RoundedRectangle(cornerRadius: Theme.radiusXl))
+                .accessibilityHidden(true)
+                .padding(.bottom, 4)
+            Text("Start a conversation")
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(Theme.fg)
+                .accessibilityAddTraits(.isHeader)
+            Text("Ask about your code, work through a task, or review changes with Loom.")
+                .font(.system(size: Theme.textLg))
+                .foregroundStyle(Theme.muted)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 350)
+            HStack(spacing: 5) {
+                Button {
+                    createSession(in: list, workspace: workspace)
+                } label: {
+                    if list.isCreatingSession {
+                        Label("Creating session…", systemImage: "hourglass")
+                    } else {
+                        Label("New Session", systemImage: "plus")
+                    }
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .disabled(list.isCreatingSession)
+                .help("New session in \(workspace?.name ?? "the default workspace") (⌘N)")
+                if list.workspaces.count > 1 {
+                    WorkspaceCreationMenu(list: list) { createSession(in: list, workspace: $0) }
+                }
+            }
+            .padding(.top, 10)
+            Label(workspace?.name ?? "Default workspace", systemImage: "folder")
+                .font(.system(size: Theme.textSm))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+                .help(workspace?.rootPath ?? "")
+            if !sidebarVisible {
+                Button("Show sessions") { sidebarCollapsed = false }
+                    .buttonStyle(.link)
+                    .font(.system(size: Theme.textSm))
+                    .padding(.top, 4)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg0)
-        .windowDragSurface()
     }
 }
 

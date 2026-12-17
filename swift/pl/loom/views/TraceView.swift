@@ -113,7 +113,7 @@ struct SessionTraceView: View {
     }
 
     var body: some View {
-        let rawGroups = self.groups
+        let rawGroups = groups
         let visible = visibleGroups(from: rawGroups)
         let totalRows = rawGroups.reduce(0) { $0 + $1.rows.count }
         let m = computeMetrics(from: rawGroups)

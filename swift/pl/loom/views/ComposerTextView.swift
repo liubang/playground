@@ -47,12 +47,15 @@ struct ComposerTextView: NSViewRepresentable {
     /// reset to false by SwiftUI's focus engine on every re-render (the
     /// halo died on the first keystroke), so focus is driven explicitly.
     var focusRequest: Int
+    /// The editor is kept mounted in Activity but cannot take keyboard focus there.
+    var isActive: Bool
     /// The text view's first-responder changes (drives the halo).
     var onFocusChange: (Bool) -> Void
     /// Bare-Return handler: return true when the keystroke was consumed
     /// (message sent); false falls through to inserting a newline — the
     /// old onKeyPress's .ignored.
     var onSubmit: () -> Bool
+    var onStop: () -> Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -116,7 +119,18 @@ struct ComposerTextView: NSViewRepresentable {
         guard let textView = nsView.composerTextView else { return }
         context.coordinator.parent = self
         textView.onSubmit = onSubmit
+        textView.onStop = onStop
         textView.onFocusChange = onFocusChange
+        textView.isActive = isActive
+        if !isActive {
+            nsView.desiredFocus = false
+            if let window = nsView.window, window.firstResponder === textView {
+                DispatchQueue.main.async { [weak textView] in
+                    guard let textView, !textView.isActive, window.firstResponder === textView else { return }
+                    window.makeFirstResponder(nil)
+                }
+            }
+        }
 
         if textView.placeholder != placeholder {
             textView.placeholder = placeholder
@@ -137,7 +151,7 @@ struct ComposerTextView: NSViewRepresentable {
             nsView.invalidateIntrinsicContentSize()
         }
 
-        if nsView.lastFocusRequest != focusRequest {
+        if isActive, nsView.lastFocusRequest != focusRequest {
             nsView.lastFocusRequest = focusRequest
             nsView.desiredFocus = true
         }
@@ -145,7 +159,8 @@ struct ComposerTextView: NSViewRepresentable {
             nsView.desiredFocus = false
             if window.firstResponder !== textView {
                 // makeFirstResponder inside a view update is re-entrant; defer.
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak textView] in
+                    guard let textView, textView.isActive, textView.window === window else { return }
                     window.makeFirstResponder(textView)
                 }
             }
@@ -249,8 +264,9 @@ final class ComposerScrollView: NSScrollView {
         super.viewDidMoveToWindow()
         guard window != nil, desiredFocus, let textView = composerTextView else { return }
         desiredFocus = false
-        DispatchQueue.main.async { [weak self] in
-            self?.window?.makeFirstResponder(textView)
+        DispatchQueue.main.async { [weak textView] in
+            guard let textView, textView.isActive else { return }
+            textView.window?.makeFirstResponder(textView)
         }
     }
 }
@@ -263,6 +279,13 @@ final class ComposerNSTextView: NSTextView {
 
     /// See ComposerTextView.onSubmit.
     var onSubmit: (() -> Bool)?
+    var onStop: (() -> Bool)?
+    var isActive = true
+
+    override var acceptsFirstResponder: Bool {
+        isActive && super.acceptsFirstResponder
+    }
+
     /// See ComposerTextView.onFocusChange.
     var onFocusChange: ((Bool) -> Void)?
 
@@ -459,18 +482,31 @@ final class ComposerNSTextView: NSTextView {
         }
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isActive, window?.firstResponder === self, !hasMarkedText(),
+           event.keyCode == 36 || event.keyCode == 76,
+           event.modifierFlags.intersection([.shift, .control, .option, .command]) == .command
+        {
+            _ = onSubmit?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     /// Return semantics, decided from the event itself (reading
     /// NSApp.currentEvent inside doCommand(by:) is fragile — the two can
     /// diverge). Bare Return submits (or falls through to a newline when
     /// onSubmit declines — the old .ignored); ⇧Return always inserts a
     /// newline (NSTextView's default key bindings map it to NOTHING);
-    /// ⌘Return submits too and must never insert a newline (it surfaces
-    /// when the send button — and its shortcut — is disabled); ⌥Return
-    /// keeps the standard binding (insertNewlineIgnoringFieldEditor).
-    /// A Return that CONFIRMS an IME candidate is untouched (hasMarkedText).
+    /// ⌘Return submits too and must never insert a newline. ⌥Return
+    /// keeps the standard binding. The IME always gets its keys first.
     override func keyDown(with event: NSEvent) {
+        guard isActive else { return }
         let isReturn = event.keyCode == 36 || event.keyCode == 76 // return + keypad enter
         let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        if event.keyCode == 53, modifiers.isEmpty, !hasMarkedText(), onStop?() == true {
+            return
+        }
         if isReturn, !hasMarkedText() {
             switch modifiers {
             case []:

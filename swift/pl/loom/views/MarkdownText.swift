@@ -236,28 +236,31 @@ struct MarkdownText: View {
 
     var body: some View {
         let blocks = resolvedBlocks
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
                 switch block {
                 case let .prose(markdown):
                     ProseText(markdown: markdown, cursor: streamCursor && index == blocks.count - 1, live: live)
+                        .frame(maxWidth: Theme.proseWidth, alignment: .leading)
                 case let .heading(level, text):
                     HeadingText(level: level, text: text)
+                        .frame(maxWidth: Theme.proseWidth, alignment: .leading)
                 case let .list(items):
                     MarkdownListView(items: items)
+                        .frame(maxWidth: Theme.proseWidth, alignment: .leading)
                 case let .code(language, code):
                     CodeBlockView(language: language, code: code, deferHighlight: live)
                 case let .table(header, rows):
                     MarkdownTableView(header: header, rows: rows)
                 case let .quote(text):
                     QuoteText(text: text)
+                        .frame(maxWidth: Theme.proseWidth, alignment: .leading)
                 case .rule:
-                    // .md hr: 1px --bg2 full-width line, 14px margins
-                    // (block spacing 10 + vertical padding 4 each side).
+                    // Keep the thematic break on the prose measure.
                     Rectangle()
                         .fill(Theme.bg2)
+                        .frame(maxWidth: Theme.proseWidth)
                         .frame(height: 1)
-                        .padding(.vertical, 4)
                 }
             }
             // A non-prose tail (a growing code block) can't carry the
@@ -934,7 +937,7 @@ private struct HeadingText: View {
             .lineSpacing(5)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, level <= 2 ? 10 : 6)
+            .padding(.top, level <= 2 ? 8 : 4)
             .accessibilityHeading(level == 1 ? .h1 : (level == 2 ? .h2 : (level == 3 ? .h3 : .h4)))
     }
 }
@@ -961,17 +964,17 @@ private struct QuoteText: View {
     }
 }
 
-/// List block: one row per item — bullet / ordinal / task checkbox in
-/// a fixed-width marker column, inline-markdown text after it. Rows
-/// pack tighter than block spacing (a list reads as one unit).
+/// Give a list one marker column so the text stays aligned when the ordinal gains a digit.
 private struct MarkdownListView: View {
     let items: [MarkdownText.ListItem]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let markerWidth = markerWidth
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     marker(item)
+                        .frame(width: markerWidth, alignment: .trailing)
                     Text(renderInlineMarkdown(item.text))
                         .font(.system(size: Theme.textLg, weight: .regular))
                         .foregroundStyle(Theme.fg)
@@ -985,23 +988,28 @@ private struct MarkdownListView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var markerWidth: CGFloat {
+        guard let largest = items.lazy.compactMap(\.ordinal).max() else { return 16 }
+        let font = NSFont.monospacedDigitSystemFont(ofSize: Theme.textSm, weight: .medium)
+        return max(16, ceil(("\(largest)." as NSString).size(withAttributes: [.font: font]).width))
+    }
+
     @ViewBuilder
     private func marker(_ item: MarkdownText.ListItem) -> some View {
         if let checked = item.checkbox {
             Image(systemName: checked ? "checkmark.square.fill" : "square")
                 .font(.system(size: 12))
-                .foregroundStyle(checked ? Theme.success : Theme.muted)
-                .frame(width: 16, alignment: .center)
+                .foregroundStyle(checked ? Theme.successText : Theme.muted)
+                .accessibilityLabel(checked ? "Checked" : "Unchecked")
         } else if let ordinal = item.ordinal {
-            Text("\(ordinal).")
-                .font(.system(size: Theme.textLg, weight: .regular))
+            Text(verbatim: "\(ordinal).")
+                .font(.system(size: Theme.textSm, weight: .medium).monospacedDigit())
                 .foregroundStyle(Theme.muted)
-                .frame(minWidth: 16, alignment: .trailing)
+                .fixedSize()
         } else {
             Text("•")
-                .font(.system(size: Theme.textLg))
+                .font(.system(size: Theme.textSm))
                 .foregroundStyle(Theme.muted)
-                .frame(width: 16, alignment: .center)
         }
     }
 }
@@ -1073,7 +1081,7 @@ private struct MarkdownTableView: View {
                 }
             }
         }
-        .padding(.vertical, 2) // .md table margin: 10px 0 (block spacing adds the rest)
+        .padding(.vertical, 2)
     }
 
     private func cell(text: String, isHeader: Bool, numeric: Bool) -> some View {

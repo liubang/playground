@@ -31,6 +31,8 @@ import SwiftUI
 struct SidebarView: View {
     @Bindable var list: SessionListStore
     @Binding var selection: String?
+    let destination: Workspace?
+    let onNewSession: (Workspace?) -> Void
     let onDisconnect: () -> Void
     let onOpenSettings: () -> Void
 
@@ -46,6 +48,7 @@ struct SidebarView: View {
     @State private var filter = ""
     @FocusState private var filterFocused: Bool
     @State private var newSessionHovered = false
+    @FocusState private var newSessionFocused: Bool
     @State private var archiveToggleHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -82,16 +85,21 @@ struct SidebarView: View {
     var body: some View {
         VStack(spacing: 0) {
             workspaceBar
-                .frame(height: 28)
-                .padding(.horizontal, 10)
-                .padding(.top, 12)
-                .padding(.bottom, 4)
+                .frame(height: Theme.paneToolbarHeight)
+                .padding(.horizontal, 12)
+            Hairline(axis: .horizontal)
 
             // New session and the filter read as a pair: same insets,
             // same height, 8pt apart.
-            newSessionButton
-                .padding(.horizontal, 10)
-                .padding(.bottom, 8)
+            HStack(spacing: 4) {
+                newSessionButton
+                if list.workspaces.count > 1 {
+                    WorkspaceCreationMenu(list: list, onSelect: onNewSession)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
 
             MiniSearchField(
                 placeholder: "Filter sessions",
@@ -208,10 +216,10 @@ struct SidebarView: View {
         HStack {
             // The archived view swaps the bar's title so the listing is
             // unmistakably the read-only history, not the live tree.
-            Text(list.showArchived ? "ARCHIVED" : "WORKSPACES")
-                .font(.system(size: Theme.textXs, weight: .semibold))
-                .foregroundStyle(list.showArchived ? Theme.primary : Theme.muted)
-                .tracking(0.8)
+            Text(list.showArchived ? "Archived sessions" : "Workspaces")
+                .font(.system(size: Theme.textSm, weight: .semibold))
+                .foregroundStyle(Theme.fg)
+                .accessibilityAddTraits(.isHeader)
             Spacer()
             if !list.showArchived {
                 GhostButton(action: addWorkspace) {
@@ -225,38 +233,55 @@ struct SidebarView: View {
         .padding(.horizontal, 4)
     }
 
-    /// .new-session: full-width bg2 button, bg3 on hover.
     private var newSessionButton: some View {
         Button {
-            Task {
-                let workspaceId = selection.flatMap { id in
-                    list.sessions.first { $0.id == id }?.workspaceId
-                }
-                if let id = await list.newSession(workspaceId: workspaceId) {
-                    selection = id
-                }
-            }
+            onNewSession(destination)
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .medium))
-                Text("New session")
-                    .font(.system(size: Theme.textMd, weight: .medium))
-                Spacer()
+            HStack(spacing: 8) {
+                Group {
+                    if list.isCreatingSession {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.primaryText)
+                    }
+                }
+                .frame(width: 16, height: 16)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(list.isCreatingSession ? "Creating session…" : "New session")
+                        .font(.system(size: Theme.textSm, weight: .semibold))
+                        .foregroundStyle(Theme.fg)
+                    Text(destination?.name ?? "Default workspace")
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.muted)
+                }
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text("⌘N")
+                    .font(Theme.monoXs)
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
             }
-            .foregroundStyle(Theme.fg)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7) // matches the filter row's height
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
             .contentShape(Rectangle())
         }
         .buttonStyle(HoverFillButtonStyle(
-            hovered: newSessionHovered,
+            hovered: newSessionHovered || newSessionFocused,
             idleBackground: Theme.bg2,
             hoverBackground: Theme.bg3,
             cornerRadius: Theme.radiusMd,
         ))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusMd)
+                .strokeBorder(newSessionFocused ? Theme.primaryText : .clear)
+                .allowsHitTesting(false)
+        }
+        .focused($newSessionFocused)
         .onHover { newSessionHovered = $0 }
-        .help("New session (⌘N)")
+        .disabled(list.isCreatingSession)
+        .help("New session in \(destination?.name ?? "the default workspace") (⌘N)")
     }
 
     // MARK: Session tree (.ws-group / .ws-node / .ws-sessions)
@@ -274,31 +299,27 @@ struct SidebarView: View {
                         .foregroundStyle(Theme.errorText)
                         .padding(8)
                 }
-                if list.isLoading, list.workspaces.isEmpty, list.sessions.isEmpty {
+                if list.isLoading, list.showArchived != list.sessionsAreArchived || list.sessions.isEmpty {
                     ProgressView("Loading sessions…")
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 20)
-                }
-                ForEach(list.workspaces) { workspace in
-                    let sessions = visibleSessions(for: workspace.id)
-                    // Filtering hides groups with no matches outright.
-                    if !filtering || !sessions.isEmpty {
-                        workspaceGroup(for: workspace, sessions: sessions, collapsed: collapsed)
+                } else if list.showArchived == list.sessionsAreArchived {
+                    ForEach(list.workspaces) { workspace in
+                        let sessions = visibleSessions(for: workspace.id)
+                        if !sessions.isEmpty || (!filtering && !list.showArchived) {
+                            workspaceGroup(for: workspace, sessions: sessions, collapsed: collapsed)
+                        }
                     }
-                }
-                // Dangling sessions whose workspace was deleted render
-                // under "Deleted workspace" groups, one per orphaned
-                // workspace id (WebUI Sidebar: ordered = workspace ids
-                // ++ orphan buckets; no new/delete actions there).
-                ForEach(orphanGroups, id: \.id) { group in
-                    orphanGroup(group, collapsed: collapsed)
-                }
-                if filtering, !anyMatch {
-                    Text("No sessions match the filter")
-                        .font(.system(size: Theme.textXs))
-                        .foregroundStyle(Theme.muted)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
+                    ForEach(orphanGroups, id: \.id) { group in
+                        orphanGroup(group, collapsed: collapsed)
+                    }
+                    if !anyMatch, filtering || list.showArchived {
+                        Text(filtering ? "No sessions match the filter" : "No archived sessions")
+                            .font(.system(size: Theme.textXs))
+                            .foregroundStyle(Theme.muted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                    }
                 }
             }
             .padding(.horizontal, 10)
@@ -321,13 +342,8 @@ struct SidebarView: View {
             // their own matches.
             isCollapsed: collapsed.contains(workspace.id) && !filtering,
             onToggle: { toggleGroup(workspace.id) },
-            onNewSession: {
-                Task {
-                    if let id = await list.newSession(workspaceId: workspace.id) {
-                        selection = id
-                    }
-                }
-            },
+            onNewSession: { onNewSession(workspace) },
+            isCreatingSession: list.isCreatingSession,
             // The default workspace is deletable too: the server
             // re-pins the default to the newest remaining workspace.
             onDeleteWorkspace: { confirmDeleteWorkspace(workspace) },
@@ -417,13 +433,10 @@ struct SidebarView: View {
 
     private func batchArchive() async {
         let ids = markedSessions
+        let archived = list.sessionsAreArchived
         markedSessions.removeAll()
         for id in ids {
-            if list.showArchived {
-                await list.unarchiveSession(id)
-            } else {
-                await list.archiveSession(id)
-            }
+            await changeArchiveState(id, unarchive: archived)
         }
     }
 
@@ -445,12 +458,18 @@ struct SidebarView: View {
     /// Row archive action: archives in the active view, unarchives in
     /// the archived (read-only history) view.
     private func archiveOrUnarchive(_ session: SessionSummary) {
-        Task {
-            if list.showArchived {
-                await list.unarchiveSession(session.id)
-            } else {
-                await list.archiveSession(session.id)
-            }
+        let archived = list.sessionsAreArchived
+        Task { await changeArchiveState(session.id, unarchive: archived) }
+    }
+
+    private func changeArchiveState(_ id: String, unarchive: Bool) async {
+        let changed = if unarchive {
+            await list.unarchiveSession(id)
+        } else {
+            await list.archiveSession(id)
+        }
+        if changed, selection == id {
+            selection = nil
         }
     }
 
@@ -574,6 +593,34 @@ struct SidebarView: View {
 
 /// Stateless fill-on-hover + dim-on-press style for sidebar buttons
 /// whose hover state lives on the owning View.
+/// Alternative workspace for the adjacent New Session action. The main
+/// button always states its destination; the menu never changes it silently.
+struct WorkspaceCreationMenu: View {
+    let list: SessionListStore
+    let onSelect: (Workspace) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(list.workspaces) { workspace in
+                Button(workspace.name + (workspace.isDefault == true ? " (Default)" : "")) {
+                    onSelect(workspace)
+                }
+            }
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.muted)
+                .frame(width: 22, height: 26)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(list.isCreatingSession)
+        .help("Choose a workspace for a new session")
+        .accessibilityLabel("New session in another workspace")
+    }
+}
+
 private struct HoverFillButtonStyle: ButtonStyle {
     let hovered: Bool
     let idleBackground: Color
@@ -615,6 +662,7 @@ private struct WorkspaceGroup: View {
     let isCollapsed: Bool
     let onToggle: () -> Void
     let onNewSession: (() -> Void)?
+    var isCreatingSession = false
     let onDeleteWorkspace: (() -> Void)?
     /// Read-only history listing: group actions hide, row archive
     /// becomes unarchive (WebUI archivedView).
@@ -794,6 +842,7 @@ private struct WorkspaceGroup: View {
         .buttonStyle(GroupActionButtonStyle())
         .help("New session in \(name)")
         .accessibilityLabel("New session in \(name)")
+        .disabled(isCreatingSession)
         .focused($focusedAction, equals: .newSession)
     }
 
@@ -822,7 +871,7 @@ private struct WorkspaceGroup: View {
 
             Text(name)
                 .font(.system(size: Theme.textMd, weight: .semibold))
-                .foregroundStyle(hasActive ? Theme.primary : Theme.fg)
+                .foregroundStyle(hasActive && isCollapsed ? Theme.primaryText : Theme.fg)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(1)
@@ -916,7 +965,8 @@ private struct SessionRow: View {
     var body: some View {
         rowButton
             .accessibilityLabel(title)
-            .accessibilityValue(isMarked ? "Marked" : (isActive ? "Selected" : ""))
+            .accessibilityValue(isMarked ? "Marked" : "")
+            .accessibilityAddTraits(isActive ? .isSelected : [])
             .accessibilityHint("Open session; use the actions menu to select, archive or delete")
             .accessibilityAction(named: toggleActionTitle) { onToggleMark() }
             .accessibilityAction(named: archiveActionTitle) { onArchive() }
@@ -1020,8 +1070,8 @@ private struct SessionRow: View {
             // Middle truncation: sibling sessions often share a long
             // prompt prefix and only differ at the tail.
             Text(title)
-                .font(.system(size: Theme.textMd, weight: isActive ? .medium : .regular))
-                .foregroundStyle(Theme.fg)
+                .font(.system(size: Theme.textMd, weight: isActive ? .semibold : .regular))
+                .foregroundStyle(isActive ? Theme.primaryText : Theme.fg)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .layoutPriority(1)
@@ -1034,7 +1084,7 @@ private struct SessionRow: View {
             // The list is sorted by updatedAt — show the same
             // timestamp the ordering is based on.
             Text(relativeTime(session.updatedAt ?? session.createdAt))
-                .font(.system(size: Theme.textXs).monospacedDigit())
+                .font(.system(size: 10.5).monospacedDigit())
                 .foregroundStyle(Theme.muted)
                 .lineLimit(1)
                 .opacity(showActions ? 0 : 1)

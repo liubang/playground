@@ -15,59 +15,58 @@
 import AppKit
 import SwiftUI
 
-/// Session detail beneath the window-wide toolbar: the transcript with
-/// edge scroll-fades, pending cards, the composer, and a 28px statusbar.
+/// Session header and reading column above the transcript, composer, and status bar.
 ///
 /// Each pane is its own View reading only the SessionStore properties
 /// it needs: @Observable tracks access per property, so a streaming
-/// draft frame re-evaluates ONLY the transcript — the header and
-/// statusbar no longer rebuild at token rate (and token-counter ticks
-/// no longer re-layout the transcript).
+/// draft frame re-evaluates only the transcript; the header and status bar
+/// don't rebuild at token rate.
 struct ChatView: View {
     let store: SessionStore
+    var sessionTitle: String?
+    var workspaceName: String?
     var version: String = ""
     /// Model catalog for the composer picker (SessionListStore.models).
     var models: [MetaModels.ModelInfo] = []
-    @State private var viewMode: SessionViewMode = .chat
+    var gutter: CGFloat = Theme.conversationGutter
+    var archived = false
+    @Binding var viewMode: SessionViewMode
+    let onReviewRequests: () -> Void
+    @State private var reviewRequest = 0
     @State private var locateRequest: LocateRequest?
     @State private var traceTurn: Int?
+    @State private var editorFocused = false
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                ForEach(SessionViewMode.allCases) { mode in
-                    Button {
-                        viewMode = mode
-                    } label: {
-                        Text(mode.rawValue)
-                            .font(.system(size: Theme.textSm, weight: viewMode == mode ? .semibold : .regular))
-                            .foregroundStyle(viewMode == mode ? Theme.primary : Theme.muted)
-                            .padding(.horizontal, 13)
-                            .frame(height: 34)
-                            // Without an explicit hit shape only the glyphs are
-                            // clickable — the transparent padding is dead space.
-                            .contentShape(Rectangle())
-                            .overlay(alignment: .bottom) {
-                                if viewMode == mode {
-                                    Rectangle().fill(Theme.primary).frame(height: 2)
-                                }
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(viewMode == mode ? .isSelected : [])
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 16)
-            .background(Theme.bg1)
-            Hairline(axis: .horizontal)
+            SessionHeaderView(
+                store: store, sessionTitle: sessionTitle, workspaceName: workspaceName,
+                archived: archived, viewMode: $viewMode,
+                onReviewRequests: {
+                    onReviewRequests()
+                    viewMode = .chat
+                    reviewRequest &+= 1
+                },
+            )
+            .conversationColumn(gutter: gutter)
 
+            sessionContent
+        }
+        .background(Theme.bg0)
+    }
+
+    private var sessionContent: some View {
+        VStack(spacing: 0) {
             ZStack {
-                // Keep the transcript mounted so switching tabs preserve its scroll position.
-                TranscriptView(store: store, locateRequest: $locateRequest, isReading: viewMode == .chat)
-                    .opacity(viewMode == .chat ? 1 : 0)
-                    .allowsHitTesting(viewMode == .chat)
-                    .accessibilityHidden(viewMode != .chat)
+                // Keep the transcript mounted to preserve its scroll position across view switches.
+                TranscriptView(
+                    store: store, locateRequest: $locateRequest, isReading: viewMode == .chat,
+                    gutter: gutter, archived: archived, reviewRequest: reviewRequest, editorFocused: editorFocused,
+                )
+                .opacity(viewMode == .chat ? 1 : 0)
+                .disabled(viewMode != .chat)
+                .allowsHitTesting(viewMode == .chat)
+                .accessibilityHidden(viewMode != .chat)
                 if viewMode == .trace {
                     SessionTraceView(store: store, locateInChat: { turn, callId in
                         locateRequest = LocateRequest(turn: turn, callId: callId)
@@ -83,23 +82,43 @@ struct ChatView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // Keep ComposerView mounted when switching Chat ↔ Trace/Maze so
             // PlanPanel state (expanded/retired/elapsed) survives tab switches.
-            ComposerView(store: store, models: models)
+            if archived || store.readOnly {
+                if viewMode == .chat {
+                    Label(
+                        archived ? "Archived session · Read-only" : "Sub-agent session · Read-only",
+                        systemImage: archived ? "archivebox" : "lock",
+                    )
+                    .font(.system(size: Theme.textSm))
+                    .foregroundStyle(Theme.muted)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                }
+            } else {
+                ComposerView(
+                    store: store, models: models, gutter: gutter,
+                    isActive: viewMode == .chat, editorFocused: $editorFocused,
+                )
                 .opacity(viewMode == .chat ? 1 : 0)
                 .frame(height: viewMode == .chat ? nil : 0)
-                .clipped()
+                .disabled(viewMode != .chat)
                 .allowsHitTesting(viewMode == .chat)
                 .accessibilityHidden(viewMode != .chat)
+            }
             Hairline(axis: .horizontal)
-            StatusBarView(store: store, version: version)
+            StatusBarView(store: store, version: version, gutter: gutter)
         }
-        .background(Theme.bg0)
     }
 }
 
-private enum SessionViewMode: String, CaseIterable, Identifiable {
-    case chat = "Chat", trace = "Trace", maze = "Maze"
-    var id: String {
-        rawValue
+enum SessionViewMode: Hashable {
+    case chat, trace, maze
+
+    var activityTitle: String {
+        switch self {
+        case .chat: "Activity"
+        case .trace: "Trace"
+        case .maze: "Maze"
+        }
     }
 }
 
@@ -110,295 +129,269 @@ private struct LocateRequest: Equatable {
     let callId: String?
 }
 
-// MARK: - Header (mac toolbar idiom)
+// MARK: - Session header
 
-/// Chat-side toolbar. RootView places it after the sidebar chrome when
-/// expanded, or after the traffic-light region when collapsed.
-struct ChatHeaderView: View {
+private struct SessionHeaderView: View {
     let store: SessionStore
     var sessionTitle: String?
     var workspaceName: String?
     var archived: Bool
-    /// Right workspace-explorer panel (RootView owns the collapse
-    /// flag; the badge reads the explorer's git change count).
-    let explorer: WorkspaceExplorerStore
-    @Binding var explorerCollapsed: Bool
+    @Binding var viewMode: SessionViewMode
+    let onReviewRequests: () -> Void
 
-    /// WebUI loom_theme: "dark" (default) or "light"; LoomApp applies
-    /// it as the window's preferredColorScheme.
-    @AppStorage("loom.theme") private var theme = "dark"
-    @State private var copiedSessionId = false
-    @State private var copiedShareLink = false
-    /// True while the share-link request is in flight (the share
-    /// button spins and is disabled against double-minting).
-    @State private var sharing = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var updatingShareLink = false
+    @State private var conversationHovered = false
+    @FocusState private var conversationFocused: Bool
 
     var body: some View {
-        GeometryReader { geometry in
-            HStack(spacing: 8) {
-                titleCluster
-                    .layoutPriority(1)
-
-                Spacer(minLength: 12)
-                if geometry.size.width >= 620 {
-                    statusPills
-                } else if !statusSummary.isEmpty {
-                    compactStatus
-                }
-
-                HStack(spacing: 2) {
-                    themeButton
-                    shareButton
-                    compactButton
-                    explorerButton
-                }
+        HStack(spacing: 8) {
+            titleCluster
+                .frame(maxWidth: .infinity, alignment: .leading)
+            navigation
+            if !archived, !store.readOnly, store.pendingRequestCount > 0 {
+                reviewButton
             }
-            .padding(.leading, 4)
-            .padding(.trailing, 16)
-            .frame(height: Theme.toolbarHeight)
-            .windowDragSurface()
+            shareButton
+            sessionMenu
         }
-        .frame(height: Theme.toolbarHeight)
+        .frame(height: Theme.sessionHeaderHeight)
+        .overlay(alignment: .bottom) {
+            Hairline(axis: .horizontal)
+                .allowsHitTesting(false)
+        }
     }
 
-    // MARK: Document title
-
-    /// The title stays on one line. Its tooltip retains the workspace
-    /// and full session ID; clicking it still copies the ID.
     private var titleCluster: some View {
-        Button(action: copySessionId) {
+        VStack(alignment: .leading, spacing: 2) {
+            ViewThatFits(in: .horizontal) {
+                sessionMetadata(compact: false)
+                sessionMetadata(compact: true)
+            }
             Text(displayTitle)
-                .font(.system(size: Theme.textMd, weight: .semibold))
-                .foregroundStyle(copiedSessionId ? Theme.successText : (hasTitle ? Theme.fg : Theme.muted))
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(Theme.fg)
                 .lineLimit(1)
-                .truncationMode(.tail)
+                .accessibilityAddTraits(.isHeader)
+                .help(displayTitle)
         }
-        .buttonStyle(.plain)
-        .help(copiedSessionId ? "Copied" : "\(workspaceName.map { "\($0) · " } ?? "")\(store.sessionId) — click to copy the session ID")
-        .accessibilityLabel("Session \(displayTitle), click to copy session ID")
     }
 
-    // MARK: Actions and exceptional status
+    private func sessionMetadata(compact: Bool) -> some View {
+        HStack(spacing: 7) {
+            Label(workspaceName ?? "Workspace", systemImage: "folder")
+                .font(.system(size: Theme.textXs, weight: .medium))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(workspaceName ?? "Workspace")
+            statusPills(compact: compact)
+        }
+    }
+
+    private var navigation: some View {
+        HStack(spacing: 2) {
+            Button {
+                viewMode = .chat
+            } label: {
+                navigationLabel("Conversation", active: viewMode == .chat, hovered: conversationHovered)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: Theme.radiusSm)
+                            .strokeBorder(conversationFocused ? Theme.primaryText : .clear)
+                            .allowsHitTesting(false)
+                    }
+            }
+            .buttonStyle(.plain)
+            .focused($conversationFocused)
+            .onHover { conversationHovered = $0 }
+            .accessibilityAddTraits(viewMode == .chat ? .isSelected : [])
+
+            Menu {
+                Button { viewMode = .trace } label: {
+                    Label("Execution Trace", systemImage: viewMode == .trace ? "checkmark" : "list.bullet.rectangle")
+                }
+                Button { viewMode = .maze } label: {
+                    Label("Agent Graph (Maze)", systemImage: viewMode == .maze ? "checkmark" : "point.3.connected.trianglepath.dotted")
+                }
+            } label: {
+                navigationLabel(viewMode.activityTitle, active: viewMode != .chat, showsChevron: true)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .help("Explore the execution trace or agent graph")
+            .accessibilityLabel("Activity")
+            .accessibilityValue(viewMode == .chat ? "Choose an activity view" : viewMode.activityTitle)
+            .accessibilityAddTraits(viewMode != .chat ? .isSelected : [])
+        }
+        .padding(3)
+        .background(Theme.bg1, in: .rect(cornerRadius: Theme.radiusMd))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusMd)
+                .strokeBorder(Theme.lineSoft)
+                .allowsHitTesting(false)
+        }
+        .fixedSize()
+    }
+
+    private func navigationLabel(_ title: String, active: Bool, showsChevron: Bool = false, hovered: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+            if showsChevron {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+        }
+        .font(.system(size: Theme.textSm, weight: active ? .semibold : .medium))
+        .foregroundStyle(active ? Theme.primaryText : Theme.muted)
+        .padding(.horizontal, 9)
+        .frame(height: 25)
+        .background(active ? Theme.primary.opacity(0.13) : hovered ? Theme.bg2 : .clear, in: .rect(cornerRadius: Theme.radiusSm))
+        .contentShape(Rectangle())
+    }
+
+    private var reviewButton: some View {
+        Button(action: onReviewRequests) {
+            Label(store.pendingRequestCount > 1 ? "Review \(store.pendingRequestCount)" : "Review", systemImage: "exclamationmark.bubble")
+                .fixedSize()
+        }
+        .buttonStyle(OutlineButtonStyle(color: Theme.warningText))
+        .help(reviewTitle)
+        .accessibilityLabel(reviewTitle)
+    }
 
     private var shareButton: some View {
-        GhostButton(action: shareSession) {
-            // The toast confirms that the link has reached the clipboard.
-            if sharing {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: 15, height: 15)
-            } else {
-                Image(systemName: copiedShareLink ? "checkmark" : "square.and.arrow.up")
-                    .foregroundStyle(copiedShareLink ? Theme.successText : Theme.muted)
-            }
-        }
-        .disabled(sharing)
-        .help(sharing
-            ? "Creating share link…"
-            : copiedShareLink
-            ? "Share link copied — anyone with the link can view this session read-only"
-            : "Share session: copy a public read-only link (Shift+click to unshare)")
-        .accessibilityLabel("Share session")
-        .overlay(alignment: .bottomTrailing) {
-            if copiedShareLink {
-                ShareCopiedToast()
-                    .offset(y: 34)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: copiedShareLink)
-    }
-
-    private var themeButton: some View {
-        GhostButton {
-            theme = theme == "dark" ? "light" : "dark"
-        } label: {
-            Image(systemName: "circle.lefthalf.filled")
-        }
-        .help(theme == "dark" ? "Switch to light mode" : "Switch to dark mode")
-        .accessibilityLabel("Toggle color theme")
-    }
-
-    private var compactButton: some View {
-        GhostButton {
-            Task { await store.requestCompaction() }
-        } label: {
-            Image(systemName: "rectangle.compress.vertical")
-        }
-        .help("Compact context on next turn")
-        .accessibilityLabel("Compact context")
-        .disabled(store.isBusy)
-    }
-
-    /// Trailing-edge panel toggle (Xcode inspector idiom); the small
-    /// count surfaces pending working-tree changes while it is shut.
-    private var explorerButton: some View {
-        GhostButton {
-            explorerCollapsed.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "sidebar.right")
-                if explorer.changeCount > 0 {
-                    Text("\(explorer.changeCount)")
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                        .foregroundStyle(Theme.warningText)
+        GhostButton(size: Theme.textSm, minHeight: 30, action: confirmShare) {
+            HStack(spacing: 5) {
+                Group {
+                    if updatingShareLink {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "square.and.arrow.up")
+                    }
                 }
+                .frame(width: 14, height: 14)
+                .accessibilityHidden(true)
+                Text("Share").fontWeight(.medium)
             }
+            .fixedSize()
         }
-        .help(explorerCollapsed ? "Show workspace panel (⌥⌘0)" : "Hide workspace panel (⌥⌘0)")
-        .accessibilityLabel("Toggle workspace panel")
+        .disabled(updatingShareLink)
+        .help(updatingShareLink ? "Updating public link…" : "Copy a public read-only link to this session")
+        .accessibilityLabel("Share session")
+        .accessibilityValue(updatingShareLink ? "Updating public link" : "")
     }
 
-    private var statusPills: some View {
-        HStack(spacing: 6) {
+    private var sessionMenu: some View {
+        Menu {
+            Button("Copy Session ID") {
+                copy(store.sessionId)
+                ToastCenter.shared.post("Session ID copied", info: true)
+            }
+            Button("Compact Context on Next Turn") {
+                viewMode = .chat
+                Task { await store.requestCompaction() }
+            }
+            .disabled(archived || store.readOnly || store.state != .idle)
+            Divider()
+            Button("Revoke Public Share Link…", role: .destructive, action: confirmUnshare)
+                .disabled(updatingShareLink)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Theme.muted)
+                .frame(width: 26, height: 28)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("More session actions")
+        .accessibilityLabel("More session actions")
+    }
+
+    private func statusPills(compact: Bool) -> some View {
+        HStack(spacing: 5) {
             if store.readOnly {
-                StatusPill(color: Theme.warningText, text: "sub-agent · read-only")
+                StatusPill(color: Theme.warningText, text: "Sub-agent · read-only", symbol: "lock", compact: compact)
                     .help(store.readOnlyTitle)
             } else if archived {
-                StatusPill(color: Theme.warningText, text: "archived · read-only")
+                StatusPill(color: Theme.warningText, text: "Archived · read-only", symbol: "archivebox", compact: compact)
             }
-            statePill
-            connectionPill
+            statePill(compact: compact)
+            connectionPill(compact: compact)
         }
+        .fixedSize()
     }
 
-    private var compactStatus: some View {
-        let style = compactStatusStyle
-        return Group {
-            if style.pulses {
-                PulsingDot(color: style.color, size: 7)
-            } else {
-                Circle()
-                    .fill(style.color)
-                    .frame(width: 7, height: 7)
-            }
-        }
-        .frame(width: 28, height: 28)
-        .help(statusSummary)
-        .accessibilityLabel(statusSummary)
-    }
-
-    /// Highest-severity active condition drives the compact dot's color
-    /// and pulse so running/error/warning states remain distinguishable.
-    private var compactStatusStyle: (color: Color, pulses: Bool) {
-        if store.state == .fatal || store.connection == .drained {
-            return (Theme.errorText, false)
-        }
-        switch store.connection {
-        case .connecting, .offline:
-            return (Theme.warningText, true)
-        case .live, .drained:
-            break
-        }
-        switch store.state {
-        case .awaitingApproval, .cancelling:
-            return (Theme.warningText, true)
-        case .running:
-            return (Theme.successText, true)
-        default:
-            break
-        }
-        if store.readOnly || archived {
-            return (Theme.warningText, false)
-        }
-        return (Theme.muted, false)
-    }
-
-    private var statusSummary: String {
-        var details: [String] = []
-        if store.readOnly {
-            details.append("Sub-agent · read-only")
-        } else if archived {
-            details.append("Archived · read-only")
-        }
-        switch store.state {
-        case .running: details.append("Running")
-        case .awaitingApproval: details.append("Awaiting approval")
-        case .cancelling: details.append("Cancelling")
-        case .booting: details.append("Booting")
-        case .closed: details.append("Closed")
-        case .fatal: details.append("Fatal")
-        default: break
-        }
-        switch store.connection {
-        case .live: break
-        case .connecting: details.append("Connecting")
-        case let .offline(attempt): details.append("Reconnecting (\(attempt))")
-        case .drained: details.append("Server shut down")
-        }
-        return details.joined(separator: " · ")
-    }
-
-    private var hasTitle: Bool {
-        sessionTitle?.isEmpty == false
-    }
-
-    /// The derived title once the conversation has started; a quiet
-    /// placeholder before that (the full ID remains in the tooltip).
     private var displayTitle: String {
-        hasTitle ? sessionTitle! : "New Session"
+        if let sessionTitle, !sessionTitle.isEmpty {
+            return sessionTitle
+        }
+        return archived ? "Untitled session" : "New session"
     }
 
-    private func copySessionId() {
+    private var reviewTitle: String {
+        if store.pendingRequestCount > 1 {
+            return "Review \(store.pendingRequestCount) requests"
+        }
+        return store.pendingApprovals.isEmpty ? "Answer question" : "Review approval"
+    }
+
+    private func copy(_ text: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(store.sessionId, forType: .string)
-        copiedSessionId = true
-        Task {
-            try? await Task.sleep(for: .seconds(1.5))
-            copiedSessionId = false
-        }
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
-    private func shareSession() {
-        if NSEvent.modifierFlags.contains(.shift) {
-            confirmUnshare()
-            return
-        }
-        guard !sharing else { return }
-        sharing = true
-        Task {
-            let link = await store.shareLink()
-            sharing = false
-            // Failure: shareLink() already sets store.lastError,
-            // shown beside the composer rather than over the transcript.
-            guard let link else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(link, forType: .string)
-            copiedShareLink = true
-            try? await Task.sleep(for: .seconds(2.5))
-            copiedShareLink = false
-        }
+    private func confirmShare() {
+        ConfirmCenter.shared.ask(ConfirmRequest(
+            title: "Share this session?",
+            message: "Anyone with the link can read this conversation and its tool output.",
+            confirmTitle: "Copy Public Link",
+            danger: false,
+        ) { updateShareLink(revoke: false) })
     }
 
-    /// The WebUI's unshare confirm dialog (shareSession shift-click).
     private func confirmUnshare() {
         ConfirmCenter.shared.ask(ConfirmRequest(
-            title: "Unshare",
-            message: "The shared link stops working immediately (sharing again creates a new link).",
-            confirmTitle: "Unshare",
-            action: {
-                Task { await store.revokeShare() }
-            },
-        ))
+            title: "Revoke this link?",
+            message: "The public link will stop working immediately.",
+            confirmTitle: "Revoke Link",
+        ) { updateShareLink(revoke: true) })
+    }
+
+    private func updateShareLink(revoke: Bool) {
+        guard !updatingShareLink else { return }
+        updatingShareLink = true
+        Task {
+            defer { updatingShareLink = false }
+            do {
+                if revoke {
+                    try await store.revokeShare()
+                    ToastCenter.shared.post("Public link revoked", info: true)
+                } else {
+                    let link = try await store.shareLink()
+                    copy(link)
+                    ToastCenter.shared.post("Public read-only link copied", info: true)
+                }
+            } catch {
+                let operation = revoke ? "revoke" : "create"
+                ToastCenter.shared.post("Couldn’t \(operation) the public link. \(error.localizedDescription)")
+            }
+        }
     }
 
     /// Turn state, exceptional cases only (idle is the default and
     /// stays quiet). Pulses while the turn is in flight.
-    @ViewBuilder private var statePill: some View {
+    @ViewBuilder private func statePill(compact: Bool) -> some View {
         switch store.state {
-        case .running:
-            StatusPill(color: Theme.successText, text: "running", pulses: true)
-        case .awaitingApproval:
-            StatusPill(color: Theme.warningText, text: "awaiting approval", pulses: true)
+        case .running where store.pendingRequestCount == 0:
+            StatusPill(color: Theme.successText, text: "Running", symbol: "bolt", compact: compact, pulses: true)
+        case .awaitingApproval where store.pendingRequestCount == 0:
+            StatusPill(color: Theme.warningText, text: "Awaiting approval", symbol: "exclamationmark.bubble", compact: compact)
         case .cancelling:
-            StatusPill(color: Theme.warningText, text: "cancelling", pulses: true)
-        case .booting:
-            StatusPill(color: Theme.muted, text: "booting")
-        case .closed:
-            StatusPill(color: Theme.muted, text: "closed")
+            StatusPill(color: Theme.warningText, text: "Stopping…", symbol: "stop.circle", compact: compact, pulses: true)
+        case .closed where !archived:
+            StatusPill(color: Theme.muted, text: "Closed", symbol: "checkmark", compact: compact)
         case .fatal:
-            StatusPill(color: Theme.errorText, text: "fatal")
+            StatusPill(color: Theme.errorText, text: "Session error", symbol: "exclamationmark.circle", compact: compact)
         default:
             EmptyView()
         }
@@ -407,66 +400,49 @@ struct ChatHeaderView: View {
     /// Connection state, exceptional cases only (live is the default
     /// and stays quiet — the WebUI's always-on "live" badge was
     /// noise).
-    @ViewBuilder private var connectionPill: some View {
+    @ViewBuilder private func connectionPill(compact: Bool) -> some View {
         switch store.connection {
         case .live:
             EmptyView()
         case .connecting:
-            StatusPill(color: Theme.warningText, text: "connecting…", pulses: true)
+            StatusPill(color: Theme.muted, text: "Connecting…", symbol: "link", compact: compact)
         case let .offline(attempt):
-            StatusPill(color: Theme.warningText, text: "reconnecting (\(attempt))", pulses: true)
+            StatusPill(color: Theme.warningText, text: "Reconnecting…", symbol: "wifi.exclamationmark", compact: compact)
+                .help("Reconnecting to the server (attempt \(attempt))")
         case .drained:
-            StatusPill(color: Theme.errorText, text: "server shut down")
+            StatusPill(color: Theme.errorText, text: "Server shut down", symbol: "wifi.slash", compact: compact)
         }
     }
 }
 
-/// Transient confirmation floating under the share button after the
-/// link lands on the clipboard: explicit text feedback so the 2.5s
-/// check-icon dwell never reads as "the button disappeared".
-private struct ShareCopiedToast: View {
-    var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "checkmark")
-                .font(.system(size: 9, weight: .bold))
-            Text("Link copied")
-        }
-        .font(.system(size: Theme.textXs, weight: .medium))
-        .foregroundStyle(Theme.successText)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Theme.bg1, in: Capsule())
-        .overlay(Capsule().strokeBorder(Theme.bg2, lineWidth: 1))
-        .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
-        .fixedSize()
-    }
-}
-
-/// The header's status capsule: a small dot + 11pt label on a 12%
-/// tint of the same hue. Replaces the WebUI's bare dot-and-text
-/// badges — the tint gives a state a stable, scannable shape, and
-/// because pills only appear for exceptional states, one showing up
-/// actually means something.
+/// Compact metadata keeps the meaning of each badge without crowding out the title.
 private struct StatusPill: View {
     let color: Color
     let text: String
+    let symbol: String
+    let compact: Bool
     var pulses = false
 
     var body: some View {
-        HStack(spacing: 5) {
-            if pulses {
+        HStack(spacing: 4) {
+            if pulses, !compact {
                 PulsingDot(color: color, size: 6)
             } else {
-                Circle().fill(color).frame(width: 6, height: 6)
+                Image(systemName: symbol)
+                    .font(.system(size: 10, weight: .medium))
             }
-            Text(text)
+            if !compact {
+                Text(text)
+            }
         }
         .font(.system(size: Theme.textXs, weight: .medium))
         .foregroundStyle(color)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
+        .padding(.horizontal, compact ? 5 : 7)
+        .frame(height: 18)
         .background(color.opacity(0.12), in: Capsule())
-        .fixedSize()
+        .help(text)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
     }
 }
 
@@ -475,7 +451,26 @@ private struct StatusPill: View {
 private struct TranscriptView: View {
     let store: SessionStore
     @Binding var locateRequest: LocateRequest?
-    var isReading = true
+    var isReading: Bool
+    var gutter: CGFloat
+    var archived: Bool
+    var reviewRequest: Int
+    var editorFocused: Bool
+
+    private var canInteract: Bool {
+        !archived && !store.readOnly
+    }
+
+    private var pendingAnchor: String? {
+        guard canInteract else { return nil }
+        if let approval = store.pendingApprovals.first {
+            return "approval-\(approval.approvalId)"
+        }
+        if let question = store.pendingQuestions.first {
+            return "question-\(question.id)"
+        }
+        return nil
+    }
 
     /// Tracks the bottom sentinel's visibility: scrolling up reveals
     /// the jump-to-bottom button; returning hides it. Measured
@@ -642,9 +637,7 @@ private struct TranscriptView: View {
                                 statsLoader: { runId, force in
                                     await store.runStats(runId: runId, forceRefresh: force)
                                 },
-                                reverter: store.readOnly
-                                    ? nil
-                                    : { runId in await store.revertRun(runId: runId) },
+                                reverter: canInteract ? { runId in await store.revertRun(runId: runId) } : nil,
                             )
                             .equatable()
                         }
@@ -674,35 +667,39 @@ private struct TranscriptView: View {
                     // the block stream). Docking them above the
                     // composer severed the question from the
                     // conversation it belongs to.
-                    ForEach(store.pendingApprovals, id: \.approvalId) { approval in
-                        ApprovalCard(
-                            approval: approval,
-                            shortcutsEnabled: isReading && store.pendingApprovals.count == 1,
-                        ) { decision, always, trust in
-                            Task {
-                                await store.resolveApproval(
-                                    approval, decision: decision, always: always, trust: trust,
-                                )
+                    if canInteract {
+                        ForEach(store.pendingApprovals, id: \.approvalId) { approval in
+                            ApprovalCard(
+                                approval: approval,
+                                shortcutsEnabled: isReading && !editorFocused && store.pendingRequestCount == 1
+                                    && ConfirmCenter.shared.current == nil,
+                            ) { decision, always, trust in
+                                Task {
+                                    await store.resolveApproval(approval, decision: decision, always: always, trust: trust)
+                                }
                             }
+                            .id("approval-\(approval.approvalId)")
                         }
-                    }
-                    ForEach(store.pendingQuestions, id: \.id) { question in
-                        QuestionCard(question: question) { selected, custom, skipped in
-                            Task {
-                                await store.answerQuestion(
-                                    question, selected: selected, customText: custom, skipped: skipped,
-                                )
+                        ForEach(store.pendingQuestions, id: \.id) { question in
+                            QuestionCard(question: question) { selected, custom, skipped in
+                                Task {
+                                    await store.answerQuestion(
+                                        question, selected: selected, customText: custom, skipped: skipped,
+                                    )
+                                }
                             }
+                            .id("question-\(question.id)")
                         }
                     }
 
                     if !store.isBusy, let feedback = store.turnFeedback {
                         TurnStatusView(
                             feedback: feedback,
-                            canContinue: store.canContinueTurn,
-                            canRetry: store.canRetryLastTurn,
+                            failureDetails: store.visibleTurnFailure,
+                            canContinue: canInteract && store.canContinueTurn,
+                            canRestore: canInteract && store.canRestoreLastPrompt,
                             continueTurn: { store.prepareContinuation() },
-                            retry: { store.retryLastTurn() },
+                            restore: { store.restoreLastPrompt() },
                         )
                     }
 
@@ -721,9 +718,7 @@ private struct TranscriptView: View {
                 }
                 .padding(.top, 24)
                 .padding(.bottom, 12)
-                .frame(maxWidth: Theme.contentWidth)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, Theme.conversationGutter)
+                .conversationColumn(gutter: gutter)
             }
             // Pins the view to the latest content, including while a turn
             // streams — but releases as soon as the user scrolls up, unlike
@@ -797,7 +792,10 @@ private struct TranscriptView: View {
             .overlay {
                 if !store.hasLoaded, store.transcript.rows.isEmpty, store.lastError == nil {
                     ProgressView("Loading conversation…")
-                        .accessibilityLabel("Loading conversation")
+                } else if store.hasLoaded, store.turnCount == 0, store.transcript.rows.isEmpty,
+                          !store.isBusy, store.pendingRequestCount == 0, store.turnFeedback == nil
+                {
+                    emptyConversation
                 }
             }
             .overlay(alignment: .top) { scrollFade(fromTop: true) }
@@ -805,25 +803,24 @@ private struct TranscriptView: View {
             .overlay(alignment: .bottomTrailing) {
                 if awayFromBottom {
                     Button {
-                        if reduceMotion {
-                            proxy.scrollTo(Self.bottomId, anchor: .bottom)
-                        } else {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo(Self.bottomId, anchor: .bottom)
-                            }
-                        }
+                        revealLatest(proxy: proxy)
                     } label: {
                         jumpButtonLabel
                     }
                     .buttonStyle(.plain)
                     .help(pendingCount > 0 ? "Jump to the pending request" : "Jump to the latest message")
                     .accessibilityLabel(pendingCount > 0 ? "Jump to pending request" : "Jump to bottom")
-                    .padding(.trailing, 20)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .conversationColumn(gutter: gutter)
                     .padding(.bottom, 12)
                     .transition(.opacity)
                 }
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: awayFromBottom)
+            .onChange(of: reviewRequest) { _, _ in
+                guard isReading, pendingAnchor != nil else { return }
+                revealLatest(proxy: proxy)
+            }
             .onChange(of: locateRequest) { _, request in
                 guard let request else { return }
                 locateRequest = nil
@@ -848,9 +845,42 @@ private struct TranscriptView: View {
         }
     }
 
-    /// Unresolved approvals/questions waiting at the transcript tail.
+    private var emptyConversation: some View {
+        VStack(spacing: 9) {
+            Image(systemName: "bubble.left.and.bubble.right")
+                .font(.system(size: 24, weight: .medium))
+                .foregroundStyle(Theme.primaryText)
+                .accessibilityHidden(true)
+            Text(canInteract ? "What are we working on?" : "No messages in this session")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(Theme.fg)
+                .accessibilityAddTraits(.isHeader)
+            if canInteract {
+                Text("Describe a task or ask a question about this workspace.")
+                    .font(.system(size: Theme.textMd))
+                    .foregroundStyle(Theme.muted)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .padding(gutter)
+    }
+
     private var pendingCount: Int {
-        store.pendingApprovals.count + store.pendingQuestions.count
+        canInteract ? store.pendingRequestCount : 0
+    }
+
+    private func revealLatest(proxy: ScrollViewProxy) {
+        locateTask?.cancel()
+        if let pendingAnchor {
+            // Show the request's context first, not only the buttons at the tail.
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                proxy.scrollTo(pendingAnchor, anchor: .top)
+            }
+        } else {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                proxy.scrollTo(Self.bottomId, anchor: .bottom)
+            }
+        }
     }
 
     /// The jump-to-bottom button: a plain arrow at rest, but a tinted
@@ -1100,49 +1130,51 @@ private struct ProcessReadingIntent: ViewModifier {
 /// A turn's terminal state belongs with its conversation, not the window chrome.
 private struct TurnStatusView: View {
     let feedback: SessionStore.TurnFeedback
+    let failureDetails: String?
     let canContinue: Bool
-    let canRetry: Bool
+    let canRestore: Bool
     let continueTurn: () -> Void
-    let retry: () -> Void
+    let restore: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: isCancelled ? "stop.circle" : "exclamationmark.circle")
-                .foregroundStyle(isCancelled ? Theme.muted : Theme.warningText)
-            Text(isCancelled ? "Stopped" : "Response interrupted")
+        if let failureDetails {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Response interrupted", systemImage: "exclamationmark.circle")
+                    .font(.system(size: Theme.textMd, weight: .semibold))
+                    .foregroundStyle(Theme.warningText)
+                DisclosureGroup("Error details") {
+                    ScrollView {
+                        Text(failureDetails)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 92)
+                    .padding(.top, 5)
+                }
+                .font(.system(size: Theme.textSm))
                 .foregroundStyle(Theme.muted)
-            if !isCancelled, canContinue {
-                Button(action: continueTurn) {
-                    Label("Continue…", systemImage: "arrow.right")
-                        .fontWeight(.semibold)
-                        .foregroundStyle(Theme.onAccent)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(Theme.primary, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-                        .contentShape(RoundedRectangle(cornerRadius: Theme.radiusSm))
+                if canContinue {
+                    HStack(spacing: 8) {
+                        Button("Draft continuation", action: continueTurn)
+                            .buttonStyle(PrimaryButtonStyle())
+                            .help("Prepare an editable continuation without sending it")
+                        if canRestore {
+                            Button("Restore last prompt", action: restore)
+                                .buttonStyle(OutlineButtonStyle())
+                                .help("Restore text only. If you send it again, tools may run again.")
+                        }
+                    }
+                    .padding(.top, 2)
                 }
-                .buttonStyle(.plain)
-                .help("Prepare a continuation in the composer for review")
-                .accessibilityLabel("Continue interrupted response")
             }
-            if !isCancelled, canRetry {
-                Button(action: retry) {
-                    Label("Retry", systemImage: "arrow.clockwise")
-                        .fontWeight(.medium)
-                        .foregroundStyle(Theme.primary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(Theme.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-                        .overlay(RoundedRectangle(cornerRadius: Theme.radiusSm)
-                            .strokeBorder(Theme.primary.opacity(0.35), lineWidth: 1))
-                        .contentShape(RoundedRectangle(cornerRadius: Theme.radiusSm))
-                }
-                .buttonStyle(.plain)
-                .help("Run the last prompt again; tools may run again")
-                .accessibilityLabel("Retry interrupted response")
-            }
+            .padding(12)
+            .frame(maxWidth: Theme.proseWidth, alignment: .leading)
+            .background(Theme.warning.opacity(0.07), in: .rect(cornerRadius: Theme.radiusMd))
+        } else {
+            Label(isCancelled ? "Stopped" : "Response interrupted", systemImage: isCancelled ? "stop.circle" : "exclamationmark.circle")
+                .font(.system(size: Theme.textSm))
+                .foregroundStyle(Theme.muted)
         }
-        .font(.system(size: Theme.textSm))
     }
 
     private var isCancelled: Bool {
@@ -1189,11 +1221,14 @@ private struct ResolvedReceiptView: View {
 private struct StatusBarView: View {
     let store: SessionStore
     var version: String
+    var gutter: CGFloat
 
     var body: some View {
         HStack(spacing: 14) {
-            Text(usageText)
-                .font(Theme.monoXs)
+            if let usageText {
+                Text(usageText)
+                    .font(Theme.monoXs)
+            }
             if store.turnCount > 0 {
                 Text("turn \(store.turnCount)")
             }
@@ -1210,15 +1245,16 @@ private struct StatusBarView: View {
         }
         .font(.system(size: Theme.textXs))
         .foregroundStyle(Theme.muted)
-        .padding(.horizontal, 16)
+        .conversationColumn(gutter: gutter)
         .frame(minHeight: 28)
         .background(Theme.bg1)
+        .contentShape(Rectangle())
         .windowDragSurface()
     }
 
     /// WebUI StatusBar: "12.3k in / 1.4k out · cache 82%".
-    private var usageText: String {
-        guard let usage = store.usage else { return "" }
+    private var usageText: String? {
+        guard let usage = store.usage else { return nil }
         var text = "\(formatTokenCount(usage.inputTokens)) in / \(formatTokenCount(usage.outputTokens)) out"
         if let context = usage.contextTokens, context > 0 {
             let pct = min(100, Int(((Double(usage.cachedInputTokens ?? 0) / Double(context)) * 100).rounded()))

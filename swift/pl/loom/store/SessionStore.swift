@@ -399,11 +399,17 @@ final class SessionStore {
     /// Signals the composer to focus after a recovery action prepares a draft.
     private(set) var composerFocusRequest = UUID()
     private(set) var sendingPrompt = false
+    private(set) var requestingStop = false
     /// Retain the key only when the outcome is unknown and the exact request is retried.
     private var uncertainPrompt: (text: String, key: String)?
     private(set) var draft: DraftTurn?
     private(set) var pendingApprovals: [ApprovalRequestedPayload] = []
     private(set) var pendingQuestions: [PendingRequest.Question] = []
+
+    var pendingRequestCount: Int {
+        pendingApprovals.count + pendingQuestions.count
+    }
+
     /// Folded outcome records of resolved pending cards (WebUI
     /// collapseApproval/collapseQuestion): a resolved card never
     /// vanishes silently — it collapses into a one-line receipt in
@@ -654,13 +660,28 @@ final class SessionStore {
 
     // MARK: Commands
 
+    var acceptsPrompt: Bool {
+        !stopped && !readOnly && connection != .drained
+            && (state == .idle || state == .running || state == .awaitingApproval)
+    }
+
+    var canSendDraft: Bool {
+        acceptsPrompt && !sendingPrompt
+            && !composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var canStopTurn: Bool {
+        !stopped && !readOnly && !requestingStop && connection != .drained
+            && (state == .running || state == .awaitingApproval)
+    }
+
     /// Claim the draft synchronously before starting a request. The store owns
     /// both the in-flight gate and draft restoration, even across view switches.
     @discardableResult
     func sendComposerDraft() -> Task<Void, Never>? {
+        guard canSendDraft else { return nil }
         let text = composerDraft
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sendingPrompt, !trimmed.isEmpty, state != .closed, state != .booting else { return nil }
         sendingPrompt = true
         lastError = nil
         composerDraft = ""
@@ -681,10 +702,13 @@ final class SessionStore {
                 // A transport error, malformed success response or server error
                 // may follow a committed submission. Only explicit rejections
                 // allow the next attempt to use a fresh key.
-                if !Self.isDefinitePromptRejection(error) {
+                let rejected = Self.isDefinitePromptRejection(error)
+                if !rejected {
                     uncertainPrompt = (trimmed, key)
                 }
-                lastError = error.localizedDescription
+                let summary = rejected ? "Message not sent. Your draft was restored."
+                    : "Delivery not confirmed. Your draft was restored."
+                lastError = "\(summary)\n\(error.localizedDescription)"
                 let draft = composerDraft
                 composerDraft = draft.isEmpty ? text : text + "\n" + draft
             }
@@ -700,6 +724,9 @@ final class SessionStore {
     }
 
     func cancel() async {
+        guard canStopTurn else { return }
+        requestingStop = true
+        defer { requestingStop = false }
         do {
             try await api.cancel(sessionId)
         } catch {
@@ -800,27 +827,16 @@ final class SessionStore {
     /// Mints the public read-only link and returns the absolute URL —
     /// the LAN listener's URL when sharing is up, else this client's
     /// base URL + path (WebUI: absoluteUrl || location.origin + path).
-    func shareLink() async -> String? {
-        do {
-            let link = try await api.shareSession(sessionId)
-            if let url = link.url, !url.isEmpty {
-                return url
-            }
-            return api.baseURL.absoluteString + link.path
-        } catch {
-            lastError = error.localizedDescription
-            return nil
+    func shareLink() async throws -> String {
+        let link = try await api.shareSession(sessionId)
+        if let url = link.url, !url.isEmpty {
+            return url
         }
+        return api.baseURL.absoluteString + link.path
     }
 
-    /// Shift-click on the header's share button: the link stops
-    /// resolving immediately.
-    func revokeShare() async {
-        do {
-            try await api.revokeShare(sessionId)
-        } catch {
-            lastError = error.localizedDescription
-        }
+    func revokeShare() async throws {
+        try await api.revokeShare(sessionId)
     }
 
     // MARK: Composer pickers
@@ -970,7 +986,7 @@ final class SessionStore {
     }
 
     var canContinueTurn: Bool {
-        visibleTurnFailure != nil && state == .idle && !readOnly
+        visibleTurnFailure != nil && state == .idle && acceptsPrompt
             && !sendingPrompt && composerDraft.isEmpty
     }
 
@@ -984,23 +1000,24 @@ final class SessionStore {
         return true
     }
 
-    /// Retry the last user prompt as a new turn. Never overwrite an unsent draft.
-    /// A retry can repeat tool side effects; it is only invoked by an explicit click.
-    var canRetryLastTurn: Bool {
-        guard canContinueTurn,
-              let prompt = messages.last(where: { $0.role == .user })?.copyText
-        else { return false }
-        return !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var lastUserPrompt: String? {
+        guard let prompt = messages.last(where: { $0.role == .user && !$0.isInternalContinuation })?.copyText,
+              !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return prompt
     }
 
+    var canRestoreLastPrompt: Bool {
+        canContinueTurn && lastUserPrompt != nil
+    }
+
+    /// Restore text for review, not a replay of the previous turn. Sending it
+    /// can run tools again and must be a separate, explicit action.
     @discardableResult
-    func retryLastTurn() -> Task<Void, Never>? {
-        guard canRetryLastTurn,
-              let prompt = messages.last(where: { $0.role == .user })?.copyText
-        else { return nil }
+    func restoreLastPrompt() -> Bool {
+        guard canContinueTurn, let prompt = lastUserPrompt else { return false }
         composerDraft = prompt
-        turnFeedback = nil
-        return sendComposerDraft()
+        composerFocusRequest = UUID()
+        return true
     }
 
     private func setTurnFailure(_ message: String) {

@@ -20,18 +20,16 @@ import SwiftUI
 // by design — the review surface for what the agent (or the user)
 // changed, never a file manager.
 //
-// Layout idiom: an inspector column. The toolbar-height tab strip sits
-// in the window's toolbar row (RootView), the body below switches
+// Layout idiom: an inspector column. The tab strip heads the
+// inspector, independent of the window toolbar. Its body switches
 // between the tabbed list and a pushed drill-down detail (diff /
 // preview) — a narrow panel reads better with one level of navigation
 // than with accordion-stacked inline expansions.
 
 // MARK: - Toolbar strip (window toolbar row)
 
-/// Changes/Files tabs + the change-count badge + the close button,
-/// framed exactly at toolbar height so RootView can append it to the
-/// split toolbar when the panel is open.
-struct ExplorerTabStrip: View {
+/// Changes/Files tabs, change count, and close affordance scoped to the inspector.
+private struct ExplorerTabStrip: View {
     @Bindable var store: WorkspaceExplorerStore
     let onClose: () -> Void
 
@@ -58,8 +56,8 @@ struct ExplorerTabStrip: View {
                         weight: store.tab == tab ? .semibold : .regular,
                     ))
                     .foregroundStyle(store.tab == tab ? Theme.fg : Theme.muted)
-                    .padding(.horizontal, 8)
-                    .frame(height: Theme.toolbarHeight)
+                    .padding(.horizontal, 10)
+                    .frame(height: Theme.paneToolbarHeight)
                     .contentShape(Rectangle())
                     .overlay(alignment: .bottom) {
                         if store.tab == tab {
@@ -70,9 +68,7 @@ struct ExplorerTabStrip: View {
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(store.tab == tab ? .isSelected : [])
             }
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .windowDragSurface()
+            Spacer(minLength: 0)
             GhostButton(size: 11, minWidth: 22, minHeight: 22, action: onClose) {
                 Image(systemName: "xmark")
             }
@@ -80,7 +76,8 @@ struct ExplorerTabStrip: View {
             .accessibilityLabel("Close workspace panel")
             .padding(.trailing, 6)
         }
-        .frame(height: Theme.toolbarHeight)
+        .padding(.leading, 6)
+        .frame(height: Theme.paneToolbarHeight)
         .background(Theme.bg1)
     }
 }
@@ -89,19 +86,24 @@ struct ExplorerTabStrip: View {
 
 struct WorkspaceExplorerView: View {
     @Bindable var store: WorkspaceExplorerStore
+    let onClose: () -> Void
 
     var body: some View {
-        Group {
-            switch store.route {
-            case .list:
-                listContent
-            case let .diff(path):
-                ExplorerDiffDetail(store: store, path: path)
-            case let .preview(path):
-                ExplorerPreviewDetail(store: store, path: path)
+        VStack(spacing: 0) {
+            ExplorerTabStrip(store: store, onClose: onClose)
+            Hairline(axis: .horizontal)
+            Group {
+                switch store.route {
+                case .list:
+                    listContent
+                case let .diff(path):
+                    ExplorerDiffDetail(store: store, path: path)
+                case let .preview(path):
+                    ExplorerPreviewDetail(store: store, path: path)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg0)
     }
 

@@ -36,6 +36,9 @@ final class SessionListStore {
     /// Sidebar view switch (WebUI showArchived): the archived view is a
     /// read-only history listing; rows offer unarchive instead.
     private(set) var showArchived = false
+    /// Which view produced the currently displayed rows, even during a switch.
+    private(set) var sessionsAreArchived = false
+    private(set) var isCreatingSession = false
     var loadError: String?
 
     /// Composer model picker catalog (GET /v1/meta/models).
@@ -123,6 +126,7 @@ final class SessionListStore {
             var seenIds = Set<String>()
             sessions = all.filter { seenIds.insert($0.id).inserted }
                 .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
+            sessionsAreArchived = archived
             loadError = nil
         } catch {
             if !stopped, request == sessionsRequest, !Task.isCancelled {
@@ -198,12 +202,14 @@ final class SessionListStore {
     }
 
     /// Restores an archived session back to the active listing.
-    func unarchiveSession(_ sessionId: String) async {
+    func unarchiveSession(_ sessionId: String) async -> Bool {
         do {
             try await api.archiveSession(sessionId, archived: false)
             await loadSessions()
+            return true
         } catch {
             loadError = error.localizedDescription
+            return false
         }
     }
 
@@ -231,9 +237,18 @@ final class SessionListStore {
         sessions.filter { $0.workspaceId == workspaceId }
     }
 
+    var defaultWorkspace: Workspace? {
+        workspaces.first { $0.isDefault == true }
+    }
+
     func workspace(for id: String?) -> Workspace? {
         guard let id else { return nil }
         return workspaces.first { $0.id == id }
+    }
+
+    func workspaceId(forSession id: String?) -> String? {
+        guard let id else { return nil }
+        return sessions.first { $0.id == id }?.workspaceId ?? stores[id]?.workspaceId
     }
 
     // MARK: Stores
@@ -280,16 +295,38 @@ final class SessionListStore {
 
     // MARK: Session commands
 
-    @discardableResult
-    func newSession(workspaceId: String? = nil) async -> String? {
-        do {
-            let response = try await api.createSession(workspaceId: workspaceId)
-            await loadSessions()
-            return response.sessionId
-        } catch {
-            loadError = error.localizedDescription
-            return nil
+    /// Every entry point shares the in-flight gate. Open the new session as soon
+    /// as the POST succeeds rather than waiting for the paginated list to reload.
+    func newSession(workspaceId: String? = nil) async throws -> String? {
+        guard !stopped, !isCreatingSession else { return nil }
+        isCreatingSession = true
+        defer { isCreatingSession = false }
+
+        let response = try await api.createSession(workspaceId: workspaceId)
+        guard !stopped else { return nil }
+        // A list request started before creation can otherwise erase this row.
+        sessionsRequest += 1
+        isLoading = false
+        showArchived = false
+        if sessionsAreArchived {
+            sessions = []
+            sessionsAreArchived = false
         }
+        let now = Date()
+        sessions.removeAll { $0.id == response.sessionId }
+        sessions.insert(SessionSummary(
+            id: response.sessionId,
+            createdAt: now,
+            updatedAt: now,
+            workspaceId: response.workspaceId ?? workspaceId,
+            state: response.state,
+            modelName: nil,
+            turnCount: 0,
+            title: nil,
+            parentSessionId: nil,
+        ), at: 0)
+        scheduleSessionsRefresh()
+        return response.sessionId
     }
 
     @discardableResult
@@ -333,12 +370,14 @@ final class SessionListStore {
 
     /// Archives a session (it leaves the default listing; the WebUI's
     /// sidebar shows it only in the archived view).
-    func archiveSession(_ sessionId: String) async {
+    func archiveSession(_ sessionId: String) async -> Bool {
         do {
             try await api.archiveSession(sessionId, archived: true)
             await loadSessions()
+            return true
         } catch {
             loadError = error.localizedDescription
+            return false
         }
     }
 

@@ -22,7 +22,7 @@ import SwiftUI
 struct LoomApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var appState = AppState()
-    /// WebUI loom_theme: the header's toggle flips it; every token
+    /// WebUI loom_theme: the window toolbar's toggle flips it; every token
     /// color re-resolves from the new effective appearance.
     @AppStorage("loom.theme") private var theme = "dark"
     /// Mirrors RootView's key: the menu's Toggle Sidebar flips it
@@ -56,7 +56,7 @@ struct LoomApp: App {
                     NotificationCenter.default.post(name: .loomNewSession, object: nil)
                 }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(appState.sessionList == nil)
+                .disabled(appState.sessionList?.isCreatingSession != false)
             }
             // The stock Settings… entry (⌘,) — opens the same config
             // sheet as the sidebar gear.
@@ -82,6 +82,9 @@ struct LoomApp: App {
                 }
                 .keyboardShortcut("0", modifiers: [.option, .command])
                 .disabled(appState.sessionList == nil)
+                Button(theme == "dark" ? "Switch to Light Appearance" : "Switch to Dark Appearance") {
+                    theme = theme == "dark" ? "light" : "dark"
+                }
                 Divider()
                 Button("Previous Session") {
                     NotificationCenter.default.post(name: .loomPrevSession, object: nil)
@@ -108,7 +111,7 @@ extension Notification.Name {
 }
 
 /// Window dragging on a hiddenTitleBar window: macOS 15+ uses explicit
-/// WindowDragGesture surfaces (chat header, statusbar, landing states)
+/// WindowDragGesture surfaces (window toolbar, statusbar, landing states)
 /// instead of the movable-by-background flag — that flag claims every
 /// mouseDown as a potential window drag and raced SwiftUI's own hit
 /// tracking, which is why header buttons (sidebar/theme toggles)

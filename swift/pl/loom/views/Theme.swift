@@ -18,7 +18,7 @@ import SwiftUI
 /// Exact port of the WebUI's design tokens
 /// (webui/src/styles/tokens.css — Everforest dark, the WebUI's default,
 /// plus its Everforest Light Medium variant). Every token is
-/// appearance-adaptive: the header's theme toggle flips the window's
+/// appearance-adaptive: the toolbar's theme toggle flips the window's
 /// color scheme (loom.theme) and all colors re-resolve, exactly like
 /// the WebUI swapping [data-theme] on the root element.
 ///
@@ -107,11 +107,16 @@ enum Theme {
     static let radiusLg: CGFloat = 12
     static let radiusXl: CGFloat = 16
 
-    // Keep the custom toolbar compact and aligned with the native window controls.
-    static let toolbarHeight: CGFloat = 32
+    // Window chrome and content headers occupy separate tiers.
+    static let windowToolbarHeight: CGFloat = 36
+    static let sessionHeaderHeight: CGFloat = 56
+    static let paneToolbarHeight: CGFloat = 34
     static let contentWidth: CGFloat = 840
+    static let proseWidth: CGFloat = 660
+    static let minConversationWidth: CGFloat = 520
     static let sidebarWidth: CGFloat = 260
     static let conversationGutter: CGFloat = 28
+    static let compactConversationGutter: CGFloat = 20
     /// Sidebar drag-resize clamp (SidebarDivider).
     static let sidebarMinWidth: CGFloat = 220
     static let sidebarMaxWidth: CGFloat = 420
@@ -120,6 +125,15 @@ enum Theme {
     static let explorerWidth: CGFloat = 300
     static let explorerMinWidth: CGFloat = 240
     static let explorerMaxWidth: CGFloat = 480
+}
+
+extension View {
+    /// Keep the session header, transcript, and composer on one axis as panels resize.
+    func conversationColumn(gutter: CGFloat) -> some View {
+        frame(minWidth: 0, maxWidth: Theme.contentWidth)
+            .padding(.horizontal, gutter)
+            .frame(maxWidth: .infinity)
+    }
 }
 
 /// Raw hex pairs for the tokens that participate in blends (fg/muted).
@@ -309,6 +323,7 @@ struct HScrollFade<Content: View>: View {
         var contentMaxX: CGFloat = 0
         var containerWidth: CGFloat = .greatestFiniteMagnitude
     }
+
     @State private var bounds = BoundsBox()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -497,6 +512,7 @@ struct ConfirmRequest {
     let message: String
     let confirmTitle: String
     var cancelTitle = "Cancel"
+    var danger = true
     let action: @MainActor () -> Void
 }
 
@@ -628,7 +644,7 @@ struct ConfirmDialogView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 5)
                             .background(
-                                Theme.errorText.opacity(confirmHovered ? 0.85 : 1),
+                                (request.danger ? Theme.errorText : Theme.primary).opacity(confirmHovered ? 0.85 : 1),
                                 in: RoundedRectangle(cornerRadius: Theme.radiusSm),
                             )
                     }
@@ -677,6 +693,7 @@ struct GhostButton<Label: View>: View {
 
     @Environment(\.isEnabled) private var isEnabled
     @State private var hovered = false
+    @FocusState private var focused: Bool
 
     init(
         size: CGFloat = 15,
@@ -701,18 +718,24 @@ struct GhostButton<Label: View>: View {
             label
                 .font(.system(size: size))
                 .foregroundStyle(
-                    isEnabled ? (hovered ? hoverColor : Theme.muted) : Theme.muted.opacity(0.4),
+                    isEnabled ? (hovered || focused ? hoverColor : Theme.muted) : Theme.muted.opacity(0.4),
                 )
                 .padding(.horizontal, minWidth < 28 ? 3 : 6)
                 .padding(.vertical, minHeight < 24 ? 2 : 4)
                 .frame(minWidth: minWidth, minHeight: minHeight)
                 .contentShape(Rectangle())
                 .background(
-                    (isEnabled && hovered) ? hoverBackground : Color.clear,
+                    isEnabled && (hovered || focused) ? hoverBackground : Color.clear,
                     in: RoundedRectangle(cornerRadius: Theme.radiusSm),
                 )
+                .overlay {
+                    RoundedRectangle(cornerRadius: Theme.radiusSm)
+                        .strokeBorder(isEnabled && focused ? Theme.primaryText : .clear)
+                        .allowsHitTesting(false)
+                }
         }
         .buttonStyle(.plain)
+        .focused($focused)
         .onHover { hovered = $0 }
     }
 }
@@ -890,7 +913,7 @@ struct ToastHost: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("关闭提示")
+                    .accessibilityLabel("Dismiss notification")
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -920,7 +943,7 @@ struct ToastHost: View {
 // MARK: - Window drag surfaces (custom titlebar regions)
 
 extension View {
-    /// Marks an empty-chrome region (chat header, statusbar, landing
+    /// Marks an empty-chrome region (window toolbar, statusbar, landing
     /// states) as the surface that moves the window.
     ///
     /// The window is deliberately NOT movable by its background on

@@ -71,7 +71,7 @@ private final class HighlightBridge {
     }
 
     func attributed(_ code: String, language: String?) -> AttributedString {
-        guard code.utf8.count <= 64_000,
+        guard code.utf8.count <= 64000,
               let context,
               let language = Self.normalizedLanguage(language)
         else {

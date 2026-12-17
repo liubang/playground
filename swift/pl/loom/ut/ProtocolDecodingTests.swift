@@ -529,21 +529,30 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertEqual(store.composerDraft, "my unfinished draft")
         store.composerDraft = ""
         let focusRequest = store.composerFocusRequest
+        XCTAssertFalse(store.canRestoreLastPrompt)
+        XCTAssertFalse(store.restoreLastPrompt())
+        XCTAssertEqual(store.composerFocusRequest, focusRequest)
         XCTAssertTrue(store.prepareContinuation())
         XCTAssertTrue(store.composerDraft.contains("do not repeat completed actions"))
         XCTAssertNotEqual(store.composerFocusRequest, focusRequest)
         XCTAssertTrue(protocolMock.requests.isEmpty)
         XCTAssertFalse(store.prepareContinuation())
-        XCTAssertFalse(store.canRetryLastTurn)
     }
 
     @MainActor
-    func testRetryLastTurnSubmitsOnlyOnClickAndPreservesDraft() async throws {
+    func testRestoreLastPromptPreservesExistingDraftAndRequiresExplicitSend() async throws {
         let protocolMock = PromptURLProtocol.self
         protocolMock.requests = []
         protocolMock.reply = { request in
             if request.url?.path.hasSuffix("/snapshot") == true {
-                return (200, Data(#"{"state":"idle","session_id":"s","model_name":"test","turn_count":1,"event_seq":1,"last_error":{"message":"provider unavailable"},"messages":[{"id":"u1","role":"user","status":"final","parts":[{"kind":"text","text":"previous prompt"}]}]}"#.utf8))
+                return (200, Data(#"""
+                {"state":"idle","session_id":"s","model_name":"test","turn_count":1,"event_seq":1,
+                 "last_error":{"message":"provider unavailable"},"messages":[
+                    {"id":"u1","role":"user","status":"final","parts":[{"kind":"text","text":"previous prompt"}]},
+                    {"id":"internal","role":"user","status":"final","metadata":{"kind":"goal_continue"},
+                     "parts":[{"kind":"text","text":"internal continuation"}]}
+                 ]}
+                """#.utf8))
             }
             return (202, Data(#"{"turn":2}"#.utf8))
         }
@@ -556,17 +565,28 @@ final class ProtocolDecodingTests: XCTestCase {
             baseURL: XCTUnwrap(URL(string: "http://localhost")), token: "", session: session,
         ))
         await store.refresh()
+        let focusRequest = store.composerFocusRequest
+        XCTAssertTrue(store.canRestoreLastPrompt)
+
         store.composerDraft = "unsent text"
-        XCTAssertNil(store.retryLastTurn())
+        XCTAssertFalse(store.canRestoreLastPrompt)
+        XCTAssertFalse(store.restoreLastPrompt())
         XCTAssertEqual(store.composerDraft, "unsent text")
-        XCTAssertTrue(protocolMock.requests.isEmpty)
+        XCTAssertEqual(store.composerFocusRequest, focusRequest)
 
         store.composerDraft = ""
-        await store.retryLastTurn()?.value
+        XCTAssertTrue(store.restoreLastPrompt())
+        XCTAssertEqual(store.composerDraft, "previous prompt")
+        XCTAssertNotEqual(store.composerFocusRequest, focusRequest)
+        XCTAssertEqual(store.visibleTurnFailure, "provider unavailable")
+        XCTAssertFalse(store.canRestoreLastPrompt)
+        XCTAssertTrue(protocolMock.requests.isEmpty)
+
+        store.composerDraft = "previous prompt with edits"
+        let submission = try XCTUnwrap(store.sendComposerDraft())
+        await submission.value
         XCTAssertEqual(protocolMock.requests.count, 1)
-        XCTAssertNil(store.turnFeedback)
         XCTAssertEqual(store.composerDraft, "")
-        XCTAssertNil(store.retryLastTurn())
     }
 
     @MainActor
@@ -647,6 +667,39 @@ final class ProtocolDecodingTests: XCTestCase {
     }
 
     @MainActor
+    func testNewSessionPublishesActiveRowAndRejectsDuplicateCreation() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (store, session) = try sessionListStore()
+        defer {
+            store.stop()
+            session.invalidateAndCancel()
+        }
+        let path = "/v1/sessions"
+        var archived: Task<Void, Never>!
+        await waitForRunRequest { archived = Task { await store.toggleArchivedView() } }
+        RunStatsURLProtocol.complete(path, body: #"{"sessions":[{"id":"archived"}]}"#)
+        await archived.value
+        XCTAssertTrue(store.sessionsAreArchived)
+
+        var creation: Task<String?, Error>!
+        await waitForRunRequest { creation = Task { try await store.newSession(workspaceId: "requested") } }
+        XCTAssertTrue(store.isCreatingSession)
+        let duplicate = try await store.newSession(workspaceId: "other")
+        XCTAssertNil(duplicate)
+        XCTAssertEqual(RunStatsURLProtocol.count(path), 2)
+
+        RunStatsURLProtocol.complete(path, body: #"{"session_id":"new","state":"idle","workspace_id":"actual"}"#, status: 201)
+        let created = try await creation.value
+        XCTAssertEqual(created, "new")
+        XCTAssertFalse(store.isCreatingSession)
+        XCTAssertFalse(store.showArchived)
+        XCTAssertFalse(store.sessionsAreArchived)
+        XCTAssertEqual(store.sessions.map(\.id), ["new"])
+        XCTAssertEqual(store.workspaceId(forSession: "new"), "actual")
+    }
+
+    @MainActor
     func testSessionListToggleRejectsOlderActiveResponse() async throws {
         RunStatsURLProtocol.reset()
         defer { RunStatsURLProtocol.reset() }
@@ -658,6 +711,7 @@ final class ProtocolDecodingTests: XCTestCase {
         var archived: Task<Void, Never>!
         await waitForRunRequest { archived = Task { await store.toggleArchivedView() } }
         XCTAssertTrue(store.showArchived)
+        XCTAssertFalse(store.sessionsAreArchived)
         XCTAssertNil(RunStatsURLProtocol.query(path)["archived"])
         XCTAssertEqual(RunStatsURLProtocol.query(path, occurrence: 1)["archived"], "1")
         RunStatsURLProtocol.complete(path, occurrence: 1,
