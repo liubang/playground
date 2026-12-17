@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
+import ts from 'typescript'
 import {
   projectRenderItems,
   combinedToolTime,
@@ -31,10 +33,25 @@ const sourceImports = registerHooks({
         /\.[a-z]+$/i.test(specifier)
       )
         throw error
-      return nextResolve(`${specifier}.ts`, context)
+      try {
+        return nextResolve(`${specifier}.ts`, context)
+      } catch (error) {
+        if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error
+        return nextResolve(`${specifier}.tsx`, context)
+      }
     }
   },
+  load(url, context, nextLoad) {
+    // AppController imports the existing toast/confirm components.
+    if (!url.endsWith('.tsx')) return nextLoad(url, context)
+    const { outputText } = ts.transpileModule(readFileSync(new URL(url), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX },
+    })
+    return { format: 'module', source: outputText, shortCircuit: true }
+  },
 })
+const { AppController, captureQueueClearTarget, captureStopTarget } =
+  await import('../app/controller.ts')
 const { TranscriptController } = await import('../app/transcript.ts')
 sourceImports.deregister()
 
@@ -1947,6 +1964,522 @@ controllerTest(
     )
   },
 )
+
+controllerTest('versioned queue replay and removal use IDs, not prompt text', (controller) => {
+  const notices = () => controller.store.get().blocks.filter((b) => b.kind === 'notice')
+  const texts = () => notices().map((b) => b.text)
+  const queued = (sequence, revision, id, text, queue) =>
+    controller.handleEvent({
+      kind: 'steer.queued',
+      sequence,
+      payload: { revision, id, text, queue },
+    })
+  const dequeued = (sequence, revision, ids, reason) =>
+    controller.handleEvent({ kind: 'steer.dequeued', sequence, payload: { revision, ids, reason } })
+
+  controller.applySnapshot({
+    event_seq: 100,
+    queue_revision: 5,
+    pending_prompts: [
+      { id: 's1', text: 'same' },
+      { id: 's2', text: 'same' },
+      { id: 'f1', text: 'same', followup: true },
+      { id: 'f2', text: 'same', followup: true },
+    ],
+    pending_steers: ['legacy mirror'],
+    pending_followups: ['legacy mirror'],
+  })
+  const [s1, s2, f1, f2] = notices()
+  assert.deepEqual(
+    notices().map((b) => b.queuedPromptId),
+    ['s1', 's2', 'f1', 'f2'],
+  )
+  assert.equal(s1.text, s2.text)
+  assert.equal(f1.text, f2.text)
+
+  queued(101, 5, 'f2', 'same', 'followup')
+  dequeued(102, 5, ['s1'], 'cleared')
+  assert.deepEqual(notices(), [s1, s2, f1, f2])
+
+  dequeued(103, 6, ['s2'], 'withdrawn')
+  dequeued(104, 7, ['f1'], 'next_turn')
+  controller.handleEvent({ kind: 'turn.started', sequence: 105, payload: { prompt: 'same' } })
+  assert.deepEqual(notices(), [s1, f2])
+
+  dequeued(106, 8, ['s1'], 'next_step')
+  queued(107, 9, 's3', 'same', 'steer')
+  queued(108, 9, 's3', 'same', 'steer')
+  const injected = { kind: 'steer.injected', payload: { message_id: 's1', text: 'same' } }
+  controller.handleEvent(injected)
+  controller.handleEvent(injected)
+  assert.deepEqual(texts(), [f2.text, s1.text])
+  assert.equal(controller.store.get().blocks.filter((b) => b.sourceMessageId === 's1').length, 1)
+
+  dequeued(109, 10, ['s3', 'f2'], 'cleared')
+  assert.deepEqual(texts(), [])
+  controller.applySnapshot({ queue_revision: 10, pending_steers: ['legacy mirror'] })
+  queued(110, 9, 's3', 'same', 'steer')
+  assert.deepEqual(texts(), [])
+})
+
+function webController(t) {
+  const frames = []
+  const globals = {
+    sessionStorage: { getItem: () => null },
+    document: { querySelector: () => null },
+    location: { hash: '' },
+    window: { matchMedia: () => ({ matches: false }), getSelection: () => null },
+    requestAnimationFrame: (cb) => frames.push(cb),
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous)
+      else delete globalThis[key]
+    })
+  }
+  const controller = new AppController()
+  const attached = t.mock.method(controller.stream, 'attach', () => {})
+  const resync = t.mock.method(controller, 'resync')
+  t.mock.method(controller, 'refreshSessions', async () => {})
+  const flush = () => {
+    for (const frame of frames.splice(0)) frame()
+  }
+  const queuedIds = () =>
+    controller.transcript.store.get().blocks.flatMap((b) => b.queuedPromptId || [])
+  return { controller, attached, resync, flush, queuedIds }
+}
+
+test('queue resync coalesces gaps and rejects stale snapshots', async (t) => {
+  const { controller, attached, resync, flush } = webController(t)
+  let next = Promise.resolve({
+    event_seq: 100,
+    queue_revision: 5,
+    pending_prompts: [{ id: 'old', text: 'old' }],
+  })
+  const snapshot = t.mock.method(controller.api, 'snapshot', () => next)
+  await controller.openSession('session')
+  const notices = () =>
+    controller.transcript.store
+      .get()
+      .blocks.filter((b) => b.kind === 'notice')
+      .map((b) => b.text)
+  const queued = (sequence, revision, id) =>
+    controller.onRuntimeEvent({
+      session_id: 'session',
+      kind: 'steer.queued',
+      sequence,
+      payload: { id, revision, text: id },
+    })
+  const dequeued = (sequence, revision, ids) =>
+    controller.onRuntimeEvent({
+      session_id: 'session',
+      kind: 'steer.dequeued',
+      sequence,
+      payload: { ids, revision, reason: 'cleared' },
+    })
+
+  const fresh = Promise.withResolvers()
+  next = fresh.promise
+  dequeued(101, 5, ['old']) // replay is not a gap
+  queued(102, 7, 'after-gap') // revision 6 was lost
+  dequeued(103, 8, ['old']) // already in the same render batch
+  flush()
+  assert.equal(resync.mock.callCount(), 1)
+  assert.equal(snapshot.mock.callCount(), 2)
+  await controller.resync('server.resync') // coalesces with the queue recovery
+  assert.equal(snapshot.mock.callCount(), 2)
+  assert.deepEqual(notices(), ['Steer queued: "old"'])
+
+  fresh.resolve({
+    event_seq: 102,
+    queue_revision: 7,
+    pending_prompts: [{ id: 'current', text: 'current' }],
+  })
+  await resync.mock.calls[0].result
+  assert.deepEqual(attached.mock.calls.at(-1).arguments, ['session', 102])
+  dequeued(103, 8, ['old']) // replay from where the fresh snapshot left off
+  queued(104, 9, 'next')
+  flush()
+  assert.equal(snapshot.mock.callCount(), 2)
+  assert.deepEqual(notices(), ['Steer queued: "current"', 'Steer queued: "next"'])
+
+  // A dequeue with a missing predecessor must not remove a notice. A stale
+  // response must not roll back to its old notices or reattach at its cursor.
+  next = Promise.resolve({ event_seq: 102, queue_revision: 7 })
+  dequeued(106, 11, ['current'])
+  flush()
+  await resync.mock.calls.at(-1).result
+  assert.equal(snapshot.mock.callCount(), 3)
+  assert.equal(attached.mock.callCount(), 2)
+  assert.equal(controller.store.get().sessionLoading, false)
+  assert.deepEqual(notices(), ['Steer queued: "current"', 'Steer queued: "next"'])
+  await controller.resync('manual_retry') // still stale
+  assert.equal(attached.mock.callCount(), 2)
+
+  // A focus/online retry must fetch a snapshot, not resume the detached
+  // stream at its last received cursor (which was already past the gap).
+  controller.store.set({ view: 'app' })
+  const ensureLive = t.mock.method(controller.stream, 'ensureLive')
+  next = Promise.resolve({ event_seq: 106, queue_revision: 11 })
+  controller.ensureSessionLive()
+  await resync.mock.calls.at(-1).result
+  assert.equal(ensureLive.mock.callCount(), 0)
+  assert.deepEqual(attached.mock.calls.at(-1).arguments, ['session', 106])
+  assert.deepEqual(notices(), [])
+
+  // A response from before switching away and back must not win, even
+  // when it is for the same ID and has a higher revision.
+  const obsolete = Promise.withResolvers()
+  next = obsolete.promise
+  const recovering = controller.resync('manual_retry')
+  next = Promise.resolve({ queue_revision: 0 })
+  await controller.openSession('other')
+  next = Promise.resolve({ event_seq: 110, queue_revision: 11 })
+  await controller.openSession('session')
+  obsolete.resolve({
+    event_seq: 111,
+    queue_revision: 12,
+    pending_prompts: [{ id: 'obsolete', text: 'obsolete' }],
+  })
+  await recovering
+  assert.deepEqual(attached.mock.calls.at(-1).arguments, ['session', 110])
+  assert.deepEqual(notices(), [])
+})
+
+test('stop keeps the queue by default and a delayed clear uses the captured turn', async (t) => {
+  const { controller, resync, flush, queuedIds } = webController(t)
+  const first = {
+    state: 'running',
+    turn_id: 'turn_first',
+    event_seq: 10,
+    queue_revision: 1,
+    pending_prompts: [{ id: 'msg_later', text: 'later', followup: true }],
+  }
+  const relayed = { state: 'running', turn_id: 'turn_next', event_seq: 14, queue_revision: 2 }
+  let snapshot = first
+  const conflict = Promise.withResolvers()
+  const fetch = t.mock.method(globalThis, 'fetch', async (path, { method } = {}) => {
+    if (path.endsWith('/snapshot')) return Response.json(snapshot)
+    assert.equal(path, '/v1/sessions/sess_chat/stop')
+    assert.equal(method, 'POST')
+    return snapshot === first
+      ? Response.json({ status: 'cancelling' }, { status: 202 })
+      : conflict.promise
+  })
+  await controller.openSession('sess_chat')
+  const target = captureStopTarget(controller.store.get())
+  assert.equal(target.turnId, 'turn_first')
+  await controller.stopTurn(target)
+  assert.deepEqual(queuedIds(), ['msg_later']) // HTTP status is not a lifecycle/queue event
+  assert.equal(controller.store.get().sessionState, 'running')
+
+  snapshot = relayed
+  controller.onRuntimeEvent({
+    kind: 'steer.dequeued',
+    sequence: 12,
+    payload: { ids: ['msg_later'], revision: 2, reason: 'next_turn' },
+  })
+  controller.onRuntimeEvent({
+    kind: 'turn.finished',
+    sequence: 13,
+    payload: { turn_id: 'turn_first' },
+  })
+  controller.onRuntimeEvent({
+    kind: 'turn.started',
+    sequence: 14,
+    run_id: 'run_previous',
+    payload: { turn_id: 'turn_next', prompt: 'later' },
+  })
+  flush()
+  assert.equal(captureStopTarget(controller.store.get()).turnId, 'turn_next')
+  const stopping = controller.stopTurn(target, true) // menu opened before the relay
+  conflict.resolve(Response.json({ error: { code: 'turn_changed' } }, { status: 409 }))
+  await stopping
+  assert.equal(resync.mock.calls.at(-1).arguments[0], 'turn_changed')
+  await resync.mock.calls.at(-1).result
+  assert.equal(captureStopTarget(controller.store.get()).turnId, 'turn_next')
+  assert.deepEqual(
+    fetch.mock.calls
+      .filter((c) => c.arguments[1].method === 'POST')
+      .map((c) => JSON.parse(c.arguments[1].body)),
+    [
+      { turn_id: 'turn_first', clear_queue: false },
+      { turn_id: 'turn_first', clear_queue: true },
+    ],
+  )
+})
+
+test('clear keeps the captured turn through cancelling and the idle relay boundary', async (t) => {
+  const { controller, flush, queuedIds } = webController(t)
+  const stop = t.mock.method(controller.api, 'stopTurn', async () => ({ status: 'idle' }))
+  t.mock.method(controller.api, 'snapshot', async () => ({
+    state: 'running',
+    turn_id: 'turn_first',
+    run_id: 'run_first',
+    event_seq: 10,
+    queue_revision: 1,
+    pending_prompts: [{ id: 'msg_later', text: 'later', followup: true }],
+  }))
+  const state = () => controller.store.get()
+  const clearTarget = () => captureQueueClearTarget(state(), controller.transcript.hasQueuedPrompts)
+  const expected = { sessionId: 'sess_chat', turnId: 'turn_first' }
+  await controller.openSession('sess_chat')
+  controller.onRuntimeEvent({
+    kind: 'run.cancel_requested',
+    run_id: 'run_first',
+    sequence: 11,
+    payload: { turn_id: 'turn_first' },
+  })
+  controller.onRuntimeEvent({ kind: 'run.cancelled', run_id: 'run_first', sequence: 12 })
+  flush()
+  assert.equal(state().sessionState, 'cancelling')
+  assert.equal(captureStopTarget(state()), null)
+  assert.deepEqual(clearTarget(), expected)
+  controller.onRuntimeEvent({
+    kind: 'turn.finished',
+    run_id: 'run_first',
+    sequence: 13,
+    payload: { turn_id: 'turn_first', cancelled: true },
+  })
+  flush()
+  assert.equal(state().sessionState, 'idle')
+  assert.equal(captureStopTarget(state()), null)
+  assert.deepEqual(clearTarget(), expected)
+  await controller.stopTurn(clearTarget(), true)
+  assert.deepEqual(stop.mock.calls[0].arguments, ['sess_chat', 'turn_first', true])
+  assert.deepEqual(queuedIds(), ['msg_later'])
+  controller.onRuntimeEvent({
+    kind: 'steer.dequeued',
+    sequence: 14,
+    payload: { ids: ['msg_later'], revision: 2, reason: 'cleared' },
+  })
+  flush()
+  assert.equal(clearTarget(), null)
+  assert.deepEqual(queuedIds(), [])
+})
+
+test('terminal frames from another turn cannot seal the current draft or stop controls', async (t) => {
+  const { controller, flush } = webController(t)
+  t.mock.method(controller.api, 'snapshot', async () => ({
+    state: 'idle',
+    event_seq: 20,
+    queue_revision: 0,
+  }))
+  await controller.openSession('sess_chat')
+  controller.onRuntimeEvent({
+    kind: 'turn.started',
+    run_id: 'run_old',
+    sequence: 21,
+    payload: { turn_id: 'turn_next', prompt: 'next' },
+  })
+  controller.onRuntimeEvent({
+    kind: 'model.text_delta',
+    run_id: 'run_next',
+    sequence: 22,
+    payload: { delta: 'current draft' },
+  })
+  flush() // dispatch the event batch
+  flush() // commit the buffered stream text before comparing projections
+  const before = controller.transcript.store.get().blocks
+  assert.ok(before.some((b) => b.kind === 'stream' && b.text === 'current draft'))
+  for (const event of [
+    { kind: 'run.cancel_requested', sequence: 23, payload: { turn_id: 'turn_old' } },
+    { kind: 'run.cancelled', sequence: 24, run_id: 'run_old' },
+    { kind: 'runtime.fatal', sequence: 25, run_id: 'run_old', payload: { message: 'old failure' } },
+    { kind: 'turn.finished', sequence: 26, payload: { turn_id: 'turn_old' } },
+    { kind: 'turn.finished', sequence: 27, run_id: 'run_old' },
+  ])
+    controller.onRuntimeEvent(event)
+  flush()
+  assert.equal(controller.store.get().sessionState, 'running')
+  assert.equal(captureStopTarget(controller.store.get()).turnId, 'turn_next')
+  assert.equal(controller.transcript.store.get().blocks, before)
+  assert.ok(before.some((b) => b.kind === 'stream'))
+})
+
+test('legacy cancel requires an explicit lack of fields and stops being available on modern SSE', async (t) => {
+  const { controller, flush } = webController(t)
+  const modern = { state: 'running', queue_revision: 0, run_id: 'run_not_a_turn' }
+  const legacy = { state: 'running', pending_steers: ['old'] }
+  const fetch = t.mock.method(globalThis, 'fetch', async (path) => {
+    if (path.endsWith('/snapshot'))
+      return Response.json(path.includes('sess_old') ? legacy : modern)
+    return Response.json({ status: 'cancelling' }, { status: 202 })
+  })
+  const opening = controller.openSession('sess_new')
+  assert.equal(captureStopTarget(controller.store.get()), null)
+  await opening
+  assert.equal(captureStopTarget(controller.store.get()), null)
+  assert.equal(controller.transcript.promptQueueRevision, 0)
+
+  await controller.openSession('sess_old')
+  const oldTarget = captureStopTarget(controller.store.get())
+  assert.deepEqual(oldTarget, { sessionId: 'sess_old', turnId: '' })
+  await controller.stopTurn(oldTarget, true) // never silently downgrade a clear
+  await controller.stopTurn(oldTarget)
+  controller.onRuntimeEvent({
+    kind: 'steer.queued',
+    payload: { id: 'msg_1', revision: 1, text: 'new' },
+  })
+  assert.equal(captureStopTarget(controller.store.get()), null) // even before the event's rAF
+  await controller.stopTurn(oldTarget)
+  controller.onRuntimeEvent({
+    kind: 'turn.started',
+    payload: { turn_id: 'turn_live', prompt: 'new' },
+  })
+  flush()
+  await controller.stopTurn(captureStopTarget(controller.store.get()))
+  assert.deepEqual(
+    fetch.mock.calls.filter((c) => c.arguments[1].method === 'POST').map((c) => c.arguments[0]),
+    ['/v1/sessions/sess_old/cancel', '/v1/sessions/sess_old/stop'],
+  )
+})
+
+test('stop-and-clear ACK does not remove notices or bypass a gap waterline', async (t) => {
+  const { controller, attached, resync, flush, queuedIds } = webController(t)
+  const initial = {
+    state: 'running',
+    turn_id: 'turn_1',
+    event_seq: 10,
+    queue_revision: 5,
+    pending_prompts: [{ id: 'msg_clear', text: 'clear' }],
+  }
+  const preCommand = Promise.withResolvers()
+  const fresh = Promise.withResolvers()
+  let next = Promise.resolve(initial)
+  const snapshot = t.mock.method(controller.api, 'snapshot', () => next)
+  const stop = t.mock.method(controller.api, 'stopTurn', async () => ({
+    status: 'cancelling',
+    cleared_ids: ['msg_clear'],
+  }))
+  await controller.openSession('sess_chat')
+  const target = captureStopTarget(controller.store.get())
+  next = preCommand.promise
+  controller.onRuntimeEvent({
+    kind: 'steer.queued',
+    sequence: 12,
+    payload: { id: 'msg_gap', text: 'gap', revision: 7 },
+  })
+  flush()
+  await controller.stopTurn(target, true)
+  assert.deepEqual(stop.mock.calls[0].arguments, ['sess_chat', 'turn_1', true])
+  assert.equal(snapshot.mock.callCount(), 2) // only one snapshot at a time
+  assert.deepEqual(queuedIds(), ['msg_clear'])
+  assert.equal(controller.transcript.promptQueueRevision, 5)
+  next = fresh.promise
+  preCommand.resolve({ ...initial, queue_revision: 7 })
+  await Promise.resolve()
+  assert.equal(snapshot.mock.callCount(), 3) // pre-ACK snapshot, even with rev 7, is not applied
+  assert.equal(attached.mock.callCount(), 1)
+  fresh.resolve({ event_seq: 11, queue_revision: 6 }) // past view's rev 5 but below gap's rev 7
+  await resync.mock.calls.at(-1).result
+  assert.equal(attached.mock.callCount(), 1)
+  assert.deepEqual(queuedIds(), ['msg_clear'])
+
+  next = Promise.resolve({ ...initial, event_seq: 13, queue_revision: 8, pending_prompts: [] })
+  await controller.resync('manual_retry')
+  assert.deepEqual(attached.mock.calls.at(-1).arguments, ['sess_chat', 13])
+  assert.deepEqual(queuedIds(), [])
+})
+
+for (const conflict of [false, true]) {
+  test(`withdraw targets one stable ID and reconciles ${conflict ? 'prompt_not_pending' : '204'}`, async (t) => {
+    const { controller, resync, flush, queuedIds } = webController(t)
+    const snapshot = {
+      state: 'running',
+      turn_id: 'turn_1',
+      event_seq: 20,
+      queue_revision: 2,
+      pending_prompts: [
+        { id: 'msg_keep', text: 'same' },
+        { id: 'msg_withdraw', text: 'same' },
+      ],
+    }
+    t.mock.method(controller.api, 'snapshot', async () => snapshot)
+    const ack = Promise.withResolvers()
+    const fetch = t.mock.method(globalThis, 'fetch', () => ack.promise)
+    await controller.openSession('sess_chat')
+    await controller.withdrawPrompt('sess_chat', 'msg_missing')
+    assert.equal(fetch.mock.callCount(), 0)
+    const withdrawing = controller.withdrawPrompt('sess_chat', 'msg_withdraw')
+    const [path, { method, body }] = fetch.mock.calls[0].arguments
+    assert.deepEqual(
+      [path, method, body],
+      ['/v1/sessions/sess_chat/prompts/msg_withdraw', 'DELETE', undefined],
+    )
+    if (conflict) {
+      // The server won the race; no live dequeue was seen yet. Let only its
+      // next snapshot remove the notice.
+      const fresh = Promise.withResolvers()
+      t.mock.method(controller.api, 'snapshot', () => fresh.promise)
+      ack.resolve(Response.json({ error: { code: 'prompt_not_pending' } }, { status: 409 }))
+      await withdrawing
+      assert.equal(resync.mock.callCount(), 1)
+      assert.deepEqual(queuedIds(), ['msg_keep', 'msg_withdraw'])
+      fresh.resolve({
+        ...snapshot,
+        event_seq: 21,
+        queue_revision: 3,
+        pending_prompts: snapshot.pending_prompts.slice(0, 1),
+      })
+      await resync.mock.calls.at(-1).result
+    } else {
+      controller.onRuntimeEvent({
+        kind: 'steer.dequeued',
+        sequence: 21,
+        payload: { ids: ['msg_withdraw'], revision: 3, reason: 'withdrawn' },
+      })
+      flush()
+      ack.resolve(new Response(null, { status: 204 }))
+      await withdrawing
+      assert.equal(resync.mock.callCount(), 0) // delta already applied, no redundant snapshot
+    }
+    assert.deepEqual(queuedIds(), ['msg_keep'])
+    assert.equal(controller.transcript.promptQueueRevision, 3)
+    assert.equal(fetch.mock.callCount(), 1)
+  })
+}
+
+controllerTest('empty versioned snapshot and persisted injection replay', (controller) => {
+  controller.applySnapshot({ queue_revision: 0, pending_steers: ['legacy mirror'] })
+  controller.handleEvent({ kind: 'steer.queued', payload: { text: 'legacy replay' } })
+  assert.deepEqual(controller.store.get().blocks, [])
+
+  controller.applySnapshot({
+    queue_revision: 3,
+    pending_prompts: [{ id: 'pending', text: 'same' }],
+    messages: [{ id: 'injected', role: 'user', parts: [{ kind: 'text', text: 'same' }] }],
+  })
+  const before = controller.store.get().blocks
+  controller.handleEvent({
+    kind: 'steer.injected',
+    payload: { message_id: 'injected', text: 'same' },
+  })
+  assert.equal(controller.store.get().blocks, before)
+  assert.deepEqual(
+    before.map((b) => b.kind),
+    ['user', 'notice'],
+  )
+})
+
+controllerTest('legacy text-only queue still drains on injection and turn start', (controller) => {
+  controller.applySnapshot({ pending_steers: ['first', 'relay'], pending_followups: ['later'] })
+  controller.handleEvent({ kind: 'steer.queued', payload: { queue: 'followup', prompt: 'last' } })
+  controller.handleEvent({ kind: 'steer.injected', payload: { text: 'first' } })
+  controller.handleEvent({ kind: 'turn.started', payload: { prompt: 'relay' } })
+  controller.handleEvent({ kind: 'turn.started', payload: { prompt: 'later' } })
+  const blocks = controller.store.get().blocks
+  assert.deepEqual(
+    blocks.filter((b) => b.kind === 'user').map((b) => b.text),
+    ['first', 'relay', 'later'],
+  )
+  assert.equal(blocks.filter((b) => b.kind === 'notice').length, 1)
+  const notice = blocks.find((b) => b.kind === 'notice')
+  assert.match(notice.text, /"last"/)
+  assert.equal(notice.queuedPromptId, undefined)
+})
 
 test('empty layouts and removed reading rows have no restorable anchor', () => {
   const before = geometry(projectRenderItems([block('assistant', 'old')], false), [1000])

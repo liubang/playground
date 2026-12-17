@@ -3039,6 +3039,47 @@ func TestLoopApprovalRequestFailureTerminatesRun(t *testing.T) {
 	}
 }
 
+type cancelApproval struct{ cancel context.CancelFunc }
+
+func (a cancelApproval) RequestApproval(ctx context.Context, _ domain.ApprovalRequest) (domain.Decision, error) {
+	a.cancel()
+	return domain.DecisionDeny, fmt.Errorf("approval wait: %w", ctx.Err())
+}
+
+func TestLoopCancelDuringApprovalPersistsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	call := domain.ToolCall{ID: domain.NewToolCallID(), Name: "read_file", Arguments: json.RawMessage(`{"path":"test.go"}`)}
+	tool := fakes.ReadFileTool()
+	registry := NewToolRegistry()
+	if err := registry.Register(tool); err != nil {
+		t.Fatal(err)
+	}
+	run := newTestRun(domain.DefaultLimits())
+	store := fakes.NewFakeStore()
+	mustCreateSession(t, store, run.SessionID)
+	loop := &Loop{
+		Run: run, Model: fakes.NewFakeModel(fakes.ScriptEntry{ToolCalls: []domain.ToolCall{call}, StopReason: domain.StopToolUse}),
+		Registry: registry, Store: store, Policy: askAllPolicy{}, Approver: cancelApproval{cancel},
+	}
+	if err := loop.Execute(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute = %v, want context.Canceled", err)
+	}
+	events, err := store.LoadEvents(t.Context(), run.SessionID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State.Outcome != domain.OutcomeCancelled || eventIndex(events, domain.EventRunCancelled) < 0 || eventIndex(events, domain.EventRunFailed) >= 0 {
+		t.Fatalf("state = %+v, events = %v", run.State, collectEventTypes(events))
+	}
+	if result, ok := findToolResult(run, call.ID); !ok || result.Status != domain.ToolStatusCancelled {
+		t.Fatalf("tool result = %+v, found %v", result, ok)
+	}
+	if len(tool.ExecutedCalls()) != 0 {
+		t.Fatal("cancelled call executed")
+	}
+}
+
 // failOnExecutionStartStore fails persistence once a tool execution starts,
 // simulating a disk failure at the worst possible moment.
 type failOnExecutionStartStore struct {
@@ -5405,6 +5446,106 @@ func TestLoopExecutesConcurrentSafeBatchInParallel(t *testing.T) {
 	}
 	if lastStarted < 0 || firstResult == len(run.PendingEvents()) || lastStarted > firstResult {
 		t.Fatalf("started/result event order violated: lastStarted=%d firstResult=%d", lastStarted, firstResult)
+	}
+}
+
+type concurrentTestTool struct {
+	*fakes.FakeTool
+	execute func(context.Context, domain.PreparedCall) domain.ToolResult
+}
+
+func (concurrentTestTool) ConcurrentSafe() bool { return true }
+
+func (tool concurrentTestTool) Execute(ctx context.Context, call domain.PreparedCall) domain.ToolResult {
+	return tool.execute(ctx, call)
+}
+
+func TestLoopRetainsSiblingResultsOnParallelBatchFailure(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panic=%t", panics), func(t *testing.T) {
+			tool := concurrentTestTool{FakeTool: fakes.ReadFileTool()}
+			calls := []domain.ToolCall{
+				{ID: domain.NewToolCallID(), Name: "read_file", Arguments: json.RawMessage(`{"path":"a"}`)},
+				{ID: domain.NewToolCallID(), Name: "read_file", Arguments: json.RawMessage(`{"path":"b"}`)},
+			}
+			tool.execute = func(_ context.Context, call domain.PreparedCall) domain.ToolResult {
+				if call.Call.ID == calls[0].ID {
+					if panics {
+						panic("test worker panic")
+					}
+					return domain.ToolResult{CallID: call.Call.ID, Status: domain.ToolStatusError, Error: &domain.ToolError{Code: "test"}}
+				}
+				return domain.ToolResult{CallID: call.Call.ID, Status: domain.ToolStatusSuccess}
+			}
+			registry := NewToolRegistry()
+			if err := registry.Register(tool); err != nil {
+				t.Fatal(err)
+			}
+			run := newTestRun(domain.DefaultLimits())
+			loop := &Loop{
+				Run: run, Model: fakes.NewFakeModel(fakes.ScriptEntry{ToolCalls: calls, StopReason: domain.StopToolUse}),
+				Registry: registry, Runaway: domain.RunawayConfig{MaxConsecutiveFailures: 1},
+			}
+			err := loop.Execute(t.Context())
+			if err == nil || run.State.Outcome != domain.OutcomeFailed {
+				t.Fatalf("Execute = %v, state = %+v", err, run.State)
+			}
+			if panics != strings.Contains(err.Error(), "panic") {
+				t.Fatalf("unexpected failure: %v", err)
+			}
+			for i, want := range []domain.ToolStatus{domain.ToolStatusError, domain.ToolStatusSuccess} {
+				if result, ok := findToolResult(run, calls[i].ID); !ok || result.Status != want {
+					t.Fatalf("tool %d = %+v, found %v, want %s", i, result, ok, want)
+				}
+			}
+			assertTranscriptPairingComplete(t, run.Messages)
+		})
+	}
+}
+
+func TestLoopCancelsWaitingToolSlotsWithoutInvokingThem(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run := newTestRun(domain.DefaultLimits())
+	const count = maxConcurrentToolExecs + 2
+	starts := make(chan domain.ToolCallID, count)
+	stops := make(chan domain.ToolCallID, count)
+	tool := concurrentTestTool{FakeTool: fakes.ReadFileTool()}
+	tool.execute = func(ctx context.Context, call domain.PreparedCall) domain.ToolResult {
+		<-ctx.Done()
+		return domain.ToolResult{CallID: call.Call.ID, Status: domain.ToolStatusCancelled}
+	}
+	calls := make([]domain.ToolCall, count)
+	for i := range calls {
+		calls[i] = domain.ToolCall{ID: domain.NewToolCallID(), Name: "read_file", Arguments: json.RawMessage(fmt.Sprintf(`{"path":"%d"}`, i))}
+	}
+	registry := NewToolRegistry()
+	if err := registry.Register(tool); err != nil {
+		t.Fatal(err)
+	}
+	loop := &Loop{
+		Run: run, Model: fakes.NewFakeModel(fakes.ScriptEntry{ToolCalls: calls, StopReason: domain.StopToolUse}),
+		Registry: registry, OnToolActivity: func(id domain.ToolCallID, _ string, running bool) {
+			if running {
+				starts <- id
+				if len(starts) == maxConcurrentToolExecs {
+					cancel()
+				}
+			} else {
+				stops <- id
+			}
+		},
+	}
+	if err := loop.Execute(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute = %v, want cancellation", err)
+	}
+	if len(starts) != maxConcurrentToolExecs || len(stops) != len(starts) || run.State.Outcome != domain.OutcomeCancelled {
+		t.Fatalf("starts = %d, stops = %d, outcome = %s", len(starts), len(stops), run.State.Outcome)
+	}
+	for _, call := range calls {
+		if result, ok := findToolResult(run, call.ID); !ok || result.Status != domain.ToolStatusCancelled {
+			t.Fatalf("call %s = %+v, found %v", call.ID, result, ok)
+		}
 	}
 }
 

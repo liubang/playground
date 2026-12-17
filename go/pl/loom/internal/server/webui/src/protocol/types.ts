@@ -122,14 +122,29 @@ export interface TurnClosure {
   final_answer_message_ids?: string[]
 }
 
+export interface QueuedPrompt {
+  id: string
+  text: string
+  followup?: boolean
+}
+
+export interface StopTurnResult {
+  status: SessionState
+  cleared_ids?: string[]
+}
+
 export interface Snapshot {
   run_id?: string
+  turn_id?: string
   turn_closures?: TurnClosure[]
   state?: SessionState
   event_seq?: number
   messages?: Message[]
   turn_summaries?: TurnSummary[]
   pending_requests?: PendingRequest[]
+  pending_prompts?: QueuedPrompt[]
+  // Absent on legacy servers; present even when the new queue is empty.
+  queue_revision?: number
   pending_steers?: string[]
   pending_followups?: string[]
   last_error?: FailurePayload

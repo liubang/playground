@@ -27,6 +27,7 @@ import (
 
 	"github.com/liubang/playground/go/pl/loom/internal/agent"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
+	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
 	"github.com/liubang/playground/go/pl/loom/internal/session"
 	"github.com/liubang/playground/go/pl/loom/internal/workspace"
 )
@@ -196,7 +197,11 @@ func (c *Controller) handleRewind(cmd controllerCommand) {
 	}
 
 	c.mu.Lock()
+	if cell := c.steerCell(); cell != nil {
+		c.publishDequeuedLocked(queuedPromptIDs(cell.Clear()), runtimeevent.SteerCleared)
+	}
 	c.runID = domain.RunID{}
+	c.activeTurn = domain.TurnID{}
 	c.turnCounter = 0
 	// A rewind past the first turn re-opens the title question for this
 	// session: re-arm the one-shot (the transcript gate still applies when

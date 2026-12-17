@@ -854,23 +854,27 @@ func (m Model) renderSteerPanel() string {
 		width = 10
 	}
 	var b strings.Builder
-	section := func(title string, items []string) {
+	section := func(title string, items []domain.QueuedPrompt) {
 		// The title is truncated like the items: it must never wrap, or
 		// the rendered panel outgrows the rows steerPanelHeight reserved.
 		b.WriteString(m.theme.Dim.Render(truncateDisplayWidth(title, width)))
-		for _, text := range items {
-			b.WriteString("\n  " + m.theme.Dim.Render("↳ "+truncateDisplayWidth(strings.ReplaceAll(text, "\n", " "), width-6)))
+		for _, item := range items {
+			text := strings.NewReplacer("\n", " ", "\t", " ").Replace(render.SanitizeText(item.Text))
+			if !item.ID.IsZero() {
+				text = item.ID.String() + "  " + text
+			}
+			b.WriteString("\n  " + m.theme.Dim.Render(truncateDisplayWidth("↳ "+text, width-2)))
 		}
 		b.WriteString("\n") // separate from the next element below
 	}
 	if len(m.pendingSteers) > 0 {
 		section(fmt.Sprintf(
-			"  Steering (%d queued — injects before next model call, Ctrl+C flushes now):", len(m.pendingSteers),
+			"  Steering (%d queued, next model call) — /withdraw <id>", len(m.pendingSteers),
 		), m.pendingSteers)
 	}
 	if len(m.pendingFollowups) > 0 {
 		section(fmt.Sprintf(
-			"  Followups (%d queued — each runs as its own turn after this one):", len(m.pendingFollowups),
+			"  Followups (%d queued, next turn) — /withdraw <id>", len(m.pendingFollowups),
 		), m.pendingFollowups)
 	}
 	return b.String()
@@ -1104,7 +1108,7 @@ func (m Model) approvalOverlayLines() []string {
 		key.Render(fmt.Sprintf("1-%d/Enter", len(labels))) + " confirm",
 		key.Render(quick) + " quick",
 		key.Render("Esc") + " deny",
-		key.Render("Ctrl+C") + " deny+cancel",
+		key.Render("Ctrl+C") + " stop turn",
 	}, m.theme.Dim.Render(" · "))
 	lines = append(lines, prefix+hint)
 	return lines
@@ -1356,8 +1360,8 @@ func (m Model) helpContentLines() []string {
 	keyRow(chatKey(ActionSearchTranscript, "Ctrl+F"), "Search transcript", chatKey(ActionCopyLastReply, "Ctrl+Y"), "Copy last reply")
 	keyRow(chatKey(ActionPasteImage, "Ctrl+V"), "Paste image from clipboard", chatKey(ActionViewSubagent, "Ctrl+G"), "View sub-agent (read-only)")
 	keyRow(chatKey(ActionQueueFollowup, "Ctrl+N"), "Queue draft for the next turn", chatKey(ActionTogglePlan, "Ctrl+T"), "Show/hide plan panel")
-	keyRow("Ctrl+C", "Cancel turn / clear (x2 quit)", "Ctrl+D", "Exit (when idle)")
-	keyRow("Esc", "Cancel turn; close dialogs", "", "")
+	keyRow("Ctrl+C", "Stop (keep queue) / clear draft", "Ctrl+D", "Exit (when idle)")
+	keyRow("Esc", "Stop (keep queue) or close", "", "")
 	b.WriteString("\n")
 
 	b.WriteString(m.theme.DialogTitle.Render("Commands"))

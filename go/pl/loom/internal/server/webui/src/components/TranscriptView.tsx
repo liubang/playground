@@ -119,6 +119,7 @@ export interface TranscriptViewIO {
     answer: { selected: string[]; custom_text: string; skipped: boolean },
   ) => void
   onFeedback?: (runId: string, value: 0 | 1) => Promise<unknown>
+  onWithdrawPrompt?: (promptId: string) => Promise<void>
   fetchToolOutput?: (callId: string) => Promise<string>
   // Per-turn revert (turn-summary block): resolves through the transcript
   // controller so the block's own note state updates in place
@@ -187,8 +188,17 @@ const BlockView = memo(
           />
         )
       }
-      case 'notice':
-        return <NoticeBlock text={block.text} warn={block.warn} />
+      case 'notice': {
+        const { queuedPromptId } = block
+        const withdraw = io.onWithdrawPrompt
+        return (
+          <NoticeBlock
+            text={block.text}
+            warn={block.warn}
+            onWithdraw={queuedPromptId && withdraw ? () => withdraw(queuedPromptId) : undefined}
+          />
+        )
+      }
       case 'resolved':
         return <ResolvedNotice ok={block.ok} actor={block.actor} what={block.what} />
       case 'fatal':

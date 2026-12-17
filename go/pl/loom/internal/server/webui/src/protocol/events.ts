@@ -30,14 +30,17 @@ export interface ToolImage {
 // --- payload types (by event kind) ---
 
 export interface TurnStartedPayload {
+  turn_id?: string
   prompt?: string
   images?: ArtifactRef[]
 }
 
 export interface TurnFinishedPayload {
+  turn_id?: string
   closure?: import('./types').TurnClosure
   // User-visible failure summary; empty for a clean finish
   error?: string
+  cancelled?: boolean
   // Per-path projection of the turn's write-tool file mutations (deduped;
   // empty when the turn wrote no files) — the closing review summary
   changes?: TurnFileChange[]
@@ -137,12 +140,21 @@ export interface QuestionAnsweredPayload {
 }
 
 export interface SteerQueuedPayload {
+  id?: string
+  revision?: number
   queue?: 'steer' | 'followup' | string
   text?: string
   prompt?: string
 }
 
+export interface SteerDequeuedPayload {
+  ids: string[]
+  revision: number
+  reason: 'next_step' | 'next_turn' | 'withdrawn' | 'cleared'
+}
+
 export interface SteerInjectedPayload {
+  message_id?: string
   text?: string
 }
 
@@ -219,8 +231,9 @@ export type RuntimeEvent =
   | Envelope<'question.asked', QuestionPayload>
   | Envelope<'question.answered', QuestionAnsweredPayload>
   | Envelope<'steer.queued', SteerQueuedPayload>
+  | Envelope<'steer.dequeued', SteerDequeuedPayload>
   | Envelope<'steer.injected', SteerInjectedPayload>
-  | Envelope<'run.cancel_requested', Record<string, unknown>>
+  | Envelope<'run.cancel_requested', { turn_id?: string }>
   | Envelope<'run.cancelled', Record<string, unknown>>
   | Envelope<'context.usage', ContextUsagePayload>
   | Envelope<'context.compacted', ContextCompactedPayload>

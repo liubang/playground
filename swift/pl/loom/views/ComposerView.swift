@@ -44,6 +44,7 @@ struct ComposerView: View {
     @State private var gaugeCardShown = false
     @State private var gaugeHoverTask: Task<Void, Never>?
     @State private var steerQueueExpanded = false
+    @State private var stopSelection: StopSelection?
     @State private var sendHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -81,7 +82,7 @@ struct ComposerView: View {
             }
 
             VStack(spacing: 0) {
-                if !store.pendingSteers.isEmpty {
+                if !store.pendingPrompts.isEmpty {
                     steerQueue
                         .clipShape(.rect(topLeadingRadius: Theme.radiusXl, topTrailingRadius: Theme.radiusXl))
                 }
@@ -158,14 +159,16 @@ struct ComposerView: View {
                 editorFocused = false
                 gaugeHoverTask?.cancel()
                 gaugeCardShown = false
+                stopSelection = nil
             }
         }
+        .onChange(of: store.turnId) { _, _ in stopSelection = nil }
         .onChange(of: store.composerFocusRequest) { _, _ in
             if editorActive {
                 focusToken += 1
             }
         }
-        .onChange(of: store.pendingSteers.isEmpty) { _, empty in
+        .onChange(of: store.pendingPrompts.isEmpty) { _, empty in
             if empty {
                 steerQueueExpanded = false
             }
@@ -189,7 +192,7 @@ struct ComposerView: View {
                 if let fraction = store.occupancyFraction {
                     contextGauge(fraction: fraction)
                 }
-                if store.isBusy || store.requestingStop {
+                if store.isBusy || store.requestingStop || store.canStopAndClearQueue {
                     stopButton
                 }
                 submitButton
@@ -233,9 +236,8 @@ struct ComposerView: View {
 
     // MARK: Queued steering
 
-    /// Pending steers belong to the composer, not the transcript. The server
-    /// injects them before the next model call, or relays them into a new turn
-    /// if the current turn ends first. There is no queue mutation API yet.
+    /// Show pending prompts here until the server takes them. Prompts that
+    /// have already reached the model belong to the transcript instead.
     private var steerQueue: some View {
         VStack(spacing: 0) {
             Button {
@@ -249,22 +251,19 @@ struct ComposerView: View {
                         .foregroundStyle(Theme.primary)
                         .frame(width: 16)
 
-                    Text("Queued")
-                        .font(.system(size: Theme.textXs, weight: .medium))
+                    Text("Queued · \(store.pendingPrompts.count)")
+                        .font(.system(size: Theme.textXs, weight: .semibold))
                         .foregroundStyle(Theme.muted)
                         .fixedSize()
 
-                    Text(steerPreview)
-                        .font(.system(size: Theme.textSm))
-                        .foregroundStyle(Theme.fg)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if store.pendingSteers.count > 1 {
-                        Text("+\(store.pendingSteers.count - 1)")
-                            .font(.system(size: Theme.textXs, weight: .medium))
-                            .foregroundStyle(Theme.muted)
+                    if steerQueueExpanded {
+                        Spacer(minLength: 0)
+                    } else {
+                        Text(steerPreview)
+                            .font(.system(size: Theme.textSm))
+                            .foregroundStyle(Theme.fg)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .semibold))
@@ -276,37 +275,22 @@ struct ComposerView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Queued for the next model step; if this turn finishes first, sent in the next turn")
-            .accessibilityLabel("\(store.pendingSteers.count) queued steering messages. \(steerPreview)")
-            .accessibilityHint("Expand to read all queued messages")
+            .help(steerQueueExpanded ? "Hide queued messages" : "Show and manage queued messages")
+            .accessibilityLabel("Queued messages: \(store.pendingPrompts.count)")
+            .accessibilityValue(steerQueueExpanded ? "Expanded" : "Collapsed. \(steerPreview)")
+            .accessibilityHint(steerQueueExpanded ? "Collapse queue" : "Show queued messages and withdrawal controls")
 
             if steerQueueExpanded {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(store.pendingSteers.enumerated()), id: \.offset) { index, text in
-                            HStack(alignment: .top, spacing: 10) {
-                                Text("\(index + 1)")
-                                    .foregroundStyle(Theme.muted)
-                                    .frame(width: 16, alignment: .leading)
-                                Text(text)
-                                    .foregroundStyle(Theme.fg)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .font(.system(size: Theme.textSm))
-                            .padding(.vertical, 7)
+                        ForEach(Array(store.pendingPrompts.enumerated()), id: \.element.id) { index, prompt in
+                            queuedPromptRow(prompt, position: index + 1)
                         }
                     }
                     .padding(.horizontal, 16)
                 }
-                .frame(height: min(CGFloat(store.pendingSteers.count) * 56, 160))
-
-                Text("Added before the next model step, or sent after this turn ends.")
-                    .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.muted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
+                .frame(height: min(CGFloat(store.pendingPrompts.count) * 56, 168))
+                .padding(.bottom, 6)
             }
 
             Hairline(axis: .horizontal)
@@ -314,8 +298,50 @@ struct ComposerView: View {
         .background(Theme.bg2.opacity(0.35))
     }
 
+    private func queuedPromptRow(_ prompt: QueuedPrompt, position: Int) -> some View {
+        let withdrawing = store.withdrawingPrompts.contains(prompt.id)
+        return HStack(alignment: .top, spacing: 10) {
+            Text("\(position)")
+                .font(.system(size: Theme.textXs, design: .monospaced))
+                .foregroundStyle(Theme.muted)
+                .frame(width: 16, alignment: .leading)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(prompt.text)
+                    .font(.system(size: Theme.textSm))
+                    .foregroundStyle(Theme.fg)
+                    .textSelection(.enabled)
+                Text(prompt.waitsForNextTurn ? "A later turn" : "Next model step or a later turn")
+                    .font(.system(size: Theme.textXs))
+                    .foregroundStyle(Theme.muted)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            GhostButton(size: Theme.textXs, hoverColor: Theme.errorText, minHeight: 26) {
+                guard editorActive else { return }
+                Task { await store.withdrawQueuedPrompt(prompt) }
+            } label: {
+                HStack(spacing: 5) {
+                    Group {
+                        if withdrawing {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "xmark")
+                        }
+                    }
+                    .frame(width: 12, height: 12)
+                    Text("Withdraw")
+                }
+                .padding(.horizontal, 5)
+            }
+            .disabled(!editorActive || !store.canWithdraw(prompt))
+            .help("Remove this message before it is sent")
+            .accessibilityLabel(withdrawing ? "Withdrawing queued message \(position)" : "Withdraw queued message \(position)")
+        }
+        .padding(.vertical, 7)
+    }
+
     private var steerPreview: String {
-        store.pendingSteers.last?
+        store.pendingPrompts.first?.text
             .split(whereSeparator: \.isNewline)
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -366,22 +392,94 @@ struct ComposerView: View {
 
     // MARK: Send, queue and stop
 
+    /// Captured when the options open, not when an option is picked.
+    private struct StopSelection: Identifiable {
+        let turnId: String?
+        var id: String? {
+            turnId
+        }
+    }
+
     private var stopButton: some View {
         let stopping = store.requestingStop || store.state == .cancelling
+        let showsOptions = store.needsStopChoice && (store.canStopTurn || store.canStopAndClearQueue)
+        let title = if showsOptions {
+            store.canStopTurn ? "Stop options" : "Queue options"
+        } else {
+            stopping ? "Stopping the current turn" : "Stop the current turn"
+        }
         return GhostButton(size: 11, hoverColor: Theme.errorText, minWidth: 28, minHeight: 30) {
             _ = stop()
         } label: {
-            if stopping {
-                ProgressView().controlSize(.mini)
-            } else {
-                Image(systemName: "stop.fill")
-                    .foregroundStyle(Theme.errorText)
+            HStack(spacing: 4) {
+                if stopping {
+                    ProgressView().controlSize(.mini)
+                        .frame(width: 12, height: 12)
+                } else if store.isBusy {
+                    Image(systemName: "stop.fill")
+                        .foregroundStyle(Theme.errorText)
+                } else {
+                    Image(systemName: "tray")
+                }
+                if showsOptions {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                }
             }
         }
-        .disabled(!store.canStopTurn || !editorActive)
+        .disabled(!editorActive || !(store.canStopTurn || store.canStopAndClearQueue))
         .keyboardShortcut(windowShortcutsEnabled ? KeyboardShortcut(.escape, modifiers: []) : nil)
-        .help(stopping ? "Stopping this turn…" : "Stop the current turn (⎋)")
-        .accessibilityLabel(stopping ? "Stopping this turn" : "Stop the current turn")
+        .help(stopping && !showsOptions ? "\(title)…" : "\(title) (⎋)")
+        .accessibilityLabel(title)
+        .popover(item: $stopSelection, arrowEdge: .top) { selection in
+            stopOptions(for: selection)
+        }
+    }
+
+    private func stopOptions(for selection: StopSelection) -> some View {
+        let active = store.canStopTurn
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(active ? "Stop this turn?" : "Pending messages")
+                .font(.system(size: Theme.textSm, weight: .semibold))
+                .foregroundStyle(Theme.fg)
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+            if active {
+                PickerMenuItem(
+                    title: "Stop current turn",
+                    desc: "Keep the queue. A follow-up may start another turn.",
+                    isCurrent: false,
+                ) { performStop(selection, clearQueue: false) }
+            }
+            PickerMenuItem(
+                title: active ? "Stop and clear queue" : "Clear queue",
+                desc: clearQueueExplanation(for: selection),
+                isCurrent: false,
+                role: .destructive,
+            ) { performStop(selection, clearQueue: true) }
+                .disabled(!store.canStopAndClearQueue)
+        }
+        .padding(6)
+        .frame(width: 300, alignment: .leading)
+        .background(Theme.bg1)
+    }
+
+    private func clearQueueExplanation(for selection: StopSelection) -> String {
+        if selection.turnId == nil {
+            return "This server does not support clearing the queue."
+        }
+        if store.sendingPrompt {
+            return "Wait for the message being sent, then clear the queue."
+        }
+        if !store.needsStopChoice {
+            return "No queued messages remain."
+        }
+        return "Discard only messages still waiting to be sent. This does not undo work already done."
+    }
+
+    private func performStop(_ selection: StopSelection, clearQueue: Bool) {
+        stopSelection = nil
+        Task { await store.stopTurn(expectedTurnId: selection.turnId, clearQueue: clearQueue) }
     }
 
     private var submitButton: some View {
@@ -548,7 +646,7 @@ struct ComposerView: View {
     }
 
     private var windowShortcutsEnabled: Bool {
-        editorActive && !editorFocused && ConfirmCenter.shared.current == nil
+        editorActive && !editorFocused && stopSelection == nil && ConfirmCenter.shared.current == nil
     }
 
     private var canHandleComposerAction: Bool {
@@ -558,13 +656,23 @@ struct ComposerView: View {
     }
 
     private func send() -> Bool {
-        guard canHandleComposerAction else { return false }
+        guard canHandleComposerAction, stopSelection == nil else { return false }
         return store.sendComposerDraft() != nil
     }
 
     private func stop() -> Bool {
-        guard canHandleComposerAction, store.canStopTurn else { return false }
-        Task { await store.cancel() }
+        guard canHandleComposerAction else { return false }
+        if stopSelection != nil {
+            stopSelection = nil
+            return true
+        }
+        guard store.canStopTurn || store.canStopAndClearQueue else { return false }
+        let selection = StopSelection(turnId: store.turnId)
+        if store.needsStopChoice || !store.canStopTurn {
+            stopSelection = selection
+        } else {
+            performStop(selection, clearQueue: false)
+        }
         return true
     }
 
@@ -758,17 +866,19 @@ private struct PickerMenuItem: View {
     var desc: String?
     let isCurrent: Bool
     var help: String?
+    var role: ButtonRole?
     let action: () -> Void
 
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovered = false
 
     var body: some View {
-        Button(action: action) {
+        Button(role: role, action: action) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text(title)
                         .font(.system(size: Theme.textMd))
-                        .foregroundStyle(isCurrent ? Theme.primary : Theme.fg)
+                        .foregroundStyle(titleColor)
                     Spacer()
                     if let detail {
                         Text(detail)
@@ -791,7 +901,7 @@ private struct PickerMenuItem: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background(
-                hovered ? Theme.bg2 : Color.clear,
+                hovered && isEnabled ? Theme.bg2 : Color.clear,
                 in: RoundedRectangle(cornerRadius: Theme.radiusSm),
             )
             .contentShape(Rectangle())
@@ -799,6 +909,16 @@ private struct PickerMenuItem: View {
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .help(help ?? "")
+    }
+
+    private var titleColor: Color {
+        if !isEnabled {
+            return Theme.muted
+        }
+        if role == .destructive {
+            return Theme.errorText
+        }
+        return isCurrent ? Theme.primary : Theme.fg
     }
 }
 

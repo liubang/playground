@@ -90,6 +90,7 @@ go_test(
         "//go/pl/loom/internal/fakes:fakes_lib",
         "//go/pl/loom/internal/process:process_lib",
         "//go/pl/loom/internal/runtimeevent",
+        "//go/pl/loom/internal/session:session_lib",
         "//go/pl/loom/internal/ui/termimage",
         "@com_github_charmbracelet_bubbletea//:bubbletea",
         "@com_github_charmbracelet_lipgloss//:lipgloss",

@@ -140,7 +140,7 @@ final class TranscriptModelTests: XCTestCase {
         })
         XCTAssertEqual(model.toolLocation(callId: "c2")?.rowId, "tools")
         XCTAssertEqual(model.toolLocation(callId: "c2")?.processRunId, "r")
-        XCTAssertEqual(model.toolLocation(callId: "c2")?.scrollId, "chat-tool-c2")
+        XCTAssertEqual(model.toolLocation(callId: "c2")?.scrollId, ToolRevealRequest.scrollId(callId: "c2", rowId: "tools"))
         // A new active run must not prevent the completed earlier run projection.
         XCTAssertEqual(TranscriptModel.build(messages: messages, midTurn: true, turnClosures: [successClosure], activeRunId: "new").processes["r"], ["final"])
     }
@@ -1180,11 +1180,25 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertEqual(row.message, source.message)
         for callId in ["c1", "c2", "edit"] {
             XCTAssertEqual(grouped.toolLocation(callId: callId), TranscriptModel.ToolLocation(
-                rowId: "a", scrollId: "chat-tool-\(callId)",
+                rowId: "a", scrollId: ToolRevealRequest.scrollId(callId: callId, rowId: "a"),
             ))
         }
         XCTAssertNil(grouped.toolLocation(callId: "missing"))
         XCTAssertNotEqual(grouped.toolLocation(callId: "c1"), grouped.toolLocation(callId: "c2"))
+    }
+
+    func testToolLocationDisambiguatesReusedCallIDsAcrossRuns() throws {
+        let model = TranscriptModel.build(messages: [
+            runMessage("a1", [call("same"), result("same")], run: "r1"),
+            runMessage("a2", [call("same"), result("same")], run: "r2"),
+        ], midTurn: false)
+        let first = try XCTUnwrap(model.toolLocation(callId: "same", runId: "r1"))
+        let second = try XCTUnwrap(model.toolLocation(callId: "same", runId: "r2"))
+        XCTAssertEqual(first.rowId, "a1")
+        XCTAssertEqual(second.rowId, "a2")
+        XCTAssertNotEqual(first.scrollId, second.scrollId)
+        XCTAssertNotEqual(second.scrollId, ToolRevealRequest.scrollId(callId: "same"))
+        XCTAssertNil(model.toolLocation(callId: "same", runId: "other"))
     }
 
     func testMessageRowEqualityIncludesRevealTarget() {
@@ -1192,16 +1206,16 @@ final class TranscriptModelTests: XCTestCase {
         let model = TranscriptModel.build(messages: [source], midTurn: false)
         guard case let .message(row) = model.rows.first else { return XCTFail("expected row") }
         let plain = MessageRow(row: row)
-        let request = ToolRevealRequest(callId: "c2", sequence: 1)
+        let request = ToolRevealRequest(callId: "c2", sequence: 1, rowId: "a")
         let targeted = MessageRow(row: row, toolRevealRequest: request)
         XCTAssertNotEqual(plain, targeted)
         XCTAssertEqual(targeted, MessageRow(row: row, toolRevealRequest: request))
         XCTAssertNotEqual(targeted, MessageRow(
-            row: row, toolRevealRequest: ToolRevealRequest(callId: "c1", sequence: 1),
+            row: row, toolRevealRequest: ToolRevealRequest(callId: "c1", sequence: 1, rowId: "a"),
         ))
         // A repeated locate invalidates equality even for the same call.
         XCTAssertNotEqual(targeted, MessageRow(
-            row: row, toolRevealRequest: ToolRevealRequest(callId: "c2", sequence: 2),
+            row: row, toolRevealRequest: ToolRevealRequest(callId: "c2", sequence: 2, rowId: "a"),
         ))
     }
 
@@ -1236,11 +1250,11 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertEqual(model.status, .failed)
         XCTAssertEqual(model.durationMs, 1250)
 
-        let running = ToolRenderModel(item: ToolBlockItem(
+        let pending = ToolRenderModel(item: ToolBlockItem(
             call: ContentPart.ToolCall(id: "c", name: "run_cmd", arguments: nil),
             result: nil,
         ))
-        XCTAssertEqual(running.status, .running)
+        XCTAssertEqual(pending.status, .pending)
     }
 
     func testEditArgsProduceUnifiedDiffWithPathHeader() {

@@ -261,11 +261,19 @@ func ApplyRuntimeEvent(idx *BlockIndex, evt runtimeevent.RuntimeEvent) string {
 		// append the user block like a confirmed turn prompt.
 		var payload runtimeevent.SteerInjectedPayload
 		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
+			id := fmt.Sprintf("steer-%d", evt.Sequence)
+			if !payload.MessageID.IsZero() {
+				// Match the persisted block's ID when a snapshot already has it.
+				id = fmt.Sprintf("message-%s", payload.MessageID)
+				if _, exists := idx.Get(id); exists {
+					return ""
+				}
+			}
 			block := &TranscriptBlock{
-				ID:      fmt.Sprintf("steer-%d", evt.Sequence),
+				ID:      id,
 				Kind:    BlockKindUser,
 				Title:   "You",
-				Content: payload.Text,
+				Content: render.SanitizeText(payload.Text),
 				Done:    true,
 			}
 			idx.Add(block)

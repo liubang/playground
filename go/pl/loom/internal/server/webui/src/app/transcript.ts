@@ -113,7 +113,7 @@ export type BlockModel = Base &
       }
     | { kind: 'approval'; payload: ApprovalRequestedPayload; diff?: string; resolving?: boolean }
     | { kind: 'question'; payload: QuestionPayload; resolving?: boolean }
-    | { kind: 'notice'; text: string; warn?: boolean }
+    | { kind: 'notice'; text: string; warn?: boolean; queuedPromptId?: string }
     | { kind: 'resolved'; ok: boolean; actor: string; what: string }
     | { kind: 'fatal'; text: string }
     | { kind: 'interrupted'; text: string }
@@ -185,6 +185,7 @@ export interface TranscriptIO {
   // ledger-before vs current workspace content — git-free). Absent on the
   // share page, where blocks must fall back to their static rows.
   runChanges?: (runId: string) => Promise<RunChangeStat[]>
+  onQueueGap?: (revision: number) => void
   onError: (e: Error & { code?: string }) => void
 }
 
@@ -236,13 +237,18 @@ export class TranscriptController {
   private tools = new Map<string, string>() // call_id → block id
   private approvals = new Map<string, string>() // approval_id → block id
   private questions = new Map<string, string>() // question_id → block id
-  private steers: { id: string; text: string }[] = [] // pending steer notice (FIFO)
-  private followups: { id: string; text: string }[] = [] // pending followup notice (FIFO)
+  // Queue revisions are independent of event_seq. An absent revision uses
+  // the legacy FIFO notices, while revision zero already opts into ID-based updates.
+  private queueRevision: number | undefined
+  private queuedPromptBlocks = new Map<string, string>() // prompt ID → notice block ID
+  private steers: { id: string; text: string }[] = [] // legacy steer notices (FIFO)
+  private followups: { id: string; text: string }[] = [] // legacy followup notices (FIFO)
   private forceFollow = false
   private pendingStreamTs = '' // first text_delta event time, stamped into the action row at finalize
   private turnAssistantId: string | null = null // latest assistant block of this turn (action row attaches at turn end)
   private turnAssistantTs = ''
   private turnRunID = '' // run id of this turn (feedback vote + turn summary target)
+  private previousTurnRunId = '' // turn.started carries the previous run's envelope ID
   private turnCancelled = false // run.cancelled seen for the current turn
   private turnErrorShown = false
   // Staging during applySnapshot rebuild: the whole snapshot's blocks pile up in a
@@ -312,6 +318,8 @@ export class TranscriptController {
   private append(block: DistributiveOmit<BlockModel, 'id' | 'v'>): string {
     const id = 'b' + nextBlockId++
     block = { ...this.sourceContext, ...block }
+    if (block.kind === 'notice' && block.queuedPromptId)
+      this.queuedPromptBlocks.set(block.queuedPromptId, id)
     if (!this.batchedBlocks && ['assistant', 'stream', 'reasoning', 'tool'].includes(block.kind))
       this.responseBlocks.add(id)
     if (this.batchedBlocks) {
@@ -360,6 +368,8 @@ export class TranscriptController {
     this.tools.clear()
     this.approvals.clear()
     this.questions.clear()
+    this.queueRevision = undefined
+    this.queuedPromptBlocks.clear()
     this.steers = []
     this.followups = []
     this.forceFollow = false
@@ -367,6 +377,7 @@ export class TranscriptController {
     this.turnAssistantId = null
     this.turnAssistantTs = ''
     this.turnRunID = ''
+    this.previousTurnRunId = ''
     this.turnCancelled = false
     this.turnErrorShown = false
     this.store.update((s) => {
@@ -722,10 +733,16 @@ export class TranscriptController {
       if (pr.kind === 'approval' && pr.approval) this.addApprovalCard(pr.approval)
       else if (pr.kind === 'question' && pr.question) this.addQuestionCard(pr.question)
     }
-    // Rebuild pending steer/followup queues (STEER_DESIGN §4.5: snapshot is
-    // the fallback)
-    for (const text of snap.pending_steers || []) this.addSteerNotice(text)
-    for (const text of snap.pending_followups || []) this.addFollowupNotice(text)
+    // The new snapshot omits pending_prompts when empty. Do not fall back
+    // to the legacy text mirrors if the queue revision is present.
+    if (snap.queue_revision !== undefined || snap.pending_prompts !== undefined) {
+      this.queueRevision = snap.queue_revision ?? 0
+      for (const prompt of snap.pending_prompts || [])
+        this.addQueueNotice(prompt.text, !!prompt.followup, prompt.id)
+    } else {
+      for (const text of snap.pending_steers || []) this.addQueueNotice(text, false)
+      for (const text of snap.pending_followups || []) this.addQueueNotice(text, true)
+    }
     // Persistent error block for the last failed turn: live-path error blocks
     // are not rebuilt from snapshot — without this, failure traces disappear
     // after switching sessions / refreshing
@@ -794,10 +811,30 @@ export class TranscriptController {
 
   // --- SSE event dispatch (§5; unknown kinds ignored) ---
 
-  handleEvent(evt: RuntimeEvent) {
-    const p = (evt.payload || {}) as Record<string, unknown>
+  handleEvent(evt: RuntimeEvent, turnId?: string): false | void {
+    // Queue-only events must not change the current run's lifecycle state.
+    if (evt.kind === 'steer.queued') {
+      const p = evt.payload
+      if (!p) return
+      if (p.id && p.revision !== undefined) {
+        if (this.advanceQueueRevision(p.revision))
+          this.addQueueNotice(p.text || '', p.queue === 'followup', p.id)
+      } else if (this.queueRevision === undefined && !p.id && p.revision === undefined) {
+        this.addQueueNotice(p.text || p.prompt || '', p.queue === 'followup')
+      }
+      return
+    }
+    if (evt.kind === 'steer.dequeued') {
+      const p = evt.payload
+      if (p?.ids && this.advanceQueueRevision(p.revision)) this.removeQueuedPrompts(p.ids)
+      return
+    }
+    if (evt.kind === 'steer.injected') {
+      const id = evt.payload?.message_id
+      if (id && this.blocksNow().some((b) => b.kind === 'user' && b.sourceMessageId === id)) return
+    }
     if (evt.kind === 'turn.finished' && evt.run_id && this.finishedRuns.has(evt.run_id)) {
-      const closure = p.closure as TurnClosure | undefined
+      const closure = evt.payload?.closure
       if (
         closure?.run_id === evt.run_id &&
         !this.store.get().closures.some((existing) => sameClosure(existing, closure))
@@ -808,8 +845,28 @@ export class TranscriptController {
           s.closures = [...s.closures, closure]
         })
       }
-      return
+      return false
     }
+    if (evt.kind === 'turn.finished' || evt.kind === 'run.cancel_requested') {
+      if (turnId && evt.payload?.turn_id && evt.payload.turn_id !== turnId) return false
+    }
+    if (
+      evt.kind === 'turn.finished' ||
+      evt.kind === 'run.cancel_requested' ||
+      evt.kind === 'run.cancelled' ||
+      evt.kind === 'runtime.fatal'
+    ) {
+      const run = evt.run_id
+      const active = this.store.get().activeRunIds
+      if (
+        run &&
+        (run === this.previousTurnRunId ||
+          this.finishedRuns.has(run) ||
+          (active.length > 0 && !active.includes(run)))
+      )
+        return false
+    }
+    const p = (evt.payload || {}) as Record<string, unknown>
     // A canonical snapshot can precede the broker watermark. Return before
     // touching run/follow intent or a newer request's draft on completed replay.
     if (
@@ -838,7 +895,8 @@ export class TranscriptController {
     ) {
       this.store.update((s) => {
         s.unknownActivity = evt.kind === 'turn.started'
-        if (evt.run_id && evt.kind !== 'turn.started' && !s.activeRunIds.includes(evt.run_id))
+        if (evt.kind === 'turn.started') s.activeRunIds = []
+        else if (evt.run_id && !s.activeRunIds.includes(evt.run_id))
           s.activeRunIds = [...s.activeRunIds, evt.run_id]
       })
     }
@@ -848,6 +906,7 @@ export class TranscriptController {
     // in-loop publishingStore and carry the real run id, so just track the
     // latest non-empty value.
     if (evt.kind === 'turn.started') {
+      this.previousTurnRunId = evt.run_id || ''
       this.turnRunID = ''
     } else if (evt.run_id) {
       this.turnRunID = evt.run_id
@@ -861,8 +920,11 @@ export class TranscriptController {
         // must never survive across turns.
         this.finalizeReasoning('')
         this.turnErrorShown = false
-        this.drainSteerNotices((p.prompt as string) || '')
-        this.drainFollowupNotices((p.prompt as string) || '')
+        this.turnCancelled = false
+        if (this.queueRevision === undefined) {
+          this.drainSteerNotices((p.prompt as string) || '')
+          this.drainFollowupNotices((p.prompt as string) || '')
+        }
         // Image attachments render live from the event payload (artifact refs,
         // authenticated load) — no longer requiring a snapshot replay after
         // switching sessions to become visible.
@@ -910,7 +972,7 @@ export class TranscriptController {
             this.append({
               kind: 'turn_summary',
               runId,
-              cancelled: this.turnCancelled,
+              cancelled: evt.payload?.cancelled ?? this.turnCancelled,
               failed: !!p.error,
               changes,
             })
@@ -1072,17 +1134,21 @@ export class TranscriptController {
         this.collapseQuestion((p.question_id as string) || '', !!p.skipped)
         this.showThinking()
         break
-      case 'steer.queued':
-        if (p.queue === 'followup')
-          this.addFollowupNotice((p.text as string) || (p.prompt as string) || '')
-        else this.addSteerNotice((p.text as string) || (p.prompt as string) || '')
-        break
       case 'steer.injected': {
-        // The cell is strictly FIFO: remove the head queued notice, promote it
-        // to a real user block
-        const head = this.steers.shift()
-        if (head) this.removeBlock(head.id)
-        if (p.text) this.append({ kind: 'user', text: p.text as string, createdAt: evt.time || '' })
+        const { message_id, text } = evt.payload || {}
+        // Only old servers use injection as a queue mutation. On the new
+        // protocol dequeue already removed the prompt, possibly much earlier.
+        if (!message_id && this.queueRevision === undefined) {
+          const head = this.steers.shift()
+          if (head) this.removeBlock(head.id)
+        }
+        if (text)
+          this.append({
+            kind: 'user',
+            text,
+            createdAt: evt.time || '',
+            sourceMessageId: message_id,
+          })
         this.showThinking()
         break
       }
@@ -1136,19 +1202,59 @@ export class TranscriptController {
     }
   }
 
-  // --- pending steer notice lifecycle (queued → injected / turn.started handoff) ---
+  // --- pending queue notices ---
 
-  private addSteerNotice(text: string) {
-    const id = this.append({ kind: 'notice', text: `Steer queued: "${text}"` })
-    this.steers.push({ id, text })
+  get promptQueueRevision(): number | undefined {
+    return this.queueRevision
   }
 
-  private addFollowupNotice(text: string) {
+  get hasQueuedPrompts(): boolean {
+    return this.queuedPromptBlocks.size > 0
+  }
+
+  hasQueuedPrompt(id: string): boolean {
+    return this.queuedPromptBlocks.has(id)
+  }
+
+  private addQueueNotice(text: string, followup: boolean, promptId?: string) {
+    if (promptId && this.queuedPromptBlocks.has(promptId)) return
     const id = this.append({
       kind: 'notice',
-      text: `Queued for the next turn: "${text}" — it will run next`,
+      text: followup ? `Queued followup: "${text}"` : `Steer queued: "${text}"`,
+      queuedPromptId: promptId,
+      runId: undefined, // Pending prompts must remain visible outside folded turns.
+      sourceRequestId: undefined,
     })
-    this.followups.push({ id, text })
+    if (!promptId) (followup ? this.followups : this.steers).push({ id, text })
+  }
+
+  private advanceQueueRevision(revision: number): boolean {
+    const previous = this.queueRevision ?? 0
+    if (!(revision > previous)) return false
+    if (revision - previous !== 1) {
+      this.io.onQueueGap?.(revision)
+      return false
+    }
+    if (this.queueRevision === undefined) {
+      const legacyIds = new Set([...this.steers, ...this.followups].map((notice) => notice.id))
+      this.steers = []
+      this.followups = []
+      if (legacyIds.size) this.setBlocks(this.blocksNow().filter((b) => !legacyIds.has(b.id)))
+    }
+    this.queueRevision = revision
+    return true
+  }
+
+  private removeQueuedPrompts(ids: string[]) {
+    const blockIds = new Set<string>()
+    for (const id of ids) {
+      const blockId = this.queuedPromptBlocks.get(id)
+      if (blockId) {
+        blockIds.add(blockId)
+        this.queuedPromptBlocks.delete(id)
+      }
+    }
+    if (blockIds.size) this.setBlocks(this.blocksNow().filter((b) => !blockIds.has(b.id)))
   }
 
   // Followups hand off at the turn boundary: when turn.started's prompt

@@ -99,10 +99,12 @@ struct MessageRow: View {
                     )
                 case let .tool(model):
                     ToolBlock(model: model, artifactLoader: artifactLoader)
-                        .id(ToolRevealRequest.scrollId(callId: model.callId ?? message.id))
+                        .id(ToolRevealRequest.scrollId(callId: model.callId ?? message.id, rowId: message.id))
+                case let .toolDelivery(model):
+                    ToolDeliveryMedia(tool: model, artifactLoader: artifactLoader)
                 case let .toolGroup(group):
                     ToolGroupView(
-                        group: group, artifactLoader: artifactLoader,
+                        group: group, rowId: message.id, artifactLoader: artifactLoader,
                         toolRevealRequest: toolRevealRequest,
                     )
                     .id(group.id)
@@ -211,18 +213,8 @@ struct DeliveryRow: View {
     }
 
     @ViewBuilder private func toolDelivery(_ tool: ToolRenderModel) -> some View {
-        if !tool.images.isEmpty || !tool.deliveryArtifacts.isEmpty {
-            Text("From \(tool.name)\(tool.target.map { " · \($0)" } ?? "")")
-                .font(.system(size: Theme.textXs))
-                .foregroundStyle(Theme.muted)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        ForEach(tool.images.indices, id: \.self) { index in
-            InlineImageView(mediaType: tool.images[index].mediaType, data: tool.images[index].data, maxDim: 360)
-        }
-        ForEach(tool.deliveryArtifacts, id: \.id) { artifact in
-            artifactView(artifact)
+        if tool.hasDelivery(showsReview: false) {
+            ToolDeliveryMedia(tool: tool, artifactLoader: artifactLoader)
         }
         if row.showsReview, tool.needsReview {
             Button {
@@ -241,6 +233,34 @@ struct DeliveryRow: View {
 extension DeliveryRow: Equatable {
     static func == (lhs: DeliveryRow, rhs: DeliveryRow) -> Bool {
         lhs.row == rhs.row
+    }
+}
+
+/// Display tool results without the command, log or diff chrome.
+private struct ToolDeliveryMedia: View {
+    let tool: ToolRenderModel
+    var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("From \(tool.name)\(tool.target.map { " · \($0)" } ?? "")")
+                .font(.system(size: Theme.textXs))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            ForEach(tool.images.indices, id: \.self) { index in
+                InlineImageView(mediaType: tool.images[index].mediaType, data: tool.images[index].data, maxDim: 360)
+            }
+            ForEach(tool.deliveryArtifacts, id: \.id) { artifact in
+                if let artifactLoader {
+                    ArtifactBlockView(artifact: artifact, loader: artifactLoader)
+                } else {
+                    Label("Artifact \(artifact.id) (\(formatTokenCount(artifact.size))B)", systemImage: "paperclip")
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+        }
     }
 }
 
@@ -362,30 +382,9 @@ struct ReasoningBlock: View {
                     Text(head)
                         .font(.system(size: Theme.textSm, weight: .medium))
                         .foregroundStyle(active ? Theme.primary : Theme.muted)
-                    // Sealed blocks show the FIRST line as the summary;
-                    // a live block shows its LAST line below instead —
-                    // early in the stream both excerpts are the same
-                    // line, so they must never appear together.
-                    if !active, !expanded, let summary = summaryLine {
-                        Text(summary)
-                            .font(.system(size: Theme.textSm).italic())
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
                 }
             }
             .buttonStyle(.plain)
-
-            // Streaming tail preview: last line while collapsed.
-            if active, !expanded, let tail = tailLine {
-                Text(tail)
-                    .font(.system(size: Theme.textSm).italic())
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.leading, 24)
-            }
 
             if expanded {
                 let reasoningText = Text(text)
@@ -415,75 +414,20 @@ struct ReasoningBlock: View {
 
     private var head: String {
         if active {
-            return "thinking…"
+            return "Model reasoning…"
         }
         if let durationMs {
-            return "thought for \(formatDuration(durationMs))"
+            return "Model reasoning · \(formatDuration(durationMs))"
         }
-        return "reasoning"
+        return "Model reasoning"
     }
-
-    /// First non-empty line, truncated to ~96 chars (WebUI .r-summary).
-    private var summaryLine: String? {
-        excerpt(fromEnd: false)
-    }
-
-    /// Last non-empty line, shown while streaming (WebUI .reasoning-tail).
-    private var tailLine: String? {
-        excerpt(fromEnd: true)
-    }
-
-    /// Scans from the requested end and stops at the first non-empty
-    /// line (reasoningExcerpt) — the previous implementation split the
-    /// ENTIRE reasoning text, and for the tail copied a reversed
-    /// array, on every streaming frame.
-    private func excerpt(fromEnd: Bool) -> String? {
-        reasoningExcerpt(text, fromEnd: fromEnd)
-    }
-}
-
-/// First (or last) non-empty line of a reasoning text, trimmed and
-/// truncated to 96 chars — ReasoningBlock's .r-summary /
-/// .reasoning-tail. Scans from the requested end and stops at the
-/// first hit: a live reasoning block re-evaluates per streaming frame
-/// (~25fps), and splitting the whole text twice per frame measured
-/// O(text) allocations on the hot path
-/// (PerfBenchmarksTests.testBenchLiveReasoningExcerpt).
-func reasoningExcerpt(_ text: String, fromEnd: Bool) -> String? {
-    func clipped(_ line: Substring) -> String? {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return nil }
-        return trimmed.count > 96 ? String(trimmed.prefix(96)) + "…" : trimmed
-    }
-
-    if fromEnd {
-        var end = text.endIndex
-        while end > text.startIndex {
-            let lineStart = text[..<end].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
-            if let hit = clipped(text[lineStart ..< end]) {
-                return hit
-            }
-            guard lineStart > text.startIndex else { return nil }
-            end = text.index(before: lineStart) // step over the "\n"
-        }
-        return nil
-    }
-    var start = text.startIndex
-    while start < text.endIndex {
-        let lineEnd = text[start...].firstIndex(of: "\n") ?? text.endIndex
-        if let hit = clipped(text[start ..< lineEnd]) {
-            return hit
-        }
-        guard lineEnd < text.endIndex else { return nil }
-        start = text.index(after: lineEnd)
-    }
-    return nil
 }
 
 /// Completed read-only tools start collapsed; expansion retains the original
 /// ToolBlock output disclosures, copy controls and artifact-loader behavior.
 struct ToolGroupView: View {
     let group: ToolGroupModel
+    let rowId: String
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
     var toolRevealRequest: ToolRevealRequest?
     @State private var expanded = false
@@ -514,7 +458,7 @@ struct ToolGroupView: View {
             if expanded {
                 ForEach(Array(group.tools.enumerated()), id: \.offset) { index, tool in
                     ToolBlock(model: tool, artifactLoader: artifactLoader)
-                        .id(ToolRevealRequest.scrollId(callId: tool.callId ?? "\(group.id)-\(index)"))
+                        .id(ToolRevealRequest.scrollId(callId: tool.callId ?? "\(group.id)-\(index)", rowId: rowId))
                 }
             }
         }
@@ -543,50 +487,9 @@ struct ToolGroupView: View {
 /// draft path), so a tool card looks identical during the turn and
 /// after it, and body evaluation never recomputes the diff.
 struct ToolBlock: View {
-    private enum Source {
-        case model(ToolRenderModel)
-        case live(ToolCallState)
-    }
-
-    private let source: Source
-    /// Authenticated artifact loader for result artifacts (image
-    /// results from the image tool, stdout attachments from run_cmd).
-    private let artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
-
-    /// Live-model memo (per view identity): the draft re-evaluates on
-    /// every streaming frame (~25fps text deltas), but a tool's state
-    /// only changes on tool lifecycle events — rebuilding
-    /// ToolRenderModel(live:) per frame re-ran a JSONSerialization of
-    /// run_cmd previews for every live tool.
-    @State private var liveCache = LiveToolModelCache()
-
-    init(
-        model: ToolRenderModel,
-        artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)? = nil,
-    ) {
-        source = .model(model)
-        self.artifactLoader = artifactLoader
-    }
-
-    /// Live draft-turn block: converts the event stream's ToolCallState
-    /// through the same ToolRenderModel history uses (WebUI: a single
-    /// ToolBlock.tsx renders the live and the rebuilt block alike) —
-    /// memoized by state, so streaming frames that don't touch this
-    /// tool skip the rebuild entirely.
-    init(
-        live state: ToolCallState,
-        artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)? = nil,
-    ) {
-        source = .live(state)
-        self.artifactLoader = artifactLoader
-    }
-
-    private var model: ToolRenderModel {
-        switch source {
-        case let .model(model): model
-        case let .live(state): liveCache.model(live: state)
-        }
-    }
+    let model: ToolRenderModel
+    /// Authenticated loader for result artifacts, including command attachments.
+    var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
 
     @State private var targetExpanded = false
     @State private var outputExpanded = false
@@ -685,6 +588,12 @@ struct ToolBlock: View {
     /// labels are noise); failure and cancellation keep icon + label.
     @ViewBuilder private var statusView: some View {
         switch model.status {
+        case .pending:
+            Text("Pending").foregroundStyle(Theme.muted)
+        case .awaitingResult:
+            Text("Awaiting result").foregroundStyle(Theme.muted)
+        case .unknown:
+            Label("Result unknown", systemImage: "questionmark.circle").foregroundStyle(Theme.warningText)
         case .running:
             HStack(spacing: 4) {
                 PulsingDot(color: Theme.success, period: 1.2)
@@ -788,24 +697,6 @@ struct ToolBlock: View {
             try? await Task.sleep(for: .seconds(1.5))
             copied = false
         }
-    }
-}
-
-/// Memoizes ToolRenderModel(live:) by tool state: rebuilds only when
-/// the state actually changes (tool lifecycle events), not on every
-/// streaming frame.
-final class LiveToolModelCache {
-    private var state: ToolCallState?
-    private var cached: ToolRenderModel?
-
-    func model(live state: ToolCallState) -> ToolRenderModel {
-        if let cached, self.state == state {
-            return cached
-        }
-        let built = ToolRenderModel(live: state)
-        self.state = state
-        cached = built
-        return built
     }
 }
 
@@ -1508,37 +1399,32 @@ struct DiffLineView: View {
 
 struct DraftView: View {
     let draft: DraftTurn
-    /// Authenticated artifact loader for live result artifacts
-    /// (present_image's display-bound refs on tool.completed).
+    let showsProcess: Bool
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Segments arrive in chronological order (WebUI transcript
-            // blocks): reasoning cards interleave with tool cards, and
-            // the SAME ReasoningBlock/ToolBlock/MarkdownText history
-            // uses renders them — the live turn lays out exactly like
-            // the rebuilt history.
-            ForEach(draft.segments) { segment in
-                switch segment {
-                case let .reasoning(reasoning):
-                    ReasoningBlock(
-                        text: reasoning.text,
-                        durationMs: reasoning.durationMs,
-                        live: reasoning.live,
-                    )
-                case let .text(text):
-                    if !text.text.isEmpty {
-                        // live: code blocks skip hljs highlighting (an
-                        // unterminated fence would re-run the JS
-                        // highlighter on the whole growing block every
-                        // frame, on the main thread); colors pop in when
-                        // the segment seals. The gradient stream cursor
-                        // (.stream-cursor) rides the end of the text.
+        let segments = draft.visibleSegments(showingProcess: showsProcess)
+        if !segments.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(segments) { segment in
+                    switch segment {
+                    case let .reasoning(reasoning):
+                        ReasoningBlock(
+                            text: reasoning.text, durationMs: reasoning.durationMs, live: reasoning.live,
+                        )
+                    case let .text(text):
+                        // Live markdown defers code highlighting until the segment seals.
                         MarkdownText(source: text.text, live: text.live, streamCursor: text.live)
+                    case let .tool(tool):
+                        if let model = draft.toolModels[tool.id] {
+                            if showsProcess || model.needsAttention {
+                                ToolBlock(model: model, artifactLoader: artifactLoader)
+                                    .id(ToolRevealRequest.scrollId(callId: tool.id))
+                            } else {
+                                ToolDeliveryMedia(tool: model, artifactLoader: artifactLoader)
+                            }
+                        }
                     }
-                case let .tool(tool):
-                    ToolBlock(live: tool, artifactLoader: artifactLoader)
                 }
             }
         }
@@ -1550,8 +1436,8 @@ struct DraftView: View {
 /// The closing review card of a finished turn (blocks.tsx
 /// TurnSummaryBlock): which files the turn's write tools touched,
 /// with per-file +/− stats and inline workspace diffs fetched from
-/// the run-changes endpoint. The file LIST is expanded by default;
-/// per-file diffs start collapsed and reset when the card collapses.
+/// the run-changes endpoint, loaded when the user opens the file list.
+/// Per-file diffs start collapsed and reset when the card collapses.
 /// Diffs are ledger-before vs CURRENT workspace content — after a
 /// revert the numbers drop to 0 ("unchanged").
 struct TurnSummaryView: View {
@@ -1562,9 +1448,7 @@ struct TurnSummaryView: View {
     /// Revert action (SessionStore.revertRun) → (note, warn).
     var reverter: ((_ runId: String) async -> (note: String, warn: Bool))?
 
-    /// The file list is expanded by default; the whole-card collapse
-    /// clears every per-file diff (blocks.tsx toggleCard).
-    @State private var open = true
+    @State private var open = false
     @State private var openFiles: Set<String> = []
     /// nil before the fetch resolves (or when it answered no ledger
     /// data) — rows stay static in both cases; revert is independent.
@@ -1621,8 +1505,8 @@ struct TurnSummaryView: View {
             head
             if open {
                 fileList
+                foot
             }
-            foot
         }
         .font(.system(size: Theme.textMd))
         .padding(.horizontal, 16)
@@ -1633,7 +1517,11 @@ struct TurnSummaryView: View {
             RoundedRectangle(cornerRadius: Theme.radiusMd)
                 .strokeBorder(Theme.fg.opacity(0.12), lineWidth: 1),
         )
-        .task { await loadStats() }
+        .task(id: open) {
+            if open, !statsReady {
+                await loadStats()
+            }
+        }
     }
 
     // MARK: Head (.tsm-head)
@@ -1679,6 +1567,8 @@ struct TurnSummaryView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
+        .help("查看本轮写入工具改动的文件")
     }
 
     /// .tsm-tag: 11px chip, radius 10px, padding 0/8, hairline border.
@@ -1761,9 +1651,13 @@ struct TurnSummaryView: View {
 
     private var footnote: String {
         var text = "仅统计 loom 写入工具的改动；run_cmd 内写出的文件（如 sed）不计入。"
-        text += expandable
-            ? " 点击文件行可展开对应的工作区 diff。"
-            : " 本轮改动无法展开内联 diff。"
+        if !statsReady, statsLoader != nil {
+            text += " 正在读取工作区 diff…"
+        } else {
+            text += expandable
+                ? " 点击文件行可展开对应的工作区 diff。"
+                : " 本轮改动无法展开内联 diff。"
+        }
         return text
     }
 

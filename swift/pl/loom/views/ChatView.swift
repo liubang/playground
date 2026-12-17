@@ -69,7 +69,7 @@ struct ChatView: View {
                 .accessibilityHidden(viewMode != .chat)
                 if viewMode == .trace {
                     SessionTraceView(store: store, locateInChat: { turn, callId in
-                        locateRequest = LocateRequest(turn: turn, callId: callId)
+                        locateRequest = .trace(turn: turn, callId: callId)
                         viewMode = .chat
                     }, targetTurn: $traceTurn)
                 } else if viewMode == .maze {
@@ -80,6 +80,16 @@ struct ChatView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if viewMode == .chat {
+                ActivityDock(
+                    store: store, gutter: gutter, canReview: !archived && !store.readOnly,
+                    review: {
+                        onReviewRequests()
+                        reviewRequest &+= 1
+                    },
+                    locate: { locateRequest = .live(callId: $0) },
+                )
+            }
             // Keep ComposerView mounted when switching Chat ↔ Trace/Maze so
             // PlanPanel state (expanded/retired/elapsed) survives tab switches.
             if archived || store.readOnly {
@@ -122,11 +132,125 @@ enum SessionViewMode: Hashable {
     }
 }
 
-/// A trace-side "Locate in conversation" request: the tool call's row
-/// when the trace row has a callId, else the turn's user-message anchor.
-private struct LocateRequest: Equatable {
-    let turn: Int
-    let callId: String?
+private enum LocateRequest: Equatable {
+    case trace(turn: Int, callId: String?)
+    case tool(runId: String, callId: String)
+    case live(callId: String?)
+}
+
+// MARK: - Live activity
+
+private struct ActivityDock: View {
+    let store: SessionStore
+    let gutter: CGFloat
+    let canReview: Bool
+    let review: () -> Void
+    let locate: (String) -> Void
+
+    var body: some View {
+        if let activity = store.liveActivity {
+            HStack(spacing: 8) {
+                activityContent(activity)
+                Spacer(minLength: 4)
+                if canReview, store.pendingRequestCount > 0 {
+                    Button("Review", action: review)
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(Theme.warningText)
+                        .help("Jump to the pending request")
+                }
+                if case let .executing(execution, _) = activity {
+                    GhostButton(size: 11, minWidth: 24, minHeight: 26) {
+                        locate(execution.callId)
+                    } label: {
+                        Image(systemName: "scope")
+                    }
+                    .help("Jump to the running tool")
+                    .accessibilityLabel("Jump to the running tool")
+                }
+                Button(store.showsLiveProcess ? "Hide process" : "Show process") {
+                    store.setLiveProcessVisible(!store.showsLiveProcess)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(Theme.primaryText)
+                .fixedSize()
+            }
+            .font(.system(size: Theme.textSm))
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .background(Theme.bg1, in: .rect(cornerRadius: Theme.radiusMd))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusMd)
+                    .strokeBorder(Theme.lineSoft)
+                    .allowsHitTesting(false)
+            }
+            .conversationColumn(gutter: gutter)
+        }
+    }
+
+    @ViewBuilder private func activityContent(_ activity: LiveTurnActivity) -> some View {
+        switch activity {
+        case .synchronizing:
+            status("Syncing activity", icon: "arrow.trianglehead.clockwise")
+        case .disconnected:
+            status("Disconnected", icon: "wifi.slash", tint: Theme.warningText)
+        case .preparing:
+            status("Preparing turn", icon: "sparkle")
+        case .callingModel:
+            status("Model working", icon: "sparkle")
+        case .compacting:
+            status("Compacting context", icon: "arrow.down.right.and.arrow.up.left")
+        case .coordinatingTools:
+            status("Coordinating tools", icon: "gearshape")
+        case .working:
+            status("Working", icon: "sparkle")
+        case .stopping:
+            status("Stopping this turn", icon: "stop.circle", tint: Theme.warningText)
+        case let .awaitingApproval(_, target):
+            status("Approval needed", icon: "shield", detail: target, tint: Theme.warningText)
+        case let .awaitingAnswer(_, text):
+            status("Answer needed", icon: "questionmark.circle", detail: text, tint: Theme.warningText)
+        case let .retrying(rateLimited, retryAt):
+            let title = rateLimited ? "Rate limited" : "Retrying model request"
+            if let retryAt {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let seconds = max(0, Int(retryAt.timeIntervalSince(context.date).rounded(.up)))
+                    status(title, icon: "clock", detail: seconds > 0 ? "Retry in \(seconds)s" : "Waiting for the retry",
+                           tint: Theme.warningText)
+                }
+            } else {
+                status(title, icon: "clock", tint: Theme.warningText)
+            }
+        case let .executing(execution, additional):
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let seconds = max(0, Int(context.date.timeIntervalSince(execution.startedAt)))
+                let detail = [execution.target, additional > 0 ? "+\(additional) running" : nil, "\(seconds)s"]
+                    .compactMap(\.self).joined(separator: " · ")
+                status(execution.name, icon: ToolMeta.icon(for: execution.name), detail: detail)
+            }
+        }
+    }
+
+    private func status(_ title: String, icon: String, detail: String? = nil, tint: Color = Theme.primaryText) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+                .frame(width: 14)
+                .accessibilityHidden(true)
+            Text(title)
+                .fontWeight(.medium)
+                .foregroundStyle(Theme.fg)
+                .layoutPriority(1)
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .foregroundStyle(Theme.muted)
+                    .truncationMode(.middle)
+                    .monospacedDigit()
+                    .help(detail)
+            }
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+    }
 }
 
 // MARK: - Session header
@@ -382,11 +506,11 @@ private struct SessionHeaderView: View {
     /// stays quiet). Pulses while the turn is in flight.
     @ViewBuilder private func statePill(compact: Bool) -> some View {
         switch store.state {
-        case .running where store.pendingRequestCount == 0:
+        case .running where viewMode != .chat && store.pendingRequestCount == 0:
             StatusPill(color: Theme.successText, text: "Running", symbol: "bolt", compact: compact, pulses: true)
-        case .awaitingApproval where store.pendingRequestCount == 0:
+        case .awaitingApproval where viewMode != .chat && store.pendingRequestCount == 0:
             StatusPill(color: Theme.warningText, text: "Awaiting approval", symbol: "exclamationmark.bubble", compact: compact)
-        case .cancelling:
+        case .cancelling where viewMode != .chat:
             StatusPill(color: Theme.warningText, text: "Stopping…", symbol: "stop.circle", compact: compact, pulses: true)
         case .closed where !archived:
             StatusPill(color: Theme.muted, text: "Closed", symbol: "checkmark", compact: compact)
@@ -562,102 +686,12 @@ private struct TranscriptView: View {
                         }
 
                     ForEach(visibleRows) { row in
-                        switch row {
-                        case let .process(runId, expanded):
-                            ProcessDisclosure(expanded: expanded) {
-                                let previousCount = store.projectedRows.count
-                                store.setProcessExpanded(runId: runId, expanded: !expanded)
-                                if backfilling {
-                                    tailWindow += max(0, store.projectedRows.count - previousCount)
-                                }
-                            }
-                        case let .message(model):
-                            MessageRow(
-                                row: model,
-                                artifactLoader: { await store.artifactData($0) },
-                                hidesInterruptedStatus: store.turnFeedback != nil && !store.isBusy
-                                    && row.id == store.transcript.rows.last?.id,
-                                toolRevealRequest: toolRevealRequest,
-                            )
-                            // Rows are values precomputed at turn
-                            // boundaries: a streaming frame only mutates
-                            // the draft, so unchanged rows skip body
-                            // evaluation entirely.
-                            .equatable()
-                            .id("chat-row-\(row.id)")
-                            .background(alignment: .top) {
-                                if model.message.role == .user {
-                                    Color.clear.frame(height: 0).id("chat-turn-\(row.id)")
-                                }
-                            }
-                        case let .delivery(model):
-                            DeliveryRow(
-                                row: model,
-                                artifactLoader: { await store.artifactData($0) },
-                                onShowProcess: { callId in
-                                    guard let run = model.source.message.metadata?["run_id"] else { return }
-                                    let previousCount = store.projectedRows.count
-                                    store.setProcessExpanded(runId: run, expanded: true)
-                                    if backfilling {
-                                        tailWindow += max(0, store.projectedRows.count - previousCount)
-                                        if let index = store.projectedRows.firstIndex(where: { $0.id == model.source.message.id }),
-                                           index < store.projectedRows.count - tailWindow
-                                        {
-                                            tailWindow = store.projectedRows.count
-                                        }
-                                    }
-                                    locateTask?.cancel()
-                                    locateSequence &+= 1
-                                    let reveal = ToolRevealRequest(callId: callId, sequence: locateSequence)
-                                    store.revealTool(reveal)
-                                    toolRevealRequest = reveal
-                                    locateTask = Task { @MainActor in
-                                        await Task.yield()
-                                        guard !Task.isCancelled, toolRevealRequest == reveal else { return }
-                                        proxy.scrollTo("chat-row-\(model.source.message.id)", anchor: .center)
-                                        for delay in [80, 240] {
-                                            do {
-                                                try await Task.sleep(for: .milliseconds(delay))
-                                            } catch { return }
-                                            guard !Task.isCancelled, toolRevealRequest == reveal else { return }
-                                            proxy.scrollTo(callId.map { ToolRevealRequest.scrollId(callId: $0) }
-                                                ?? "chat-row-\(model.source.message.id)", anchor: .center)
-                                        }
-                                    }
-                                },
-                            )
-                            .equatable()
-                            .id("chat-row-\(row.id)")
-                        case let .turnSummary(summary):
-                            // .block-turn-summary: the turn's closing
-                            // review card. Revert stays hidden for
-                            // read-only (sub-agent) sessions.
-                            TurnSummaryView(
-                                summary: summary,
-                                statsLoader: { runId, force in
-                                    await store.runStats(runId: runId, forceRefresh: force)
-                                },
-                                reverter: canInteract ? { runId in await store.revertRun(runId: runId) } : nil,
-                            )
-                            .equatable()
-                        }
+                        transcriptRow(row, proxy: proxy)
                     }
 
-                    // Resolved pending cards fold into one-line
-                    // receipts where the interaction happened —
-                    // between the settled history and the live draft
-                    // (WebUI collapseApproval / collapseQuestion).
-                    ForEach(store.visibleResolvedReceipts) { receipt in
-                        ResolvedReceiptView(receipt: receipt)
-                    }
-
-                    if let draft = store.draft, !draft.isEmpty {
-                        DraftView(
-                            draft: draft,
-                            artifactLoader: { await store.artifactData($0) },
-                        )
-                    } else if store.state == .running || store.state == .cancelling {
-                        ThinkingDots()
+                    liveTranscriptTail
+                    if let review = store.closingReview {
+                        closingReview(review)
                     }
 
                     // Pending requests render IN the flow at the
@@ -845,6 +879,81 @@ private struct TranscriptView: View {
         }
     }
 
+    @ViewBuilder private func transcriptRow(_ row: TranscriptModel.Row, proxy: ScrollViewProxy) -> some View {
+        switch row {
+        case let .process(runId, expanded):
+            ProcessDisclosure(
+                expanded: expanded, summary: store.transcript.processSummaries[runId],
+                toggle: {
+                    let previousCount = store.projectedRows.count
+                    store.setProcessExpanded(runId: runId, expanded: !expanded)
+                    if backfilling {
+                        tailWindow += max(0, store.projectedRows.count - previousCount)
+                    }
+                },
+                onLocate: { locate(.tool(runId: runId, callId: $0), proxy: proxy) },
+            )
+        case let .message(model):
+            messageRow(model, id: row.id)
+        case let .delivery(model):
+            DeliveryRow(
+                row: model,
+                artifactLoader: { await store.artifactData($0) },
+                onShowProcess: { callId in
+                    guard let run = model.source.message.metadata?["run_id"] else { return }
+                    if let callId {
+                        locate(.tool(runId: run, callId: callId), proxy: proxy)
+                    } else {
+                        store.setProcessExpanded(runId: run, expanded: true)
+                        scrollToRow(model.source.message.id, proxy: proxy)
+                    }
+                },
+            )
+            .equatable()
+            .id("chat-row-\(row.id)")
+        case let .turnSummary(summary):
+            closingReview(summary)
+        }
+    }
+
+    private func messageRow(_ model: TranscriptModel.MessageRowModel, id: String) -> some View {
+        // Streaming mutates only the draft; skip evaluation of unchanged rows.
+        MessageRow(
+            row: model,
+            artifactLoader: { await store.artifactData($0) },
+            hidesInterruptedStatus: store.turnFeedback != nil && !store.isBusy && id == store.transcript.rows.last?.id,
+            toolRevealRequest: toolRevealRequest?.rowId == id ? toolRevealRequest : nil,
+        )
+        .equatable()
+        .id("chat-row-\(id)")
+        .background(alignment: .top) {
+            if model.message.role == .user {
+                Color.clear.frame(height: 0).id("chat-turn-\(id)")
+            }
+        }
+    }
+
+    private func closingReview(_ summary: TurnSummary) -> some View {
+        TurnSummaryView(
+            summary: summary,
+            statsLoader: { runId, force in await store.runStats(runId: runId, forceRefresh: force) },
+            reverter: canInteract && !store.isBusy ? { runId in await store.revertRun(runId: runId) } : nil,
+        )
+        .equatable()
+    }
+
+    @ViewBuilder private var liveTranscriptTail: some View {
+        ForEach(store.visibleResolvedReceipts) { receipt in
+            ResolvedReceiptView(receipt: receipt)
+        }
+        if let draft = store.draft {
+            DraftView(
+                draft: draft, showsProcess: store.showsLiveProcess,
+                artifactLoader: { await store.artifactData($0) },
+            )
+        }
+    }
+
     private var emptyConversation: some View {
         VStack(spacing: 9) {
             Image(systemName: "bubble.left.and.bubble.right")
@@ -920,9 +1029,7 @@ private struct TranscriptView: View {
         var result: [Int: String] = [:]
         var turn = 0
         for row in store.transcript.rows {
-            if case let .message(model) = row, model.message.role == .user,
-               !model.message.isInternalContinuation
-            {
+            if case let .message(model) = row, model.message.opensTurn {
                 turn += 1
                 result[turn] = row.id
             }
@@ -947,47 +1054,58 @@ private struct TranscriptView: View {
     ///    no longer at the bottom. (The WebUI's jump.ts polls for up
     ///    to 4s for the same class of race.)
     private func locate(_ request: LocateRequest, proxy: ScrollViewProxy) {
-        locateTask?.cancel()
-        locateSequence &+= 1
-        let reveal = ToolRevealRequest(callId: request.callId, sequence: locateSequence)
-        store.revealTool(reveal)
-        toolRevealRequest = reveal
+        let callId: String?
+        let runId: String?
+        let fallbackTurn: Int?
+        switch request {
+        case let .trace(turn, tool):
+            (callId, runId, fallbackTurn) = (tool, nil, turn)
+        case let .tool(run, tool):
+            (callId, runId, fallbackTurn) = (tool, run, nil)
+        case let .live(tool):
+            store.setLiveProcessVisible(true)
+            if let tool, store.draft?.tool(callId: tool) != nil {
+                scrollTo(ToolRevealRequest.scrollId(callId: tool), proxy: proxy)
+                return
+            }
+            (callId, runId, fallbackTurn) = (tool, store.activeRunId, nil)
+        }
+
+        if let callId, let location = store.revealTool(callId: callId, runId: runId) {
+            locateSequence &+= 1
+            toolRevealRequest = ToolRevealRequest(callId: callId, sequence: locateSequence, rowId: location.rowId)
+            scrollToRow(location.rowId, targetId: location.scrollId, proxy: proxy)
+        } else if let fallbackTurn, let messageId = turnAnchors[fallbackTurn] {
+            scrollToRow(messageId, targetId: "chat-turn-\(messageId)", anchor: .top, proxy: proxy)
+        } else if case .live = request {
+            scrollTo(Self.bottomId, anchor: .bottom, proxy: proxy)
+        }
+    }
+
+    private func scrollToRow(
+        _ rowId: String, targetId: String? = nil, anchor: UnitPoint = .center, proxy: ScrollViewProxy,
+    ) {
         let rows = store.projectedRows
-        var targetId: String?
-        var targetRowId: String?
-        var anchor: UnitPoint = .center
-        if let callId = request.callId,
-           let location = store.transcript.toolLocation(callId: callId)
-        {
-            targetId = location.scrollId
-            targetRowId = location.rowId
-        } else if let messageId = turnAnchors[request.turn] {
-            targetId = "chat-turn-\(messageId)"
-            targetRowId = messageId
-            anchor = .top
+        if backfilling, let index = rows.firstIndex(where: { $0.id == rowId }) {
+            tailWindow = max(tailWindow, rows.count - index)
         }
-        guard let targetId, let targetRowId else { return }
+        let rowAnchor = "chat-row-\(rowId)"
+        scrollTo(targetId ?? rowAnchor, first: rowAnchor, anchor: anchor, proxy: proxy)
+    }
 
-        if backfilling,
-           let index = rows.firstIndex(where: { $0.id == targetRowId }),
-           index < rows.count - tailWindow
-        {
-            tailWindow = rows.count
-        }
-
-        // First materialize the enclosing row (also works with a lazy stack).
-        // The tool anchor only exists after the group's reveal has laid out.
+    private func scrollTo(
+        _ targetId: String, first: String? = nil, anchor: UnitPoint = .center, proxy: ScrollViewProxy,
+    ) {
+        locateTask?.cancel()
         locateTask = Task { @MainActor in
             await Task.yield()
-            guard !Task.isCancelled, toolRevealRequest == reveal else { return }
-            proxy.scrollTo("chat-row-\(targetRowId)", anchor: anchor)
+            guard !Task.isCancelled else { return }
+            proxy.scrollTo(first ?? targetId, anchor: anchor)
             for delay in [80, 240] {
                 do {
                     try await Task.sleep(for: .milliseconds(delay))
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled, toolRevealRequest == reveal else { return }
+                } catch { return }
+                guard !Task.isCancelled else { return }
                 proxy.scrollTo(targetId, anchor: anchor)
             }
         }
@@ -1006,30 +1124,55 @@ private struct TranscriptView: View {
 
 private struct ProcessDisclosure: View {
     let expanded: Bool
+    let summary: ProcessSummary?
     let toggle: () -> Void
+    let onLocate: (String) -> Void
     @State private var hovered = false
     @FocusState private var focused: Bool
 
     var body: some View {
-        Button(action: toggle) {
-            HStack(spacing: 5) {
-                Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                Text(expanded ? "Hide processing details" : "View processing details")
+        HStack(spacing: 8) {
+            Button(action: toggle) {
+                HStack(spacing: 7) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(summary?.label ?? "Processing details")
+                        .lineLimit(1)
+                }
+                .font(.system(size: Theme.textSm, weight: .medium))
+                .foregroundStyle(hovered || focused ? Theme.fg : Theme.muted)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 28)
+                .contentShape(Rectangle())
+                .background(hovered ? Theme.bg2 : Theme.bg1, in: .rect(cornerRadius: Theme.radiusSm))
+                .overlay(RoundedRectangle(cornerRadius: Theme.radiusSm).strokeBorder(focused ? Theme.muted : Theme.lineSoft))
             }
-            .font(.system(size: Theme.textXs))
-            .foregroundStyle(hovered || focused ? Theme.fg : Theme.muted)
-            .padding(.horizontal, 6)
-            .frame(minHeight: 28)
-            .contentShape(Rectangle())
-            .background(hovered ? Theme.bg2 : Color.clear, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusSm).strokeBorder(focused ? Theme.muted : Color.clear))
+            .buttonStyle(.plain)
+            .focused($focused)
+            .onHover { hovered = $0 }
+            .help(expanded ? "Hide this turn's process" : "Show this turn's process")
+            .accessibilityLabel("Process: \(summary?.label ?? "Processing details")")
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+
+            if let tools = summary?.tools, !tools.isEmpty {
+                Menu {
+                    ForEach(tools) { tool in
+                        Button { onLocate(tool.id) } label: {
+                            Label(tool.target.map { "\(tool.name) · \($0)" } ?? tool.name, systemImage: ToolMeta.icon(for: tool.name))
+                        }
+                    }
+                } label: {
+                    Image(systemName: "scope")
+                        .font(.system(size: Theme.textSm))
+                        .foregroundStyle(Theme.muted)
+                }
+                .fixedSize()
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .help("Jump to a tool call in this turn")
+                .accessibilityLabel("Jump to tool call")
+            }
         }
-        .buttonStyle(.plain)
-        .focused($focused)
-        .onHover { hovered = $0 }
-        .help(expanded ? "Hide this turn's process" : "Show this turn's process")
-        .accessibilityLabel(expanded ? "Hide processing details" : "View processing details")
-        .accessibilityHint("Toggle this turn's process")
     }
 }
 

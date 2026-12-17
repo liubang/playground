@@ -222,12 +222,18 @@ type Model struct {
 	completionCursor       int
 	completionDismissedFor string
 
-	// Status
+	// The turn ID is projected with its lifecycle, independently of the
+	// transcript cursor and queue revision. Keep the last ID at the idle
+	// boundary so stop-and-clear can still race safely with a queue relay.
+	turnID          domain.TurnID
+	turnEventSeq    uint64
 	controllerState app.ControllerState
-	statusMessage   string
-	statusIsError   bool
-	activityLabel   string
-	lastActivityAt  time.Time
+
+	// Status
+	statusMessage  string
+	statusIsError  bool
+	activityLabel  string
+	lastActivityAt time.Time
 
 	// Question overlay (ask_user): the pending model question and its
 	// generic choice-list state while ModeQuestion is active.
@@ -271,8 +277,8 @@ type Model struct {
 	spinner  spinner.Model
 	spinning bool
 
-	// Ctrl+C double-tap tracking
-	lastCancelTime time.Time
+	// Idle Ctrl+C quit confirmation, not shared with turn stops.
+	quitConfirmAt time.Time
 
 	// viewport for the transcript: a line-sliced scroll window (scroll.go)
 	// rather than bubbles/viewport, whose per-frame lipgloss reflow was
@@ -287,28 +293,26 @@ type Model struct {
 	pendingSubmitID     string
 	pendingSubmitPrompt string
 
-	// pendingSteers mirrors the controller's steer queue for the pinned
-	// steer panel: messages queued while a turn is busy, waiting for the
-	// loop to inject them before its next model call. Fed by steer.queued,
-	// drained FIFO by steer.injected, rebuilt from Snapshot.PendingSteers.
-	pendingSteers []string
-	// pendingFollowups mirrors the controller's next-turn queue: messages
-	// held until the busy turn ends, then relayed one per turn boundary.
-	// Same feed/rebuild rhythm as pendingSteers.
-	pendingFollowups []string
+	// The queue has its own watermark: a snapshot can include queue changes
+	// ahead of its event_seq. Legacy servers leave revision and prompt IDs zero.
+	queueRevision    uint64
+	queueGapRevision uint64 // highest rejected revision a snapshot must cover
+	pendingSteers    []domain.QueuedPrompt
+	pendingFollowups []domain.QueuedPrompt
 
 	// resubscribes bounds CONSECUTIVE event-stream recovery attempts (any
 	// successfully received event resets it); eventsDead locks prompt
 	// submission once the stream cannot be recovered. unsubscribeEvents
 	// releases the current broker subscription; handleEventsClosed calls it
 	// before resubscribing so old subscriptions do not leak. eventsGen
-	// identifies the current subscription generation: a waitForEvent that
-	// outlives its channel (session switch replaced it) reports the close
-	// with a stale generation and must be ignored.
-	resubscribes      int
-	eventsDead        bool
-	unsubscribeEvents func()
-	eventsGen         uint64
+	// identifies the current subscription generation: late events, close
+	// reports and snapshots from a replaced generation are ignored.
+	resubscribes           int
+	eventsDead             bool
+	unsubscribeEvents      func()
+	eventsGen              uint64
+	snapshotInFlight       bool
+	snapshotRefreshPending bool // a full refresh must supersede the in-flight snapshot
 
 	// subOverlay is the read-only sub-agent drill-in view (Ctrl+G), nil
 	// unless ModeSubagent is active.
@@ -468,29 +472,30 @@ func (m Model) iconSet() Icons {
 
 // Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
-	// StartTUI subscribes before creating the Bubble Tea program. Keeping this
-	// fallback makes a directly constructed Model safe in tests as well.
+	// StartTUI subscribes before creating the program. For a directly
+	// constructed model, keep fallback messages on the caller's generation:
+	// Init receives a copy, so a generation bump here would not persist.
 	if m.eventsCh == nil {
-		eventsCh, _ := subscribeEvents(m.controller, m.lastEventSeq)
-		m.adoptEvents(eventsCh, func() {})
+		m.eventsCh, _ = subscribeEvents(m.controller, m.lastEventSeq)
 	}
 
-	// The spinner is started lazily once a turn becomes busy; idling sessions
-	// do not need periodic redraws.
+	// Start the snapshot through Update so the reducer owns its in-flight flag.
+	// The spinner is started lazily once a turn becomes busy.
 	return tea.Batch(
 		m.waitForEvent(),
-		m.requestSnapshot(),
+		func() tea.Msg { return initialSnapshotMsg{gen: m.eventsGen} },
 		textarea.Blink,
 	)
 }
 
-// adoptEvents installs a freshly opened event subscription and bumps the
-// stream generation, so a waitForEvent still blocked on a replaced channel
-// reports its closure as stale instead of triggering a recovery cascade.
+// adoptEvents installs a freshly opened subscription and invalidates any
+// in-flight read or snapshot from the previous generation.
 func (m *Model) adoptEvents(ch <-chan runtimeevent.RuntimeEvent, unsubscribe func()) {
 	m.eventsGen++
 	m.eventsCh = ch
 	m.unsubscribeEvents = unsubscribe
+	m.snapshotInFlight = false
+	m.snapshotRefreshPending = false
 }
 
 // waitForEvent returns a command that waits for the next runtime event.
@@ -502,14 +507,20 @@ func (m Model) waitForEvent() tea.Cmd {
 		if !ok {
 			return runtimeEventsClosedMsg{gen: gen}
 		}
-		return runtimeEventMsg(evt)
+		return runtimeEventMsg{gen: gen, event: evt}
 	}
 }
 
-func (m Model) requestSnapshot() tea.Cmd {
+func (m *Model) requestSnapshot(queueOnly bool) tea.Cmd {
+	if m.snapshotInFlight {
+		return nil
+	}
+	m.snapshotInFlight = true
+	controller, gen := m.controller, m.eventsGen
+	queueFloor, turnFloor := max(m.queueRevision, m.queueGapRevision), m.turnEventSeq
 	return func() tea.Msg {
-		snapshot, err := m.controller.RequestSnapshot(context.Background())
-		return snapshotMsg{snapshot: snapshot, err: err}
+		snapshot, err := controller.RequestSnapshot(context.Background())
+		return snapshotMsg{gen: gen, snapshot: snapshot, err: err, queueOnly: queueOnly, queueFloor: queueFloor, turnFloor: turnFloor}
 	}
 }
 
@@ -534,8 +545,10 @@ func (m Model) forgetRuleCmd(entry RuleEntry) tea.Cmd {
 	}
 }
 
-// runtimeEventMsg wraps a runtime event for Bubble Tea message passing.
-type runtimeEventMsg runtimeevent.RuntimeEvent
+type runtimeEventMsg struct {
+	gen   uint64
+	event runtimeevent.RuntimeEvent
+}
 
 // runtimeEventsClosedMsg reports that the event channel captured by a
 // waitForEvent command closed. gen identifies the subscription
@@ -546,9 +559,15 @@ type runtimeEventMsg runtimeevent.RuntimeEvent
 // input locked ("Runtime event stream lost") on every /resume and /new.
 type runtimeEventsClosedMsg struct{ gen uint64 }
 
+type initialSnapshotMsg struct{ gen uint64 }
+
 type snapshotMsg struct {
-	snapshot app.Snapshot
-	err      error
+	gen        uint64
+	snapshot   app.Snapshot
+	err        error
+	queueOnly  bool
+	queueFloor uint64 // highest observed queue revision when the request started
+	turnFloor  uint64 // latest applied lifecycle event when the request started
 }
 
 type sessionsLoadedMsg struct {

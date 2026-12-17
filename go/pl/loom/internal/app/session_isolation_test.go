@@ -198,13 +198,13 @@ func TestServeSessionsDoNotCrossTalk(t *testing.T) {
 	if _, _, err := svc.SubmitPrompt(ctx, hA.ID, "steer-A", nil, "", false); err != nil {
 		t.Fatalf("SubmitPrompt(steer-A): %v", err)
 	}
-	if got := hA.Runtime.SteerCell.Len(); got != 1 {
+	if got := len(hA.Runtime.SteerCell.Pending()); got != 1 {
 		t.Fatalf("session A SteerCell len = %d, want 1", got)
 	}
-	if got := hB.Runtime.SteerCell.Len(); got != 0 {
+	if got := len(hB.Runtime.SteerCell.Pending()); got != 0 {
 		t.Fatalf("steer leaked into session B's SteerCell (len=%d)", got)
 	}
-	if got := bootstrap.SteerCell.Len(); got != 0 {
+	if got := len(bootstrap.SteerCell.Pending()); got != 0 {
 		t.Fatalf("steer leaked into the process-level SteerCell (len=%d)", got)
 	}
 

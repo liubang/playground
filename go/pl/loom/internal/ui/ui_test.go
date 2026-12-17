@@ -8,9 +8,11 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,19 +29,23 @@ import (
 	"github.com/liubang/playground/go/pl/loom/internal/fakes"
 	"github.com/liubang/playground/go/pl/loom/internal/process"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
+	"github.com/liubang/playground/go/pl/loom/internal/session"
 )
 
 // newTestController starts a real session service with an in-proc client
-// bound to a fresh session, so state-dependent key handling can be
-// exercised without fakes (docs/SERVE_DESIGN.md §10: the TUI only ever
-// sees client.Client). The bootstrap carries one fake provider with two
-// models so /model switching works in tests.
+// bound to a fresh session. The bootstrap carries one fake provider with
+// two models so /model switching works in tests.
 func newTestController(t *testing.T) client.Client {
+	t.Helper()
+	return newTestRuntime(t, fakes.NewFakeModel(), fakes.NewFakeStore())
+}
+
+func newTestRuntime(t *testing.T, model domain.Model, store domain.SessionStore) client.Client {
 	t.Helper()
 	resolved := &config.ResolvedConfig{
 		Providers: []config.ResolvedProvider{{
 			Name:  "test",
-			Model: fakes.NewFakeModel(),
+			Model: model,
 			Models: []config.Model{
 				{Name: "model-a", ContextWindow: 128000},
 				{Name: "model-b", ContextWindow: 64000},
@@ -53,7 +59,7 @@ func newTestController(t *testing.T) client.Client {
 	t.Cleanup(broker.Close)
 	proc := &app.ProcessRuntime{
 		Current: resolved.Default,
-		Store:   fakes.NewFakeStore(),
+		Store:   store,
 	}
 	proc.SwapResolved(resolved)
 	svc := app.NewSingletonWorkspaceService(&app.Bootstrap{
@@ -62,9 +68,7 @@ func newTestController(t *testing.T) client.Client {
 	}, broker, app.SessionServiceConfig{})
 	t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
 	ctrl := client.NewInProc(svc)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := ctrl.NewSession(ctx); err != nil {
+	if err := ctrl.NewSession(t.Context()); err != nil {
 		t.Fatalf("NewSession: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -445,10 +449,10 @@ func TestUpdateSkipsTranscriptRebuildWhenNothingChanged(t *testing.T) {
 	}
 
 	// A runtime event that adds a block must still trigger a rebuild.
-	updated, _ = m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{
+	updated, _ = m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{
 		Kind:    runtimeevent.KindTurnStarted,
 		Payload: []byte(`{"prompt":"hello"}`),
-	}))
+	}})
 	m = updated.(Model)
 	if m.transcriptBuilds <= baseline {
 		t.Fatalf("block-mutating event did not rebuild: builds = %d, baseline %d", m.transcriptBuilds, baseline)
@@ -534,6 +538,32 @@ func TestStaleEventsClosedReportIsIgnored(t *testing.T) {
 	}
 	if cmd == nil {
 		t.Fatal("current close must schedule recovery")
+	}
+}
+
+func TestReplacedSubscriptionCannotMutateQueue(t *testing.T) {
+	m := NewModel(newTestController(t), "test-model", "/ws")
+	m.adoptEvents(make(chan runtimeevent.RuntimeEvent), func() {})
+	oldGen := m.eventsGen
+	m.adoptEvents(make(chan runtimeevent.RuntimeEvent), func() {})
+	stale := runtimeEventMsg{gen: oldGen, event: runtimeevent.RuntimeEvent{
+		Sequence: 100,
+		Kind:     runtimeevent.KindSteerQueued,
+		Payload:  mustPayload(t, runtimeevent.SteerQueuedPayload{ID: domain.NewMessageID(), Revision: 5, Text: "stale"}),
+	}}
+	updated, cmd := m.Update(stale)
+	m = updated.(Model)
+	if cmd != nil || m.queueRevision != 0 || m.lastEventSeq != 0 || len(m.pendingSteers) != 0 {
+		t.Fatal("replaced subscription mutated the queue or restarted its reader")
+	}
+
+	if m.requestSnapshot(false) == nil {
+		t.Fatal("current generation must be able to request a snapshot")
+	}
+	updated, cmd = m.Update(snapshotMsg{gen: oldGen, snapshot: app.Snapshot{QueueRevision: 5}})
+	m = updated.(Model)
+	if cmd != nil || m.queueRevision != 0 || !m.snapshotInFlight {
+		t.Fatal("replaced subscription's snapshot changed the current queue or its request")
 	}
 }
 
@@ -777,7 +807,7 @@ func TestContextUsageEventDrivesStatusBar(t *testing.T) {
 	m.SetContextWindow(128_000)
 
 	payload := mustPayload(t, runtimeevent.ContextUsagePayload{OccupancyTokens: 41_000})
-	updated, _ := m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{Sequence: 1, Kind: runtimeevent.KindContextUsage, Payload: payload}))
+	updated, _ := m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{Sequence: 1, Kind: runtimeevent.KindContextUsage, Payload: payload}})
 	m = updated.(Model)
 
 	if m.contextOccupancy != 41_000 {
@@ -788,7 +818,7 @@ func TestContextUsageEventDrivesStatusBar(t *testing.T) {
 	}
 
 	opened := mustPayload(t, runtimeevent.SessionOpenedPayload{Model: "test-model", Workspace: "/ws"})
-	updated, _ = m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{Sequence: 2, Kind: runtimeevent.KindSessionOpened, Payload: opened}))
+	updated, _ = m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{Sequence: 2, Kind: runtimeevent.KindSessionOpened, Payload: opened}})
 	m = updated.(Model)
 	if m.contextOccupancy != 0 {
 		t.Fatalf("session open must reset context occupancy: %d", m.contextOccupancy)
@@ -807,7 +837,7 @@ func TestCompactionCounterAndStatusBar(t *testing.T) {
 		EstTokensBefore:  182_000,
 		EstTokensAfter:   41_000,
 	})
-	updated, _ := m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{Sequence: 1, Kind: runtimeevent.KindContextCompacted, Payload: payload}))
+	updated, _ := m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{Sequence: 1, Kind: runtimeevent.KindContextCompacted, Payload: payload}})
 	m = updated.(Model)
 
 	if m.compactions != 1 {
@@ -822,7 +852,7 @@ func TestCompactionCounterAndStatusBar(t *testing.T) {
 
 	// A new session view resets the tally.
 	opened := mustPayload(t, runtimeevent.SessionOpenedPayload{Model: "test-model", Workspace: "/ws"})
-	updated, _ = m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{Sequence: 2, Kind: runtimeevent.KindSessionOpened, Payload: opened}))
+	updated, _ = m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{Sequence: 2, Kind: runtimeevent.KindSessionOpened, Payload: opened}})
 	m = updated.(Model)
 	if m.compactions != 0 {
 		t.Fatalf("compactions after session open = %d, want 0", m.compactions)
@@ -1699,7 +1729,7 @@ func TestQuestionOverlayFlow(t *testing.T) {
 			AllowMultiple: true,
 		}),
 	}
-	updatedModel, _ := m.Update(runtimeEventMsg(evt))
+	updatedModel, _ := m.Update(runtimeEventMsg{event: evt})
 	m = updatedModel.(Model)
 	if m.mode != ModeQuestion {
 		t.Fatalf("mode = %s, want question", m.mode)
@@ -1741,7 +1771,7 @@ func TestQuestionOverlayFlow(t *testing.T) {
 		Text:       "proceed with the risky migration?",
 		Options:    []domain.QuestionOption{{Label: "yes"}, {Label: "no"}},
 	})
-	updatedModel, _ = m.Update(runtimeEventMsg(evt))
+	updatedModel, _ = m.Update(runtimeEventMsg{event: evt})
 	m = updatedModel.(Model)
 	if m.mode != ModeQuestion {
 		t.Fatalf("mode = %s, want question", m.mode)
@@ -1953,6 +1983,22 @@ func TestSteerAckRemovesOptimisticEcho(t *testing.T) {
 	}
 }
 
+func TestFollowupAckRemovesOptimisticEcho(t *testing.T) {
+	m := NewModel(newTestController(t), "test/model-a", "/ws")
+	m.pendingSubmitID = m.blocks.AddPendingUserBlock("after this turn")
+
+	// A client locally thought the session was idle, but the server queued
+	// the followup after another client started a turn.
+	updated, _ := m.Update(promptSubmittedMsg{
+		prompt: "after this turn",
+		result: app.SubmitResult{Followup: true, QueueLen: 1},
+	})
+	m = updated.(Model)
+	if len(m.blocks.Order) != 0 {
+		t.Fatalf("queued followup must not leave a transcript echo, got %v", m.blocks.Order)
+	}
+}
+
 func TestSteerPanelLifecycle(t *testing.T) {
 	ctrl := newTestController(t)
 	m := NewModel(ctrl, "test/model-a", "/ws")
@@ -1967,7 +2013,7 @@ func TestSteerPanelLifecycle(t *testing.T) {
 		})
 		m = updatedModel
 	}
-	if len(m.pendingSteers) != 2 || m.pendingSteers[0] != "first note" {
+	if len(m.pendingSteers) != 2 || m.pendingSteers[0].Text != "first note" {
 		t.Fatalf("pendingSteers = %v", m.pendingSteers)
 	}
 	panel := m.renderSteerPanel()
@@ -1984,7 +2030,7 @@ func TestSteerPanelLifecycle(t *testing.T) {
 		Payload:  mustPayload(t, runtimeevent.SteerInjectedPayload{Text: "first note"}),
 	})
 	m = updatedModel
-	if len(m.pendingSteers) != 1 || m.pendingSteers[0] != "second note" {
+	if len(m.pendingSteers) != 1 || m.pendingSteers[0].Text != "second note" {
 		t.Fatalf("pendingSteers after inject = %v, want [second note]", m.pendingSteers)
 	}
 	found := false
@@ -2001,7 +2047,8 @@ func TestSteerPanelLifecycle(t *testing.T) {
 func TestSteerPanelFlushesOnTurnStarted(t *testing.T) {
 	ctrl := newTestController(t)
 	m := NewModel(ctrl, "test/model-a", "/ws")
-	m.pendingSteers = []string{"leftover"}
+	m.pendingSteers = []domain.QueuedPrompt{{Text: "leftover"}}
+	m.pendingFollowups = []domain.QueuedPrompt{{Text: "leftover", Followup: true}, {Text: "later", Followup: true}}
 
 	// The relayed leftovers come back as the new turn's prompt: the panel
 	// must flush instead of double-showing them alongside the user block.
@@ -2014,6 +2061,9 @@ func TestSteerPanelFlushesOnTurnStarted(t *testing.T) {
 	if len(m.pendingSteers) != 0 {
 		t.Fatalf("pendingSteers after turn start = %v, want flushed", m.pendingSteers)
 	}
+	if len(m.pendingFollowups) != 1 || m.pendingFollowups[0].Text != "later" {
+		t.Fatalf("legacy followups after turn start = %v, want [later]", m.pendingFollowups)
+	}
 }
 
 func TestSteerPanelRebuildsFromSnapshot(t *testing.T) {
@@ -2024,9 +2074,501 @@ func TestSteerPanelRebuildsFromSnapshot(t *testing.T) {
 		PendingSteers: []string{"kept"},
 	}})
 	m = updatedModel.(Model)
-	if len(m.pendingSteers) != 1 || m.pendingSteers[0] != "kept" {
+	if len(m.pendingSteers) != 1 || m.pendingSteers[0].Text != "kept" {
 		t.Fatalf("pendingSteers from snapshot = %v", m.pendingSteers)
 	}
+}
+
+func TestVersionedSteerPanel(t *testing.T) {
+	m := NewModel(newTestController(t), "test/model-a", "/ws")
+	first := domain.QueuedPrompt{ID: domain.NewMessageID(), Text: "same"}
+	second := domain.QueuedPrompt{ID: domain.NewMessageID(), Text: first.Text}
+	followup := domain.QueuedPrompt{ID: domain.NewMessageID(), Text: first.Text, Followup: true}
+	later := domain.QueuedPrompt{ID: domain.NewMessageID(), Text: first.Text, Followup: true}
+
+	applySnapshot := func(snap app.Snapshot) {
+		t.Helper()
+		updated, _ := m.handleSnapshot(snapshotMsg{snapshot: snap})
+		m = updated.(Model)
+	}
+	applyEvent := func(seq uint64, kind runtimeevent.RuntimeEventKind, payload any) {
+		t.Helper()
+		m, _ = m.handleRuntimeEvent(runtimeevent.RuntimeEvent{
+			Sequence: seq, Kind: kind, Payload: mustPayload(t, payload),
+		})
+	}
+	assertQueue := func(steers, followups []domain.QueuedPrompt) {
+		t.Helper()
+		if !slices.Equal(m.pendingSteers, steers) || !slices.Equal(m.pendingFollowups, followups) {
+			t.Fatalf("pending queues = %v / %v, want %v / %v", m.pendingSteers, m.pendingFollowups, steers, followups)
+		}
+	}
+
+	snap := app.Snapshot{
+		State:            app.ControllerStateRunning,
+		EventSeq:         100,
+		QueueRevision:    5,
+		PendingPrompts:   []domain.QueuedPrompt{first, second, followup, later},
+		PendingSteers:    []string{"legacy mirror"},
+		PendingFollowups: []string{"legacy mirror"},
+	}
+	applySnapshot(snap)
+	assertQueue([]domain.QueuedPrompt{first, second}, []domain.QueuedPrompt{followup, later})
+	if m.lastEventSeq != 0 {
+		t.Fatalf("snapshot advanced the event cursor to %d", m.lastEventSeq)
+	}
+
+	// Queue changes covered by the snapshot can replay above event_seq.
+	applyEvent(101, runtimeevent.KindSteerQueued, runtimeevent.SteerQueuedPayload{ID: later.ID, Revision: 5, Text: later.Text, Queue: "followup"})
+	applyEvent(102, runtimeevent.KindSteerDequeued, runtimeevent.SteerDequeuedPayload{IDs: []domain.MessageID{first.ID}, Revision: 5, Reason: runtimeevent.SteerCleared})
+	assertQueue([]domain.QueuedPrompt{first, second}, []domain.QueuedPrompt{followup, later})
+
+	// A different client withdraws one of two same-text steers, then one
+	// followup is relayed. A turn start with matching text removes nothing else.
+	applyEvent(103, runtimeevent.KindSteerDequeued, runtimeevent.SteerDequeuedPayload{IDs: []domain.MessageID{second.ID}, Revision: 6, Reason: runtimeevent.SteerWithdrawn})
+	applyEvent(104, runtimeevent.KindSteerDequeued, runtimeevent.SteerDequeuedPayload{IDs: []domain.MessageID{followup.ID}, Revision: 7, Reason: runtimeevent.SteerRelayed})
+	applyEvent(105, runtimeevent.KindTurnStarted, runtimeevent.TurnStartedPayload{Prompt: followup.Text})
+	applySnapshot(snap) // a slower snapshot must not resurrect withdrawals
+	assertQueue([]domain.QueuedPrompt{first}, []domain.QueuedPrompt{later})
+
+	applyEvent(106, runtimeevent.KindSteerDequeued, runtimeevent.SteerDequeuedPayload{IDs: []domain.MessageID{first.ID}, Revision: 8, Reason: runtimeevent.SteerClaimedForModel})
+	newSteer := domain.QueuedPrompt{ID: domain.NewMessageID(), Text: first.Text}
+	queued := runtimeevent.SteerQueuedPayload{ID: newSteer.ID, Revision: 9, Text: newSteer.Text}
+	applyEvent(107, runtimeevent.KindSteerQueued, queued)
+	applyEvent(108, runtimeevent.KindSteerQueued, queued)
+	injected := runtimeevent.SteerInjectedPayload{MessageID: first.ID, Text: first.Text}
+	applyEvent(109, runtimeevent.KindSteerInjected, injected)
+	applyEvent(110, runtimeevent.KindSteerInjected, injected)
+	assertQueue([]domain.QueuedPrompt{newSteer}, []domain.QueuedPrompt{later})
+	if len(m.blocks.Order) != 2 {
+		t.Fatalf("expected the relayed turn and one injected transcript block, got %v", m.blocks.Order)
+	}
+
+	applyEvent(111, runtimeevent.KindSteerDequeued, runtimeevent.SteerDequeuedPayload{IDs: []domain.MessageID{newSteer.ID, later.ID}, Revision: 10, Reason: runtimeevent.SteerCleared})
+	applySnapshot(app.Snapshot{QueueRevision: 10, PendingSteers: []string{"legacy mirror"}})
+	applyEvent(112, runtimeevent.KindSteerQueued, queued)
+	assertQueue(nil, nil)
+}
+
+func newQueueTestClient(t *testing.T, model domain.Model) client.Client {
+	t.Helper()
+	// The controller reconstructs the continued run from SQLite at a relay.
+	store, err := session.OpenSQLiteStore(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return newTestRuntime(t, model, store)
+}
+
+// Each model call either finishes normally when released or stays active
+// until stopped. This makes the finish/relay races deterministic.
+type queueTestModel struct {
+	inner   domain.Model
+	started chan chan struct{}
+}
+
+func (g queueTestModel) Stream(ctx context.Context, req domain.ModelRequest) (domain.ModelStream, error) {
+	finish := make(chan struct{})
+	select {
+	case g.started <- finish:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case <-finish:
+		return g.inner.Stream(ctx, req)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func receiveQueueTest[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value, ok := <-ch:
+		if !ok {
+			t.Fatal("runtime channel closed")
+		}
+		return value
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+		var zero T
+		return zero
+	}
+}
+
+func TestTUIStopAcrossRelayTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	gate := queueTestModel{started: make(chan chan struct{})}
+	c := newQueueTestClient(t, gate)
+	m := NewModel(c, "test/model-a", "/ws")
+	events, err := c.SubscribeEvents(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SubmitPrompt(ctx, "first turn", nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = receiveQueueTest(t, ctx, gate.started)
+	queued, err := c.SubmitFollowup(ctx, "relay turn")
+	if err != nil || !queued.Followup {
+		t.Fatalf("followup = %+v, %v", queued, err)
+	}
+	first, err := c.RequestSnapshot(ctx)
+	if err != nil || first.TurnID.IsZero() {
+		t.Fatalf("initial snapshot = %+v, %v", first, err)
+	}
+	updated, _ := m.Update(snapshotMsg{snapshot: first})
+	m = updated.(Model)
+	wantQueue := []domain.QueuedPrompt{{ID: queued.QueueID, Text: "relay turn", Followup: true}}
+	if !slices.Equal(m.pendingFollowups, wantQueue) {
+		t.Fatalf("initial followup queue = %v", m.pendingFollowups)
+	}
+
+	// Capture two actions against the first turn. Run only plain Ctrl+C;
+	// its retained followup starts a new, still-blocked turn.
+	m.textArea.SetValue("/stop --clear-queue")
+	updated, lateClear := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	updated, stop := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(Model)
+	if stop == nil || lateClear == nil {
+		t.Fatal("stop actions must dispatch CAS commands")
+	}
+	ack, ok := stop().(turnStoppedMsg)
+	if !ok || ack.err != nil || ack.clearQueue || ack.turnID != first.TurnID || len(ack.result.ClearedIDs) != 0 {
+		t.Fatalf("plain stop = %+v", ack)
+	}
+	updated, _ = m.Update(ack)
+	m = updated.(Model)
+	if !slices.Equal(m.pendingFollowups, wantQueue) || m.queueRevision != queued.QueueRevision {
+		t.Fatal("stop acknowledgement changed the pending projection")
+	}
+	_ = receiveQueueTest(t, ctx, gate.started)
+	for m.turnID == first.TurnID {
+		evt := receiveQueueTest(t, ctx, events)
+		updated, _ = m.Update(runtimeEventMsg{event: evt})
+		m = updated.(Model)
+	}
+	newTurn := m.turnID
+	if newTurn.IsZero() || m.controllerState != app.ControllerStateRunning || len(m.pendingFollowups) != 0 {
+		t.Fatalf("relay projection = %s %s, pending %v", newTurn, m.controllerState, m.pendingFollowups)
+	}
+	kept, err := c.SubmitFollowup(ctx, "keep this for the new turn")
+	if err != nil || !kept.Followup {
+		t.Fatalf("new-turn followup = %+v, %v", kept, err)
+	}
+
+	late, ok := lateClear().(turnStoppedMsg)
+	if !ok || late.turnID != first.TurnID || !errors.Is(late.err, app.ErrStopTurnChanged) {
+		t.Fatalf("late stop-and-clear = %+v", late)
+	}
+	updated, _ = m.Update(late)
+	m = updated.(Model)
+	if m.turnID != newTurn || !strings.Contains(m.statusMessage, "no stop or queue clear was applied") {
+		t.Fatalf("late stop feedback = %q, turn %s", m.statusMessage, m.turnID)
+	}
+	actual, err := c.RequestSnapshot(ctx)
+	if err != nil || actual.TurnID != newTurn || actual.State != app.ControllerStateRunning ||
+		len(actual.PendingPrompts) != 1 || actual.PendingPrompts[0].ID != kept.QueueID {
+		t.Fatalf("late stop touched the new turn or queue: %+v, %v", actual, err)
+	}
+}
+
+func TestTUIWithdrawAndClearPendingPrompts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	gate := queueTestModel{started: make(chan chan struct{})}
+	c := newQueueTestClient(t, gate)
+	m := NewModel(c, "test/model-a", "/ws")
+	m.width = 100
+	events, err := c.SubscribeEvents(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SubmitPrompt(ctx, "start", nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = receiveQueueTest(t, ctx, gate.started)
+	steer, err := c.SubmitPrompt(ctx, "same text", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withdrawn, err := c.SubmitPrompt(ctx, "same text", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	followup, err := c.SubmitFollowup(ctx, "same text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := c.RequestSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, _ := m.Update(snapshotMsg{snapshot: snap})
+	m = updated.(Model)
+	panel := m.renderSteerPanel()
+	for _, id := range []domain.MessageID{steer.QueueID, withdrawn.QueueID, followup.QueueID} {
+		if id.IsZero() || !strings.Contains(panel, id.String()) {
+			t.Fatalf("queue misses ID %s: %s", id, panel)
+		}
+	}
+	submit := func(text string) tea.Cmd {
+		m.textArea.SetValue(text)
+		updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		m = updated.(Model)
+		return cmd
+	}
+	for _, invalid := range []string{"/withdraw", "/withdraw same text", "/withdraw 2", "/stop --clear"} {
+		if cmd := submit(invalid); cmd != nil || !m.statusIsError || m.textArea.Value() != invalid {
+			t.Fatalf("invalid command %q dispatched or did not show usage", invalid)
+		}
+	}
+	applyDequeue := func(revision uint64, reason runtimeevent.SteerDequeueReason) {
+		t.Helper()
+		for {
+			evt := receiveQueueTest(t, ctx, events)
+			updated, _ := m.Update(runtimeEventMsg{event: evt})
+			m = updated.(Model)
+			if evt.Kind != runtimeevent.KindSteerDequeued {
+				continue
+			}
+			var payload runtimeevent.SteerDequeuedPayload
+			if err := json.Unmarshal(evt.Payload, &payload); err != nil || payload.Revision != revision || payload.Reason != reason {
+				t.Fatalf("dequeue = %+v, %v; want %s at %d", payload, err, reason, revision)
+			}
+			return
+		}
+	}
+	withdraw := submit("/withdraw " + withdrawn.QueueID.String())
+	if withdraw == nil {
+		t.Fatal("/withdraw did not dispatch")
+	}
+	ack, ok := withdraw().(promptWithdrawnMsg)
+	if !ok || ack.err != nil {
+		t.Fatalf("withdrawal = %+v", ack)
+	}
+	updated, _ = m.Update(ack)
+	m = updated.(Model)
+	if m.queueRevision != snap.QueueRevision || len(m.pendingSteers) != 2 || len(m.pendingFollowups) != 1 {
+		t.Fatal("withdrawal ack applied an optimistic queue mutation")
+	}
+	applyDequeue(snap.QueueRevision+1, runtimeevent.SteerWithdrawn)
+	if len(m.pendingSteers) != 1 || m.pendingSteers[0].ID != steer.QueueID || len(m.pendingFollowups) != 1 {
+		t.Fatalf("withdrawal touched a different same-text prompt: %v / %v", m.pendingSteers, m.pendingFollowups)
+	}
+
+	clearQueue := submit("/stop --clear-queue")
+	if clearQueue == nil {
+		t.Fatal("/stop --clear-queue did not dispatch")
+	}
+	stopped, ok := clearQueue().(turnStoppedMsg)
+	if !ok || stopped.err != nil || !stopped.clearQueue || stopped.turnID != snap.TurnID ||
+		!slices.Equal(stopped.result.ClearedIDs, []domain.MessageID{steer.QueueID, followup.QueueID}) {
+		t.Fatalf("stop-and-clear = %+v", stopped)
+	}
+	updated, _ = m.Update(stopped)
+	m = updated.(Model)
+	if m.queueRevision != snap.QueueRevision+1 || len(m.pendingSteers) != 1 || len(m.pendingFollowups) != 1 ||
+		!strings.Contains(m.statusMessage, "Cleared 2 queued prompts") {
+		t.Fatalf("clear ack = queue %d %v / %v, status %q", m.queueRevision, m.pendingSteers, m.pendingFollowups, m.statusMessage)
+	}
+	applyDequeue(snap.QueueRevision+2, runtimeevent.SteerCleared)
+	if len(m.pendingSteers) != 0 || len(m.pendingFollowups) != 0 {
+		t.Fatal("authoritative clear did not empty both queues")
+	}
+	for m.controllerState != app.ControllerStateIdle {
+		updated, _ = m.Update(runtimeEventMsg{event: receiveQueueTest(t, ctx, events)})
+		m = updated.(Model)
+	}
+	final, err := c.RequestSnapshot(ctx)
+	if err != nil || final.State != app.ControllerStateIdle || final.TurnID != snap.TurnID || len(final.PendingPrompts) != 0 {
+		t.Fatalf("clear unexpectedly relayed a prompt: %+v, %v", final, err)
+	}
+}
+
+func TestTUIWithdrawalLosesToRelay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	gate := queueTestModel{
+		inner:   fakes.NewFakeModel(fakes.ScriptEntry{Text: "done", StopReason: domain.StopEndTurn}),
+		started: make(chan chan struct{}),
+	}
+	c := newQueueTestClient(t, gate)
+	m := NewModel(c, "test/model-a", "/ws")
+	if _, err := c.SubmitPrompt(ctx, "first turn", nil); err != nil {
+		t.Fatal(err)
+	}
+	finish := receiveQueueTest(t, ctx, gate.started)
+	queued, err := c.SubmitFollowup(ctx, "already being delivered")
+	if err != nil || !queued.Followup {
+		t.Fatalf("followup = %+v, %v", queued, err)
+	}
+	snap, err := c.RequestSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, _ := m.Update(snapshotMsg{snapshot: snap})
+	m = updated.(Model)
+	m.textArea.SetValue("/withdraw " + queued.QueueID.String())
+	updated, withdraw := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if withdraw == nil {
+		t.Fatal("/withdraw did not dispatch")
+	}
+	close(finish)
+	_ = receiveQueueTest(t, ctx, gate.started)
+
+	ack, ok := withdraw().(promptWithdrawnMsg)
+	if !ok || !errors.Is(ack.err, app.ErrPromptNotPending) {
+		t.Fatalf("late withdrawal = %+v", ack)
+	}
+	updated, refresh := m.Update(ack)
+	m = updated.(Model)
+	if refresh == nil || !strings.Contains(m.statusMessage, "no longer pending") || m.textArea.Value() != "" ||
+		m.queueRevision != queued.QueueRevision || len(m.pendingFollowups) != 1 {
+		t.Fatalf("late withdrawal = status %q, draft %q, queue %v at %d", m.statusMessage, m.textArea.Value(), m.pendingFollowups, m.queueRevision)
+	}
+	updated, _ = m.Update(refresh())
+	m = updated.(Model)
+	if m.queueRevision != queued.QueueRevision+1 || len(m.pendingFollowups) != 0 || m.turnID != snap.TurnID {
+		t.Fatalf("queue-only recovery did not respect the separate projections: queue %v at %d, turn %s", m.pendingFollowups, m.queueRevision, m.turnID)
+	}
+}
+
+type queueSnapshotClient struct {
+	client.Client
+	snapshot app.Snapshot
+	requests int
+}
+
+func (c *queueSnapshotClient) RequestSnapshot(context.Context) (client.Snapshot, error) {
+	c.requests++
+	return c.snapshot, nil
+}
+
+func TestQueueRevisionGapRecoversFromSnapshot(t *testing.T) {
+	ctrl := &queueSnapshotClient{Client: newTestController(t)}
+	sid := ctrl.SessionID()
+	m := NewModel(ctrl, "test/model-a", "/ws")
+	events := make(chan runtimeevent.RuntimeEvent)
+	close(events) // waitForEvent commands can be inspected without blocking.
+	m.eventsCh = events
+	update := func(msg tea.Msg) tea.Cmd {
+		updated, cmd := m.Update(msg)
+		m = updated.(Model)
+		return cmd
+	}
+	event := func(seq uint64, kind runtimeevent.RuntimeEventKind, payload any) tea.Cmd {
+		return update(runtimeEventMsg{gen: m.eventsGen, event: runtimeevent.RuntimeEvent{
+			SessionID: sid, Sequence: seq, Kind: kind, Payload: mustPayload(t, payload),
+		}})
+	}
+	snapshotFromBatch := func(cmd tea.Cmd) tea.Msg {
+		t.Helper()
+		if cmd == nil {
+			t.Fatal("gap did not schedule a command")
+		}
+		batch, ok := cmd().(tea.BatchMsg)
+		if !ok || len(batch) != 2 {
+			t.Fatalf("expected one event read and one snapshot, got %v", batch)
+		}
+		if _, ok := batch[0]().(runtimeEventsClosedMsg); !ok {
+			t.Fatal("gap stopped the live event reader")
+		}
+		return batch[1]()
+	}
+	assertQueue := func(rev uint64, want ...domain.QueuedPrompt) {
+		t.Helper()
+		if m.queueRevision != rev || !slices.Equal(m.pendingSteers, want) || len(m.pendingFollowups) != 0 {
+			t.Fatalf("queue at revision %d = %v / %v, want revision %d with %v",
+				m.queueRevision, m.pendingSteers, m.pendingFollowups, rev, want)
+		}
+	}
+
+	old := domain.QueuedPrompt{ID: domain.NewMessageID(), Text: "old"}
+	kept := domain.QueuedPrompt{ID: domain.NewMessageID(), Text: "kept"}
+	ctrl.snapshot = app.Snapshot{
+		SessionID: sid, ModelName: "model-a", QueueRevision: 5, PendingPrompts: []domain.QueuedPrompt{old},
+	}
+	initial := update(initialSnapshotMsg{gen: m.eventsGen})
+	if initial == nil {
+		t.Fatal("initial snapshot was not scheduled")
+	}
+	initialReply := initial()
+	cmd := event(101, runtimeevent.KindSteerQueued, runtimeevent.SteerQueuedPayload{
+		Revision: 5, ID: old.ID, Text: old.Text,
+	})
+	if cmd == nil {
+		t.Fatal("gap during startup stopped the live event reader")
+	}
+	if _, ok := cmd().(runtimeEventsClosedMsg); !ok {
+		t.Fatal("gap during startup did not reuse the in-flight snapshot")
+	}
+	assertQueue(0)
+	update(initialReply)
+
+	// The dequeue at 7 cannot be applied without 6. Capture its snapshot
+	// before delivering another gap, as if the reply was delayed in transit.
+	ctrl.snapshot = app.Snapshot{SessionID: sid, QueueRevision: 7}
+	first := snapshotFromBatch(event(102, runtimeevent.KindSteerDequeued, runtimeevent.SteerDequeuedPayload{
+		Revision: 7, IDs: []domain.MessageID{old.ID}, Reason: runtimeevent.SteerCleared,
+	}))
+	assertQueue(5, old)
+	cmd = event(103, runtimeevent.KindSteerQueued, runtimeevent.SteerQueuedPayload{
+		Revision: 8, ID: kept.ID, Text: kept.Text,
+	})
+	if cmd == nil {
+		t.Fatal("a second gap stopped the live event reader")
+	}
+	if _, ok := cmd().(runtimeEventsClosedMsg); !ok || ctrl.requests != 2 {
+		t.Fatal("a second gap scheduled a concurrent snapshot")
+	}
+	assertQueue(5, old)
+
+	liveModel := m.modelName
+	retry := update(first)
+	assertQueue(5, old)
+	if retry == nil {
+		t.Fatal("snapshot that did not cover the second gap must schedule one follow-up")
+	}
+	ctrl.snapshot = app.Snapshot{
+		SessionID: sid, EventSeq: 200, ModelName: "do not replace live metadata",
+		QueueRevision: 8, PendingPrompts: []domain.QueuedPrompt{kept},
+	}
+	if cmd := update(retry()); cmd != nil || m.snapshotInFlight || ctrl.requests != 3 {
+		t.Fatal("fresh snapshot did not finish recovery")
+	}
+	assertQueue(8, kept)
+	if m.lastEventSeq != 103 || m.modelName != liveModel {
+		t.Fatal("queue recovery replaced live state or advanced the event cursor")
+	}
+
+	for seq, rev := range []uint64{8, 9} {
+		cmd := event(104+uint64(seq), runtimeevent.KindSteerDequeued, runtimeevent.SteerDequeuedPayload{
+			Revision: rev, IDs: []domain.MessageID{kept.ID}, Reason: runtimeevent.SteerCleared,
+		})
+		if _, ok := cmd().(runtimeEventsClosedMsg); !ok {
+			t.Fatalf("replay or contiguous dequeue at revision %d requested a snapshot", rev)
+		}
+		if rev == 8 {
+			assertQueue(8, kept)
+		}
+	}
+	assertQueue(9)
+
+	// If the backend returned an old snapshot even though the request was
+	// started after the gap, do not resurrect old entries or retry in a loop.
+	stale := snapshotFromBatch(event(107, runtimeevent.KindSteerQueued, runtimeevent.SteerQueuedPayload{
+		Revision: 11, ID: old.ID, Text: old.Text,
+	}))
+	if cmd := update(stale); cmd != nil || m.snapshotInFlight {
+		t.Fatal("a stale snapshot without a new gap caused another request")
+	}
+	assertQueue(9)
 }
 
 func TestSlashCommandModelFailureRestoresDraft(t *testing.T) {
@@ -2062,7 +2604,7 @@ func TestApprovalResolvedEventClearsOverlay(t *testing.T) {
 		CallID:     callID,
 		Decision:   domain.DecisionAllow,
 	})
-	updated, _ := m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{Kind: runtimeevent.KindApprovalResolved, Payload: payload}))
+	updated, _ := m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{Kind: runtimeevent.KindApprovalResolved, Payload: payload}})
 	m = updated.(Model)
 	if m.pendingApproval != nil || m.mode != ModeChat {
 		t.Fatalf("resolved approval left overlay stuck: pending=%v mode=%s", m.pendingApproval, m.mode)
@@ -2093,7 +2635,7 @@ func TestApprovalRequestedPinsViewportToTail(t *testing.T) {
 		ToolName:   "run_cmd",
 		Risk:       domain.R2,
 	})
-	updated, _ = m.handleRuntimeEvent(runtimeevent.RuntimeEvent{Kind: runtimeevent.KindApprovalRequested, Payload: payload})
+	updated, _ = m.handleRuntimeEvent(runtimeevent.RuntimeEvent{Sequence: m.lastEventSeq + 1, Kind: runtimeevent.KindApprovalRequested, Payload: payload})
 	m = updated.(Model)
 	if m.mode != ModeApproval || m.pendingApproval == nil {
 		t.Fatalf("approval overlay not armed: mode=%s pending=%v", m.mode, m.pendingApproval)
@@ -2133,7 +2675,7 @@ func TestQuestionAskedPinsViewportToTail(t *testing.T) {
 			{Label: "B", Description: "second"},
 		},
 	})
-	updated, _ = m.handleRuntimeEvent(runtimeevent.RuntimeEvent{Kind: runtimeevent.KindQuestionAsked, Payload: payload})
+	updated, _ = m.handleRuntimeEvent(runtimeevent.RuntimeEvent{Sequence: m.lastEventSeq + 1, Kind: runtimeevent.KindQuestionAsked, Payload: payload})
 	m = updated.(Model)
 	if m.mode != ModeQuestion || m.pendingQuestion == nil {
 		t.Fatalf("question overlay not armed: mode=%s pending=%v", m.mode, m.pendingQuestion)
@@ -2311,7 +2853,7 @@ func TestSpinnerRunsOnlyWhileBusy(t *testing.T) {
 	}
 
 	// A busy event starts the chain.
-	updated, cmd = m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{Kind: runtimeevent.KindModelRequestStarted}))
+	updated, cmd = m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{Kind: runtimeevent.KindModelRequestStarted}})
 	m = updated.(Model)
 	if !m.spinning || cmd == nil {
 		t.Fatal("busy turn did not start the spinner")
@@ -2325,7 +2867,7 @@ func TestSpinnerRunsOnlyWhileBusy(t *testing.T) {
 	}
 
 	// Once the turn idles, the next tick stops the chain.
-	updated, _ = m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{Kind: runtimeevent.KindTurnFinished}))
+	updated, _ = m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{Kind: runtimeevent.KindTurnFinished}})
 	m = updated.(Model)
 	updated, cmd = m.Update(spinner.TickMsg{Time: time.Now(), ID: m.spinner.ID()})
 	m = updated.(Model)
@@ -2591,7 +3133,7 @@ func TestRuntimeEventsFromOtherSessionsAreIgnored(t *testing.T) {
 
 	first := domain.NewSessionID()
 	payload := mustPayload(t, runtimeevent.TurnStartedPayload{TurnIndex: 1, Prompt: "hello"})
-	updated, _ := m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{SessionID: first, Sequence: 1, Kind: runtimeevent.KindTurnStarted, Payload: payload}))
+	updated, _ := m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{SessionID: first, Sequence: 1, Kind: runtimeevent.KindTurnStarted, Payload: payload}})
 	m = updated.(Model)
 	if m.sessionID != first {
 		t.Fatalf("unbound UI did not adopt session %s", first)
@@ -2601,7 +3143,7 @@ func TestRuntimeEventsFromOtherSessionsAreIgnored(t *testing.T) {
 	}
 
 	other := domain.NewSessionID()
-	updated, _ = m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{SessionID: other, Sequence: 2, Kind: runtimeevent.KindTurnStarted, Payload: payload}))
+	updated, _ = m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{SessionID: other, Sequence: 2, Kind: runtimeevent.KindTurnStarted, Payload: payload}})
 	m = updated.(Model)
 	if m.sessionID != first {
 		t.Fatalf("session hijacked by foreign event: %s", m.sessionID)
@@ -3107,7 +3649,7 @@ func TestQuitConfirmWindowExpires(t *testing.T) {
 		t.Fatalf("confirm hint must state the window, got %q", m.statusMessage)
 	}
 
-	m.lastCancelTime = time.Now().Add(-quitConfirmWindow - time.Second)
+	m.quitConfirmAt = time.Now().Add(-quitConfirmWindow - time.Second)
 	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	m = updated.(Model)
 	if isQuitCmd(cmd) {
@@ -3117,7 +3659,7 @@ func TestQuitConfirmWindowExpires(t *testing.T) {
 		t.Fatal("stale confirm should re-arm instead of quitting")
 	}
 
-	m.lastCancelTime = time.Now()
+	m.quitConfirmAt = time.Now()
 	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	if !isQuitCmd(cmd) {
 		t.Fatal("second Ctrl+C within the window must quit")

@@ -74,6 +74,9 @@ const (
 	KindToolStarted   RuntimeEventKind = "tool.started"
 	KindToolCompleted RuntimeEventKind = "tool.completed"
 	KindToolProgress  RuntimeEventKind = "tool.progress"
+	// Actual occupancy of an execution slot; distinct from the durable
+	// tool.started audit intent emitted before side effects are allowed.
+	KindToolActivity RuntimeEventKind = "tool.activity"
 	// Budget events
 	KindBudgetUpdated    RuntimeEventKind = "budget.updated"
 	KindBudgetNotice     RuntimeEventKind = "budget.notice"
@@ -84,6 +87,7 @@ const (
 	KindReasoningChanged RuntimeEventKind = "reasoning.changed"
 	// Steer events (user input submitted while a turn is busy)
 	KindSteerQueued   RuntimeEventKind = "steer.queued"
+	KindSteerDequeued RuntimeEventKind = "steer.dequeued"
 	KindSteerInjected RuntimeEventKind = "steer.injected"
 	// Sub-agent lifecycle (delegate_task child runs). All ephemeral: the
 	// durable facts live in the child's own session (docs/SUBAGENT_DESIGN.md).
@@ -136,10 +140,10 @@ func (e RuntimeEvent) Validate() error {
 		KindModelResponseCompleted, KindModelRequestFailed, KindModelRequestRetrying,
 		KindApprovalRequested, KindApprovalResolved,
 		KindQuestionAsked, KindQuestionAnswered,
-		KindToolPrepared, KindToolStarted, KindToolCompleted, KindToolProgress,
+		KindToolPrepared, KindToolStarted, KindToolCompleted, KindToolProgress, KindToolActivity,
 		KindBudgetUpdated, KindUsageUpdated, KindBudgetNotice, KindContextCompacted, KindContextUsage, KindPlanUpdated,
 		KindReasoningChanged,
-		KindSteerQueued, KindSteerInjected,
+		KindSteerQueued, KindSteerDequeued, KindSteerInjected,
 		KindSubagentStarted, KindSubagentProgress, KindSubagentFinished,
 		KindRunCancelRequested, KindRunCancelled, KindRunCompleted,
 		KindRuntimeWarning, KindRuntimeFatal:
@@ -169,8 +173,9 @@ type SessionTitledPayload struct {
 
 // TurnStartedPayload describes the start of a new turn.
 type TurnStartedPayload struct {
-	TurnIndex int    `json:"turn_index"`
-	Prompt    string `json:"prompt,omitempty"`
+	TurnIndex int           `json:"turn_index"`
+	TurnID    domain.TurnID `json:"turn_id,omitzero"`
+	Prompt    string        `json:"prompt,omitempty"`
 	// Images carries the artifact references of image attachments submitted
 	// with the prompt (empty on the text-only steer-relay path), so display
 	// channels can render the attachments with the user message in real time
@@ -355,6 +360,14 @@ type ToolStartedPayload struct {
 	StartedAt time.Time         `json:"started_at"`
 }
 
+// ToolActivityPayload brackets a real Execute invocation. Running is false
+// once the worker returns, even if its result is still waiting for commit.
+type ToolActivityPayload struct {
+	CallID   domain.ToolCallID `json:"call_id"`
+	ToolName string            `json:"tool_name"`
+	Running  bool              `json:"running"`
+}
+
 // ToolCompletedPayload describes the completion of tool execution.
 type ToolCompletedPayload struct {
 	CallID     domain.ToolCallID `json:"call_id"`
@@ -438,22 +451,42 @@ type ContextUsagePayload struct {
 }
 
 // SteerQueuedPayload reports a user message accepted into a pending
-// queue while a turn is busy. Ephemeral: the pending panel rebuilds from
-// Snapshot.PendingSteers/PendingFollowups after a resubscribe.
+// queue while a turn is busy. The state is volatile but delivered reliably
+// to live subscribers; snapshots rebuild it after a resubscribe.
 type SteerQueuedPayload struct {
-	Text     string `json:"text"`
-	QueueLen int    `json:"queue_len"`
+	ID       domain.MessageID `json:"id,omitzero"`
+	Revision uint64           `json:"revision,omitzero"`
+	Text     string           `json:"text"`
+	QueueLen int              `json:"queue_len"`
 	// Queue names the delivery target: "" (or "steer") injects into the
 	// running turn at the next model call; "followup" holds the message
 	// until the turn ends and relays it as the next turn's prompt.
 	Queue string `json:"queue,omitempty"`
 }
 
-// SteerInjectedPayload reports a queued message drained by the agent loop
-// and persisted as a regular user message before a model call. Durable: it
-// drives the pending-panel removal and the transcript's user block.
+// SteerDequeueReason distinguishes a claim from a user's queue mutation.
+type SteerDequeueReason string
+
+const (
+	SteerClaimedForModel SteerDequeueReason = "next_step"
+	SteerRelayed         SteerDequeueReason = "next_turn"
+	SteerWithdrawn       SteerDequeueReason = "withdrawn"
+	SteerCleared         SteerDequeueReason = "cleared"
+)
+
+// SteerDequeuedPayload updates the volatile queue at the point where the
+// prompts stop being retractable, before any matching transcript event.
+type SteerDequeuedPayload struct {
+	IDs      []domain.MessageID `json:"ids"`
+	Revision uint64             `json:"revision"`
+	Reason   SteerDequeueReason `json:"reason"`
+}
+
+// SteerInjectedPayload is emitted when a claimed steer has been persisted
+// as a regular user message. The queue was already updated when it was claimed.
 type SteerInjectedPayload struct {
-	Text string `json:"text"`
+	MessageID domain.MessageID `json:"message_id,omitzero"`
+	Text      string           `json:"text"`
 }
 
 // SubagentStartedPayload reports that a delegate_task call spawned its
@@ -486,6 +519,12 @@ type SubagentFinishedPayload struct {
 	ToolCalls      int               `json:"tool_calls"`
 	InputTokens    int64             `json:"input_tokens"`
 	OutputTokens   int64             `json:"output_tokens"`
+}
+
+// RunCancelRequestedPayload identifies the stopped turn even if its run
+// has not yet been recorded.
+type RunCancelRequestedPayload struct {
+	TurnID domain.TurnID `json:"turn_id"`
 }
 
 // RunCancelledPayload describes a cancellation.
@@ -521,9 +560,11 @@ type TurnClosure struct {
 }
 
 type TurnFinishedPayload struct {
-	Closure *TurnClosure     `json:"closure,omitempty"`
-	Error   string           `json:"error,omitempty"`
-	Changes []TurnFileChange `json:"changes,omitempty"`
+	TurnID    domain.TurnID    `json:"turn_id,omitzero"`
+	Closure   *TurnClosure     `json:"closure,omitempty"`
+	Error     string           `json:"error,omitempty"`
+	Cancelled bool             `json:"cancelled,omitzero"`
+	Changes   []TurnFileChange `json:"changes,omitempty"`
 }
 
 // RuntimeWarningPayload describes a non-fatal runtime warning.

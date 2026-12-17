@@ -26,6 +26,7 @@ struct RuntimeEvent: Decodable, Sendable {
     let sessionId: String
     let runId: String?
     let turn: Int?
+    let time: Date?
     let kind: Kind
     let durable: Bool
     let payload: JSONValue?
@@ -34,7 +35,7 @@ struct RuntimeEvent: Decodable, Sendable {
         case version, sequence
         case sessionId = "session_id"
         case runId = "run_id"
-        case turn, kind, durable, payload
+        case turn, time, kind, durable, payload
     }
 
     enum Kind: String, Decodable, Sendable {
@@ -62,6 +63,7 @@ struct RuntimeEvent: Decodable, Sendable {
         case toolStarted = "tool.started"
         case toolCompleted = "tool.completed"
         case toolProgress = "tool.progress"
+        case toolActivity = "tool.activity"
         case budgetUpdated = "budget.updated"
         case budgetNotice = "budget.notice"
         case contextCompacted = "context.compacted"
@@ -70,6 +72,7 @@ struct RuntimeEvent: Decodable, Sendable {
         case planUpdated = "plan.updated"
         case reasoningChanged = "reasoning.changed"
         case steerQueued = "steer.queued"
+        case steerDequeued = "steer.dequeued"
         case steerInjected = "steer.injected"
         case subagentStarted = "subagent.started"
         case subagentProgress = "subagent.progress"
@@ -98,16 +101,57 @@ struct ReasoningChangedPayload: Decodable, Sendable {
 
 struct TurnStartedPayload: Decodable, Sendable {
     let turnIndex: Int?
+    let turnId: String?
     let prompt: String?
 
     enum CodingKeys: String, CodingKey {
         case turnIndex = "turn_index"
+        case turnId = "turn_id"
         case prompt
     }
 }
 
 struct TurnFinishedPayload: Decodable, Sendable {
+    let turnId: String?
     let closure: TurnClosure?
+    let error: String?
+    let cancelled: Bool?
+    let changes: [TurnFileChange]?
+
+    enum CodingKeys: String, CodingKey {
+        case turnId = "turn_id"
+        case closure, error, cancelled, changes
+    }
+}
+
+struct RunCancelRequestedPayload: Decodable, Sendable {
+    let turnId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case turnId = "turn_id"
+    }
+}
+
+struct ModelRetryPayload: Decodable, Sendable {
+    let code: String?
+    let waitMs: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case waitMs = "wait_ms"
+    }
+}
+
+struct ToolActivityPayload: Decodable, Sendable {
+    let callId: String
+    let toolName: String
+    let running: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case callId = "call_id"
+        case toolName = "tool_name"
+        case running
+    }
 }
 
 struct RunPhaseChangedPayload: Decodable, Sendable {
@@ -370,19 +414,31 @@ struct ContextCompactedPayload: Decodable, Sendable {
 }
 
 struct SteerQueuedPayload: Decodable, Sendable {
+    let id: String?
+    let revision: UInt64?
     let text: String
     let queueLen: Int?
     let queue: String?
 
     enum CodingKeys: String, CodingKey {
-        case text
+        case id, revision, text, queue
         case queueLen = "queue_len"
-        case queue
     }
 }
 
+struct SteerDequeuedPayload: Decodable, Sendable {
+    let ids: [String]
+    let revision: UInt64
+}
+
 struct SteerInjectedPayload: Decodable, Sendable {
+    let messageId: String?
     let text: String
+
+    enum CodingKeys: String, CodingKey {
+        case messageId = "message_id"
+        case text
+    }
 }
 
 struct PlanPayload: Decodable, Sendable {

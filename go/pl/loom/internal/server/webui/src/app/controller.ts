@@ -61,6 +61,27 @@ export interface BannerState {
   draining: boolean
 }
 
+export interface StopTarget {
+  sessionId: string
+  turnId: string // empty only for a confirmed legacy session
+}
+
+function canControlTurn(s: AppState): boolean {
+  return !s.sessionLoading && !s.archived && !s.readOnly && s.connState !== 'draining'
+}
+
+export function captureStopTarget(s: AppState): StopTarget | null {
+  if (!s.sessionId || !canControlTurn(s) || !s.busy || s.sessionState === 'cancelling') return null
+  if (!s.turnId && s.turnProtocol !== 'legacy') return null
+  return { sessionId: s.sessionId, turnId: s.turnId }
+}
+
+export function captureQueueClearTarget(s: AppState, hasQueuedPrompts: boolean): StopTarget | null {
+  if (!s.sessionId || !canControlTurn(s) || !s.turnId) return null
+  if (!s.busy && !(s.sessionState === 'idle' && hasQueuedPrompts)) return null
+  return { sessionId: s.sessionId, turnId: s.turnId }
+}
+
 export interface AppState {
   // boot: initial / auth check in progress (render nothing, so a valid-token
   // reload doesn't flash the gate)
@@ -72,6 +93,8 @@ export interface AppState {
   sessionId: string | null
   sessionState: SessionState | ''
   busy: boolean
+  turnId: string
+  turnProtocol: 'unknown' | 'legacy' | 'versioned'
   connState: ConnState | ''
   connDetail?: string
   sessionsLoading: boolean // sidebar infinite-scroll loading indicator
@@ -134,6 +157,8 @@ function initialState(): AppState {
     sessionId: null,
     sessionState: '',
     busy: false,
+    turnId: '',
+    turnProtocol: 'unknown',
     connState: '',
     sessionsLoading: false,
     connDetail: undefined,
@@ -196,6 +221,9 @@ export class AppController {
   private lastSubmit: { fp: string; key: string } | null = null // idempotent resend
   private eventQueue: RuntimeEvent[] = []
   private eventFlushScheduled = false
+  private sessionLoad = 0 // invalidates older snapshots, even after switching away and back
+  private queueRecoveryRevision = 0 // minimum revision a recovery snapshot must cover
+  private snapshotAfterCommand = false // a snapshot already in flight may predate the command
   // Event watermark: snapshot's event_seq is the server-side projection
   // watermark; effects of events with seq ≤ it are already in the snapshot.
   // Late frames arriving after reattach are necessarily ≤ the watermark — drop
@@ -292,6 +320,10 @@ export class AppController {
       runChanges: async (runId) => {
         const response = await this.api.runChanges(this.store.get().sessionId || '', runId)
         return response.entries || []
+      },
+      onQueueGap: (revision) => {
+        this.queueRecoveryRevision = Math.max(this.queueRecoveryRevision, revision)
+        void this.resync('queue_revision_gap')
       },
       // Approval/question/feedback failures: error toasts stay sticky, leaving time to read and copy
       onError: (e) => toast(e.message, false, true),
@@ -579,17 +611,17 @@ export class AppController {
     // suspended with the page (App Nap / window occlusion), so without poking
     // we'd never notice the drop.
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) this.stream.ensureLive()
+      if (!document.hidden) this.ensureSessionLive()
     })
-    window.addEventListener('pageshow', () => this.stream.ensureLive())
+    window.addEventListener('pageshow', this.ensureSessionLive)
     // Also refresh the session list when the window regains focus: other
     // sessions' approval/run state may have changed in the background; this
     // active refresh covers the gap between polls.
     window.addEventListener('focus', () => {
-      this.stream.ensureLive()
+      this.ensureSessionLive()
       void this.refreshSessions()
     })
-    window.addEventListener('online', () => this.stream.ensureLive())
+    window.addEventListener('online', this.ensureSessionLive)
     // Sidebar polling (while page is visible, 15s). The event stream itself drives
     // refreshSessions on state changes, and window focus/visibility restores trigger
     // one above — the interval is only a backstop for missed events, so 5s of churn
@@ -702,9 +734,13 @@ export class AppController {
 
   // ---------- session state ----------
 
-  private setSessionState(state: SessionState | '') {
+  private setSessionState(state: SessionState | '', turnId = this.store.get().turnId) {
     const busy = state === 'running' || state === 'awaiting_approval' || state === 'cancelling'
-    this.store.set({ sessionState: state, busy })
+    this.store.set({ sessionState: state, busy, turnId })
+  }
+
+  private noteVersionedTurnControl() {
+    if (this.store.get().turnProtocol !== 'versioned') this.store.set({ turnProtocol: 'versioned' })
   }
 
   // Read-only mode has two sources: sub-agent sessions (snap.delegated) and
@@ -1075,53 +1111,60 @@ export class AppController {
   }
 
   openSession = async (id: string, { archived = false }: { archived?: boolean } = {}) => {
+    const load = ++this.sessionLoad
+    const isCurrent = () => this.sessionLoad === load && this.store.get().sessionId === id
     // Reopening the same session = resync (stream recovery / manual retry):
     // keep the scroll position, don't yank back to the bottom.
     const isResync = this.store.get().sessionId === id
     // Archived read-only state: refresh the lock immediately — if snapshot/
     // resume fails, the composer must not retain the previous session's state.
-    this.store.set({ archived })
-    this.updateComposerLock()
-    this.stashComposerDraft()
+    if (!isResync) this.stashComposerDraft()
     this.clearArtifactURLCache()
     this.stream.detach()
-    // After detach, anything left in the catch-up queue predates the old
-    // session/snapshot; the new snapshot covers it — safe to drop.
+    // Once the snapshot arrives, events left in the catch-up queue are either
+    // covered by it or replayed from its cursor.
     this.eventQueue.length = 0
-    // Do not let the new session identity observe the old session's closures,
-    // holds or blocks while its snapshot request is in flight.
-    if (!isResync) this.transcript.clear()
-    this.store.set({ sessionId: id, landingVisible: false, sessionLoading: true })
-    this.restoreComposerDraft(id)
+    if (!isResync) {
+      this.queueRecoveryRevision = 0
+      this.transcript.clear()
+    }
+    this.store.set({
+      archived,
+      sessionId: id,
+      landingVisible: false,
+      sessionLoading: true,
+      ...(!isResync && { turnId: '', turnProtocol: 'unknown', sessionState: '', busy: false }),
+    })
+    this.updateComposerLock()
+    if (!isResync) this.restoreComposerDraft(id)
     this.collapseSidebarIfNarrow()
     this.syncHdrWorkspace()
 
     let snap: Snapshot
     try {
-      snap = await this.api.snapshot(id)
-    } catch (e) {
-      if ((e as ApiError).status === 404) {
-        // Not live: resume first, then fetch the snapshot
-        await this.api.resumeSession(id)
-        snap = await this.api.snapshot(id)
-      } else {
-        this.store.set({ sessionLoading: false })
-        throw e
+      do {
+        this.snapshotAfterCommand = false
+        try {
+          snap = await this.api.snapshot(id)
+        } catch (e) {
+          if (!isCurrent()) return
+          if ((e as ApiError).status !== 404) throw e
+          // Resuming a retired controller can start a new queue revision space.
+          await this.api.resumeSession(id)
+          if (!isCurrent()) return
+          this.queueRecoveryRevision = 0
+          snap = await this.api.snapshot(id)
+        }
+        if (!isCurrent()) return
+      } while (this.snapshotAfterCommand)
+      if ((snap.queue_revision ?? 0) < this.queueRecoveryRevision) {
+        throw new Error('Snapshot is missing observed prompt queue changes')
       }
-    }
-    // Snapshot race guard: if the user switched sessions while the snapshot
-    // fetch was in flight, this snapshot belongs to the OLD session — drop it,
-    // otherwise it would overwrite the new session's transcript, plan, model
-    // metadata, readOnly/archived state, and eventFloor with stale data.
-    if (this.store.get().sessionId !== id) {
-      console.info(
-        'openSession: dropping stale snapshot for',
-        id,
-        '(now on',
-        this.store.get().sessionId,
-        ')',
-      )
-      return
+      this.queueRecoveryRevision = 0
+    } catch (e) {
+      if (!isCurrent()) return
+      this.store.set({ sessionLoading: false })
+      throw e
     }
     // Preserve scroll on resync: the view layer restores scrollTop after the
     // DOM rebuild
@@ -1132,11 +1175,18 @@ export class AppController {
       })
     }
     this.transcript.applySnapshot(snap, { preserveScroll: isResync })
-    this.store.set({ plan: snap.plan || null, sessionLoading: false })
     this.setReadOnly(snap)
-    this.setSessionState(snap.state || '')
+    this.setSessionState(snap.state || '', snap.turn_id || '')
+    const versioned =
+      this.store.get().turnProtocol === 'versioned' ||
+      snap.turn_id !== undefined ||
+      snap.queue_revision !== undefined ||
+      snap.pending_prompts !== undefined
     this.applySnapshotMeta(snap)
     this.store.set({
+      plan: snap.plan || null,
+      sessionLoading: false,
+      turnProtocol: versioned ? 'versioned' : 'legacy',
       usage: snap.usage,
       turnCount: snap.turn_count || 0,
       // ctx occupancy ring: both the window threshold and occupancy are
@@ -1321,7 +1371,7 @@ export class AppController {
     return s ? s.workspace_id || '' : ''
   }
 
-  // ---------- prompt / cancel ----------
+  // ---------- prompt / stop ----------
 
   submitPrompt = async (
     text: string,
@@ -1355,7 +1405,14 @@ export class AppController {
     this.lastSubmit = { fp, key }
     try {
       if (!this.store.get().sessionId) await this.newSession(this.recentWorkspaceId())
-      await this.api.submitPrompt(this.store.get().sessionId || '', text, key, images, followup)
+      const sid = this.store.get().sessionId || ''
+      const result = await this.api.submitPrompt(sid, text, key, images, followup)
+      if (
+        this.store.get().sessionId === sid &&
+        (result?.queue_id !== undefined || result?.queue_revision !== undefined)
+      ) {
+        this.noteVersionedTurnControl()
+      }
       this.onComposerRestore?.('')
       this.lastSubmit = null
       void this.refreshSessions()
@@ -1376,12 +1433,68 @@ export class AppController {
     }
   }
 
-  cancelTurn = () => {
-    const sid = this.store.get().sessionId
-    if (!sid) return
-    this.api.cancelTurn(sid).catch((e) => {
-      if ((e as ApiError).status !== 401) toast('Failed to cancel: ' + (e as Error).message)
-    })
+  stopTurn = async (target: StopTarget, clearQueue = false) => {
+    const { sessionId, turnId } = target
+    const s = this.store.get()
+    if (s.sessionId !== sessionId || s.archived || s.readOnly) return
+    // The menu/shortcut authorizes this exact turn, even if a follow-up has
+    // since started. Never substitute the latest ID or fall back after /stop.
+    try {
+      if (turnId) {
+        const result = await this.api.stopTurn(sessionId, turnId, clearQueue)
+        this.reconcilePromptRemoval(sessionId, result.cleared_ids || [])
+      } else if (!clearQueue && s.turnProtocol === 'legacy' && s.busy && !s.sessionLoading) {
+        await this.api.cancelTurn(sessionId)
+      }
+    } catch (e) {
+      const err = e as ApiError
+      if (err.status === 401) return
+      if (err.code === 'turn_changed') {
+        toast(
+          'The active turn changed. The newer turn and its queue were not touched.',
+          false,
+          true,
+        )
+        this.refreshAfterCommand(sessionId, 'turn_changed')
+      } else {
+        toast('Failed to stop: ' + err.message, false, true)
+      }
+    }
+  }
+
+  withdrawPrompt = async (sessionId: string, promptId: string) => {
+    const s = this.store.get()
+    if (s.sessionId !== sessionId || s.sessionLoading || s.archived || s.readOnly) return
+    if (!this.transcript.hasQueuedPrompt(promptId)) return
+    try {
+      await this.api.withdrawPrompt(sessionId, promptId)
+    } catch (e) {
+      const err = e as ApiError
+      if (err.status === 401) return
+      if (err.code !== 'prompt_not_pending') {
+        toast('Failed to withdraw: ' + err.message, false, true)
+        return
+      }
+      toast('This message is no longer pending; it may already have been picked up.', false, true)
+    }
+    this.reconcilePromptRemoval(sessionId, [promptId])
+  }
+
+  private reconcilePromptRemoval(sessionId: string, ids: string[]) {
+    if (this.store.get().sessionId !== sessionId) return
+    if (!ids.some((id) => this.transcript.hasQueuedPrompt(id))) return // the event already won
+    // The response carries no revision. If an ID is still projected it must
+    // disappear at a later revision, but only a delta/snapshot can apply it.
+    const revision = (this.transcript.promptQueueRevision ?? 0) + 1
+    this.queueRecoveryRevision = Math.max(this.queueRecoveryRevision, revision)
+    this.refreshAfterCommand(sessionId, 'prompt_queue_changed')
+  }
+
+  private refreshAfterCommand(sessionId: string, reason: string) {
+    const s = this.store.get()
+    if (s.sessionId !== sessionId) return
+    if (s.sessionLoading) this.snapshotAfterCommand = true
+    else void this.resync(reason)
   }
 
   // ---------- events ----------
@@ -1389,9 +1502,23 @@ export class AppController {
   onRuntimeEvent(evt: RuntimeEvent) {
     // Late frames from the previous session (leftovers of the old connection
     // after switching) must not enter the new session's view.
-    const sid = this.store.get().sessionId
-    if (evt.session_id && sid && evt.session_id !== sid) return
+    const { sessionId: sid, sessionLoading } = this.store.get()
+    if (!sid || sessionLoading || (evt.session_id && evt.session_id !== sid)) return
     if (evt.sequence && evt.sequence <= this.eventFloor) return
+    // Capability is known on receipt, even if applying the turn/queue event
+    // is still waiting for the next paint. Do not allow a legacy stop then.
+    if (
+      ((evt.kind === 'turn.started' ||
+        evt.kind === 'turn.finished' ||
+        evt.kind === 'run.cancel_requested') &&
+        evt.payload?.turn_id !== undefined) ||
+      evt.kind === 'steer.dequeued' ||
+      (evt.kind === 'steer.queued' &&
+        (evt.payload?.id !== undefined || evt.payload?.revision !== undefined)) ||
+      (evt.kind === 'steer.injected' && evt.payload?.message_id !== undefined)
+    ) {
+      this.noteVersionedTurnControl()
+    }
     this.eventQueue.push(evt)
     if (this.eventFlushScheduled) return
     this.eventFlushScheduled = true
@@ -1400,7 +1527,12 @@ export class AppController {
 
   private flushEventQueue() {
     const batch = this.eventQueue.splice(0, EVENTS_PER_FRAME)
-    for (const evt of batch) this.applyRuntimeEvent(evt)
+    for (const evt of batch) {
+      // A queue gap starts resync synchronously. Any remaining frames in
+      // this batch are covered by the snapshot or replayed on reattach.
+      if (this.store.get().sessionLoading) break
+      this.applyRuntimeEvent(evt)
+    }
     if (this.eventQueue.length > 0) {
       requestAnimationFrame(() => this.flushEventQueue())
     } else {
@@ -1409,23 +1541,28 @@ export class AppController {
   }
 
   private applyRuntimeEvent(evt: RuntimeEvent) {
-    this.transcript.handleEvent(evt)
+    const { turnId, sessionState } = this.store.get()
+    // Reject an old turn before it can finalize the transcript or change the composer.
+    if (this.transcript.handleEvent(evt, turnId) === false) return
     switch (evt.kind) {
       case 'turn.started':
-        this.setSessionState('running')
+        this.setSessionState('running', evt.payload?.turn_id || '')
         break
-      case 'turn.finished':
-        this.setSessionState('idle')
+      case 'turn.finished': {
+        // The server preserves this ID at the idle boundary so a captured
+        // stop-and-clear can still race safely with the first queued relay.
+        this.setSessionState('idle', evt.payload?.turn_id || turnId)
         this.bumpGitStamp()
         void this.refreshSessions()
         break
+      }
       case 'session.titled':
         // The title sidecar persisted the generated title — the sidebar
         // and header read it off the session list.
         void this.refreshSessions()
         break
       case 'approval.requested':
-        this.setSessionState('awaiting_approval')
+        if (sessionState !== 'cancelling') this.setSessionState('awaiting_approval')
         // The sidebar status light and workspace pending-approval badge are
         // fed by the session list: refresh immediately instead of waiting for
         // the 5s poll, otherwise the badge's appear/disappear visibly lags the
@@ -1433,16 +1570,14 @@ export class AppController {
         void this.refreshSessions()
         break
       case 'approval.resolved':
-        this.setSessionState('running')
+        if (sessionState === 'awaiting_approval') this.setSessionState('running')
         void this.refreshSessions()
         break
       case 'run.cancel_requested':
-        this.setSessionState('cancelling')
+        this.setSessionState('cancelling', evt.payload?.turn_id || turnId)
         break
-      case 'run.cancelled':
-      case 'runtime.fatal':
-        this.setSessionState('idle')
-        break
+      // run.cancelled and runtime.fatal only update the transcript. The
+      // controller can still be finishing or cancelling until turn.finished.
       case 'budget.updated':
         // Session-cumulative accounting (usage.updated is per-call accounting
         // and does not drive the status bar)
@@ -1475,16 +1610,34 @@ export class AppController {
     }
   }
 
+  private ensureSessionLive = () => {
+    // A failed gap refresh left the stream detached. Reconnecting at its
+    // last received cursor would skip the missing delta; retry the snapshot.
+    if (this.queueRecoveryRevision) {
+      if (this.store.get().view === 'app') void this.resync('queue_revision_gap')
+    } else {
+      this.stream.ensureLive()
+    }
+  }
+
   async resync(reason: string) {
+    const { sessionId: sid, archived, sessionLoading } = this.store.get()
+    if (!sid || sessionLoading) return
+    if (reason === 'instance_changed' || reason === 'session_not_live') {
+      this.queueRecoveryRevision = 0 // the old controller's watermark no longer applies
+    }
     console.info('resync:', reason)
-    this.stream.detach()
-    const sid = this.store.get().sessionId
-    if (!sid) return
     try {
-      await this.openSession(sid, { archived: this.store.get().archived })
+      await this.openSession(sid, { archived })
     } catch (e) {
-      if ((e as ApiError).status !== 401)
+      if ((e as ApiError).status !== 401) {
+        this.showConnBanner(
+          this.queueRecoveryRevision
+            ? 'Could not refresh the prompt queue'
+            : 'Could not refresh the session',
+        )
         toast('Failed to reconnect: ' + (e as Error).message, false, true)
+      }
     }
   }
 

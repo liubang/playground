@@ -80,6 +80,7 @@ type Snapshot struct {
 	ReasoningOverridden bool             `json:"reasoning_overridden,omitempty"`
 	WorkspaceRoot       string           `json:"workspace_root"`
 	TurnCount           int              `json:"turn_count"`
+	TurnID              domain.TurnID    `json:"turn_id,omitzero"`
 	Usage               domain.Usage     `json:"usage"`
 	Messages            []domain.Message `json:"messages,omitempty"`
 	PendingApprovals    []domain.EventID `json:"pending_approvals,omitempty"`
@@ -91,6 +92,11 @@ type Snapshot struct {
 	// PendingFollowups projects the cell's next-turn queue: messages held
 	// until the busy turn ends, relayed one per turn boundary.
 	PendingFollowups []string `json:"pending_followups,omitempty"`
+	// PendingPrompts carries stable IDs for both queues. QueueRevision is
+	// independent of EventSeq: a snapshot can include queue changes whose
+	// events are still waiting to be applied by the client.
+	PendingPrompts []domain.QueuedPrompt `json:"pending_prompts,omitempty"`
+	QueueRevision  uint64                `json:"queue_revision"`
 	// LastError projects the most recent unrecovered turn failure (a model
 	// request the loop gave up on, or a turn-level error) so a
 	// (re)connecting client can render a persistent error block from the
@@ -293,20 +299,14 @@ type Controller struct {
 	sessionCtx    context.Context
 	cancelSession context.CancelFunc
 
-	// turnCtx is the context for the current turn.
-	// Cancelling it cancels only the current turn.
-	turnCtx    context.Context
-	cancelTurn context.CancelFunc
-	activeTurn uint64
-	turnDone   chan struct{}
-
-	// steerHook, when non-nil, runs inside handleSteer after the busy-state
-	// routing but before the message lands in the steer cell. Test-only seam
-	// for the M21 TOCTOU regression: it lets a test force the turn to finish
-	// exactly inside the window between the state read and the cell.Put.
-	steerHook func()
-	nextTurn  uint64
-	running   bool
+	// Cancelling the turn context does not close the session. c.mu also
+	// orders claims from the model loop against cancellation, control
+	// commands, and publication of the corresponding queue revisions.
+	cancelTurn    context.CancelFunc
+	activeTurn    domain.TurnID
+	turnDone      chan struct{}
+	queueRevision uint64
+	running       bool
 
 	cmdCh     chan controllerCommand
 	doneCh    chan struct{}
@@ -460,6 +460,8 @@ func (c *Controller) Run(ctx context.Context) {
 		c.logger.Info("controller stopped")
 	}()
 
+	var relayPending bool
+	var beforeRelay int
 	for {
 		select {
 		case <-ctx.Done():
@@ -470,6 +472,19 @@ func (c *Controller) Run(ctx context.Context) {
 			return
 		case cmd := <-c.cmdCh:
 			c.dispatch(cmd)
+			// Let commands already waiting at the boundary run first, but
+			// don't let a steady stream of new requests starve the relay.
+			// No claimed prompt is ever parked behind these commands.
+			if cmd.Kind == cmdTurnFinished {
+				relayPending = true
+				beforeRelay = len(c.cmdCh)
+			} else if beforeRelay > 0 {
+				beforeRelay--
+			}
+			if relayPending && beforeRelay == 0 && ctx.Err() == nil && c.sessionCtx.Err() == nil {
+				relayPending = false
+				c.relayPendingSteers()
+			}
 		}
 	}
 }
@@ -484,6 +499,10 @@ type SubmitResult struct {
 	Followup bool
 	// QueueLen is the resulting pending-queue count (0 when started).
 	QueueLen int
+	// QueueID identifies a queued submission, even if its text is repeated.
+	QueueID domain.MessageID
+	// QueueRevision is the mutation watermark at acceptance, not at response time.
+	QueueRevision uint64
 	// Turn is the session's turn counter after the submission (the new
 	// turn when started, the busy turn when queued).
 	Turn int
@@ -539,24 +558,60 @@ func (c *Controller) submit(ctx context.Context, prompt string, images []domain.
 	}
 }
 
-// CancelTurn cancels the current turn.
+// CancelTurn stops the active turn without withdrawing pending prompts.
 func (c *Controller) CancelTurn(ctx context.Context) error {
+	_, err := c.StopTurn(ctx, domain.TurnID{}, false)
+	return err
+}
+
+var (
+	// ErrPromptNotPending is returned if a claim or another withdrawal won.
+	ErrPromptNotPending = errors.New("prompt is no longer pending")
+	ErrPromptQueueFull  = agent.ErrSteerCellFull
+	// ErrStopTurnChanged protects a newer turn from a delayed stop request.
+	ErrStopTurnChanged = errors.New("the active turn has changed")
+)
+
+// StopResult describes what the controller actually stopped and withdrew.
+// A turn may already be idle when a stop-and-clear reaches its boundary.
+type StopResult struct {
+	Status     ControllerState    `json:"status"`
+	ClearedIDs []domain.MessageID `json:"cleared_ids,omitempty"`
+}
+
+// StopTurn optionally binds the stop to the client's observed turn and
+// clears both queues at the same cancellation boundary.
+func (c *Controller) StopTurn(ctx context.Context, expectedTurn domain.TurnID, clearQueue bool) (StopResult, error) {
+	result, err := c.queueCommand(ctx, controllerCommand{
+		Kind: cmdCancelTurn, ExpectedTurn: expectedTurn, ClearQueue: clearQueue,
+	})
+	out, _ := result.(StopResult)
+	return out, err
+}
+
+// WithdrawQueuedPrompt retracts an instruction only while it is pending.
+func (c *Controller) WithdrawQueuedPrompt(ctx context.Context, id domain.MessageID) error {
+	_, err := c.queueCommand(ctx, controllerCommand{Kind: cmdWithdrawPrompt, QueueID: id})
+	return err
+}
+
+func (c *Controller) queueCommand(ctx context.Context, cmd controllerCommand) (any, error) {
 	resultCh := make(chan controllerResult, 1)
+	cmd.ResultCh = resultCh
 	select {
-	// Images are not carried on cancellation.
-	case c.cmdCh <- controllerCommand{Kind: cmdCancelTurn, ResultCh: resultCh}:
+	case c.cmdCh <- cmd:
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	case <-c.doneCh:
-		return fmt.Errorf("controller is closed")
+		return nil, fmt.Errorf("controller is closed")
 	}
 	select {
 	case result := <-resultCh:
-		return result.Err
+		return result.Value, result.Err
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	case <-c.doneCh:
-		return fmt.Errorf("controller is closed")
+		return nil, fmt.Errorf("controller is closed")
 	}
 }
 
@@ -1040,18 +1095,9 @@ func (c *Controller) workspaceLocked() string {
 	return ""
 }
 
-// steerCellPeek returns the pending steer queue without draining it.
-func (c *Controller) steerCellPeek() []string {
+func (c *Controller) pendingPromptsLocked() []domain.QueuedPrompt {
 	if cell := c.steerCell(); cell != nil {
-		return cell.Peek()
-	}
-	return nil
-}
-
-// followupCellPeek returns the pending followup queue without draining it.
-func (c *Controller) followupCellPeek() []string {
-	if cell := c.steerCell(); cell != nil {
-		return cell.PeekFollowups()
+		return cell.Pending()
 	}
 	return nil
 }
@@ -1114,18 +1160,16 @@ func (c *Controller) ForgetPackage(ctx context.Context, bind permission.Binding)
 	return nil
 }
 
-func (c *Controller) setState(s ControllerState) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.state = s
-}
-
 func (c *Controller) dispatch(cmd controllerCommand) {
 	switch cmd.Kind {
 	case cmdSubmitPrompt:
 		c.handleSubmitPrompt(cmd)
 	case cmdCancelTurn:
 		c.handleCancelTurn(cmd)
+	case cmdWithdrawPrompt:
+		c.handleWithdrawPrompt(cmd)
+	case cmdTurnFinished:
+		c.onTurnFinished(cmd.TurnID, cmd.Turn, cmd.TurnError)
 	case cmdResolveApproval:
 		c.handleResolveApproval(cmd)
 	case cmdNewSession:
@@ -1215,10 +1259,13 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	c.lastError = nil
 	turnCounter := c.turnCounter + 1
 	c.turnCounter = turnCounter
-	c.nextTurn++
-	turnID := c.nextTurn
+	turnID := domain.NewTurnID()
 	c.activeTurn = turnID
-	sessionID, runID := c.sessionID, c.runID
+	sessionID, previousRunID := c.sessionID, c.runID
+	// The new run is not known yet. An early cancellation or failure must
+	// never close the preceding run or attach its closure to this turn.
+	c.runID = domain.RunID{}
+	c.turnChanges = nil
 	// A completed plan is archived at the turn boundary: the runtime
 	// already treats it as inert (complete plans are not re-injected into
 	// model context), so drop the projection to keep snapshots clean; the
@@ -1238,7 +1285,7 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	c.mu.Unlock()
 
 	if planArchived {
-		c.publishDurable(sessionID, runID, turnCounter, runtimeevent.KindPlanUpdated, domain.Plan{Items: []domain.PlanItem{}})
+		c.publishDurable(sessionID, previousRunID, turnCounter, runtimeevent.KindPlanUpdated, domain.Plan{Items: []domain.PlanItem{}})
 	}
 
 	// Resolve @file references and the leading /skill trigger: content is
@@ -1254,8 +1301,9 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	// first turn) — the new run is only created later in executeTurn.
 	// Consumers needing the current run id must follow later events
 	// (loop-emitted events via publishingStore carry the real one).
-	c.publishDurable(sessionID, runID, turnCounter, runtimeevent.KindTurnStarted, runtimeevent.TurnStartedPayload{
+	c.publishDurable(sessionID, previousRunID, turnCounter, runtimeevent.KindTurnStarted, runtimeevent.TurnStartedPayload{
 		TurnIndex: turnCounter,
+		TurnID:    turnID,
 		Prompt:    cmd.Prompt,
 		Images:    cmd.ImageRefs,
 	})
@@ -1264,7 +1312,6 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	turnCtx, cancelTurn := context.WithCancel(c.sessionCtx)
 	turnDone := make(chan struct{})
 	c.mu.Lock()
-	c.turnCtx = turnCtx
 	c.cancelTurn = cancelTurn
 	c.turnDone = turnDone
 	c.mu.Unlock()
@@ -1275,11 +1322,13 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 		defer cancelTurn()
 		defer close(turnDone)
 		err := c.runTurn(turnCtx, cmd.Prompt, cmd.ImageRefs, turnCounter, rawPrompt, hadHistory)
-		c.onTurnFinished(turnID, turnCounter, err)
-		// Recovery trigger: the sidecar normally fires inside runTurn the
-		// moment the first user message lands; if that early attempt lost
-		// its race (e.g. the session row was not there yet), retry now.
+		// Retry the title trigger if its early attempt lost the race with
+		// session creation. Do this before handing off the turn identity.
 		c.maybeGenerateSessionTitle(turnCounter, rawPrompt, hadHistory)
+		select {
+		case c.cmdCh <- controllerCommand{Kind: cmdTurnFinished, TurnID: turnID, Turn: turnCounter, TurnError: err}:
+		case <-c.sessionCtx.Done():
+		}
 	}()
 
 	cmd.ResultCh <- controllerResult{Value: SubmitResult{Turn: turnCounter}}
@@ -1320,51 +1369,71 @@ func (c *Controller) handleSteer(cmd controllerCommand) {
 		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("cannot steer without a configured steer cell")}
 		return
 	}
-	if c.steerHook != nil {
-		c.steerHook()
-	}
-	var err error
-	var n int
-	if cmd.Followup {
-		err = cell.PutFollowup(cmd.Prompt)
-		n = cell.FollowupLen()
-	} else {
-		err = cell.Put(cmd.Prompt)
-		n = cell.Len()
-	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	item, n, err := cell.Enqueue(cmd.Prompt, cmd.Followup)
 	if err != nil {
 		cmd.ResultCh <- controllerResult{Err: err}
 		return
 	}
-	// runID is written by the turn goroutine (runTurn) under c.mu; snapshot
-	// the publish identity under the same lock to avoid a data race.
-	c.mu.Lock()
-	sessionID, runID, turnCounter := c.sessionID, c.runID, c.turnCounter
-	turnOver := c.state == ControllerStateIdle
-	c.mu.Unlock()
 	queue := ""
 	if cmd.Followup {
 		queue = "followup"
 	}
-	c.publishEphemeral(sessionID, runID, turnCounter, runtimeevent.KindSteerQueued, runtimeevent.SteerQueuedPayload{
-		Text:     cmd.Prompt,
-		QueueLen: n,
-		Queue:    queue,
+	c.queueRevision++
+	// Reliable delivery for a snapshot-backed, in-memory projection. A
+	// slow subscriber reconnects rather than silently missing a mutation.
+	c.publishDurable(c.sessionID, c.runID, c.turnCounter, runtimeevent.KindSteerQueued, runtimeevent.SteerQueuedPayload{
+		ID: item.ID, Revision: c.queueRevision, Text: item.Text, QueueLen: n, Queue: queue,
 	})
-	cmd.ResultCh <- controllerResult{Value: SubmitResult{Steered: !cmd.Followup, Followup: cmd.Followup, QueueLen: n, Turn: turnCounter}}
-	// Review M21: dispatch routed this submission here from a state read
-	// taken BEFORE the cell.Put; the turn may have finished in between,
-	// with onTurnFinished's relay already past an empty cell — the message
-	// would then sit in the cell until the next external submission even
-	// though the caller was told it queued. The re-check under c.mu closes
-	// the window: if the turn is over, relay now. Ordering is safe both
-	// ways — whoever drains the cell first wins, the other relay finds it
-	// empty; if the state is still busy (or cancelling), the running turn
-	// or onTurnFinished's relay observes the Put because it happened-before
-	// this mu critical section.
-	if turnOver {
-		c.relayPendingSteers()
+	cmd.ResultCh <- controllerResult{Value: SubmitResult{
+		Steered: !cmd.Followup, Followup: cmd.Followup, QueueLen: n, QueueID: item.ID, QueueRevision: c.queueRevision, Turn: c.turnCounter,
+	}}
+}
+
+func (c *Controller) claimSteers(ctx context.Context) []domain.QueuedPrompt {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx.Err() != nil || c.state == ControllerStateCancelling || c.state == ControllerStateClosed {
+		return nil
 	}
+	cell := c.steerCell()
+	if cell == nil {
+		return nil
+	}
+	items := cell.TakeSteers()
+	c.publishDequeuedLocked(queuedPromptIDs(items), runtimeevent.SteerClaimedForModel)
+	return items
+}
+
+func queuedPromptIDs(items []domain.QueuedPrompt) []domain.MessageID {
+	ids := make([]domain.MessageID, len(items))
+	for i, item := range items {
+		ids[i] = item.ID
+	}
+	return ids
+}
+
+func (c *Controller) publishDequeuedLocked(ids []domain.MessageID, reason runtimeevent.SteerDequeueReason) {
+	if len(ids) == 0 {
+		return
+	}
+	c.queueRevision++
+	c.publishDurable(c.sessionID, c.runID, c.turnCounter, runtimeevent.KindSteerDequeued, runtimeevent.SteerDequeuedPayload{
+		IDs: ids, Revision: c.queueRevision, Reason: reason,
+	})
+}
+
+func (c *Controller) handleWithdrawPrompt(cmd controllerCommand) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cell := c.steerCell()
+	if cell == nil || !cell.Withdraw(cmd.QueueID) {
+		cmd.ResultCh <- controllerResult{Err: ErrPromptNotPending}
+		return
+	}
+	c.publishDequeuedLocked([]domain.MessageID{cmd.QueueID}, runtimeevent.SteerWithdrawn)
+	cmd.ResultCh <- controllerResult{}
 }
 
 // steerCell returns the session's steer mailbox from its runtime (never
@@ -1502,10 +1571,6 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 	// Update controller state and its recoverable transcript projection.
 	c.mu.Lock()
 	c.runID = run.ID
-	// A new turn starts an empty change accumulator; leftovers from a
-	// crashed predecessor were either flushed by its own onTurnFinished
-	// or belong to history rebuilt on resume.
-	c.turnChanges = nil
 	c.messages = append([]domain.Message(nil), run.Messages...)
 	c.lastUsage = run.Usage
 	c.noteProjectionLocked()
@@ -1569,7 +1634,7 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 		Compaction:     agent.CompactionControl{Force: forceCompact, TriggerHint: triggerHint},
 		GoalCell:       c.runtime.GoalCell,
 		PlanCell:       c.runtime.PlanCell,
-		SteerCell:      c.runtime.SteerCell,
+		ClaimSteers:    c.claimSteers,
 		// Reuse the tracing cost rates for the cost budget; zero when the
 		// user never configured pricing, which disables cost accounting.
 		// The cache rates price the prompt-cache split; zero derives the
@@ -1578,6 +1643,11 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 		CostOutputUSDPerMTok:     c.bootstrap.Resolved().Tracing.CostOutputPerMTok,
 		CostCacheReadUSDPerMTok:  c.bootstrap.Resolved().Tracing.CostCacheReadPerMTok,
 		CostCacheWriteUSDPerMTok: c.bootstrap.Resolved().Tracing.CostCacheWritePerMTok,
+		OnToolActivity: func(id domain.ToolCallID, name string, running bool) {
+			c.publishEphemeral(sessionID, run.ID, turnCounter, runtimeevent.KindToolActivity, runtimeevent.ToolActivityPayload{
+				CallID: id, ToolName: name, Running: running,
+			})
+		},
 		StreamHooks: agent.StreamHooks{
 			OnContextUsage: func(occupancyTokens int64) {
 				c.publishDurable(c.sessionID, run.ID, turnCounter, runtimeevent.KindContextUsage, runtimeevent.ContextUsagePayload{
@@ -1674,8 +1744,12 @@ func (c *Controller) flushRunEvents(ctx context.Context, run *agent.Run) error {
 	return nil
 }
 
-func (c *Controller) onTurnFinished(turnID uint64, turn int, err error) {
+func (c *Controller) onTurnFinished(turnID domain.TurnID, turn int, err error) {
 	c.mu.Lock()
+	if c.activeTurn != turnID || c.state == ControllerStateClosed {
+		c.mu.Unlock()
+		return
+	}
 	if err != nil {
 		c.logger.Error("turn finished with error", "error", err)
 		// Turns can die from causes the domain log could not represent (e.g.
@@ -1688,10 +1762,6 @@ func (c *Controller) onTurnFinished(turnID uint64, turn int, err error) {
 			c.lastError = &SnapshotError{Message: toolkit.Ellipsize(err.Error(), snapshotErrorMaxRunes)}
 		}
 	}
-	if c.activeTurn != turnID {
-		c.mu.Unlock()
-		return
-	}
 	sessionID, runID := c.sessionID, c.runID
 	var closure *runtimeevent.TurnClosure
 	for _, committed := range c.turnClosures {
@@ -1701,11 +1771,7 @@ func (c *Controller) onTurnFinished(turnID uint64, turn int, err error) {
 		}
 	}
 	delegated := c.delegated
-	c.turnCtx = nil
 	c.cancelTurn = nil
-	if c.state != ControllerStateClosed {
-		c.state = ControllerStateIdle
-	}
 	// A finished turn has no resolvable requests left: a cancelled turn
 	// skips the resolved-event cleanup path, so drop the projections here
 	// or ghost approvals/questions would linger in snapshots forever
@@ -1713,7 +1779,6 @@ func (c *Controller) onTurnFinished(turnID uint64, turn int, err error) {
 	c.pendingCards = make(map[domain.EventID]runtimeevent.ApprovalRequestedPayload)
 	c.pendingQuestions = make(map[domain.EventID]domain.Question)
 	c.approvalActors = make(map[domain.EventID]string)
-	c.noteProjectionLocked()
 	c.mu.Unlock()
 
 	// Consume the turn's accumulated file mutations: they ride the
@@ -1723,7 +1788,7 @@ func (c *Controller) onTurnFinished(turnID uint64, turn int, err error) {
 	// wants to review (and possibly revert).
 	cancelled := errors.Is(err, context.Canceled)
 	changes := c.finishTurnChanges(runID, turn, cancelled, err != nil && !cancelled)
-	payload := runtimeevent.TurnFinishedPayload{Closure: closure, Changes: changes}
+	payload := runtimeevent.TurnFinishedPayload{TurnID: turnID, Closure: closure, Changes: changes, Cancelled: cancelled}
 	switch {
 	case err != nil && !cancelled:
 		// Surface turn failures the domain log could not represent (for example
@@ -1732,63 +1797,71 @@ func (c *Controller) onTurnFinished(turnID uint64, turn int, err error) {
 		payload.Error = err.Error()
 	}
 	c.enqueueMemoryJob(sessionID, delegated)
+	c.mu.Lock()
+	c.state = ControllerStateIdle
 	c.publishDurable(sessionID, runID, turn, runtimeevent.KindTurnFinished, payload)
-
-	c.relayPendingSteers()
+	c.noteProjectionLocked()
+	c.mu.Unlock()
 }
 
-// relayPendingSteers forwards queued messages as the next turn's prompt.
-// Steer leftovers (queued after the loop's last drain) take priority and
-// merge into one prompt — mirroring dsh's next-step-before-next-turn
-// claim order; otherwise exactly ONE followup relays per turn boundary,
-// so a queued batch becomes one turn per message. The relay re-enters
-// through cmdCh so submission stays serialized with external input; the
-// result channel is buffered, so nobody has to read it. Relaying on
-// every terminal outcome (completed, cancelled, failed, budget) is what
-// makes Ctrl+C flush pending messages.
+// relayPendingSteers claims a queue only when the controller can start its
+// next turn in the same dispatch. Leftover steers are merged first, then
+// followups run one per turn. Plain Stop intentionally retains this behavior.
 func (c *Controller) relayPendingSteers() {
+	c.mu.Lock()
 	cell := c.steerCell()
-	if cell == nil {
+	if cell == nil || c.state != ControllerStateIdle || c.sessionID.IsZero() || c.delegated {
+		c.mu.Unlock()
 		return
 	}
-	var prompt string
-	if cell.Len() > 0 {
-		prompt = strings.Join(cell.Take(), "\n\n")
-	} else if followup, ok := cell.TakeFollowup(); ok {
-		prompt = followup
-	} else {
+	items := cell.TakeForNextTurn()
+	c.publishDequeuedLocked(queuedPromptIDs(items), runtimeevent.SteerRelayed)
+	c.mu.Unlock()
+	if len(items) == 0 {
 		return
 	}
-	select {
-	case c.cmdCh <- controllerCommand{Kind: cmdSubmitPrompt, Prompt: prompt, ResultCh: make(chan controllerResult, 1)}:
-	default:
-		// The queue is full or the controller is shutting down; the
-		// messages are lost with the process, which matches the cell's
-		// volatile contract (STEER_DESIGN §3.3).
-		c.logger.Warn("steer relay dropped: command queue unavailable", "messages", prompt)
+	texts := make([]string, len(items))
+	for i, item := range items {
+		texts[i] = item.Text
+	}
+	prompt := strings.Join(texts, "\n\n")
+	result := make(chan controllerResult, 1)
+	c.handleSubmitPrompt(controllerCommand{Prompt: prompt, ResultCh: result})
+	if err := (<-result).Err; err != nil {
+		c.logger.Warn("could not start turn for queued prompts", "error", err)
 	}
 }
 
 func (c *Controller) handleCancelTurn(cmd controllerCommand) {
 	c.mu.Lock()
-	state := c.state
-	cancelTurn := c.cancelTurn
-	sessionID, runID, turnCounter := c.sessionID, c.runID, c.turnCounter
-	c.mu.Unlock()
-
-	if state != ControllerStateRunning && state != ControllerStateAwaitingApproval {
-		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("cannot cancel in state %q", state)}
+	defer c.mu.Unlock()
+	if !cmd.ExpectedTurn.IsZero() && cmd.ExpectedTurn != c.activeTurn {
+		cmd.ResultCh <- controllerResult{Err: ErrStopTurnChanged}
 		return
 	}
-
-	if cancelTurn != nil {
-		cancelTurn()
+	active := c.state == ControllerStateRunning || c.state == ControllerStateAwaitingApproval
+	// Keep the last turn ID until a new turn is reserved, so a stop already
+	// at the finish boundary can still clear the queue before its relay.
+	atBoundary := c.state == ControllerStateCancelling || c.state == ControllerStateIdle
+	if !active && !(atBoundary && (!cmd.ExpectedTurn.IsZero() || cmd.ClearQueue)) {
+		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("cannot cancel in state %q", c.state)}
+		return
 	}
-
-	c.publishEphemeral(sessionID, runID, turnCounter, runtimeevent.KindRunCancelRequested, nil)
-	c.setState(ControllerStateCancelling)
-
-	cmd.ResultCh <- controllerResult{}
+	var cleared []domain.MessageID
+	if cell := c.steerCell(); cmd.ClearQueue && cell != nil {
+		cleared = queuedPromptIDs(cell.Clear())
+		c.publishDequeuedLocked(cleared, runtimeevent.SteerCleared)
+	}
+	if active {
+		c.state = ControllerStateCancelling
+		c.publishDurable(c.sessionID, c.runID, c.turnCounter, runtimeevent.KindRunCancelRequested, runtimeevent.RunCancelRequestedPayload{
+			TurnID: c.activeTurn,
+		})
+		if c.cancelTurn != nil {
+			c.cancelTurn()
+		}
+	}
+	cmd.ResultCh <- controllerResult{Value: StopResult{Status: c.state, ClearedIDs: cleared}}
 }
 
 func (c *Controller) handleResolveApproval(cmd controllerCommand) {
@@ -1877,8 +1950,12 @@ func (c *Controller) handleNewSession(cmd controllerCommand) {
 		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("cannot create new session in state %q", c.state)}
 		return
 	}
+	if cell := c.steerCell(); cell != nil {
+		c.publishDequeuedLocked(queuedPromptIDs(cell.Clear()), runtimeevent.SteerCleared)
+	}
 	c.sessionID = domain.NewSessionID()
 	c.runID = domain.RunID{}
+	c.activeTurn = domain.TurnID{}
 	c.turnCounter = 0
 	c.messages = nil
 	c.turnClosures = nil
@@ -2052,8 +2129,12 @@ func (c *Controller) handleResumeSession(cmd controllerCommand) {
 	}
 
 	c.mu.Lock()
+	if cell := c.steerCell(); cell != nil {
+		c.publishDequeuedLocked(queuedPromptIDs(cell.Clear()), runtimeevent.SteerCleared)
+	}
 	c.sessionID = cmd.SessionID
 	c.runID = domain.RunID{}
+	c.activeTurn = domain.TurnID{}
 	c.turnCounter = 0
 	// Re-arm the title one-shot for the resumed session; the transcript
 	// gate in maybeGenerateSessionTitle still skips generation whenever
@@ -2161,6 +2242,15 @@ func (c *Controller) handleRequestSnapshot(cmd controllerCommand) {
 		}
 		return pending[i].ID.String() < pending[j].ID.String()
 	})
+	prompts := c.pendingPromptsLocked()
+	var steers, followups []string
+	for _, item := range prompts {
+		if item.Followup {
+			followups = append(followups, item.Text)
+		} else {
+			steers = append(steers, item.Text)
+		}
+	}
 	snap := Snapshot{
 		State:               c.state,
 		SessionID:           c.sessionID,
@@ -2174,12 +2264,15 @@ func (c *Controller) handleRequestSnapshot(cmd controllerCommand) {
 		ReasoningOverridden: overridden,
 		WorkspaceRoot:       c.workspaceLocked(),
 		TurnCount:           c.turnCounter,
+		TurnID:              c.activeTurn,
 		Usage:               c.lastUsage,
 		Messages:            append([]domain.Message(nil), c.messages...),
 		PendingApprovals:    c.approver.PendingApprovals(),
 		PendingRequests:     pending,
-		PendingSteers:       c.steerCellPeek(),
-		PendingFollowups:    c.followupCellPeek(),
+		PendingSteers:       steers,
+		PendingFollowups:    followups,
+		PendingPrompts:      prompts,
+		QueueRevision:       c.queueRevision,
 		LastError:           c.lastError,
 		TurnSummaries:       append([]TurnSummary(nil), c.turnSummaries...),
 		TurnClosures:        append([]runtimeevent.TurnClosure(nil), c.turnClosures...),
@@ -2352,6 +2445,8 @@ func (c *Controller) RecordUsage(usage domain.Usage) {
 const (
 	cmdSubmitPrompt      = "submit_prompt"
 	cmdCancelTurn        = "cancel_turn"
+	cmdWithdrawPrompt    = "withdraw_prompt"
+	cmdTurnFinished      = "turn_finished"
 	cmdResolveApproval   = "resolve_approval"
 	cmdNewSession        = "new_session"
 	cmdResumeSession     = "resume_session"
@@ -2375,7 +2470,13 @@ type controllerCommand struct {
 	// is held until the turn ends and relayed as the next prompt, instead
 	// of steering into the running turn. Text-only, like steers. On an
 	// idle session a followup simply starts the turn.
-	Followup bool
+	Followup     bool
+	QueueID      domain.MessageID
+	ExpectedTurn domain.TurnID
+	ClearQueue   bool
+	TurnID       domain.TurnID
+	Turn         int
+	TurnError    error
 	// ImageRefs carries the artifact-persisted form of Images, filled by
 	// handleSubmitPrompt before the turn starts (never populated on the
 	// steer path, which is text-only).
@@ -2676,13 +2777,12 @@ func (s *publishingStore) publishForEvent(sessionID domain.SessionID, ev domain.
 			s.controller.SetRunning()
 		}
 	case domain.EventUserMessageAdded:
-		// Only the loop's steer drain produces this inside a turn — the
-		// turn-opening prompt is persisted through the bare store (see
-		// controller.runTurn), so this case uniquely identifies injections.
+		// Goal, plan and budget nudges are also user-role messages, but
+		// are not commands from the steering queue.
 		var payload domain.MessageEventPayload
-		if err := json.Unmarshal(ev.Payload, &payload); err == nil {
+		if err := json.Unmarshal(ev.Payload, &payload); err == nil && payload.Message.Metadata["kind"] == "steer" {
 			s.controller.publishDurable(sessionID, s.runID, 0, runtimeevent.KindSteerInjected, runtimeevent.SteerInjectedPayload{
-				Text: strings.Join(payload.Message.TextParts(), ""),
+				MessageID: payload.Message.ID, Text: strings.Join(payload.Message.TextParts(), ""),
 			})
 		}
 	case domain.EventToolResultAdded:

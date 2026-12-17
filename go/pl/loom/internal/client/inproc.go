@@ -147,6 +147,28 @@ func (c *inprocClient) CancelTurn(ctx context.Context) error {
 	return c.service.CancelTurn(ctx, h.ID)
 }
 
+func (c *inprocClient) StopTurn(ctx context.Context, expectedTurn domain.TurnID, clearQueue bool) (StopResult, error) {
+	h, err := c.bound()
+	if err != nil {
+		return StopResult{}, err
+	}
+	if !domain.HasPrefix(expectedTurn, "turn_") {
+		return StopResult{}, domain.NewError(domain.ErrInvalidInput, "invalid turn ID")
+	}
+	return c.service.StopTurn(ctx, h.ID, expectedTurn, clearQueue)
+}
+
+func (c *inprocClient) WithdrawQueuedPrompt(ctx context.Context, promptID domain.MessageID) error {
+	h, err := c.bound()
+	if err != nil {
+		return err
+	}
+	if !domain.HasPrefix(promptID, "msg_") {
+		return domain.NewError(domain.ErrInvalidInput, "invalid queued prompt ID")
+	}
+	return c.service.WithdrawQueuedPrompt(ctx, h.ID, promptID)
+}
+
 func (c *inprocClient) ResolveApproval(ctx context.Context, binding ApprovalBinding, decision domain.Decision, hint *ApprovalRuleHint) (string, error) {
 	h, err := c.bound()
 	if err != nil {

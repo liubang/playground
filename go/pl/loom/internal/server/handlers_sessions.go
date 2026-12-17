@@ -314,13 +314,18 @@ func (s *Server) handleSubmitPrompt(w http.ResponseWriter, r *http.Request) {
 	if deduplicated {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, map[string]any{
+	response := map[string]any{
 		"turn":         result.Turn,
 		"steered":      result.Steered,
 		"followup":     result.Followup,
 		"queue_len":    result.QueueLen,
 		"deduplicated": deduplicated,
-	})
+	}
+	if !result.QueueID.IsZero() {
+		response["queue_id"] = result.QueueID
+		response["queue_revision"] = result.QueueRevision
+	}
+	writeJSON(w, status, response)
 }
 
 func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
@@ -335,6 +340,57 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditf("turn.cancel", id)
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "cancelling"})
+}
+
+func (s *Server) handleStopTurn(w http.ResponseWriter, r *http.Request) {
+	id, err := parseSessionParam(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var req struct {
+		TurnID     string `json:"turn_id"`
+		ClearQueue bool   `json:"clear_queue,omitzero"`
+	}
+	if err := decodeBody(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	turnID, err := domain.ParseTurnID(req.TurnID)
+	if err != nil || !domain.HasPrefix(turnID, "turn_") {
+		writeError(w, invalidInput("invalid turn ID"))
+		return
+	}
+	result, err := s.svc.StopTurn(r.Context(), id, turnID, req.ClearQueue)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	s.auditf("turn.stop", id, "turn_id", turnID, "clear_queue", req.ClearQueue, "cleared", len(result.ClearedIDs))
+	status := http.StatusAccepted
+	if result.Status == app.ControllerStateIdle {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, result)
+}
+
+func (s *Server) handleWithdrawPrompt(w http.ResponseWriter, r *http.Request) {
+	id, err := parseSessionParam(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	promptID, err := domain.ParseMessageID(r.PathValue("promptID"))
+	if err != nil || !domain.HasPrefix(promptID, "msg_") {
+		writeError(w, invalidInput("invalid queued prompt ID"))
+		return
+	}
+	if err := s.svc.WithdrawQueuedPrompt(r.Context(), id, promptID); err != nil {
+		writeError(w, err)
+		return
+	}
+	s.auditf("prompt.withdraw", id, "prompt_id", promptID)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // revertRunChangesResponse is the wire shape of the per-turn revert

@@ -19,11 +19,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,9 +42,7 @@ import (
 const maxEventResubscribes = 3
 
 // quitConfirmWindow bounds how long the idle Ctrl+C quit confirmation
-// stays armed: an expired confirm must not exit — a user who pressed
-// Ctrl+C minutes ago no longer remembers (or intends) it. Matches the
-// double-tap cancel window.
+// stays armed. A stop keypress never arms an exit confirmation.
 const quitConfirmWindow = 2 * time.Second
 
 // maxCompletionRows bounds the visible completion candidates. An uncapped
@@ -68,6 +68,8 @@ var slashCommands = []slashCommand{
 	{name: "/sessions", usage: "/sessions", desc: "Pick a session to resume"},
 	{name: "/resume", usage: "/resume <id>", desc: "Resume a session by ID"},
 	{name: "/clear", usage: "/clear", desc: "Clear transcript view (history retained)"},
+	{name: "/stop", usage: "/stop [--clear-queue]", desc: "Stop (keep queue); --clear-queue drops pending"},
+	{name: "/withdraw", usage: "/withdraw <prompt-id>", desc: "Withdraw one pending prompt by its queue ID"},
 	{name: "/compact", usage: "/compact", desc: "Compact context before the next model call"},
 	{name: "/rewind", usage: "/rewind [seq]", desc: "List checkpoints, or rewind session and files to one"},
 	{name: "/agent", usage: "/agent", desc: "View the sub-agent run (read-only)"},
@@ -162,8 +164,18 @@ type envLoadedMsg struct {
 // questionAnsweredMsg reports the result of answering an ask_user question.
 type questionAnsweredMsg struct{ err error }
 
-// turnCancelRequestedMsg reports the result of a cancel request.
-type turnCancelRequestedMsg struct{ err error }
+type turnStoppedMsg struct {
+	sessionID  domain.SessionID
+	turnID     domain.TurnID
+	clearQueue bool
+	result     app.StopResult
+	err        error
+}
+
+type promptWithdrawnMsg struct {
+	sessionID domain.SessionID
+	err       error
+}
 
 // approvalResolvedMsg reports the result of an approval resolution.
 type approvalResolvedMsg struct {
@@ -214,9 +226,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			next = m
 		}
 	case runtimeEventMsg:
-		next, cmd = m.handleRuntimeEvent(runtimeevent.RuntimeEvent(msg))
+		if msg.gen != m.eventsGen {
+			// The replacement stream already has a reader. Starting another
+			// could deliver queue revisions out of order.
+			return m, nil
+		}
+		next, cmd = m.handleRuntimeEvent(msg.event)
 	case runtimeEventsClosedMsg:
 		next, cmd = m.handleEventsClosed(msg)
+	case initialSnapshotMsg:
+		if msg.gen == m.eventsGen && m.initialSnapshotPending {
+			cmd = m.requestSnapshot(false)
+		}
+		next = m
 	case snapshotMsg:
 		next, cmd = m.handleSnapshot(msg)
 	case searchDebounceMsg:
@@ -282,11 +304,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setStatus(fmt.Sprintf("Answer delivery failed: %v", msg.err), true)
 		}
 		next = m
-	case turnCancelRequestedMsg:
-		if msg.err != nil {
-			m.setStatus(fmt.Sprintf("Cancel failed: %v", msg.err), true)
-		}
-		next = m
+	case turnStoppedMsg:
+		next, cmd = m.handleTurnStopped(msg)
+	case promptWithdrawnMsg:
+		next, cmd = m.handlePromptWithdrawn(msg)
 	case approvalResolvedMsg:
 		if msg.err != nil {
 			m.setStatus(fmt.Sprintf("Approval resolution rejected: %v", msg.err), true)
@@ -718,9 +739,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.completionDismissedFor = m.textArea.Value()
 			return m, nil
 		}
-		if st := m.controller.State(); st == app.ControllerStateRunning || st == app.ControllerStateAwaitingApproval {
-			m.setStatus("Cancelling...", false)
-			return m, m.cancelTurnCmd()
+		if m.hasStoppableTurn() {
+			return m.requestTurnStop(false)
 		}
 		return m, nil
 	case tea.KeyUp:
@@ -984,9 +1004,8 @@ func (m Model) queueFollowup() (tea.Model, tea.Cmd) {
 	return m, m.submitFollowupCmd(value)
 }
 
-// submitFollowupCmd delivers a followup submission; the ack reuses
-// promptSubmittedMsg (no pending echo was created, so the handler's
-// block bookkeeping is a no-op).
+// submitFollowupCmd delivers a followup submission using the same ack as
+// a normal prompt.
 func (m Model) submitFollowupCmd(prompt string) tea.Cmd {
 	return func() tea.Msg {
 		result, err := m.controller.SubmitFollowup(context.Background(), prompt)
@@ -1125,12 +1144,9 @@ func (m Model) handleQuestionKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m.submitQuestionAnswer(domain.QuestionAnswer{Skipped: true})
 	case tea.KeyCtrlC:
-		payload := m.pendingQuestion
-		m.pendingQuestion = nil
-		m.choiceList = nil
-		m.mode = ModeChat
-		m.setStatus("Skipping question and cancelling turn...", false)
-		return m, tea.Batch(m.answerQuestionCmd(payload.QuestionID, domain.QuestionAnswer{Skipped: true}), m.cancelTurnCmd())
+		// The controller cancels the pending question with its turn. Sending
+		// a separate answer here could wake the model before the stop wins.
+		return m.requestTurnStop(false)
 	}
 	return m, nil
 }
@@ -1543,25 +1559,23 @@ func splitShellFields(text string) []string {
 
 func (m Model) handlePromptSubmitted(msg promptSubmittedMsg) tea.Model {
 	if msg.err == nil {
-		if msg.result.Followup {
-			m.setStatus(fmt.Sprintf("Queued as followup (%d pending) — runs as its own turn after this one", msg.result.QueueLen), false)
-			m.pendingSubmitID, m.pendingSubmitPrompt = "", ""
-			return m
-		}
-		if msg.result.Steered {
-			// The optimistic echo must not become a transcript user block:
-			// the message lives in the steer panel until the loop injects it
-			// (steer.queued fills the panel, steer.injected emits the block).
+		if msg.result.Steered || msg.result.Followup {
+			// A queued prompt appears only in the panel until delivery. A
+			// followup can also have an echo if another client started a turn first.
 			if m.pendingSubmitID != "" {
 				m.blocks.Remove(m.pendingSubmitID)
 			}
-			status := fmt.Sprintf("Queued (%d pending) — injects before the next model call; Ctrl+C flushes now", msg.result.QueueLen)
-			if msg.imageCount > 0 {
-				// Steer messages are text-only; the controller drops image
-				// attachments when queueing. Warn instead of losing them silently.
+			// The ack reports acceptance; the panel alone shows what's still pending.
+			status := "Queued for steering"
+			if msg.result.Followup {
+				status = "Queued as followup"
+			}
+			droppedImages := msg.result.Steered && msg.imageCount > 0
+			if droppedImages {
+				// Steer messages are text-only; warn if attachments were dropped.
 				status += fmt.Sprintf(" — %d image%s dropped (steer is text-only)", msg.imageCount, pluralS(msg.imageCount))
 			}
-			m.setStatus(status, msg.imageCount > 0)
+			m.setStatus(status, droppedImages)
 		}
 		m.pendingSubmitID, m.pendingSubmitPrompt = "", ""
 		return m
@@ -1624,6 +1638,25 @@ func (m Model) handleSlashCommand(cmd string) (tea.Model, tea.Cmd) {
 		m.textArea.Reset()
 		m.blocks = NewBlockIndex()
 		m.setStatus("Transcript cleared (session history retained)", false)
+	case "/stop":
+		clearQueue := len(fields) == 2 && fields[1] == "--clear-queue"
+		if len(fields) != 1 && !clearQueue {
+			m.setStatus("Usage: /stop [--clear-queue]", true)
+			return m, nil
+		}
+		m.textArea.Reset()
+		return m.requestTurnStop(clearQueue)
+	case "/withdraw":
+		if len(fields) != 2 {
+			m.setStatus("Usage: /withdraw <prompt-id> (ID shown in the queue)", true)
+			return m, nil
+		}
+		id, err := domain.ParseMessageID(fields[1])
+		if err != nil || !domain.HasPrefix(id, "msg_") {
+			m.setStatus("Invalid queued prompt ID; use the ID shown in the queue", true)
+			return m, nil
+		}
+		return m.requestPromptWithdrawal(id)
 	case "/model":
 		if len(fields) > 2 {
 			m.setStatus("Usage: /model [provider/]<model>", true)
@@ -1748,8 +1781,8 @@ func (m Model) handleSessionSwitched(msg sessionSwitchedMsg) (tea.Model, tea.Cmd
 	m.pendingApproval = nil
 	m.pendingQuestion = nil
 	m.choiceList = nil
-	m.pendingSteers = nil
-	m.pendingFollowups = nil
+	m.pendingSteers, m.pendingFollowups = nil, nil
+	m.queueRevision, m.queueGapRevision = 0, 0
 	m.subOverlay = nil
 	m.mode = ModeChat
 	// A session switch is a full view reset. Stale per-session state must
@@ -1759,6 +1792,9 @@ func (m Model) handleSessionSwitched(msg sessionSwitchedMsg) (tea.Model, tea.Cmd
 	// transcript above its tail ("can't scroll to bottom"). Resetting here —
 	// synchronously, before the snapshot or any stale event lands — keeps
 	// the first frame of the new session calm and pinned to the tail.
+	m.turnID, m.turnEventSeq = domain.TurnID{}, m.lastEventSeq
+	m.controllerState = app.ControllerStateIdle
+	m.quitConfirm = false
 	m.phase = "idle"
 	m.activityLabel = ""
 	m.lastActivityAt = time.Time{}
@@ -1786,7 +1822,8 @@ func (m Model) handleSessionSwitched(msg sessionSwitchedMsg) (tea.Model, tea.Cmd
 	}
 	eventsCh, unsubscribe := subscribeEvents(m.controller, m.lastEventSeq)
 	m.adoptEvents(eventsCh, unsubscribe)
-	return m, tea.Batch(m.waitForEvent(), m.requestSnapshot())
+	snapshot := m.requestSnapshot(false)
+	return m, tea.Batch(m.waitForEvent(), snapshot)
 }
 
 // handleReasoningChanged applies the ack of a /reasoning command: on
@@ -1895,8 +1932,9 @@ func (m Model) handleRewindFinished(msg rewindFinishedMsg) (tea.Model, tea.Cmd) 
 	m.pendingApproval = nil
 	m.pendingQuestion = nil
 	m.choiceList = nil
-	m.pendingSteers = nil
-	m.pendingFollowups = nil
+	if m.queueRevision == 0 {
+		m.pendingSteers, m.pendingFollowups = nil, nil
+	}
 	m.subOverlay = nil
 	m.mode = ModeChat
 	out := msg.outcome
@@ -1909,7 +1947,12 @@ func (m Model) handleRewindFinished(msg rewindFinishedMsg) (tea.Model, tea.Cmd) 
 		status += fmt.Sprintf(", %d unrestorable", len(out.Skipped))
 	}
 	m.setStatus(status, len(out.Conflicts) > 0 || len(out.Skipped) > 0)
-	return m, m.requestSnapshot()
+	m.turnID = domain.TurnID{}
+	m.controllerState = app.ControllerStateIdle
+	m.phase = "idle"
+	m.quitConfirm = false
+	cmd := m.refreshSnapshot()
+	return m, cmd
 }
 
 func (m Model) rewindCmd(sequence int64, command string) tea.Cmd {
@@ -2128,38 +2171,36 @@ func (m Model) setModelCmd(ref, command string) tea.Cmd {
 
 // --- interrupt and exit ---
 
+func (m Model) hasStoppableTurn() bool {
+	return m.controllerState == app.ControllerStateRunning || m.controllerState == app.ControllerStateAwaitingApproval
+}
+
 func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
-	now := time.Now()
-	state := m.controller.State()
-	switch state {
+	switch m.controllerState {
 	case app.ControllerStateRunning, app.ControllerStateAwaitingApproval:
-		if !m.lastCancelTime.IsZero() && now.Sub(m.lastCancelTime) < 2*time.Second {
-			return m, tea.Quit
-		}
-		m.lastCancelTime = now
-		m.setStatus("Cancelling turn... (Ctrl+C again within 2s to force quit)", false)
-		return m, m.cancelTurnCmd()
+		return m.requestTurnStop(false)
 	case app.ControllerStateIdle:
 		if m.textArea.Value() != "" {
 			m.textArea.Reset()
 			m.quitConfirm = false
 			m.setStatus("Input cleared", false)
-		} else if m.quitConfirm && now.Sub(m.lastCancelTime) < quitConfirmWindow {
-			return m, tea.Quit
+		} else if m.quitConfirm && time.Since(m.quitConfirmAt) < quitConfirmWindow {
+			// A relay may be active before its turn.started reaches us. A
+			// quit would shut it down without a turn ID check.
+			if m.controller.State() == app.ControllerStateIdle {
+				return m, tea.Quit
+			}
+			m.quitConfirm = false
+			m.setStatus("Session changed; check the current turn before retrying", true)
 		} else {
 			m.quitConfirm = true
-			m.lastCancelTime = now
+			m.quitConfirmAt = time.Now()
 			m.setStatus("Press Ctrl+C again within 2s to exit (Esc dismisses)", false)
 		}
 	case app.ControllerStateCancelling:
-		if now.Sub(m.lastCancelTime) < 2*time.Second {
-			return m, tea.Quit
-		}
-		m.lastCancelTime = now
-		m.setStatus("Still cancelling... (Ctrl+C again to force quit)", false)
+		m.setStatus("Turn is already stopping", false)
 	default:
-		// booting / closed: no turn to cancel and input may be locked,
-		// so the only sensible action is to leave.
+		// Booting or closed: no observed turn to stop.
 		return m, tea.Quit
 	}
 	return m, nil
@@ -2170,7 +2211,114 @@ func (m Model) handleCtrlD() (tea.Model, tea.Cmd) {
 	case app.ControllerStateIdle, app.ControllerStateClosed:
 		return m, tea.Quit
 	}
-	m.setStatus("A turn is active; use Ctrl+C to cancel it", false)
+	m.setStatus("A turn is active; use Ctrl+C to stop it", false)
+	return m, nil
+}
+
+func (m Model) requestTurnStop(clearQueue bool) (tea.Model, tea.Cmd) {
+	m.quitConfirm = false
+	if !clearQueue && m.controllerState == app.ControllerStateCancelling {
+		m.setStatus("Turn is already stopping", false)
+		return m, nil
+	}
+	if !m.hasStoppableTurn() && !(clearQueue && (m.controllerState == app.ControllerStateCancelling || m.controllerState == app.ControllerStateIdle)) {
+		m.setStatus("No active turn to stop", false)
+		return m, nil
+	}
+	if m.turnID.IsZero() {
+		if m.controllerState == app.ControllerStateIdle {
+			m.setStatus("No turn to stop and clear", false)
+			return m, nil
+		}
+		m.setStatus("Turn ID not yet known; retry stop after syncing", true)
+		cmd := m.refreshSnapshot()
+		return m, cmd
+	}
+	// Capture the displayed turn now, not from a later snapshot or State call
+	// inside the command. In particular, a queued prompt may relay first.
+	boundClient, sessionID, turnID := m.controller, m.sessionID, m.turnID
+	status := "Stopping turn (keeping queued prompts)..."
+	if clearQueue {
+		status = "Stopping turn and clearing queued prompts..."
+	}
+	m.setStatus(status, false)
+	return m, func() tea.Msg {
+		msg := turnStoppedMsg{sessionID: sessionID, turnID: turnID, clearQueue: clearQueue}
+		if boundClient.SessionID() != sessionID {
+			msg.err = app.ErrStopTurnChanged
+			return msg
+		}
+		msg.result, msg.err = boundClient.StopTurn(context.Background(), turnID, clearQueue)
+		return msg
+	}
+}
+
+func (m Model) handleTurnStopped(msg turnStoppedMsg) (tea.Model, tea.Cmd) {
+	if msg.sessionID != m.sessionID {
+		return m, nil
+	}
+	switch {
+	case errors.Is(msg.err, app.ErrStopTurnChanged):
+		m.setStatus("Turn changed; no stop or queue clear was applied", false)
+		if msg.turnID == m.turnID {
+			cmd := m.refreshSnapshot()
+			return m, cmd
+		}
+	case msg.err != nil:
+		m.setStatus(fmt.Sprintf("Stop not confirmed: %v", msg.err), true)
+	case msg.clearQueue:
+		// ClearedIDs is for feedback only. Events/snapshots own the queue.
+		if n := len(msg.result.ClearedIDs); n > 0 {
+			m.setStatus(fmt.Sprintf("Cleared %d queued prompt%s", n, pluralS(n)), false)
+		} else {
+			m.setStatus("No queued prompts remained to clear", false)
+		}
+	case msg.result.Status == app.ControllerStateIdle:
+		m.setStatus("Turn already finished; queue unchanged", false)
+	default:
+		m.setStatus("Stop requested; queue kept", false)
+	}
+	if m.eventsDead {
+		cmd := m.refreshSnapshot()
+		return m, cmd
+	}
+	return m, nil
+}
+
+func (m Model) requestPromptWithdrawal(id domain.MessageID) (tea.Model, tea.Cmd) {
+	// The user's exact ID is the selector. The controller checks whether it
+	// is still pending; a local panel or an acknowledgement cannot decide.
+	boundClient, sessionID := m.controller, m.sessionID
+	m.textArea.Reset()
+	m.quitConfirm = false
+	m.setStatus("Withdrawing queued prompt...", false)
+	return m, func() tea.Msg {
+		if boundClient.SessionID() != sessionID {
+			return promptWithdrawnMsg{sessionID: sessionID, err: app.ErrSessionNotFound}
+		}
+		err := boundClient.WithdrawQueuedPrompt(context.Background(), id)
+		return promptWithdrawnMsg{sessionID: sessionID, err: err}
+	}
+}
+
+func (m Model) handlePromptWithdrawn(msg promptWithdrawnMsg) (tea.Model, tea.Cmd) {
+	if msg.sessionID != m.sessionID {
+		return m, nil
+	}
+	switch {
+	case errors.Is(msg.err, app.ErrPromptNotPending):
+		m.setStatus("Prompt is no longer pending; it may already have been sent", false)
+		cmd := m.requestSnapshot(!m.initialSnapshotPending)
+		return m, cmd
+	case msg.err != nil:
+		m.setStatus(fmt.Sprintf("Withdrawal not confirmed: %v", msg.err), true)
+	default:
+		m.setStatus("Queued prompt withdrawn", false)
+	}
+	if m.eventsDead {
+		cmd := m.requestSnapshot(!m.initialSnapshotPending)
+		return m, cmd
+	}
 	return m, nil
 }
 
@@ -2277,13 +2425,9 @@ func (m Model) handleApprovalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyEsc:
 		decision = domain.DecisionDeny
 	case tea.KeyCtrlC:
-		payload := m.pendingApproval
-		m.pendingApproval = nil
-		m.mode = ModeChat
-		m.setStatus("Denying and cancelling turn...", false)
-		// Always cancel the turn, even when the approval was already resolved
-		// through another path and the deny comes back rejected.
-		return m, tea.Batch(m.resolveApprovalCmd(payload, domain.DecisionDeny, false, ""), m.cancelTurnCmd())
+		// Unlike Esc (deny), stop cancels the whole turn, including the
+		// pending approval. Do not separately resume the tool batch.
+		return m.requestTurnStop(false)
 	default:
 		return m, nil
 	}
@@ -2332,13 +2476,54 @@ func displayModelRef(provider, model string) string {
 
 // --- snapshot and event stream ---
 
+// refreshSnapshot asks for state after a known change. An already in-flight
+// snapshot may predate it or be queue-only, so get a fresh full reply next.
+func (m *Model) refreshSnapshot() tea.Cmd {
+	if m.snapshotInFlight {
+		m.snapshotRefreshPending = true
+		return nil
+	}
+	return m.requestSnapshot(false)
+}
+
 func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
+	if msg.gen != m.eventsGen {
+		return m, nil
+	}
+	m.snapshotInFlight = false
+	if m.snapshotRefreshPending {
+		m.snapshotRefreshPending = false
+		snapshot := m.requestSnapshot(false)
+		return m, snapshot
+	}
 	if msg.err != nil {
 		m.setStatus(fmt.Sprintf("Load session state failed: %v", msg.err), true)
 		return m, nil
 	}
 	sessionChanged := !m.sessionID.IsZero() && m.sessionID != msg.snapshot.SessionID
-	m.controllerState = msg.snapshot.State
+	if sessionChanged {
+		if msg.queueOnly {
+			return m, nil
+		}
+		m.queueRevision, m.queueGapRevision = 0, 0
+		m.turnID, m.turnEventSeq = domain.TurnID{}, 0
+	}
+
+	var retry tea.Cmd
+	required := max(m.queueRevision, m.queueGapRevision)
+	if msg.snapshot.QueueRevision >= required {
+		m.rebuildPendingPrompts(msg.snapshot)
+		m.queueGapRevision = 0
+	} else if required > msg.queueFloor {
+		// A newer mutation arrived during the fetch. Request once at the
+		// new floor without retrying forever on a non-progressing snapshot.
+		retry = m.requestSnapshot(true)
+	}
+	if msg.queueOnly {
+		// The stream stayed live; the recovery snapshot owns only the queue.
+		return m, retry
+	}
+
 	m.sessionID = msg.snapshot.SessionID
 	m.modelName = displayModelRef(msg.snapshot.ProviderName, msg.snapshot.ModelName)
 	m.reasoningEffort = msg.snapshot.ReasoningEffort
@@ -2347,8 +2532,6 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 		m.contextWindow = int(msg.snapshot.ContextWindow)
 	}
 	m.workspace = msg.snapshot.WorkspaceRoot
-	m.pendingSteers = msg.snapshot.PendingSteers
-	m.pendingFollowups = msg.snapshot.PendingFollowups
 	m.usage = msg.snapshot.Usage
 	if sessionChanged || (m.initialSnapshotPending && len(m.blocks.Order) == 0) {
 		m.blocks = RebuildTranscript(msg.snapshot.Messages)
@@ -2363,15 +2546,89 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 	// overlays are reconciled both ways — stale ones dismissed, missed ones
 	// restored. Without the restore half a session awaiting approval shows
 	// no prompt at all and its run blocks forever.
-	m.reconcilePendingRequests(msg.snapshot.PendingRequests)
+	// EventSeq may lag the actual projection (for example, an early
+	// cancellation before the first model call). A full snapshot taken
+	// after our latest lifecycle event is newer even in that case.
+	if max(msg.snapshot.EventSeq, msg.turnFloor) >= m.turnEventSeq {
+		if m.turnID != msg.snapshot.TurnID {
+			m.quitConfirm = false
+		}
+		m.turnID = msg.snapshot.TurnID
+		m.turnEventSeq = max(m.turnEventSeq, msg.snapshot.EventSeq)
+		m.controllerState = msg.snapshot.State
+		if m.controllerState == app.ControllerStateCancelling {
+			m.reconcilePendingRequests(nil)
+			m.phase = "cancelling"
+		} else {
+			m.reconcilePendingRequests(msg.snapshot.PendingRequests)
+			switch m.controllerState {
+			case app.ControllerStateIdle, app.ControllerStateClosed:
+				m.phase = "idle"
+			case app.ControllerStateAwaitingApproval:
+				m.phase = "approval"
+			case app.ControllerStateRunning:
+				if !m.isBusy() {
+					m.phase = "preparing"
+				}
+			}
+		}
+	}
 	m.resumeFollowTail()
 	// A fresh (or resynced) transcript may carry image blocks whose bytes
 	// still need fetching; schedule those loads now.
 	cmds := m.imageLoadCmds()
-	if len(cmds) == 0 {
-		return m, nil
+	return m, tea.Batch(append(cmds, retry)...)
+}
+
+func (m *Model) rebuildPendingPrompts(snapshot app.Snapshot) {
+	m.pendingSteers, m.pendingFollowups = nil, nil
+	m.queueRevision = snapshot.QueueRevision
+	if snapshot.QueueRevision != 0 || snapshot.PendingPrompts != nil {
+		for _, prompt := range snapshot.PendingPrompts {
+			m.addPendingPrompt(prompt)
+		}
+		return
 	}
-	return m, tea.Batch(cmds...)
+	// The typed snapshot represents an absent revision as zero. A new
+	// server at revision zero also has no prompts, so this fallback is safe.
+	for _, text := range snapshot.PendingSteers {
+		m.addPendingPrompt(domain.QueuedPrompt{Text: text})
+	}
+	for _, text := range snapshot.PendingFollowups {
+		m.addPendingPrompt(domain.QueuedPrompt{Text: text, Followup: true})
+	}
+}
+
+func (m *Model) addPendingPrompt(prompt domain.QueuedPrompt) {
+	if !prompt.ID.IsZero() {
+		match := func(queued domain.QueuedPrompt) bool { return queued.ID == prompt.ID }
+		if slices.ContainsFunc(m.pendingSteers, match) || slices.ContainsFunc(m.pendingFollowups, match) {
+			return
+		}
+	}
+	if prompt.Followup {
+		m.pendingFollowups = append(m.pendingFollowups, prompt)
+	} else {
+		m.pendingSteers = append(m.pendingSteers, prompt)
+	}
+}
+
+func (m *Model) advanceQueueRevision(revision uint64) (bool, tea.Cmd) {
+	if revision <= m.queueRevision {
+		return false, nil
+	}
+	if revision-m.queueRevision != 1 {
+		m.queueGapRevision = max(m.queueGapRevision, revision)
+		return false, m.requestSnapshot(!m.initialSnapshotPending)
+	}
+	if m.queueRevision == 0 {
+		m.pendingSteers, m.pendingFollowups = nil, nil
+	}
+	m.queueRevision = revision
+	if revision >= m.queueGapRevision {
+		m.queueGapRevision = 0
+	}
+	return true, nil
 }
 
 // reconcilePendingRequests aligns the approval/question overlays with the
@@ -2504,13 +2761,16 @@ func (m Model) handleEventsClosed(msg runtimeEventsClosedMsg) (tea.Model, tea.Cm
 	select {
 	case <-m.controller.Done():
 		m.eventsDead = true
+		m.controllerState = app.ControllerStateClosed
+		m.reconcilePendingRequests(nil)
 		m.setStatus("Runtime shut down; press Ctrl+C to exit.", true)
 		return m, nil
 	default:
 	}
 	if m.resubscribes >= maxEventResubscribes {
 		m.eventsDead = true
-		m.setStatus("Runtime event stream lost; input locked. Press Ctrl+C to exit.", true)
+		m.reconcilePendingRequests(nil)
+		m.setStatus("Runtime event stream lost; input locked. Use /exit to quit.", true)
 		return m, nil
 	}
 	m.resubscribes++
@@ -2522,7 +2782,8 @@ func (m Model) handleEventsClosed(msg runtimeEventsClosedMsg) (tea.Model, tea.Cm
 	eventsCh, unsubscribe := subscribeEvents(m.controller, m.lastEventSeq)
 	m.adoptEvents(eventsCh, unsubscribe)
 	m.setStatus("Event stream interrupted; resubscribed, refreshing view from snapshot", true)
-	return m, tea.Batch(m.waitForEvent(), m.requestSnapshot())
+	snapshot := m.requestSnapshot(false)
+	return m, tea.Batch(m.waitForEvent(), snapshot)
 }
 
 func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd) {
@@ -2542,24 +2803,40 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 			return m, m.waitForEvent()
 		}
 	}
-	m.controllerState = m.controller.State()
+	// A full snapshot can be ahead of the live reader. Covered lifecycle
+	// events still reach the transcript, but must not retarget stop or
+	// restore an old turn's approval/question over the current one.
+	liveTurnEvent := m.turnEventSeq == 0 || evt.Sequence > m.turnEventSeq
+	var queueSnapshot tea.Cmd
 	switch evt.Kind {
 	case runtimeevent.KindTurnStarted:
-		m.setActivity("Preparing turn")
-		// A turn start flushes the steer panel: leftovers were relayed as
-		// this turn's prompt (steer.queued never fires while idle), so any
-		// remaining entries are now that prompt's user block. Surface the
-		// relay so the stale "Queued" status from the steer ack is replaced.
-		if n := len(m.pendingSteers); n > 0 {
-			m.setStatus(fmt.Sprintf("Relayed %d queued message(s) into this turn", n), false)
+		if !liveTurnEvent {
+			break
 		}
-		m.pendingSteers = nil
-		// A turn start consumes the followup queue head when it is the
-		// relayed prompt (FIFO, one per turn boundary); a turn started by
-		// an unrelated submission leaves the queue untouched.
-		if len(m.pendingFollowups) > 0 {
-			var payload runtimeevent.TurnStartedPayload
-			if err := json.Unmarshal(evt.Payload, &payload); err == nil && payload.Prompt == m.pendingFollowups[0] {
+		var payload runtimeevent.TurnStartedPayload
+		if err := json.Unmarshal(evt.Payload, &payload); err != nil {
+			payload = runtimeevent.TurnStartedPayload{}
+		}
+		m.turnEventSeq = evt.Sequence
+		if !payload.TurnID.IsZero() && m.turnID == payload.TurnID {
+			// A snapshot can contain this turn even if its event watermark
+			// predates turn.started. Keep its newer lifecycle state.
+			break
+		}
+		m.reconcilePendingRequests(nil)
+		m.turnID = payload.TurnID
+		m.controllerState = app.ControllerStateRunning
+		m.quitConfirm = false
+		m.phase = "preparing"
+		m.setActivity("Preparing turn")
+		// Only legacy servers infer queue consumption from a turn start.
+		// On the new protocol, newer prompts may already be in the panel.
+		if payload.TurnID.IsZero() && m.queueRevision == 0 && m.queueGapRevision == 0 {
+			if n := len(m.pendingSteers); n > 0 {
+				m.setStatus(fmt.Sprintf("Relayed %d queued message(s) into this turn", n), false)
+			}
+			m.pendingSteers = nil
+			if len(m.pendingFollowups) > 0 && payload.Prompt == m.pendingFollowups[0].Text {
 				m.pendingFollowups = m.pendingFollowups[1:]
 			}
 		}
@@ -2571,18 +2848,44 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 		m.plan = domain.Plan{}
 	case runtimeevent.KindSteerQueued:
 		var payload runtimeevent.SteerQueuedPayload
-		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
-			if payload.Queue == "followup" {
-				m.pendingFollowups = append(m.pendingFollowups, payload.Text)
-			} else {
-				m.pendingSteers = append(m.pendingSteers, payload.Text)
+		if err := json.Unmarshal(evt.Payload, &payload); err != nil {
+			break
+		}
+		if payload.ID.IsZero() {
+			if payload.Revision != 0 || m.queueRevision != 0 || m.queueGapRevision != 0 {
+				break
+			}
+		} else {
+			var applied bool
+			applied, queueSnapshot = m.advanceQueueRevision(payload.Revision)
+			if !applied {
+				break
 			}
 		}
+		m.addPendingPrompt(domain.QueuedPrompt{ID: payload.ID, Text: payload.Text, Followup: payload.Queue == "followup"})
+	case runtimeevent.KindSteerDequeued:
+		var payload runtimeevent.SteerDequeuedPayload
+		if err := json.Unmarshal(evt.Payload, &payload); err != nil {
+			break
+		}
+		var applied bool
+		applied, queueSnapshot = m.advanceQueueRevision(payload.Revision)
+		if !applied {
+			break
+		}
+		removed := func(prompt domain.QueuedPrompt) bool { return slices.Contains(payload.IDs, prompt.ID) }
+		m.pendingSteers = slices.DeleteFunc(m.pendingSteers, removed)
+		m.pendingFollowups = slices.DeleteFunc(m.pendingFollowups, removed)
+		if payload.Reason == runtimeevent.SteerRelayed {
+			m.setStatus(fmt.Sprintf("Relayed %d queued message(s) into this turn", len(payload.IDs)), false)
+		}
 	case runtimeevent.KindSteerInjected:
-		// The cell is FIFO, so injected messages leave the panel head-first;
-		// the block itself is appended by ApplyRuntimeEvent below.
-		if len(m.pendingSteers) > 0 {
-			m.pendingSteers = m.pendingSteers[1:]
+		// A versioned injection is transcript-only; dequeue already removed it.
+		if m.queueRevision == 0 && m.queueGapRevision == 0 && len(m.pendingSteers) > 0 {
+			var payload runtimeevent.SteerInjectedPayload
+			if err := json.Unmarshal(evt.Payload, &payload); err == nil && payload.MessageID.IsZero() {
+				m.pendingSteers = m.pendingSteers[1:]
+			}
 		}
 	case runtimeevent.KindSessionOpened:
 		var payload runtimeevent.SessionOpenedPayload
@@ -2625,8 +2928,12 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 		}
 		m.phase = "tool"
 	case runtimeevent.KindQuestionAsked:
+		if !liveTurnEvent || m.controllerState == app.ControllerStateCancelling {
+			break
+		}
 		var payload runtimeevent.QuestionAskedPayload
 		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
+			m.turnEventSeq = evt.Sequence
 			m.showQuestionOverlay(domain.Question{
 				ID:            payload.QuestionID,
 				Text:          payload.Text,
@@ -2639,7 +2946,8 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 	case runtimeevent.KindQuestionAnswered:
 		var payload runtimeevent.QuestionAnsweredPayload
 		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
-			if m.pendingQuestion != nil && m.pendingQuestion.QuestionID == payload.QuestionID {
+			if m.pendingQuestion != nil && m.pendingQuestion.QuestionID == payload.QuestionID && liveTurnEvent {
+				m.turnEventSeq = evt.Sequence
 				m.pendingQuestion = nil
 				m.choiceList = nil
 				if m.mode == ModeQuestion {
@@ -2648,16 +2956,27 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 			}
 		}
 	case runtimeevent.KindApprovalRequested:
+		if !liveTurnEvent || m.controllerState == app.ControllerStateCancelling {
+			break
+		}
 		var payload runtimeevent.ApprovalRequestedPayload
 		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
+			m.turnEventSeq = evt.Sequence
 			m.showApprovalOverlay(payload)
+			if m.controllerState == app.ControllerStateRunning {
+				m.controllerState = app.ControllerStateAwaitingApproval
+			}
 		}
 		m.phase = "approval"
 		m.setActivity("Waiting for your approval")
 	case runtimeevent.KindApprovalResolved:
 		var payload runtimeevent.ApprovalResolvedPayload
 		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
-			if m.pendingApproval != nil && m.pendingApproval.ApprovalID == payload.ApprovalID {
+			if m.pendingApproval != nil && m.pendingApproval.ApprovalID == payload.ApprovalID && liveTurnEvent {
+				m.turnEventSeq = evt.Sequence
+				if m.controllerState == app.ControllerStateAwaitingApproval {
+					m.controllerState = app.ControllerStateRunning
+				}
 				m.pendingApproval = nil
 				if m.mode == ModeApproval {
 					m.mode = ModeChat
@@ -2696,27 +3015,35 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 			m.plan = plan
 		}
 	case runtimeevent.KindRunCancelRequested:
-		m.phase = "cancelling"
-		m.setActivity("Cancelling active work")
-	case runtimeevent.KindRunCompleted, runtimeevent.KindTurnFinished:
-		m.phase = "idle"
-		m.setActivity("Ready")
-		if evt.Kind == runtimeevent.KindTurnFinished {
-			var payload runtimeevent.TurnFinishedPayload
-			if err := json.Unmarshal(evt.Payload, &payload); err == nil {
-				switch {
-				case payload.Error != "":
-					m.setStatus("Turn failed: "+truncateDisplayWidth(payload.Error, 80), true)
-				case m.statusIsError:
-					// A clean turn clears a stale error from an earlier failure.
-					m.setStatus("Ready", false)
-				}
+		var payload runtimeevent.RunCancelRequestedPayload
+		if liveTurnEvent && (len(evt.Payload) == 0 || json.Unmarshal(evt.Payload, &payload) == nil) &&
+			(payload.TurnID.IsZero() || payload.TurnID == m.turnID) {
+			m.turnEventSeq = evt.Sequence
+			m.controllerState = app.ControllerStateCancelling
+			m.reconcilePendingRequests(nil)
+			m.phase = "cancelling"
+			m.setActivity("Cancelling active work")
+		}
+	case runtimeevent.KindTurnFinished:
+		var payload runtimeevent.TurnFinishedPayload
+		if liveTurnEvent && (len(evt.Payload) == 0 || json.Unmarshal(evt.Payload, &payload) == nil) &&
+			(payload.TurnID.IsZero() || payload.TurnID == m.turnID) {
+			m.turnEventSeq = evt.Sequence
+			m.controllerState = app.ControllerStateIdle
+			m.reconcilePendingRequests(nil)
+			m.phase = "idle"
+			m.setActivity("Ready")
+			if payload.Error != "" {
+				m.setStatus("Turn failed: "+truncateDisplayWidth(payload.Error, 80), true)
+			} else if m.statusIsError {
+				m.setStatus("Ready", false)
 			}
 		}
-	case runtimeevent.KindRunCancelled:
-		m.phase = "idle"
-		m.setStatus("Turn cancelled", false)
-		m.setActivity("Ready")
+	case runtimeevent.KindRunCompleted, runtimeevent.KindRunCancelled:
+		if liveTurnEvent {
+			m.phase = "idle"
+			m.setActivity("Ready")
+		}
 	case runtimeevent.KindSubagentProgress:
 		m.handleSubagentProgressOverlay(evt)
 	case runtimeevent.KindSubagentStarted:
@@ -2776,7 +3103,7 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 			}
 		}
 	}
-	cmds := []tea.Cmd{m.waitForEvent()}
+	cmds := []tea.Cmd{m.waitForEvent(), queueSnapshot}
 	if len(imgCmds) > 0 {
 		cmds = append(cmds, imgCmds...)
 	}
@@ -2796,13 +3123,6 @@ func (m Model) submitPromptWithImagesCmd(prompt string, images []domain.ImageCon
 	return func() tea.Msg {
 		result, err := m.controller.SubmitPrompt(context.Background(), prompt, images)
 		return promptSubmittedMsg{prompt: prompt, result: result, err: err, imageCount: len(images)}
-	}
-}
-
-func (m Model) cancelTurnCmd() tea.Cmd {
-	return func() tea.Msg {
-		err := m.controller.CancelTurn(context.Background())
-		return turnCancelRequestedMsg{err: err}
 	}
 }
 

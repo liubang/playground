@@ -8,6 +8,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -54,7 +55,8 @@ func TestCommittedTurnClosureProjectionAndFailure(t *testing.T) {
 			if err := store.CreateSession(t.Context(), run.SessionID, domain.WorkspaceID{}); err != nil {
 				t.Fatal(err)
 			}
-			controller.sessionID, controller.runID, controller.activeTurn = run.SessionID, run.ID, 1
+			turnID := domain.NewTurnID()
+			controller.sessionID, controller.runID, controller.activeTurn = run.SessionID, run.ID, turnID
 			msg := domain.Message{ID: domain.NewMessageID(), Role: domain.RoleAssistant, Status: domain.MessageStatusFinal, Parts: []domain.ContentPart{{Kind: domain.PartText, Text: "answer"}}}
 			run.AddAssistantMessage(msg)
 			if _, err := run.Terminate(domain.OutcomeSucceeded, msg.ID); err != nil {
@@ -69,7 +71,7 @@ func TestCommittedTurnClosureProjectionAndFailure(t *testing.T) {
 			if (err != nil) != reject {
 				t.Fatalf("append err=%v reject=%v", err, reject)
 			}
-			controller.onTurnFinished(1, 1, err)
+			controller.onTurnFinished(turnID, 1, err)
 			if reject {
 				if len(controller.turnClosures) != 0 {
 					t.Fatal("uncommitted success closure")
@@ -955,9 +957,6 @@ func TestControllerSteerInjectsBeforeNextModelCall(t *testing.T) {
 
 	model := fakes.NewFakeModel(fakes.ScriptEntry{Text: "answer", StopReason: domain.StopEndTurn})
 	bootstrap := testBootstrap(store, model)
-	if err := bootstrap.SteerCell.Put("steer note"); err != nil {
-		t.Fatalf("SteerCell.Put: %v", err)
-	}
 	controller := NewController(ControllerConfig{
 		Bootstrap: bootstrap,
 		Broker:    runtimeevent.NewBroker(),
@@ -969,6 +968,11 @@ func TestControllerSteerInjectsBeforeNextModelCall(t *testing.T) {
 
 	if err := controller.NewSession(ctx); err != nil {
 		t.Fatalf("NewSession: %v", err)
+	}
+	// Seed the mailbox only after NewSession, which intentionally discards
+	// pending input from the previously selected session.
+	if _, _, err := controller.steerCell().Enqueue("steer note", false); err != nil {
+		t.Fatalf("SteerCell.Enqueue: %v", err)
 	}
 	if _, err := controller.SubmitPrompt(ctx, "question"); err != nil {
 		t.Fatalf("SubmitPrompt: %v", err)
@@ -1065,74 +1069,120 @@ func TestControllerSteerWhileBusyAndRelayAfterCancel(t *testing.T) {
 	}
 }
 
-// TestControllerSteerLandingAfterTurnEndRelaysImmediately is the M21
-// regression: dispatch routes a submission to the steer cell from a state
-// read taken while the turn was busy, but the turn finishes before the
-// message lands — onTurnFinished's relay already saw an empty cell.
-// Without the post-enqueue state re-check the message would strand in the
-// cell until the next external submission, with the UI already showing
-// "Queued". The steerHook forces exactly that interleaving.
-func TestControllerSteerLandingAfterTurnEndRelaysImmediately(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+func TestControllerStopAndClearPendingPrompts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-
 	store, err := session.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "sessions.db"))
 	if err != nil {
-		t.Fatalf("OpenSQLiteStore: %v", err)
+		t.Fatal(err)
 	}
 	defer store.Close()
-
-	inner := fakes.NewFakeModel(
-		fakes.ScriptEntry{Text: "first", StopReason: domain.StopEndTurn},
-		fakes.ScriptEntry{Text: "second", StopReason: domain.StopEndTurn},
-	)
+	inner := fakes.NewFakeModel(fakes.ScriptEntry{Text: "answer", StopReason: domain.StopEndTurn})
 	model := newGateModel(inner)
-	controller := NewController(ControllerConfig{
-		Bootstrap: testBootstrap(store, model),
-		Broker:    runtimeevent.NewBroker(),
-		Approver:  NewChannelApprover(),
-		Clock:     domain.RealClock{},
-	})
-	go controller.Run(ctx)
-	defer controller.Shutdown(context.Background())
-
-	if err := controller.NewSession(ctx); err != nil {
-		t.Fatalf("NewSession: %v", err)
+	broker := runtimeevent.NewBroker()
+	events, unsubscribe := broker.Subscribe()
+	defer unsubscribe()
+	c := NewController(ControllerConfig{Bootstrap: testBootstrap(store, model), Broker: broker, Approver: NewChannelApprover()})
+	go c.Run(ctx)
+	defer c.Shutdown(context.Background())
+	if err := c.NewSession(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := controller.SubmitPrompt(ctx, "one"); err != nil {
-		t.Fatalf("SubmitPrompt(one): %v", err)
+	if _, err := c.SubmitPrompt(ctx, "start"); err != nil {
+		t.Fatal(err)
 	}
-	<-model.started // the first model call is in flight: the turn is busy
-
-	// Open the TOCTOU window: the hook runs after dispatch read the busy
-	// state but before the message reaches the cell, and lets the turn
-	// finish (state → Idle, relay against the still-empty cell).
-	controller.steerHook = func() {
-		model.Open()
-		waitForIdle(t, controller)
+	select {
+	case <-model.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
-	result, err := controller.SubmitPrompt(ctx, "two")
+	first, err := c.SubmitPrompt(ctx, "identical")
 	if err != nil {
-		t.Fatalf("SubmitPrompt(two): %v", err)
+		t.Fatal(err)
 	}
-	if !result.Steered {
-		t.Fatalf("SubmitResult = %+v, want steered", result)
-	}
-
-	// The steer must become the next turn's prompt immediately, not wait
-	// for another external submission.
-	waitForCalls(t, inner, 2)
-	calls := inner.Calls()
-	if got := userTexts(calls[1].Messages); !slices.Contains(got, "two") {
-		t.Fatalf("relay turn user messages = %v, want one containing %q", got, "two")
-	}
-	waitForIdle(t, controller)
-	snapshot, err := controller.RequestSnapshot(ctx)
+	second, err := c.SubmitPrompt(ctx, "identical")
 	if err != nil {
-		t.Fatalf("RequestSnapshot: %v", err)
+		t.Fatal(err)
 	}
-	if len(snapshot.PendingSteers) != 0 {
-		t.Fatalf("PendingSteers after relay = %v, want empty", snapshot.PendingSteers)
+	followup, err := c.SubmitFollowup(ctx, "next turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WithdrawQueuedPrompt(ctx, second.QueueID); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WithdrawQueuedPrompt(ctx, second.QueueID); !errors.Is(err, ErrPromptNotPending) {
+		t.Fatalf("repeated withdrawal = %v", err)
+	}
+	snap, err := c.RequestSnapshot(ctx)
+	if err != nil || !slices.Equal(queuedPromptIDs(snap.PendingPrompts), []domain.MessageID{first.QueueID, followup.QueueID}) || snap.TurnID.IsZero() {
+		t.Fatalf("pending snapshot = %+v, %v", snap, err)
+	}
+	if _, err := c.StopTurn(ctx, domain.NewTurnID(), true); !errors.Is(err, ErrStopTurnChanged) {
+		t.Fatalf("stop for a stale turn = %v", err)
+	}
+	result, err := c.StopTurn(ctx, snap.TurnID, true)
+	if err != nil || result.Status != ControllerStateCancelling || !slices.Equal(result.ClearedIDs, queuedPromptIDs(snap.PendingPrompts)) {
+		t.Fatalf("stop and clear = %+v, %v", result, err)
+	}
+	var sawClear bool
+	for {
+		select {
+		case evt := <-events:
+			switch evt.Kind {
+			case runtimeevent.KindSteerDequeued:
+				var payload runtimeevent.SteerDequeuedPayload
+				if err := json.Unmarshal(evt.Payload, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.Reason == runtimeevent.SteerCleared {
+					sawClear = slices.Equal(payload.IDs, result.ClearedIDs) && payload.Revision == snap.QueueRevision+1
+				}
+			case runtimeevent.KindTurnFinished:
+				if !sawClear {
+					t.Fatal("turn finished before the queue-clear event")
+				}
+				got, err := c.RequestSnapshot(ctx)
+				if err != nil || got.State != ControllerStateIdle || got.TurnCount != 1 || len(got.PendingPrompts) != 0 {
+					t.Fatalf("snapshot after stop and clear = %+v, %v", got, err)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
+
+// At the finish boundary the loop is done, but a stop command already in
+// the mailbox must still be able to clear prompts before the relay starts.
+func TestControllerStopAndClearOrdersBeforeRelay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	c := NewController(ControllerConfig{Bootstrap: testBootstrap(fakes.NewFakeStore(), nil), Approver: NewChannelApprover()})
+	turnID := domain.NewTurnID()
+	c.sessionID, c.activeTurn, c.turnCounter = domain.NewSessionID(), turnID, 1
+	item, _, err := c.steerCell().Enqueue("do not relay", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan controllerResult, 1)
+	c.cmdCh <- controllerCommand{Kind: cmdTurnFinished, TurnID: turnID, Turn: 1}
+	c.cmdCh <- controllerCommand{Kind: cmdCancelTurn, ExpectedTurn: turnID, ClearQueue: true, ResultCh: stop}
+	go c.Run(ctx)
+	defer c.Shutdown(context.Background())
+	select {
+	case result := <-stop:
+		got, _ := result.Value.(StopResult)
+		if result.Err != nil || got.Status != ControllerStateIdle || !slices.Equal(got.ClearedIDs, []domain.MessageID{item.ID}) {
+			t.Fatalf("boundary stop = %+v, %v", got, result.Err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	snap, err := c.RequestSnapshot(ctx)
+	if err != nil || snap.TurnCount != 1 || len(snap.PendingPrompts) != 0 {
+		t.Fatalf("boundary snapshot = %+v, %v", snap, err)
 	}
 }
 
@@ -1283,10 +1333,8 @@ func TestControllerPublishPathsDoNotRaceRunID(t *testing.T) {
 			_, _ = controller.SubmitPrompt(ctx, "steer")
 			time.Sleep(time.Millisecond)
 		}
-		_ = bootstrap.SteerCell.Take() // drain so nothing is relayed
-		_ = controller.CancelTurn(ctx) // turn may already be done; error ignored
+		_, _ = controller.StopTurn(ctx, domain.TurnID{}, true)
 		waitForIdle(t, controller)
-		_ = bootstrap.SteerCell.Take()
 	}
 }
 

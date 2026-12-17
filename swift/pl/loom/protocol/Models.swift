@@ -315,7 +315,15 @@ struct Message: Decodable, Sendable, Identifiable, Equatable {
     /// Synthetic user messages are process instructions, not new user turns.
     /// Metadata is decoded intact, including both run_id and kind.
     var isInternalContinuation: Bool {
-        role == .user && (metadata?["kind"] == "plan_reconcile" || metadata?["kind"] == "goal_continue")
+        role == .user && ["plan_reconcile", "goal_continue", "budget_wrapup"].contains(metadata?["kind"] ?? "")
+    }
+
+    var isSteering: Bool {
+        role == .user && metadata?["kind"] == "steer"
+    }
+
+    var opensTurn: Bool {
+        role == .user && !isInternalContinuation && !isSteering
     }
 
     enum CodingKeys: String, CodingKey {
@@ -610,6 +618,16 @@ struct PendingRequest: Decodable, Sendable, Identifiable {
     }
 }
 
+struct QueuedPrompt: Decodable, Sendable, Identifiable, Equatable {
+    let id: String
+    let text: String
+    let followup: Bool?
+
+    var waitsForNextTurn: Bool {
+        followup == true
+    }
+}
+
 struct Snapshot: Decodable, Sendable {
     let state: SessionState
     let sessionId: String
@@ -627,6 +645,7 @@ struct Snapshot: Decodable, Sendable {
     let occupancy: Int64?
     let workspaceRoot: String?
     let turnCount: Int
+    var turnId: String? = nil
     let usage: Usage?
     let messages: [Message]?
     /// Per-turn file-change projection: each becomes the turn's
@@ -636,6 +655,9 @@ struct Snapshot: Decodable, Sendable {
     var turnClosures: [TurnClosure]? = nil
     let pendingRequests: [PendingRequest]?
     let pendingSteers: [String]?
+    var pendingFollowups: [String]? = nil
+    var pendingPrompts: [QueuedPrompt]? = nil
+    var queueRevision: UInt64? = nil
     let lastError: SnapshotError?
     let plan: PlanPayload?
     /// Sub-agent child sessions are read-only for frontends (WebUI
@@ -662,11 +684,15 @@ struct Snapshot: Decodable, Sendable {
         case window, occupancy
         case workspaceRoot = "workspace_root"
         case turnCount = "turn_count"
+        case turnId = "turn_id"
         case usage, messages
         case turnSummaries = "turn_summaries"
         case turnClosures = "turn_closures"
         case pendingRequests = "pending_requests"
         case pendingSteers = "pending_steers"
+        case pendingFollowups = "pending_followups"
+        case pendingPrompts = "pending_prompts"
+        case queueRevision = "queue_revision"
         case lastError = "last_error"
         case plan
         case delegated
@@ -697,12 +723,24 @@ struct PromptResponse: Decodable, Sendable {
     let turn: Int?
     let steered: Bool?
     let queueLen: Int?
+    let queueRevision: UInt64?
     let deduplicated: Bool?
 
     enum CodingKeys: String, CodingKey {
         case turn, steered
         case queueLen = "queue_len"
+        case queueRevision = "queue_revision"
         case deduplicated
+    }
+}
+
+struct StopTurnResponse: Decodable, Sendable {
+    let status: SessionState
+    let clearedIds: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case clearedIds = "cleared_ids"
     }
 }
 

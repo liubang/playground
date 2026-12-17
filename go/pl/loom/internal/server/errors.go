@@ -94,6 +94,12 @@ func mapError(err error) *statusError {
 		return &statusError{status: http.StatusConflict, code: "cursor_invalid", message: err.Error()}
 	case errors.Is(err, app.ErrTooManySessions), errors.Is(err, app.ErrTooManyTurns):
 		return &statusError{status: http.StatusTooManyRequests, code: "rate_limited", message: err.Error()}
+	case errors.Is(err, app.ErrPromptNotPending):
+		return &statusError{status: http.StatusConflict, code: "prompt_not_pending", message: err.Error()}
+	case errors.Is(err, app.ErrPromptQueueFull):
+		return &statusError{status: http.StatusConflict, code: "prompt_queue_full", message: err.Error()}
+	case errors.Is(err, app.ErrStopTurnChanged):
+		return &statusError{status: http.StatusConflict, code: "turn_changed", message: err.Error()}
 	case errors.Is(err, app.ErrTracingDisabled):
 		return &statusError{status: http.StatusServiceUnavailable, code: "tracing_disabled", message: err.Error()}
 	case errors.Is(err, app.ErrFeedbackTargetUnknown):

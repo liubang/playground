@@ -49,6 +49,7 @@ type (
 	PendingRequest          = app.PendingRequest
 	PendingRequestKind      = app.PendingRequestKind
 	SubmitResult            = app.SubmitResult
+	StopResult              = app.StopResult
 	ApprovalBinding         = app.ApprovalBinding
 	ApprovalRuleHint        = app.ApprovalRuleHint
 	AnswerQuestionResult    = app.AnswerQuestionResult
@@ -117,8 +118,15 @@ type Client interface {
 	// (next-turn delivery, one per turn boundary) instead of steering
 	// into it. On an idle session it simply starts the turn.
 	SubmitFollowup(ctx context.Context, prompt string) (SubmitResult, error)
-	// CancelTurn cancels the active turn.
+	// CancelTurn cancels the active turn without clearing pending prompts.
 	CancelTurn(ctx context.Context) error
+	// StopTurn stops only the identified turn and optionally clears both
+	// pending queues at the same boundary. expectedTurn is required; a
+	// superseded turn returns app.ErrStopTurnChanged.
+	StopTurn(ctx context.Context, expectedTurn domain.TurnID, clearQueue bool) (StopResult, error)
+	// WithdrawQueuedPrompt retracts a single prompt by its queue ID. If it is
+	// no longer pending, the call returns app.ErrPromptNotPending.
+	WithdrawQueuedPrompt(ctx context.Context, promptID domain.MessageID) error
 
 	// --- approvals & questions ---
 

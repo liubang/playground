@@ -20,15 +20,25 @@ import Foundation
 /// Authoritative history always comes from the snapshot — the draft is an
 /// overlay that is discarded on every reconcile (turn end, resync).
 ///
-/// The draft is an ORDERED segment list (WebUI transcript blocks):
-/// reasoning, text and tool cards interleave in arrival order, so the
-/// live turn lays out exactly like the rebuilt history — thinking stays
-/// where it happened instead of piling up at the top of the turn.
+/// The draft keeps the full arrival order. The compact view projects only
+/// user-facing text, tool deliverables, and outcomes that need attention.
 struct DraftTurn: Sendable {
     var turnIndex: Int?
     var requestId: String?
 
     private(set) var segments: [DraftSegment] = []
+    private(set) var toolModels: [String: ToolRenderModel] = [:]
+
+    func visibleSegments(showingProcess: Bool) -> [DraftSegment] {
+        segments.filter { segment in
+            switch segment {
+            case let .text(text): !text.text.isEmpty
+            case let .reasoning(reasoning): showingProcess && !reasoning.text.isEmpty
+            case let .tool(tool):
+                showingProcess || toolModels[tool.id]?.isVisibleDuringWork == true
+            }
+        }
+    }
 
     /// Raw argument deltas not yet matched to a tool.prepared (keyed by
     /// the model's tool_index, which is only request-local).
@@ -170,10 +180,14 @@ struct DraftTurn: Sendable {
     /// order.
     mutating func upsertTool(_ tool: ToolCallState) {
         if let index = toolIndex(of: tool.id) {
+            if case let .tool(previous) = segments[index], previous == tool {
+                return
+            }
             segments[index] = .tool(tool)
         } else {
             segments.append(.tool(tool))
         }
+        toolModels[tool.id] = ToolRenderModel(live: tool)
     }
 
     func tool(callId: String) -> ToolCallState? {
@@ -224,8 +238,8 @@ enum DraftSegment: Identifiable, Sendable {
     }
 }
 
-/// Live reasoning block: `live` drives the thinking pulse/tail preview;
-/// `durationMs` is stamped at seal time (the "thought for Ns" header).
+/// The optional reasoning disclosure uses the live flag and the duration
+/// stamped at seal time. No reasoning excerpts are shown by default.
 struct DraftReasoning: Identifiable, Sendable {
     let id = UUID()
     var text = ""
@@ -260,7 +274,14 @@ struct ToolCallState: Identifiable, Sendable, Equatable {
     var artifacts: [ContentPart.Artifact] = []
 
     enum Status: Sendable {
-        case prepared, running, success, error, timeout, cancelled, unknown
+        case prepared, scheduled, running, awaitingResult, success, error, timeout, cancelled, unknown
+
+        var isTerminal: Bool {
+            switch self {
+            case .prepared, .scheduled, .running, .awaitingResult: false
+            case .success, .error, .timeout, .cancelled, .unknown: true
+            }
+        }
     }
 }
 
@@ -272,6 +293,23 @@ enum SessionConnection: Equatable, Sendable {
     /// Server is shutting down (server.draining) — do not reconnect.
     case drained
     case offline(attempt: Int)
+}
+
+/// The activity line describes observed runtime state, not model reasoning or
+/// the durable tool-start audit records written ahead of a parallel batch.
+enum LiveTurnActivity: Equatable {
+    struct Execution: Equatable {
+        let callId: String
+        let name: String
+        let target: String?
+        let startedAt: Date
+    }
+
+    case synchronizing, disconnected, preparing, callingModel, compacting, coordinatingTools, working, stopping
+    case awaitingApproval(approvalId: String?, target: String?)
+    case awaitingAnswer(questionId: String, text: String)
+    case retrying(rateLimited: Bool, retryAt: Date?)
+    case executing(Execution, additional: Int)
 }
 
 // MARK: - Resolved-request receipt
@@ -379,15 +417,17 @@ final class SessionStore {
 
     func setProcessExpanded(runId: String, expanded: Bool) {
         processState.setExpanded(runId: runId, expanded: expanded)
-        projectedRows = transcript.projectedRows(expandedRuns: processState.expandedRuns)
+        updateProjectedRows()
     }
 
-    func revealTool(_ request: ToolRevealRequest) {
+    @discardableResult
+    func revealTool(callId: String, runId: String? = nil) -> TranscriptModel.ToolLocation? {
+        guard let location = transcript.toolLocation(callId: callId, runId: runId) else { return nil }
         holdCurrentProcessOpen()
-        guard let callId = request.callId,
-              let run = transcript.toolLocation(callId: callId)?.processRunId
-        else { return }
-        setProcessExpanded(runId: run, expanded: true)
+        if let run = location.processRunId {
+            setProcessExpanded(runId: run, expanded: true)
+        }
+        return location
     }
 
     /// Batch canonical snapshots and turn-start render inputs into one build.
@@ -403,11 +443,70 @@ final class SessionStore {
     /// Retain the key only when the outcome is unknown and the exact request is retried.
     private var uncertainPrompt: (text: String, key: String)?
     private(set) var draft: DraftTurn?
+    /// The terminal event can arrive before the canonical history. Show its
+    /// review after the retained draft until a snapshot replaces both.
+    private(set) var closingReview: TurnSummary?
+    private(set) var showsLiveProcess = false
     private(set) var pendingApprovals: [ApprovalRequestedPayload] = []
     private(set) var pendingQuestions: [PendingRequest.Question] = []
 
     var pendingRequestCount: Int {
         pendingApprovals.count + pendingQuestions.count
+    }
+
+    private var livePhase: RunPhaseChangedPayload.RunPhase?
+    private var liveRetry: LiveTurnActivity?
+    private var executingTools: [LiveTurnActivity.Execution] = []
+
+    var liveActivity: LiveTurnActivity? {
+        guard isBusy else { return nil }
+        if connection == .drained {
+            return .disconnected
+        }
+        if connection != .live {
+            return .synchronizing
+        }
+        if state == .cancelling {
+            return .stopping
+        }
+        if let approval = pendingApprovals.first {
+            return .awaitingApproval(approvalId: approval.approvalId, target: approval.target ?? approval.toolName)
+        }
+        if let question = pendingQuestions.first {
+            return .awaitingAnswer(questionId: question.id, text: question.text)
+        }
+        if state == .awaitingApproval {
+            return .awaitingApproval(approvalId: nil, target: nil)
+        }
+        if let liveRetry {
+            return liveRetry
+        }
+        if let first = executingTools.first {
+            return .executing(first, additional: executingTools.count - 1)
+        }
+        switch livePhase {
+        case .preparing: return .preparing
+        case .callingModel: return .callingModel
+        case .compacting: return .compacting
+        case .executingTools: return .coordinatingTools
+        case .awaitingApproval, .unknown: return .working
+        case nil: return .synchronizing // snapshots do not contain transient phase or worker state
+        }
+    }
+
+    func setLiveProcessVisible(_ visible: Bool) {
+        guard showsLiveProcess != visible else { return }
+        showsLiveProcess = visible
+        if visible {
+            holdCurrentProcessOpen()
+        }
+        updateProjectedRows()
+    }
+
+    private func resetLiveActivity() {
+        livePhase = nil
+        liveRetry = nil
+        executingTools.removeAll()
     }
 
     /// Folded outcome records of resolved pending cards (WebUI
@@ -452,7 +551,14 @@ final class SessionStore {
     private(set) var contextWindow: Int?
     private(set) var window: ContextWindow?
     private(set) var turnCount = 0
-    private(set) var pendingSteers: [String] = []
+    private(set) var turnId: String?
+    private(set) var pendingPrompts: [QueuedPrompt] = []
+    /// Independent of the stream cursor: a snapshot can already include
+    /// a queue mutation that is still ahead of its transcript watermark.
+    private var queueRevision: UInt64?
+    /// A REST acknowledgement can precede the corresponding SSE mutation.
+    private var acknowledgedQueueRevision: UInt64 = 0
+    private(set) var withdrawingPrompts: Set<String> = []
     private(set) var notices: [String] = []
     private static let maxNotices = 10
     private(set) var lastError: String?
@@ -548,12 +654,21 @@ final class SessionStore {
     }
 
     private func rebuildTranscript() {
+        let summaries = closingReview?.runId.map { run in
+            turnSummaries.filter { $0.runId != run }
+        } ?? turnSummaries
         transcript = TranscriptModel.build(
-            messages: messages, midTurn: isBusy, turnSummaries: turnSummaries,
+            messages: messages, midTurn: isBusy, turnSummaries: summaries,
             turnClosures: turnClosures, activeRunId: activeRunId,
         )
         processState.reconcile(eligibleRuns: Set(transcript.processes.keys))
-        projectedRows = transcript.projectedRows(expandedRuns: processState.expandedRuns)
+        updateProjectedRows()
+    }
+
+    private func updateProjectedRows() {
+        projectedRows = transcript.projectedRows(
+            expandedRuns: processState.expandedRuns, showsLiveProcess: showsLiveProcess,
+        )
     }
 
     var occupancyFraction: Double? {
@@ -666,13 +781,34 @@ final class SessionStore {
     }
 
     var canSendDraft: Bool {
-        acceptsPrompt && !sendingPrompt
+        acceptsPrompt && !sendingPrompt && !requestingStop
             && !composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var canStopTurn: Bool {
         !stopped && !readOnly && !requestingStop && connection != .drained
             && (state == .running || state == .awaitingApproval)
+            && (turnId != nil || (hasLoaded && queueRevision == nil && !reconcileNeeded))
+    }
+
+    var canStopAndClearQueue: Bool {
+        !stopped && !readOnly && !requestingStop && !sendingPrompt && connection != .drained
+            && queueRevision != nil && turnId != nil && mayHaveQueuedPrompts
+            && (isBusy || state == .idle)
+    }
+
+    var needsStopChoice: Bool {
+        sendingPrompt || mayHaveQueuedPrompts
+    }
+
+    private var mayHaveQueuedPrompts: Bool {
+        !pendingPrompts.isEmpty || acknowledgedQueueRevision > (queueRevision ?? 0)
+            || uncertainPrompt != nil || (isBusy && queueRevision != nil && connection != .live)
+    }
+
+    func canWithdraw(_ prompt: QueuedPrompt) -> Bool {
+        !stopped && !readOnly && !requestingStop && connection != .drained && queueRevision != nil
+            && !withdrawingPrompts.contains(prompt.id) && pendingPrompts.contains { $0.id == prompt.id }
     }
 
     /// Claim the draft synchronously before starting a request. The store owns
@@ -694,9 +830,12 @@ final class SessionStore {
         uncertainPrompt = nil
         return Task { [self] in
             do {
-                try await api.sendPrompt(sessionId, prompt: trimmed, idempotencyKey: key)
-                // No optimistic append: idle → turn.started carries the prompt;
-                // busy → steer.queued carries it. Both arrive within ms.
+                let response = try await api.sendPrompt(sessionId, prompt: trimmed, idempotencyKey: key)
+                if let revision = response.queueRevision {
+                    acknowledgedQueueRevision = max(acknowledgedQueueRevision, revision)
+                }
+                // Only the event stream or a snapshot determines which messages
+                // are still pending; the acknowledgement is not a queue update.
                 onTurnActivity?()
             } catch {
                 // A transport error, malformed success response or server error
@@ -720,18 +859,83 @@ final class SessionStore {
         guard case let LoomAPIError.http(_, code, _) = error else { return false }
         // These are rejected before a prompt can be accepted by the service.
         return ["invalid_input", "unauthenticated", "session_archived", "session_closed",
-                "rate_limited", "too_large", "not_found"].contains(code)
+                "prompt_queue_full", "rate_limited", "too_large", "not_found"].contains(code)
     }
 
-    func cancel() async {
-        guard canStopTurn else { return }
+    /// The caller captures the displayed turn before opening a menu or
+    /// starting a task. Never retarget a delayed action to a newer turn.
+    func stopTurn(expectedTurnId: String?, clearQueue: Bool) async {
+        guard !stopped, !readOnly, !requestingStop, connection != .drained else { return }
+        guard expectedTurnId == turnId else {
+            addNotice("The turn changed. No stop or queue clear was sent.")
+            return
+        }
+        if clearQueue {
+            guard canStopAndClearQueue else { return }
+        } else if expectedTurnId == nil {
+            guard canStopTurn, queueRevision == nil else { return }
+        }
         requestingStop = true
         defer { requestingStop = false }
         do {
-            try await api.cancel(sessionId)
+            let result: StopTurnResponse = if let expectedTurnId {
+                try await api.stopTurn(sessionId, turnId: expectedTurnId, clearQueue: clearQueue)
+            } else {
+                // Older servers can stop, but never pretend they can clear.
+                try await api.cancel(sessionId)
+            }
+            if let expectedTurnId, expectedTurnId == turnId, isBusy, result.status == .cancelling {
+                state = .cancelling
+            }
+            let cleared = result.clearedIds ?? []
+            acknowledgeRemoval(cleared)
+            if clearQueue {
+                switch cleared.count {
+                case 0: addNotice("No queued messages remained to clear.")
+                case 1: addNotice("Cleared 1 queued message.")
+                default: addNotice("Cleared \(cleared.count) queued messages.")
+                }
+            } else if !pendingPrompts.isEmpty {
+                addNotice("Queued messages were kept and can start another turn.")
+            }
+            if connection != .live {
+                await refresh()
+            }
+        } catch LoomAPIError.http(_, "turn_changed", _) {
+            addNotice("The turn changed before the request arrived. No stop or queue clear was applied.")
+            await refresh()
         } catch {
-            lastError = error.localizedDescription
+            lastError = "Stop not confirmed.\n\(error.localizedDescription)"
+            await refresh()
         }
+    }
+
+    func withdrawQueuedPrompt(_ prompt: QueuedPrompt) async {
+        guard canWithdraw(prompt) else { return }
+        withdrawingPrompts.insert(prompt.id)
+        defer { withdrawingPrompts.remove(prompt.id) }
+        do {
+            try await api.withdrawQueuedPrompt(sessionId, promptId: prompt.id)
+            acknowledgeRemoval([prompt.id])
+        } catch LoomAPIError.http(_, "prompt_not_pending", _) {
+            // It was claimed or removed elsewhere. Do not imply that this
+            // client withdrew it or put a copy back into the composer.
+            acknowledgeRemoval([prompt.id])
+            addNotice("This message is no longer queued. It may already have been sent.")
+            await refresh()
+        } catch {
+            lastError = "Withdrawal not confirmed.\n\(error.localizedDescription)"
+            await refresh()
+        }
+    }
+
+    private func acknowledgeRemoval(_ ids: [String]) {
+        let ids = Set(ids)
+        guard pendingPrompts.contains(where: { ids.contains($0.id) }) else { return }
+        pendingPrompts.removeAll { ids.contains($0.id) }
+        // Invalidate only in-flight snapshots, not the queue revision. Queue
+        // events still arrive in sequence, including changes from other clients.
+        projectionRevision += 1
     }
 
     func requestCompaction() async {
@@ -1065,6 +1269,10 @@ final class SessionStore {
                     return result
                 }
                 snap = try await api.snapshot(sessionId)
+                if let result = invalidation() {
+                    return result
+                }
+                resetCursorOnSnapshot = true
             }
             if let result = invalidation() {
                 return result
@@ -1109,6 +1317,12 @@ final class SessionStore {
         // Assigning these separately triggers three full transcript builds.
         // Commit the snapshot's render inputs together, then build once.
         applyingSnapshot = true
+        resetLiveActivity()
+        if !Self.isBusy(snap.state) || resetCursorOnSnapshot || turnId != snap.turnId
+            || (activeRunId != nil && snap.runId != nil && activeRunId != snap.runId)
+        {
+            showsLiveProcess = false
+        }
         state = snap.state
         modelName = snap.modelName
         providerName = snap.providerName ?? ""
@@ -1117,6 +1331,7 @@ final class SessionStore {
         // preference, so without this the composer capsule always fell back to
         // the "default" label while the session actually ran the seeded dial.
         reasoningEffort = snap.reasoningEffort.flatMap { $0.isEmpty ? nil : $0 } ?? "default"
+        closingReview = nil
         turnSummaries = snap.turnSummaries ?? []
         turnClosures = snap.turnClosures ?? []
         let snapshotRuns = Set(turnClosures.compactMap(\.runId))
@@ -1153,7 +1368,20 @@ final class SessionStore {
         window = snap.window
         contextWindow = snap.window?.effective ?? snap.contextWindow
         turnCount = snap.turnCount
-        pendingSteers = snap.pendingSteers ?? []
+        turnId = snap.turnId.flatMap { $0.isEmpty ? nil : $0 }
+        if resetCursorOnSnapshot || snap.queueRevision == nil {
+            acknowledgedQueueRevision = 0
+        }
+        if let revision = snap.queueRevision {
+            if resetCursorOnSnapshot || queueRevision.map({ revision >= $0 }) != false {
+                pendingPrompts = snap.pendingPrompts ?? []
+                queueRevision = revision
+            }
+        } else {
+            queueRevision = nil
+            pendingPrompts = Self.legacyQueue(snap.pendingSteers, followup: false)
+                + Self.legacyQueue(snap.pendingFollowups, followup: true)
+        }
         if let failure = snap.lastError?.message, !failure.isEmpty {
             // The server may retain a request's cancellation text in last_error.
             // A run.cancelled event is authoritative: never turn that user action into a failure.
@@ -1241,6 +1469,12 @@ final class SessionStore {
                 // snapshot must not be invalidated again after consumption ends.
                 backoffNs = 1_000_000_000
             case .interrupted:
+                // A new subscription may not replay the original worker start.
+                // Never continue advertising a command on stale evidence.
+                for execution in executingTools {
+                    draft?.updateTool(callId: execution.callId, name: execution.name) { $0.status = .scheduled }
+                }
+                resetLiveActivity()
                 reconnectAttempt += 1
                 connection = .offline(attempt: reconnectAttempt)
                 let sleepNs = UInt64(Double(backoffNs) * Double.random(in: 0.75 ... 1.25))
@@ -1540,15 +1774,18 @@ final class SessionStore {
             !(isBusy && activeRunId == id)
                 && (finishedRuns.contains(id) || turnClosures.contains { $0.runId == id })
         } ?? false
+        let finish = event.kind == .turnFinished ? tryDecode(TurnFinishedPayload.self, from: event) : nil
         if event.kind == .turnFinished {
             // Snapshot/live overlap must not seal or reconcile another turn's draft.
             if alreadyFinished {
-                if let run,
-                   let closure = tryDecode(TurnFinishedPayload.self, from: event)?.closure,
+                if let run, let closure = finish?.closure,
                    closure.runId == run, retainTurnClosure(closure)
                 {
                     rebuildTranscript()
                 }
+                return
+            }
+            if let expected = finish?.turnId, let turnId, expected != turnId {
                 return
             }
             if let activeRunId, let run, activeRunId != run {
@@ -1558,10 +1795,17 @@ final class SessionStore {
                 return
             }
         }
+        if event.kind == .toolActivity {
+            guard isBusy, run != nil else { return }
+            if let turn = event.turn, turn > 0, turnCount > 0, turn != turnCount {
+                return
+            }
+        }
         switch event.kind {
         case .modelRequestStarted, .modelTextDelta, .modelReasoningDelta, .modelToolCallDelta,
              .modelResponseCompleted, .modelRequestFailed, .modelRequestRetrying,
-             .toolPrepared, .toolStarted, .toolCompleted, .toolProgress, .runPhaseChanged:
+             .toolPrepared, .toolStarted, .toolActivity, .toolCompleted, .toolProgress, .runPhaseChanged,
+             .approvalRequested, .questionAsked:
             if let run {
                 guard !alreadyFinished, run != previousStartRunId,
                       activeRunId == nil || activeRunId == run else { return }
@@ -1570,7 +1814,7 @@ final class SessionStore {
                     processState.observeRun(run)
                 }
             }
-        case .runCancelled, .runCancelRequested:
+        case .runCancelled, .runCancelRequested, .runtimeFatal:
             if alreadyFinished || (run != nil && activeRunId != nil && run != activeRunId)
                 || (run != nil && run == previousStartRunId)
             {
@@ -1589,7 +1833,7 @@ final class SessionStore {
         case .turnStarted, .modelRequestStarted, .modelResponseCompleted,
              .toolPrepared, .toolStarted, .toolCompleted,
              .approvalRequested, .approvalResolved, .questionAsked, .questionAnswered,
-             .contextCompacted, .modelRequestFailed, .runCancelRequested, .turnFinished,
+             .contextCompacted, .modelRequestFailed, .modelRequestRetrying, .runCancelRequested, .turnFinished,
              .subagentStarted, .subagentFinished, .budgetUpdated:
             activityGeneration += 1
         default:
@@ -1601,11 +1845,24 @@ final class SessionStore {
             previousStartRunId = run
             activeRunId = nil
             processState.beginRun(nil)
+            resetLiveActivity()
+            showsLiveProcess = false
+            livePhase = .preparing
             turnFeedback = nil
             dismissedTurnFailure = nil
             applyingSnapshot = true
             state = .running
-            pendingSteers = []
+            turnId = payload?.turnId
+            turnCount = payload?.turnIndex ?? event.turn ?? turnCount
+            if queueRevision == nil {
+                let relayedSteers = pendingPrompts.contains { !$0.waitsForNextTurn }
+                pendingPrompts.removeAll { !$0.waitsForNextTurn }
+                if !relayedSteers, let prompt = payload?.prompt,
+                   pendingPrompts.first?.text == prompt
+                {
+                    pendingPrompts.removeFirst()
+                }
+            }
             // The previous turn's resolved-card receipts end their
             // life here: its persisted history (the ask_user tool
             // block) now carries the narrative (WebUI receipts are
@@ -1620,18 +1877,22 @@ final class SessionStore {
                 ))
             }
             draft = DraftTurn(turnIndex: payload?.turnIndex)
+            closingReview = nil
             applyingSnapshot = false
             rebuildTranscript()
 
         case .runPhaseChanged:
-            let payload = tryDecode(RunPhaseChangedPayload.self, from: event)
-            switch payload?.phase {
-            case .awaitingApproval: state = .awaitingApproval
-            case .none, .unknown: break
-            default: state = .running
+            guard state != .cancelling, let phase = tryDecode(RunPhaseChangedPayload.self, from: event)?.phase,
+                  phase != .unknown else { return }
+            livePhase = phase
+            if phase != .callingModel {
+                liveRetry = nil
             }
+            state = phase == .awaitingApproval ? .awaitingApproval : .running
 
         case .modelRequestStarted:
+            livePhase = .callingModel
+            liveRetry = nil
             let payload = tryDecode(ModelRequestStartedPayload.self, from: event)
             if draft == nil {
                 draft = DraftTurn()
@@ -1643,18 +1904,21 @@ final class SessionStore {
 
         case .modelTextDelta:
             if let payload = tryDecode(ModelDeltaPayload.self, from: event) {
+                observeModelOutput()
                 deltaBuffer.append(.text(payload.delta))
                 scheduleDeltaFlush()
             }
 
         case .modelReasoningDelta:
             if let payload = tryDecode(ModelDeltaPayload.self, from: event) {
+                observeModelOutput()
                 deltaBuffer.append(.reasoning(payload.delta))
                 scheduleDeltaFlush()
             }
 
         case .modelToolCallDelta:
             if let payload = tryDecode(ModelToolCallDeltaPayload.self, from: event) {
+                observeModelOutput()
                 deltaBuffer.append(.toolArgs(
                     index: payload.toolIndex,
                     name: payload.toolName,
@@ -1665,6 +1929,8 @@ final class SessionStore {
             }
 
         case .modelResponseCompleted:
+            livePhase = .unknown // response committed; the next phase is not known yet
+            liveRetry = nil
             let payload = tryDecode(ModelResponseCompletedPayload.self, from: event)
             if draft == nil {
                 draft = DraftTurn()
@@ -1688,11 +1954,22 @@ final class SessionStore {
 
         case .toolStarted:
             if let payload = tryDecode(ToolStartedPayload.self, from: event) {
-                updateTool(payload.callId, name: payload.toolName) { $0.status = .running }
+                updateTool(payload.callId, name: payload.toolName) {
+                    if $0.status == .prepared {
+                        $0.status = .scheduled
+                    }
+                }
+            }
+
+        case .toolActivity:
+            if let payload = tryDecode(ToolActivityPayload.self, from: event), !payload.callId.isEmpty {
+                applyToolActivity(payload, at: event.time)
             }
 
         case .toolCompleted:
             if let payload = tryDecode(ToolCompletedPayload.self, from: event) {
+                // A durable completion also closes activity if its transient end frame was lost.
+                executingTools.removeAll { $0.callId == payload.callId }
                 updateTool(payload.callId, name: payload.toolName) { tool in
                     tool.status = ToolCallState.Status(from: payload.status)
                     tool.durationMs = payload.durationMs
@@ -1708,7 +1985,9 @@ final class SessionStore {
                !pendingApprovals.contains(where: { $0.approvalId == payload.approvalId })
             {
                 pendingApprovals.append(payload)
-                state = .awaitingApproval
+                if state != .cancelling {
+                    state = .awaitingApproval
+                }
                 onTurnActivity?()
             }
 
@@ -1807,18 +2086,43 @@ final class SessionStore {
             }
 
         case .steerQueued:
-            if let payload = tryDecode(SteerQueuedPayload.self, from: event) {
-                pendingSteers.append(payload.text)
+            guard let payload = tryDecode(SteerQueuedPayload.self, from: event) else {
+                requestResync(epoch: loopEpoch)
+                return
             }
+            if let id = payload.id, let revision = payload.revision {
+                guard advanceQueueRevision(to: revision) else { return }
+                guard !pendingPrompts.contains(where: { $0.id == id }) else { return }
+                insertQueuedPrompt(QueuedPrompt(id: id, text: payload.text, followup: payload.queue == "followup"))
+            } else if queueRevision == nil {
+                insertQueuedPrompt(QueuedPrompt(id: "legacy-event-\(event.sequence)", text: payload.text, followup: payload.queue == "followup"))
+            }
+
+        case .steerDequeued:
+            guard let payload = tryDecode(SteerDequeuedPayload.self, from: event) else {
+                requestResync(epoch: loopEpoch)
+                return
+            }
+            guard advanceQueueRevision(to: payload.revision) else { return }
+            let ids = Set(payload.ids)
+            pendingPrompts.removeAll { ids.contains($0.id) }
 
         case .steerInjected:
             if let payload = tryDecode(SteerInjectedPayload.self, from: event) {
-                if let index = pendingSteers.firstIndex(of: payload.text) {
-                    pendingSteers.remove(at: index)
+                if queueRevision == nil,
+                   let index = pendingPrompts.firstIndex(where: { !$0.waitsForNextTurn && $0.text == payload.text })
+                {
+                    pendingPrompts.remove(at: index)
+                }
+                let id = payload.messageId ?? "local-\(event.sequence)"
+                guard !messages.contains(where: { $0.id == id }) else { return }
+                var metadata = ["kind": "steer"]
+                if let run {
+                    metadata["run_id"] = run
                 }
                 messages.append(Message(
-                    id: "local-\(event.sequence)", role: .user,
-                    status: .final, parts: [.text(payload.text)], createdAt: nil,
+                    id: id, role: .user, status: .final, parts: [.text(payload.text)],
+                    createdAt: event.time, metadata: metadata,
                 ))
             }
 
@@ -1832,15 +2136,31 @@ final class SessionStore {
                 updateTool(payload.callId, name: "subagent") { $0.subagentOutcome = payload.outcome }
             }
 
-        case .subagentProgress, .toolProgress, .modelRequestRetrying:
+        case .subagentProgress, .toolProgress:
             break // progress ticks: not rendered (yet)
 
+        case .modelRequestRetrying:
+            if let retry = tryDecode(ModelRetryPayload.self, from: event) {
+                let now = Date()
+                let retryAt = retry.waitMs.map {
+                    min(event.time ?? now, now).addingTimeInterval(Double(max(0, $0)) / 1000)
+                }
+                liveRetry = .retrying(rateLimited: retry.code == "rate_limited", retryAt: retryAt)
+            }
+
         case .modelRequestFailed:
+            livePhase = .unknown
+            liveRetry = nil
             // A request can fail before forced compaction and a retry in the
             // same turn. Only turn.finished closes the turn's activity.
             draft?.sealAll()
 
         case .runCancelRequested:
+            if let expected = tryDecode(RunCancelRequestedPayload.self, from: event)?.turnId,
+               let turnId, expected != turnId
+            {
+                return
+            }
             state = .cancelling
 
         case .turnFinished:
@@ -1848,10 +2168,20 @@ final class SessionStore {
             // Only this final boundary warrants a snapshot; do not spawn a task
             // that can finish after a newer turn.started and erase its draft.
             draft?.sealAll()
+            resetLiveActivity()
+            if finish?.cancelled == true {
+                turnFeedback = .cancelled
+            } else if turnFeedback == nil, let error = finish?.error, !error.isEmpty {
+                setTurnFailure(error)
+            }
             if let run {
-                if let closure = tryDecode(TurnFinishedPayload.self, from: event)?.closure,
-                   closure.runId == run
-                {
+                if let changes = finish?.changes, !changes.isEmpty {
+                    closingReview = TurnSummary(
+                        runId: run, turn: event.turn ?? turnCount, cancelled: turnFeedback == .cancelled,
+                        failed: !(finish?.error ?? "").isEmpty, changes: changes,
+                    )
+                }
+                if let closure = finish?.closure, closure.runId == run {
                     retainTurnClosure(closure)
                 }
                 finishedRuns.removeAll { $0 == run }
@@ -1877,6 +2207,7 @@ final class SessionStore {
             break // turn.finished follows with the final canonical projection
 
         case .sessionClosed:
+            resetLiveActivity()
             state = .closed
 
         case .sessionTitled:
@@ -1904,6 +2235,66 @@ final class SessionStore {
         case .sessionOpened, .unknown:
             break
         }
+    }
+
+    private func observeModelOutput() {
+        // A retry of the same request does not emit another request_started.
+        if liveRetry != nil {
+            liveRetry = nil
+        }
+        if livePhase != .callingModel {
+            livePhase = .callingModel
+        }
+    }
+
+    private func applyToolActivity(_ activity: ToolActivityPayload, at time: Date?) {
+        let current = draft?.tool(callId: activity.callId)
+        if activity.running {
+            guard current?.status.isTerminal != true, current?.status != .awaitingResult,
+                  !executingTools.contains(where: { $0.callId == activity.callId }) else { return }
+            let now = Date()
+            executingTools.append(LiveTurnActivity.Execution(
+                callId: activity.callId, name: activity.toolName, target: current?.target,
+                startedAt: min(time ?? now, now),
+            ))
+            livePhase = .executingTools
+            liveRetry = nil
+            updateTool(activity.callId, name: activity.toolName) { $0.status = .running }
+        } else {
+            executingTools.removeAll { $0.callId == activity.callId }
+            if livePhase == nil {
+                livePhase = .executingTools
+            }
+            if let current, !current.status.isTerminal {
+                draft?.updateTool(callId: activity.callId, name: activity.toolName) { $0.status = .awaitingResult }
+            }
+        }
+    }
+
+    // MARK: Queue projection
+
+    private static func legacyQueue(_ texts: [String]?, followup: Bool) -> [QueuedPrompt] {
+        (texts ?? []).enumerated().map { index, text in
+            QueuedPrompt(id: "legacy-\(followup)-\(index)", text: text, followup: followup)
+        }
+    }
+
+    private func insertQueuedPrompt(_ prompt: QueuedPrompt) {
+        // Match the server's delivery order (next-step first, then FIFO
+        // followups), including across a reconnect to a snapshot.
+        let insertAt = prompt.waitsForNextTurn ? nil : pendingPrompts.firstIndex(where: \.waitsForNextTurn)
+        pendingPrompts.insert(prompt, at: insertAt ?? pendingPrompts.endIndex)
+    }
+
+    private func advanceQueueRevision(to revision: UInt64) -> Bool {
+        let previous = queueRevision ?? 0
+        guard revision > previous else { return false }
+        guard revision - previous == 1 else {
+            requestResync(epoch: loopEpoch)
+            return false
+        }
+        queueRevision = revision
+        return true
     }
 
     // MARK: Draft helpers

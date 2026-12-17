@@ -212,6 +212,14 @@ func (p ContentPart) Validate() error {
 // could reclaim them, leaving dead pointers in the transcript.
 const MetadataCompactedArtifacts = "compacted_artifacts"
 
+// QueuedPrompt is a text-only user message awaiting delivery. Steers go into
+// the next model request; followups wait for the next turn.
+type QueuedPrompt struct {
+	ID       MessageID `json:"id"`
+	Text     string    `json:"text"`
+	Followup bool      `json:"followup,omitzero"`
+}
+
 // Message represents a single message in a conversation.
 type Message struct {
 	ID        MessageID         `json:"id"`

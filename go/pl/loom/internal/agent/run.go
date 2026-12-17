@@ -1232,16 +1232,19 @@ type SectionedPromptBuilder interface {
 // goroutine: it owns l.Run exclusively (see Run's concurrency contract)
 // and all unexported bookkeeping fields; none of them carry locks.
 type Loop struct {
-	Run          *Run
-	Model        domain.Model
-	ModelName    string
-	Store        domain.SessionStore
-	Approver     domain.Approver
-	Policy       Policy
-	Registry     *ToolRegistry
-	Logger       *slog.Logger
-	StreamHooks  StreamHooks
-	SystemPrompt PromptBuilder
+	Run         *Run
+	Model       domain.Model
+	ModelName   string
+	Store       domain.SessionStore
+	Approver    domain.Approver
+	Policy      Policy
+	Registry    *ToolRegistry
+	Logger      *slog.Logger
+	StreamHooks StreamHooks
+	// OnToolActivity brackets actual Execute calls, not the preceding durable
+	// execution intent. It may be called concurrently by parallel workers.
+	OnToolActivity func(id domain.ToolCallID, name string, running bool)
+	SystemPrompt   PromptBuilder
 	// Artifacts externalizes compacted tool outputs; nil disables masking.
 	Artifacts domain.ArtifactStore
 	// Condenser configures context compaction; the zero value applies
@@ -1279,10 +1282,10 @@ type Loop struct {
 	// PlanCell receives update_task plan snapshots; the loop drains it after each
 	// tool batch and replaces the run's plan. Nil disables plan tracking.
 	PlanCell *PlanCell
-	// SteerCell receives user messages submitted while the turn is busy; the
-	// loop drains it in prepare (before every model call) and appends them as
-	// regular user messages. Nil disables steering.
-	SteerCell *SteerCell
+	// ClaimSteers takes queued steers at a transcript-safe boundary. The
+	// controller serializes the claim with queue updates and cancellation;
+	// the loop owns only the resulting user messages. Nil disables steering.
+	ClaimSteers func(context.Context) []domain.QueuedPrompt
 	// CostInputUSDPerMTok / CostOutputUSDPerMTok price metered token usage
 	// into Usage.CostUSD so the max_estimated_cost_usd budget dimension can
 	// fire. Zero disables cost accounting. CostCacheReadUSDPerMTok /
@@ -1563,8 +1566,7 @@ func (l *Loop) Execute(ctx context.Context) (execErr error) {
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			l.terminate(ctx, domain.OutcomeCancelled)
-			return err
+			return l.cancelRun(ctx, err)
 		}
 
 		if l.Run.State.Phase == domain.PhasePreparing {
@@ -1622,6 +1624,9 @@ func (l *Loop) Execute(ctx context.Context) (execErr error) {
 		}
 
 		if err := l.flushEvents(ctx); err != nil {
+			if cancelErr := ctx.Err(); cancelErr != nil && errors.Is(err, cancelErr) {
+				return l.cancelRun(ctx, cancelErr)
+			}
 			l.terminate(ctx, domain.OutcomeFailed)
 			return err
 		}
@@ -1636,7 +1641,7 @@ func (l *Loop) prepare(ctx context.Context) error {
 		return err
 	}
 	l.Run.IncrementTurn()
-	l.drainSteer()
+	l.drainSteer(ctx)
 	// Notices must not be appended between an assistant tool-call message
 	// and its routing/results: a trailing note would make the
 	// call-routing readers miss the calls (they scan for the most recent
@@ -1656,15 +1661,16 @@ func (l *Loop) prepare(ctx context.Context) error {
 // recorded and before the next model call (the same guarantee the budget
 // notice below relies on). Each message becomes a durable
 // EventUserMessageAdded on the next flush.
-func (l *Loop) drainSteer() {
-	if l.SteerCell == nil {
+func (l *Loop) drainSteer(ctx context.Context) {
+	if l.ClaimSteers == nil {
 		return
 	}
-	for _, text := range l.SteerCell.Take() {
+	for _, prompt := range l.ClaimSteers(ctx) {
 		l.Run.AddUserMessage(domain.Message{
-			ID:        domain.NewMessageID(),
+			ID:        prompt.ID,
 			Role:      domain.RoleUser,
-			Parts:     []domain.ContentPart{{Kind: domain.PartText, Text: text}},
+			Parts:     []domain.ContentPart{{Kind: domain.PartText, Text: prompt.Text}},
+			Metadata:  map[string]string{"kind": "steer"},
 			CreatedAt: l.Run.Clock.Now(),
 		})
 	}
@@ -2590,7 +2596,7 @@ func (l *Loop) terminateRunaway(ctx context.Context, reason string) error {
 	if l.Logger != nil {
 		l.Logger.Warn("terminating runaway run", "reason", reason)
 	}
-	l.closeUnresolvedCalls(ctx, reason+"; the call was not executed")
+	l.closeUnresolvedCalls(ctx, domain.ToolStatusError, "interrupted", reason+"; the call was not executed")
 	l.terminate(ctx, domain.OutcomeFailed)
 	return errors.New(reason)
 }
@@ -2639,11 +2645,8 @@ func (l *Loop) awaitApproval(ctx context.Context) error {
 				"call_id": tc.ID.String(), "description": prepared.ApprovalDesc,
 			})
 		}
-		if l.Store != nil {
-			if err := l.flushEvents(ctx); err != nil {
-				l.terminate(ctx, domain.OutcomeFailed)
-				return err
-			}
+		if err := l.flushEvents(ctx); err != nil {
+			return l.abortToolBatch(ctx, err)
 		}
 		decision, err := l.Approver.RequestApproval(ctx, domain.ApprovalRequest{
 			ID:          approvalEvent.ID,
@@ -2651,12 +2654,10 @@ func (l *Loop) awaitApproval(ctx context.Context) error {
 			Description: prepared.ApprovalDesc,
 		})
 		if err != nil {
-			// Close every call that never reached a decision before failing the
-			// run: providers reject replayed transcripts containing tool calls
-			// without results, so an approval error must not strand them.
-			l.closeUnresolvedCalls(ctx, fmt.Sprintf("approval request failed before execution (%v); the call was not executed", err))
-			l.terminate(ctx, domain.OutcomeFailed)
-			return fmt.Errorf("request approval for %s: %w", tc.ID, err)
+			return l.abortToolBatch(ctx, fmt.Errorf("request approval for %s: %w", tc.ID, err))
+		}
+		if err := ctx.Err(); err != nil {
+			return l.cancelRun(ctx, err)
 		}
 		l.Run.appendEvent(domain.EventPermissionResolved, permissionResolvedPayload{
 			ApprovalID: approvalEvent.ID,
@@ -2720,6 +2721,9 @@ type preparedExec struct {
 func (l *Loop) executeTools(ctx context.Context) error {
 	var batch []preparedExec
 	for _, tc := range lastToolCalls(l.Run.Messages) {
+		if err := ctx.Err(); err != nil {
+			return l.cancelRun(ctx, err)
+		}
 		// Do not replay tool executions that already produced a result.
 		if l.isToolResultRecorded(tc.ID) {
 			continue
@@ -2763,6 +2767,9 @@ func (l *Loop) executeTools(ctx context.Context) error {
 	// segment runs after the previous one fully completed
 	// (docs/SUBAGENT_DESIGN.md §11).
 	for _, segment := range segmentBatch(batch) {
+		if err := ctx.Err(); err != nil {
+			return l.cancelRun(ctx, err)
+		}
 		var err error
 		switch {
 		case len(segment) > 1:
@@ -2806,20 +2813,20 @@ func segmentBatch(batch []preparedExec) [][]preparedExec {
 // the started event is persisted right before execution.
 func (l *Loop) executeOne(ctx context.Context, item preparedExec) error {
 	l.markExecutionStarted(item.prepared)
-	if l.Store != nil {
-		if err := l.flushEvents(ctx); err != nil {
-			// Same dangling-call guarantee as the approval path: close the
-			// not-yet-executed calls so the transcript stays replayable.
-			l.closeUnresolvedCalls(ctx, fmt.Sprintf("execution interrupted before completion (%v); the call may not have run", err))
-			l.terminate(ctx, domain.OutcomeFailed)
-			return err
-		}
+	if err := l.flushEvents(ctx); err != nil {
+		return l.abortToolBatch(ctx, err)
 	}
 	toolCtx := domain.WithToolContext(ctx, domain.ToolContext{
 		SessionID: l.Run.SessionID, SourceVersion: l.Run.Version,
 	})
-	result := l.executeTool(toolCtx, item)
+	result, execErr := l.executeTool(toolCtx, item)
 	l.recordToolOutcome(ctx, item, result)
+	if err := ctx.Err(); err != nil {
+		return l.cancelRun(ctx, err)
+	}
+	if execErr != nil {
+		return l.abortToolBatch(ctx, execErr)
+	}
 	if reason := l.runaway.trackExecResult(l.runawayConfig(), result); reason != "" {
 		return l.terminateRunaway(ctx, reason)
 	}
@@ -2833,21 +2840,42 @@ func (l *Loop) executeOne(ctx context.Context, item preparedExec) error {
 // (docs/CONTEXT_DESIGN.md §4.4.3, REVIEW M28). User-interactive tools are
 // never ConcurrentSafe, so they always take this serial path and the
 // baseline update needs no synchronization.
-func (l *Loop) executeTool(ctx context.Context, item preparedExec) domain.ToolResult {
-	interactive := false
-	for _, cap := range item.prepared.Definition.Capabilities {
-		if cap == domain.CapUserInteract {
-			interactive = true
-			break
+func (l *Loop) executeTool(ctx context.Context, item preparedExec) (domain.ToolResult, error) {
+	if slices.Contains(item.prepared.Definition.Capabilities, domain.CapUserInteract) {
+		waitStart := l.Run.Clock.Now()
+		defer func() { l.runaway.compensateSuspend(l.Run.Clock, waitStart) }()
+	}
+	return l.invokeTool(ctx, item)
+}
+
+// invokeTool may run on a worker. It never mutates the run; even a panic
+// becomes a paired result for the loop to record in transcript order.
+func (l *Loop) invokeTool(ctx context.Context, item preparedExec) (result domain.ToolResult, execErr error) {
+	call := item.prepared.Call
+	started := l.Run.Clock.Now()
+	if ctx.Err() != nil {
+		return domain.ToolResult{
+			CallID: call.ID, Status: domain.ToolStatusCancelled, StartedAt: started, FinishedAt: started,
+			Error: &domain.ToolError{Code: string(domain.ErrCancelled), Message: "cancelled before tool execution"},
+		}, nil
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			if l.Logger != nil {
+				l.Logger.Error("tool execution panic", "tool", call.Name, "panic", p, "stack", string(debug.Stack()))
+			}
+			execErr = fmt.Errorf("agent loop panic in tool %s", call.Name)
+			result = domain.ToolResult{
+				CallID: call.ID, Status: domain.ToolStatusError, StartedAt: started, FinishedAt: l.Run.Clock.Now(),
+				Error: &domain.ToolError{Code: string(domain.ErrInternal), Message: execErr.Error()},
+			}
 		}
+	}()
+	if l.OnToolActivity != nil {
+		l.OnToolActivity(call.ID, call.Name, true)
+		defer l.OnToolActivity(call.ID, call.Name, false)
 	}
-	if !interactive {
-		return item.tool.Execute(ctx, item.prepared)
-	}
-	waitStart := l.Run.Clock.Now()
-	result := item.tool.Execute(ctx, item.prepared)
-	l.runaway.compensateSuspend(l.Run.Clock, waitStart)
-	return result
+	return item.tool.Execute(ctx, item.prepared), nil
 }
 
 // executeSegmentParallel fans one concurrent-safe segment out with
@@ -2861,34 +2889,52 @@ func (l *Loop) executeSegmentParallel(ctx context.Context, segment []preparedExe
 	for _, item := range segment {
 		l.markExecutionStarted(item.prepared)
 	}
-	if l.Store != nil {
-		if err := l.flushEvents(ctx); err != nil {
-			l.closeUnresolvedCalls(ctx, fmt.Sprintf("execution interrupted before completion (%v); the call may not have run", err))
-			l.terminate(ctx, domain.OutcomeFailed)
-			return err
-		}
+	if err := l.flushEvents(ctx); err != nil {
+		return l.abortToolBatch(ctx, err)
 	}
 
 	toolCtx := domain.WithToolContext(ctx, domain.ToolContext{
 		SessionID: l.Run.SessionID, SourceVersion: l.Run.Version,
 	})
 	results := make([]domain.ToolResult, len(segment))
+	execErrors := make([]error, len(segment))
 	sem := make(chan struct{}, maxConcurrentToolExecs)
 	var wg sync.WaitGroup
 	for i, item := range segment {
 		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			results[i] = item.tool.Execute(toolCtx, item.prepared)
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-toolCtx.Done():
+				// invokeTool will record a cancelled result without executing.
+			}
+			results[i], execErrors[i] = l.invokeTool(toolCtx, item)
 		})
 	}
 	wg.Wait()
 
+	// None of the results in this segment are hypothetical: every worker
+	// is already done. A panic or a runaway threshold cannot erase a later
+	// sibling's output, usage, or file change.
+	var runawayReason string
+	var execErr error
 	for i, item := range segment {
 		l.recordToolOutcome(ctx, item, results[i])
-		if reason := l.runaway.trackExecResult(l.runawayConfig(), results[i]); reason != "" {
-			return l.terminateRunaway(ctx, reason)
+		if reason := l.runaway.trackExecResult(l.runawayConfig(), results[i]); runawayReason == "" {
+			runawayReason = reason
 		}
+		if execErr == nil {
+			execErr = execErrors[i]
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return l.cancelRun(ctx, err)
+	}
+	if execErr != nil {
+		return l.abortToolBatch(ctx, execErr)
+	}
+	if runawayReason != "" {
+		return l.terminateRunaway(ctx, runawayReason)
 	}
 	return nil
 }
@@ -2913,7 +2959,11 @@ func (l *Loop) recordToolOutcome(ctx context.Context, item preparedExec, result 
 			if item.prepared.Recovery != nil {
 				beforeContent = item.prepared.Recovery.BeforeContent
 			}
-			if err := l.Store.RecordFileChange(ctx, l.Run.SessionID, l.Run.ID, changed.Path, beforeExisted, changed.OldHash, beforeContent, changed.NewHash); err != nil {
+			// The side effect already happened. Retain the ledger even when
+			// Stop races the tool's successful return.
+			ledgerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if err := l.Store.RecordFileChange(ledgerCtx, l.Run.SessionID, l.Run.ID, changed.Path, beforeExisted, changed.OldHash, beforeContent, changed.NewHash); err != nil {
 				if l.Logger != nil {
 					l.Logger.Warn("record file change in ledger", "path", changed.Path, "error", err)
 				}
@@ -3369,11 +3419,24 @@ func parseTokenCount(s string) int64 {
 	return n
 }
 
-// closeUnresolvedCalls records an interrupted error result for every tool
-// call of the latest assistant message that has no recorded result yet. It is
-// the guard that keeps the transcript replayable (providers reject dangling
-// tool calls) when a run fails between routing and execution.
-func (l *Loop) closeUnresolvedCalls(ctx context.Context, message string) {
+func (l *Loop) cancelRun(ctx context.Context, err error) error {
+	l.closeUnresolvedCalls(ctx, domain.ToolStatusCancelled, string(domain.ErrCancelled), "cancelled before tool execution")
+	l.terminate(ctx, domain.OutcomeCancelled)
+	return err
+}
+
+func (l *Loop) abortToolBatch(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) || (ctx.Err() != nil && errors.Is(err, ctx.Err())) {
+		return l.cancelRun(ctx, err)
+	}
+	l.closeUnresolvedCalls(ctx, domain.ToolStatusError, "interrupted", fmt.Sprintf("tool batch interrupted (%v); the call was not executed", err))
+	l.terminate(ctx, domain.OutcomeFailed)
+	return err
+}
+
+// closeUnresolvedCalls pairs all remaining calls of the latest assistant
+// message with terminal results, so the transcript stays replayable.
+func (l *Loop) closeUnresolvedCalls(ctx context.Context, status domain.ToolStatus, code, message string) {
 	for _, tc := range lastToolCalls(l.Run.Messages) {
 		if l.isToolResultRecorded(tc.ID) {
 			continue
@@ -3387,7 +3450,7 @@ func (l *Loop) closeUnresolvedCalls(ctx context.Context, message string) {
 		} else if _, started := l.execStarted[tc.ID]; !started {
 			l.appendEarlyRejectionEvents(tc, rawArgsHash(tc.Arguments))
 		}
-		l.recordToolError(ctx, tc, "interrupted", message)
+		l.recordToolRejection(ctx, tc, status, code, message)
 	}
 }
 
@@ -3854,10 +3917,14 @@ func (l *Loop) toolCallIDTaken() func(string) bool {
 // the matching trace observation: policy denials are security-relevant and
 // must not be invisible in Langfuse just because no tool ran.
 func (l *Loop) recordToolError(ctx context.Context, tc domain.ToolCall, code, message string) {
+	l.recordToolRejection(ctx, tc, domain.ToolStatusError, code, message)
+}
+
+func (l *Loop) recordToolRejection(ctx context.Context, tc domain.ToolCall, status domain.ToolStatus, code, message string) {
 	now := l.Run.Clock.Now()
 	l.Run.RecordToolResult(domain.ToolResult{
 		CallID:     tc.ID,
-		Status:     domain.ToolStatusError,
+		Status:     status,
 		Error:      &domain.ToolError{Code: code, Message: message},
 		StartedAt:  now,
 		FinishedAt: now,
@@ -3865,7 +3932,7 @@ func (l *Loop) recordToolError(ctx context.Context, tc domain.ToolCall, code, me
 	if l.traceRun != nil {
 		l.traceRun.RecordTool(ctx, trace.ToolRecord{
 			CallID: tc.ID.String(), Name: tc.Name, Arguments: tc.Arguments,
-			Status: string(domain.ToolStatusError), Code: code, Error: message,
+			Status: string(status), Code: code, Error: message,
 			StartTime: now, EndTime: now,
 		})
 	}

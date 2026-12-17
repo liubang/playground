@@ -88,7 +88,10 @@ func TestClientTypesAreJSONSerializable(t *testing.T) {
 				},
 			},
 		},
-		"SubmitResult":            SubmitResult{Steered: true, QueueLen: 2, Turn: 3},
+		"SubmitResult": SubmitResult{
+			Steered: true, QueueLen: 2, Turn: 3, QueueID: domain.NewMessageID(), QueueRevision: 7,
+		},
+		"StopResult":              StopResult{Status: ControllerStateCancelling, ClearedIDs: []domain.MessageID{domain.NewMessageID()}},
 		"ApprovalBinding":         ApprovalBinding{ApprovalID: approvalID, CallID: domain.NewToolCallID(), ArgsHash: "hash"},
 		"AnswerQuestionResult":    AnswerQuestionResult{Resolved: true},
 		"SetReasoningResult":      SetReasoningResult{},
@@ -397,6 +400,8 @@ func TestMapWireError(t *testing.T) {
 		"draining":              app.ErrDraining,
 		"cursor_invalid":        app.ErrCursorInvalid,
 		"rate_limited":          app.ErrTooManyTurns,
+		"turn_changed":          app.ErrStopTurnChanged,
+		"prompt_not_pending":    app.ErrPromptNotPending,
 	}
 	for code, want := range sentinels {
 		if err := mapWireError(code, "x"); !errors.Is(err, want) {

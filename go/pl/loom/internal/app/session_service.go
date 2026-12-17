@@ -838,14 +838,30 @@ func (s *SessionService) SubmitPrompt(ctx context.Context, id domain.SessionID, 
 	return result, false, nil
 }
 
-// CancelTurn cancels the session's active turn.
+// CancelTurn stops the active turn, preserving any queued prompts.
 func (s *SessionService) CancelTurn(ctx context.Context, id domain.SessionID) error {
+	_, err := s.StopTurn(ctx, id, domain.TurnID{}, false)
+	return err
+}
+
+// StopTurn stops a specific turn and can also withdraw both pending queues.
+func (s *SessionService) StopTurn(ctx context.Context, id domain.SessionID, expectedTurn domain.TurnID, clearQueue bool) (StopResult, error) {
+	h, err := s.handle(id)
+	if err != nil {
+		return StopResult{}, err
+	}
+	h.touch()
+	return h.Controller.StopTurn(ctx, expectedTurn, clearQueue)
+}
+
+// WithdrawQueuedPrompt retracts one still-pending prompt from the session.
+func (s *SessionService) WithdrawQueuedPrompt(ctx context.Context, id domain.SessionID, promptID domain.MessageID) error {
 	h, err := s.handle(id)
 	if err != nil {
 		return err
 	}
 	h.touch()
-	return h.Controller.CancelTurn(ctx)
+	return h.Controller.WithdrawQueuedPrompt(ctx, promptID)
 }
 
 // ResolveApproval resolves a pending approval with the resolving actor's

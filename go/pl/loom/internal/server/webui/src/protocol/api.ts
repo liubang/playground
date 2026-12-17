@@ -23,6 +23,7 @@ import type {
   ShareEndpoint,
   SkillListResult,
   Snapshot,
+  StopTurnResult,
   Workspace,
   WorkspaceFileContent,
   WorkspaceFileList,
@@ -261,13 +262,20 @@ export function createApi({ getToken, onUnauthorized }: ApiOptions) {
       images: { media_type: string; data: string }[] = [],
       followup = false,
     ) =>
-      req(
+      req<{ queue_id?: string; queue_revision?: number }>(
         'POST',
         `/v1/sessions/${id}/prompts`,
         { prompt, ...(images.length ? { images } : {}), ...(followup ? { followup: true } : {}) },
         { 'Idempotency-Key': idemKey },
       ),
+    stopTurn: (id: string, turnId: string, clearQueue: boolean) =>
+      req<StopTurnResult>('POST', `/v1/sessions/${id}/stop`, {
+        turn_id: turnId,
+        clear_queue: clearQueue,
+      }),
     cancelTurn: (id: string) => req('POST', `/v1/sessions/${id}/cancel`, {}),
+    withdrawPrompt: (id: string, promptId: string) =>
+      req<void>('DELETE', `/v1/sessions/${id}/prompts/${encodeURIComponent(promptId)}`),
     // Per-turn file revert (the turn-summary block's revert action): restores
     // the files one run mutated; conflicts report external modifications
     // that were overwritten (never silently clobbered)

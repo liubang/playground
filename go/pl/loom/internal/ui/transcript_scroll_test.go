@@ -27,7 +27,7 @@ func fillTranscript(t *testing.T, m Model, turns int) Model {
 	t.Helper()
 	for i := 0; i < turns; i++ {
 		payload := mustPayload(t, runtimeevent.TurnStartedPayload{TurnIndex: i, Prompt: strings.Repeat("line ", 8)})
-		updated, _ := m.Update(runtimeEventMsg(runtimeevent.RuntimeEvent{Sequence: uint64(i + 1), Kind: runtimeevent.KindTurnStarted, Payload: payload}))
+		updated, _ := m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{Sequence: uint64(i + 1), Kind: runtimeevent.KindTurnStarted, Payload: payload}})
 		m = updated.(Model)
 	}
 	return m

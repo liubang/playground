@@ -11,7 +11,7 @@ import {
   useState,
   type CSSProperties,
 } from 'react'
-import type { AppController } from './app/controller'
+import { captureStopTarget, type AppController } from './app/controller'
 import { useStore } from './store/store'
 import { Gate } from './components/Gate'
 import { Header } from './components/Header'
@@ -57,6 +57,10 @@ export function App({ controller }: { controller: AppController }) {
   const rightPanelWidth = useStore(controller.store, (s) => s.rightPanelWidth)
   const sessionId = useStore(controller.store, (s) => s.sessionId)
   const sessionLoading = useStore(controller.store, (s) => s.sessionLoading)
+  const queueLocked = useStore(
+    controller.store,
+    (s) => s.archived || s.readOnly || s.sessionLoading,
+  )
   const busy = useStore(controller.store, (s) => s.busy)
   const connState = useStore(controller.store, (s) => s.connState)
   const [revealWs, setRevealWs] = useState<{ wsId: string; seq: number } | null>(null)
@@ -83,6 +87,8 @@ export function App({ controller }: { controller: AppController }) {
       onAnswerQuestion: (questionId, answer) =>
         void controller.transcript.answerQuestion(questionId, answer, answer.skipped),
       onFeedback: (runId, value) => controller.transcript.sendFeedback(runId, value),
+      onWithdrawPrompt:
+        sessionId && !queueLocked ? (id) => controller.withdrawPrompt(sessionId, id) : undefined,
       fetchToolOutput: controller.fetchToolOutput,
       // Turn-summary block actions: the per-turn revert flows through the
       // transcript controller (in-place note state); changes entry jumps the
@@ -96,7 +102,7 @@ export function App({ controller }: { controller: AppController }) {
       // caching/invalidation lives in the transcript controller
       fetchRunChanges: (runId) => controller.transcript.fetchRunChanges(runId),
     }),
-    [controller],
+    [controller, sessionId, queueLocked],
   )
 
   const blocksIO = useMemo(
@@ -138,9 +144,8 @@ export function App({ controller }: { controller: AppController }) {
   // - Cmd/Ctrl+F opens in-session search (with virtual scrolling the browser's native Cmd+F can't find
   //   blocks outside the viewport, so this must take over). Only take over in the chat view; trace/maze lists aren't
   //   virtualized, so the browser's native search works there.
-  // - Esc cancels the current turn. Yield order: confirm modal (handles it itself) → search bar (closes
-  //   itself) → busy cancel; defaultPrevented means an inner layer already consumed it
-  //   (e.g. completion-menu Esc, picker Esc), so it's not handled again.
+  // - Esc stops the observed turn without clearing its queue. Overlays and
+  //   search take priority; holding Esc must not stop the next relayed turn.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && (e.key === 'f' || e.key === 'F')) {
@@ -150,15 +155,19 @@ export function App({ controller }: { controller: AppController }) {
         controller.transcript.openSearch()
         return
       }
-      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (e.key !== 'Escape' || e.defaultPrevented || e.repeat || e.isComposing) return
       if (isConfirmOpen()) return
-      if (controller.store.get().settingsOpen) return // the settings panel has its own Esc (confirms when dirty)
-      if (controller.store.get().dirPickerOpen) return
+      const s = controller.store.get()
+      if (s.view !== 'app' || s.settingsOpen || s.dirPickerOpen) return
       if (controller.transcript.store.get().search) {
         controller.transcript.closeSearch()
         return
       }
-      if (controller.store.get().busy) controller.cancelTurn()
+      const target = captureStopTarget(s)
+      if (target) {
+        e.preventDefault()
+        void controller.stopTurn(target)
+      }
     }
     // Cmd/Ctrl+B toggles the workspace panel (VS Code convention). Skipped while
     // typing so it never shadows a text field's own binding.

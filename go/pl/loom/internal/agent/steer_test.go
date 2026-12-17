@@ -21,104 +21,80 @@ import (
 	"errors"
 	"slices"
 	"testing"
+
+	"github.com/liubang/playground/go/pl/loom/internal/domain"
 )
 
-func TestSteerCellFIFO(t *testing.T) {
+func TestSteerCellRecallUsesIdentityAndPreservesOrder(t *testing.T) {
 	cell := NewSteerCell()
-	for _, text := range []string{"one", "two", "three"} {
-		if err := cell.Put(text); err != nil {
-			t.Fatalf("Put(%q): %v", text, err)
-		}
+	first := enqueue(t, cell, "same", false)
+	second := enqueue(t, cell, "same", false)
+	third := enqueue(t, cell, "third", false)
+	if first.ID == second.ID || !cell.Withdraw(second.ID) || cell.Withdraw(second.ID) {
+		t.Fatalf("withdrawing the second copy did not address only %v", second.ID)
 	}
-	if got := cell.Len(); got != 3 {
-		t.Fatalf("Len = %d, want 3", got)
+	if got := cell.TakeSteers(); !slices.Equal(got, []domain.QueuedPrompt{first, third}) {
+		t.Fatalf("TakeSteers = %v, want remaining messages in FIFO order", got)
 	}
-	if got := cell.Take(); !slices.Equal(got, []string{"one", "two", "three"}) {
-		t.Fatalf("Take = %v, want FIFO order", got)
-	}
-	if got := cell.Take(); got != nil {
-		t.Fatalf("Take after drain = %v, want nil", got)
+	if cell.Withdraw(first.ID) {
+		t.Fatal("a claimed steer cannot be withdrawn")
 	}
 }
 
 func TestSteerCellPeekIsNonDestructive(t *testing.T) {
 	cell := NewSteerCell()
-	_ = cell.Put("note")
-	peek := cell.Peek()
-	if !slices.Equal(peek, []string{"note"}) {
-		t.Fatalf("Peek = %v", peek)
+	item := enqueue(t, cell, "note", false)
+	pending := cell.Pending()
+	if !slices.Equal(pending, []domain.QueuedPrompt{item}) {
+		t.Fatalf("Pending = %v", pending)
 	}
-	// Mutating the copy must not affect the cell.
-	peek[0] = "tampered"
-	if got := cell.Peek(); got[0] != "note" {
-		t.Fatalf("Peek shares backing array with the queue: %v", got)
-	}
-	if got := cell.Len(); got != 1 {
-		t.Fatalf("Len after Peek = %d, want 1", got)
+	pending[0].Text = "tampered"
+	if got := cell.Pending(); !slices.Equal(got, []domain.QueuedPrompt{item}) {
+		t.Fatalf("Pending shares backing array with the queue: %v", got)
 	}
 }
 
 func TestSteerCellRejectsBlankAndFull(t *testing.T) {
 	cell := NewSteerCell()
-	if err := cell.Put("   "); err == nil {
+	if _, _, err := cell.Enqueue("   ", false); err == nil {
 		t.Fatal("blank text should be rejected")
 	}
-	for i := range SteerCellCapacity {
-		if err := cell.Put(string(rune('a' + i))); err != nil {
-			t.Fatalf("Put #%d: %v", i, err)
-		}
+	for range SteerCellCapacity {
+		enqueue(t, cell, "prompt", false)
 	}
-	if err := cell.Put("overflow"); !errors.Is(err, ErrSteerCellFull) {
-		t.Fatalf("full Put error = %v, want ErrSteerCellFull", err)
+	if _, _, err := cell.Enqueue("overflow", true); !errors.Is(err, ErrSteerCellFull) {
+		t.Fatalf("enqueue past shared capacity = %v, want ErrSteerCellFull", err)
 	}
 }
 
-// TestSteerCellDualQueue pins the delivery-target split: Take drains only
-// the steer (next-step) queue; followups wait for the turn boundary and
-// leave one at a time.
 func TestSteerCellDualQueue(t *testing.T) {
 	cell := NewSteerCell()
-	_ = cell.Put("steer-1")
-	_ = cell.PutFollowup("followup-1")
-	_ = cell.PutFollowup("followup-2")
-	_ = cell.Put("steer-2")
-
-	// Draining steers never touches followups.
-	if got := cell.Take(); !slices.Equal(got, []string{"steer-1", "steer-2"}) {
-		t.Fatalf("Take = %v, want the steer queue in FIFO order", got)
+	first := enqueue(t, cell, "followup-1", true)
+	second := enqueue(t, cell, "followup-2", true)
+	steer := enqueue(t, cell, "steer", false)
+	if got := cell.TakeForNextTurn(); !slices.Equal(got, []domain.QueuedPrompt{steer}) {
+		t.Fatalf("leftover steers must precede followups, got %v", got)
 	}
-	if got := cell.FollowupLen(); got != 2 {
-		t.Fatalf("FollowupLen = %d, want 2 (untouched by the steer drain)", got)
+	if got := cell.TakeSteers(); len(got) != 0 {
+		t.Fatalf("followups were taken for injection: %v", got)
 	}
-
-	// Followups leave one per claim, in order.
-	if got, ok := cell.TakeFollowup(); !ok || got != "followup-1" {
-		t.Fatalf("TakeFollowup = %q, %v; want followup-1, true", got, ok)
+	if got := cell.TakeForNextTurn(); !slices.Equal(got, []domain.QueuedPrompt{first}) {
+		t.Fatalf("one followup per turn, FIFO; got %v", got)
 	}
-	if got := cell.PeekFollowups(); !slices.Equal(got, []string{"followup-2"}) {
-		t.Fatalf("PeekFollowups = %v, want [followup-2]", got)
+	steer = enqueue(t, cell, "another steer", false)
+	if got := cell.Clear(); !slices.Equal(got, []domain.QueuedPrompt{steer, second}) {
+		t.Fatalf("Clear = %v, want both queues", got)
 	}
-	if got, ok := cell.TakeFollowup(); !ok || got != "followup-2" {
-		t.Fatalf("TakeFollowup = %q, %v; want followup-2, true", got, ok)
-	}
-	if got, ok := cell.TakeFollowup(); ok || got != "" {
-		t.Fatalf("TakeFollowup on empty = %q, %v; want \"\", false", got, ok)
+	if got := cell.TakeForNextTurn(); len(got) != 0 {
+		t.Fatalf("relay after Clear = %v", got)
 	}
 }
 
-// TestSteerCellSharesCapacityAcrossQueues: the soft cap guards total
-// pending volume regardless of the queue mix.
-func TestSteerCellSharesCapacityAcrossQueues(t *testing.T) {
-	cell := NewSteerCell()
-	for i := range SteerCellCapacity - 1 {
-		if err := cell.Put(string(rune('a' + i))); err != nil {
-			t.Fatalf("Put #%d: %v", i, err)
-		}
+func enqueue(t *testing.T, cell *SteerCell, text string, followup bool) domain.QueuedPrompt {
+	t.Helper()
+	item, _, err := cell.Enqueue(text, followup)
+	if err != nil || item.ID.IsZero() {
+		t.Fatalf("Enqueue(%q) = %+v, %v", text, item, err)
 	}
-	if err := cell.PutFollowup("last slot"); err != nil {
-		t.Fatalf("PutFollowup into the last slot: %v", err)
-	}
-	if err := cell.PutFollowup("overflow"); !errors.Is(err, ErrSteerCellFull) {
-		t.Fatalf("full PutFollowup error = %v, want ErrSteerCellFull", err)
-	}
+	return item
 }

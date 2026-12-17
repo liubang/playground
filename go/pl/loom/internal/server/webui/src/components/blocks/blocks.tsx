@@ -298,8 +298,40 @@ export const ReasoningBlock = memo(function ReasoningBlock({
 
 // --- notice / resolved / fatal / interrupted / compact ---
 
-export function NoticeBlock({ text, warn }: { text: string; warn?: boolean }) {
-  return <div className={'notice' + (warn ? ' is-warn' : '')}>{text}</div>
+export function NoticeBlock({
+  text,
+  warn,
+  onWithdraw,
+}: {
+  text: string
+  warn?: boolean
+  onWithdraw?: () => Promise<void>
+}) {
+  const [withdrawing, setWithdrawing] = useState(false)
+  return (
+    <div className={'notice' + (warn ? ' is-warn' : '') + (onWithdraw ? ' is-queued' : '')}>
+      <span>{text}</span>
+      {onWithdraw && (
+        <button
+          type="button"
+          className="icon-btn"
+          title="Withdraw queued message"
+          aria-label="Withdraw queued message"
+          disabled={withdrawing}
+          onClick={async () => {
+            setWithdrawing(true)
+            try {
+              await onWithdraw()
+            } finally {
+              setWithdrawing(false)
+            }
+          }}
+        >
+          <Icon name="xmark" />
+        </button>
+      )}
+    </div>
+  )
 }
 
 // resolved supersedes notice (placeholder once an approval has been handled)

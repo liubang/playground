@@ -25,6 +25,8 @@ private final class LifecycleURLProtocol: URLProtocol {
         var body = LifecycleURLProtocol.snapshot
         var heldHits: Set<Int> = []
         var pending: [Int: LifecycleURLProtocol] = [:]
+        var commands: [String] = []
+        var commandReplies: [String: (Int, Data)] = [:]
     }
 
     private static let state = State()
@@ -38,6 +40,14 @@ private final class LifecycleURLProtocol: URLProtocol {
             state.status = status
             state.body = body
         }
+    }
+
+    static var commands: [String] {
+        state.lock.withLock { state.commands }
+    }
+
+    static func respond(to path: String, status: Int, json: String = "") {
+        state.lock.withLock { state.commandReplies[path] = (status, Data(json.utf8)) }
     }
 
     static func hold(_ hits: Set<Int>) {
@@ -61,6 +71,8 @@ private final class LifecycleURLProtocol: URLProtocol {
             state.body = snapshot
             state.heldHits = []
             state.pending = [:]
+            state.commands = []
+            state.commandReplies = [:]
         }
     }
 
@@ -88,7 +100,12 @@ private final class LifecycleURLProtocol: URLProtocol {
                 finish(reply.0, reply.1)
             }
         } else {
-            finish(404, Data(#"{"error":{"code":"not_found","message":"n/a"}}"#.utf8))
+            let reply = Self.state.lock.withLock {
+                Self.state.commands.append("\(request.httpMethod ?? "GET") \(path)")
+                return Self.state.commandReplies[path]
+            }
+            let missing = Data(#"{"error":{"code":"not_found","message":"n/a"}}"#.utf8)
+            finish(reply?.0 ?? 404, reply?.1 ?? missing)
         }
     }
 
@@ -183,13 +200,14 @@ final class SessionLifecycleTests: XCTestCase {
     }
 
     private func event(
-        _ sequence: UInt64, _ kind: String, _ payload: String = "{}", runId: String? = nil,
+        _ sequence: UInt64, _ kind: String, _ payload: String = "{}", runId: String? = nil, turn: Int? = nil,
     ) -> SSEFrame {
         let run = runId.map { ",\"run_id\":\"\($0)\"" } ?? ""
+        let turnField = turn.map { ",\"turn\":\($0)" } ?? ""
         return SSEFrame(content: .event(
             id: sequence, event: kind,
             data: """
-            {"version":1,"sequence":\(sequence),"session_id":"s","kind":"\(kind)","durable":true,"payload":\(payload)\(run)}
+            {"version":1,"sequence":\(sequence),"session_id":"s","kind":"\(kind)","durable":true,"payload":\(payload)\(run)\(turnField)}
             """,
         ))
     }
@@ -415,6 +433,133 @@ final class SessionLifecycleTests: XCTestCase {
             XCTAssertTrue(store.processState.expandedRuns.contains("r2"))
             XCTAssertFalse(store.processState.expandedRuns.contains("r"))
         }
+    }
+
+    func testLiveActivityDistinguishesScheduledWorkersAndRejectsOldTurns() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        frames.yield(connected)
+        frames.yield(event(2, "turn.started", #"{"turn_index":2,"turn_id":"current"}"#, runId: "old"))
+        try await waitFor { store.liveActivity == .preparing }
+        let first = #"{"call_id":"a","tool_name":"run_cmd","target":"bazel test //swift/..."}"#
+        let second = #"{"call_id":"b","tool_name":"read_file"}"#
+        frames.yield(event(3, "tool.activity", #"{"call_id":"stale","tool_name":"run_cmd","running":true}"#, runId: "old"))
+        frames.yield(event(4, "tool.activity", #"{"call_id":"stale","tool_name":"run_cmd","running":true}"#, runId: "past", turn: 1))
+        frames.yield(event(5, "run.phase_changed", #"{"phase":"executing_tools"}"#, runId: "r"))
+        frames.yield(event(6, "tool.prepared", first, runId: "r"))
+        frames.yield(event(7, "tool.started", first, runId: "r"))
+        frames.yield(event(8, "tool.started", second, runId: "r"))
+        try await waitFor { store.draft?.tool(callId: "b")?.status == .scheduled }
+        XCTAssertEqual(store.activeRunId, "r")
+        XCTAssertEqual(store.liveActivity, .coordinatingTools)
+        XCTAssertNil(store.draft?.tool(callId: "stale"))
+        frames.yield(event(9, "tool.activity", #"{"call_id":"a","tool_name":"run_cmd","running":true}"#, runId: "r", turn: 2))
+        frames.yield(event(10, "tool.activity", #"{"call_id":"b","tool_name":"read_file","running":true}"#, runId: "r", turn: 2))
+        try await waitFor { store.draft?.tool(callId: "b")?.status == .running }
+        guard case let .executing(execution, additional) = store.liveActivity else {
+            return XCTFail("expected actual worker activity")
+        }
+        XCTAssertEqual(execution.target, "bazel test //swift/...")
+        XCTAssertEqual(additional, 1)
+        frames.yield(event(11, "tool.activity", #"{"call_id":"a","tool_name":"run_cmd","running":false}"#, runId: "r"))
+        try await waitFor { store.draft?.tool(callId: "a")?.status == .awaitingResult }
+        guard case let .executing(remaining, additional) = store.liveActivity else {
+            return XCTFail("expected second worker to remain active")
+        }
+        XCTAssertEqual(remaining.callId, "b")
+        XCTAssertEqual(additional, 0)
+        // Durable completion is also sufficient if the transient end was lost.
+        frames.yield(event(12, "tool.completed", #"{"call_id":"b","tool_name":"read_file","status":"success"}"#, runId: "r"))
+        try await waitFor { store.liveActivity == .coordinatingTools }
+        frames.yield(event(13, "tool.activity", #"{"call_id":"b","tool_name":"read_file","running":true}"#, runId: "r"))
+        frames.yield(event(14, "runtime.warning", #"{"message":"late tool activity"}"#))
+        try await waitFor { store.notices.contains("late tool activity") }
+        XCTAssertEqual(store.draft?.tool(callId: "b")?.status, .success)
+        XCTAssertEqual(store.liveActivity, .coordinatingTools)
+    }
+
+    func testLiveActivityUsesRetryAndWaitsForFreshEvidenceAfterResync() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: processSnapshot(state: "running", sequence: 1, closure: false, runId: "r"))
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        frames.yield(connected)
+        try await waitFor { store.connection == .live }
+        XCTAssertEqual(store.liveActivity, .synchronizing)
+        frames.yield(event(2, "model.request_retrying", #"{"code":"rate_limited","wait_ms":30000}"#, runId: "r"))
+        try await waitFor {
+            if case .retrying = store.liveActivity {
+                return true
+            }
+            return false
+        }
+        guard case let .retrying(rateLimited, retryAt) = store.liveActivity else {
+            return XCTFail("expected provider backoff")
+        }
+        XCTAssertTrue(rateLimited)
+        XCTAssertGreaterThan(try XCTUnwrap(retryAt).timeIntervalSinceNow, 25)
+        frames.yield(event(3, "model.text_delta", #"{"request_id":"same","delta":"visible response"}"#, runId: "r"))
+        try await waitFor { store.liveActivity == .callingModel }
+        frames.yield(event(4, "question.asked", #"{"question_id":"q","text":"Which one?","options":[]}"#, runId: "r"))
+        try await waitFor { store.liveActivity == .awaitingAnswer(questionId: "q", text: "Which one?") }
+        frames.yield(event(5, "run.cancel_requested", runId: "r"))
+        try await waitFor { store.liveActivity == .stopping }
+        LifecycleURLProtocol.respond(body: processSnapshot(state: "running", sequence: 5, closure: false, runId: "next"))
+        frames.yield(SSEFrame(content: .event(id: nil, event: "server.resync", data: "{}")))
+        try await waitFor { frames.attachments.count == 2 }
+        frames.yield(connected, on: 1)
+        try await waitFor { store.connection == .live }
+        XCTAssertEqual(store.liveActivity, .synchronizing)
+        XCTAssertEqual(store.activeRunId, "next")
+        XCTAssertTrue(store.pendingQuestions.isEmpty)
+    }
+
+    func testClosingReviewStaysAfterDraftUntilCanonicalSnapshot() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        frames.yield(connected)
+        frames.yield(event(2, "turn.started", #"{"turn_id":"current","prompt":"edit","turn_index":2}"#))
+        frames.yield(event(3, "model.response_completed", #"{"request_id":"req_edit","has_tool_calls":false,"text":"partial work"}"#, runId: "r", turn: 2))
+        try await waitFor { store.draft?.isEmpty == false }
+        XCTAssertFalse(store.showsLiveProcess)
+        store.setLiveProcessVisible(true)
+
+        LifecycleURLProtocol.hold([2])
+        frames.yield(event(4, "turn.finished", #"{"turn_id":"older","changes":[{"path":"old.txt","edits":1}]}"#, runId: "old", turn: 1))
+        frames.yield(event(5, "turn.finished", #"{"turn_id":"current","cancelled":true,"changes":[{"path":"out.txt","edits":1}]}"#, runId: "r", turn: 2))
+        try await waitFor { LifecycleURLProtocol.snapshotHits == 2 }
+        XCTAssertFalse(store.isBusy)
+        XCTAssertEqual(store.turnFeedback, .cancelled)
+        XCTAssertEqual(store.closingReview?.changes?.map(\.path), ["out.txt"])
+        XCTAssertEqual(store.closingReview?.cancelled, true)
+        XCTAssertEqual(store.draft?.visibleSegments(showingProcess: false).count, 1)
+        XCTAssertFalse(store.projectedRows.contains { $0.id == "tsm-r" })
+
+        let canonical = Data(#"""
+        {"state":"idle","session_id":"s","model_name":"test","turn_count":2,"event_seq":5,"turn_id":"current",
+        "messages":[{"id":"answer","role":"assistant","status":"final","metadata":{"run_id":"r"},
+        "parts":[{"kind":"text","text":"partial work"}]}],
+        "turn_summaries":[{"run_id":"r","turn":2,"cancelled":true,"changes":[{"path":"out.txt","edits":1}]}]}
+        """#.utf8)
+        LifecycleURLProtocol.release(2, body: canonical)
+        try await waitFor { store.projectedRows.map(\.id) == ["answer", "tsm-r"] }
+        XCTAssertNil(store.closingReview)
+        XCTAssertNil(store.draft)
+        XCTAssertFalse(store.showsLiveProcess)
     }
 
     func testClosedCurrentRunningSnapshotAcceptsProgressAndNormalFinish() async throws {
@@ -769,12 +914,12 @@ final class SessionLifecycleTests: XCTestCase {
         defer { store.stop() }
         LifecycleURLProtocol.respond(body: Data(#"{"state":"idle","session_id":"s","model_name":"m","turn_count":1,"event_seq":1,"turn_closures":[{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"]}],"messages":[{"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"tool_call","tool_call":{"id":"c","name":"read_file"}},{"kind":"tool_result","tool_result":{"call_id":"c","status":"success","content":[{"kind":"text","text":"ok"}]}}]},{"id":"final","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"done"}]}]}"#.utf8))
         await store.refresh()
-        for sequence: UInt64 in [1, 2] {
+        for _ in 0 ..< 2 {
             store.setProcessExpanded(runId: "r", expanded: false)
             XCTAssertFalse(store.projectedRows.contains { $0.id == "tools" })
-            store.revealTool(ToolRevealRequest(callId: "c", sequence: sequence))
+            let location = store.revealTool(callId: "c", runId: "r")
             XCTAssertTrue(store.projectedRows.contains { $0.id == "tools" })
-            XCTAssertEqual(store.transcript.toolLocation(callId: "c")?.scrollId, "chat-tool-c")
+            XCTAssertEqual(location?.scrollId, ToolRevealRequest.scrollId(callId: "c", rowId: "tools"))
         }
     }
 
@@ -1320,6 +1465,78 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(storeB2 === storeB)
         try await waitFor { storeB2.isStreaming }
         XCTAssertEqual(storeB2.composerDraft, "b's draft")
+    }
+
+    func testVersionedQueueWithdrawsOnlyMatchingID() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"running","session_id":"s","model_name":"test","turn_count":1,"turn_id":"turn_old","event_seq":10,
+        "queue_revision":2,"pending_prompts":[{"id":"msg_one","text":"same"},{"id":"msg_two","text":"same"}]}
+        """#.utf8))
+        LifecycleURLProtocol.respond(to: "/v1/sessions/s/prompts/msg_two", status: 204)
+        store.start()
+        try await waitFor { frames.attachments == [10] }
+        frames.yield(connected)
+        frames.yield(event(11, "steer.queued", #"{"id":"msg_one","text":"same","queue_len":1,"revision":1}"#))
+        frames.yield(event(12, "steer.queued", #"{"id":"msg_two","text":"same","queue_len":2,"revision":2}"#))
+        try await waitFor { store.connection == .live }
+        XCTAssertEqual(store.pendingPrompts.map(\.id), ["msg_one", "msg_two"])
+
+        try await store.withdrawQueuedPrompt(XCTUnwrap(store.pendingPrompts.last))
+        XCTAssertEqual(LifecycleURLProtocol.commands, ["DELETE /v1/sessions/s/prompts/msg_two"])
+        XCTAssertEqual(store.pendingPrompts.map(\.id), ["msg_one"])
+        frames.yield(event(13, "steer.dequeued", #"{"ids":["msg_two"],"revision":3,"reason":"withdrawn"}"#))
+        frames.yield(event(14, "steer.queued", #"{"id":"msg_three","text":"same","queue_len":2,"revision":4,"queue":"followup"}"#))
+        try await waitFor { store.pendingPrompts.count == 2 }
+        XCTAssertEqual(store.pendingPrompts.map(\.id), ["msg_one", "msg_three"])
+        XCTAssertTrue(try XCTUnwrap(store.pendingPrompts.last).waitsForNextTurn)
+    }
+
+    func testStopChoiceIncludesAcknowledgedQueueBeforeSSEAndNeverRetargets() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"running","session_id":"s","model_name":"test","turn_count":1,"turn_id":"turn_old","event_seq":10,
+        "queue_revision":0,"pending_prompts":[]}
+        """#.utf8))
+        LifecycleURLProtocol.respond(to: "/v1/sessions/s/prompts", status: 202, json: #"{"steered":true,"queue_revision":1}"#)
+        store.start()
+        try await waitFor { frames.attachments == [10] }
+        frames.yield(connected)
+        try await waitFor { store.connection == .live }
+        XCTAssertFalse(store.needsStopChoice)
+        store.composerDraft = "follow-up"
+        await store.sendComposerDraft()?.value
+        XCTAssertTrue(store.pendingPrompts.isEmpty)
+        XCTAssertTrue(store.needsStopChoice)
+        XCTAssertTrue(store.canStopAndClearQueue)
+
+        frames.yield(event(11, "steer.dequeued", #"{"ids":["ignored"],"revision":0,"reason":"cleared"}"#))
+        frames.yield(event(12, "turn.started", #"{"turn_id":"turn_new","prompt":"starting"}"#))
+        try await waitFor { store.turnId == "turn_new" }
+        // Neither a late cancellation signal nor an open stop picker may
+        // target the new turn with the old turn ID.
+        frames.yield(event(13, "run.cancel_requested", #"{"turn_id":"turn_old"}"#))
+        frames.yield(event(14, "steer.queued", #"{"id":"msg_next","text":"next","queue_len":1,"revision":1}"#))
+        try await waitFor { !store.pendingPrompts.isEmpty }
+        XCTAssertEqual(store.state, .running)
+        await store.stopTurn(expectedTurnId: "turn_old", clearQueue: true)
+        XCTAssertEqual(LifecycleURLProtocol.commands, ["POST /v1/sessions/s/prompts"])
+        XCTAssertEqual(store.pendingPrompts.map(\.id), ["msg_next"])
+
+        LifecycleURLProtocol.respond(to: "/v1/sessions/s/stop", status: 202, json: #"{"status":"cancelling","cleared_ids":["msg_next"]}"#)
+        await store.stopTurn(expectedTurnId: "turn_new", clearQueue: true)
+        XCTAssertEqual(LifecycleURLProtocol.commands.last, "POST /v1/sessions/s/stop")
+        XCTAssertEqual(store.state, .cancelling)
+        XCTAssertTrue(store.pendingPrompts.isEmpty)
+        XCTAssertEqual(store.notices.last, "Cleared 1 queued message.")
     }
 
     /// stop() stays terminal: a stopped store must not restart via

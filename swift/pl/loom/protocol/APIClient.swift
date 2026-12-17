@@ -127,9 +127,25 @@ struct APIClient: Sendable {
         )
     }
 
-    func cancel(_ id: String) async throws {
-        struct CancelResponse: Decodable { let status: String }
-        let _: CancelResponse = try await postEmpty("/v1/sessions/\(id)/cancel")
+    func cancel(_ id: String) async throws -> StopTurnResponse {
+        try await postEmpty("/v1/sessions/\(id)/cancel")
+    }
+
+    func stopTurn(_ id: String, turnId: String, clearQueue: Bool) async throws -> StopTurnResponse {
+        struct Body: Encodable {
+            let turnId: String
+            let clearQueue: Bool
+
+            enum CodingKeys: String, CodingKey {
+                case turnId = "turn_id"
+                case clearQueue = "clear_queue"
+            }
+        }
+        return try await post("/v1/sessions/\(id)/stop", json: Body(turnId: turnId, clearQueue: clearQueue))
+    }
+
+    func withdrawQueuedPrompt(_ id: String, promptId: String) async throws {
+        try await requestNoContent("DELETE", "/v1/sessions/\(id)/prompts/\(Self.pathEscaped(promptId))")
     }
 
     func requestCompaction(_ id: String) async throws {

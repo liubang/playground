@@ -19,11 +19,16 @@ import Foundation
 /// Navigation is an event, not just a target: repeating the same call must
 /// reveal it again after the user manually collapses its group.
 struct ToolRevealRequest: Equatable {
-    let callId: String?
+    let callId: String
     let sequence: UInt64
+    let rowId: String
 
-    static func scrollId(callId: String) -> String {
-        "chat-tool-\(callId)"
+    static func scrollId(callId: String, rowId: String? = nil) -> String {
+        // Providers can reuse call IDs in another message or the live draft.
+        if let rowId {
+            return "chat-row-tool-\(rowId.utf8.count):\(rowId):\(callId)"
+        }
+        return "chat-tool-\(callId)"
     }
 }
 
@@ -112,6 +117,52 @@ struct TurnProcessState: Equatable {
     }
 }
 
+/// A compact, navigable index of the process's recorded tool calls. These
+/// are counts of actions, not claims about verification or their side effects.
+struct ProcessSummary: Equatable {
+    struct Tool: Equatable, Identifiable {
+        let id: String
+        let name: String
+        let target: String?
+    }
+
+    private enum Kind: CaseIterable {
+        case read, search, command, edit, other
+
+        init(toolName: String) {
+            switch toolName {
+            case "read_file", "list_dir", "web_fetch", "kb_read", "read_skill", "view_image": self = .read
+            case "glob", "grep", "search", "search_text", "web_search", "kb_search": self = .search
+            case "run_cmd", "exec_session", "write_stdin": self = .command
+            case "edit", "write", "write_file", "apply_patch", "multi_edit", "MultiEdit": self = .edit
+            default: self = .other
+            }
+        }
+
+        func label(count: Int) -> String {
+            let (singular, plural) = switch self {
+            case .read: ("read", "reads")
+            case .search: ("search", "searches")
+            case .command: ("command", "commands")
+            case .edit: ("edit", "edits")
+            case .other: ("other step", "other steps")
+            }
+            return "\(count) \(count == 1 ? singular : plural)"
+        }
+    }
+
+    let tools: [Tool]
+    let label: String
+
+    init(tools: [Tool]) {
+        self.tools = tools
+        let counts = tools.reduce(into: [Kind: Int]()) { $0[Kind(toolName: $1.name), default: 0] += 1 }
+        label = tools.isEmpty ? "Processing details" : Kind.allCases.compactMap { kind in
+            counts[kind].map { kind.label(count: $0) }
+        }.joined(separator: " · ")
+    }
+}
+
 // MARK: - Transcript model (derived render data, built on state change)
 
 /// Everything the transcript view needs, derived from the authoritative
@@ -154,6 +205,7 @@ struct TranscriptModel: Equatable {
         let message: Message
         let items: [Item]
         let showActions: Bool
+        var isLiveProcess = false
 
         func containsTool(callId: String) -> Bool {
             items.contains { item in
@@ -192,6 +244,7 @@ struct TranscriptModel: Equatable {
         case reasoning(ContentPart.Reasoning)
         case tool(ToolRenderModel)
         case toolGroup(ToolGroupModel)
+        case toolDelivery(ToolRenderModel)
         case image(ContentPart.ImageContent)
         case artifact(ContentPart.Artifact)
     }
@@ -200,17 +253,18 @@ struct TranscriptModel: Equatable {
 
     let rows: [Row]
     var processes: [String: Set<String>] = [:]
+    var processSummaries: [String: ProcessSummary] = [:]
 
     private static func isProcessItem(_ item: Item, isFinal: Bool) -> Bool {
         switch item {
         case .reasoning, .tool, .toolGroup: true
-        case .markdown, .image, .artifact: !isFinal
+        case .markdown, .image, .artifact, .toolDelivery: !isFinal
         }
     }
 
     /// Visibility is a separate flat projection: hidden rows do not consume the
     /// first-paint/backfill window, and expanded rows keep their source IDs/order.
-    func projectedRows(expandedRuns: Set<String>) -> [Row] {
+    func projectedRows(expandedRuns: Set<String>, showsLiveProcess: Bool = true) -> [Row] {
         var output: [Row] = []
         var emitted: Set<String> = []
         var anchors: [String: String] = [:]
@@ -240,6 +294,22 @@ struct TranscriptModel: Equatable {
             }
         }
         for row in rows {
+            if !showsLiveProcess, case let .message(model) = row, model.isLiveProcess {
+                let items = model.items.compactMap { item -> Item? in
+                    switch item {
+                    case .reasoning: nil
+                    case let .tool(tool) where !tool.needsAttention:
+                        tool.isVisibleDuringWork ? .toolDelivery(tool) : nil
+                    default: item
+                    }
+                }
+                if !items.isEmpty {
+                    output.append(.message(MessageRowModel(
+                        message: model.message, items: items, showActions: model.showActions, isLiveProcess: true,
+                    )))
+                }
+                continue
+            }
             if case let .turnSummary(summary) = row, let run = summary.runId, summaries[run] != nil {
                 continue
             }
@@ -288,9 +358,9 @@ struct TranscriptModel: Equatable {
         var processRunId: String?
     }
 
-    func toolLocation(callId: String) -> ToolLocation? {
+    func toolLocation(callId: String, runId: String? = nil) -> ToolLocation? {
         guard let row = rows.first(where: {
-            if case let .message(model) = $0 {
+            if case let .message(model) = $0, runId == nil || model.message.metadata?["run_id"] == runId {
                 return model.containsTool(callId: callId)
             }
             return false
@@ -301,7 +371,9 @@ struct TranscriptModel: Equatable {
         {
             run = id
         }
-        return ToolLocation(rowId: row.id, scrollId: ToolRevealRequest.scrollId(callId: callId), processRunId: run)
+        return ToolLocation(
+            rowId: row.id, scrollId: ToolRevealRequest.scrollId(callId: callId, rowId: row.id), processRunId: run,
+        )
     }
 
     /// Builds the model from the authoritative history. `midTurn` is
@@ -389,9 +461,7 @@ struct TranscriptModel: Equatable {
         for message in messages {
             switch message.role {
             case .user:
-                if message.isInternalContinuation {
-                    continue
-                }
+                guard message.opensTurn else { continue }
                 if let candidate {
                     actionIds.insert(candidate)
                 }
@@ -424,6 +494,8 @@ struct TranscriptModel: Equatable {
         var rows: [Row] = []
         rows.reserveCapacity(messages.count + summariesByRun.count)
         var renderableProcessRuns: Set<String> = []
+        var runsWithCommandFailures: Set<String> = []
+        var processTools: [String: [ProcessSummary.Tool]] = [:]
         // Preserve the immediate next assistant's run (including nil metadata)
         // without repeatedly scanning suffixes containing only user/system rows.
         var nextAssistantRuns = [String?](repeating: nil, count: messages.count)
@@ -445,21 +517,27 @@ struct TranscriptModel: Equatable {
 
         // Persisted final segments in the active turn remain individually visible,
         // just like DraftView. Without a user boundary treat all history as active.
-        let activeTurnStart = midTurn ? (messages.lastIndex { $0.role == .user && !$0.isInternalContinuation } ?? 0) : messages.count
+        let activeTurnStart = midTurn ? (messages.lastIndex(where: \.opensTurn) ?? 0) : messages.count
         for (index, message) in messages.enumerated() {
             switch message.role {
             case .user:
-                // Turn boundary: close out the previous turn's file
-                // summary before opening the next bubble (no-op when
-                // the run wrote no files).
-                let nextRun = nextAssistantRuns[index]
-                if !message.isInternalContinuation, lastRunId.isEmpty || nextRun != lastRunId {
+                let run = message.metadata?["run_id"].flatMap { $0.isEmpty ? nil : $0 } as String?
+                if message.opensTurn, let run, run != lastRunId {
+                    // The persisted opener owns the run even if cancellation
+                    // left no assistant message to attach its changes to.
+                    emitSummary()
+                    lastRunId = run
+                } else if message.opensTurn, run == nil, nextAssistantRuns[index] != lastRunId {
                     emitSummary()
                 }
-                if message.isInternalContinuation, let run = message.metadata?["run_id"], processes[run] != nil {
+                if message.isInternalContinuation, let run, processes[run] != nil {
                     renderableProcessRuns.insert(run)
                 }
-                rows.append(.message(MessageRowModel(message: message, items: [], showActions: false)))
+                let liveContinuation = message.isInternalContinuation && midTurn
+                    && (activeRunId == nil || run == nil ? index >= activeTurnStart : run == activeRunId)
+                rows.append(.message(MessageRowModel(
+                    message: message, items: [], showActions: false, isLiveProcess: liveContinuation,
+                )))
             case .assistant:
                 // The agent loop stamps run_id metadata when persisting
                 // the message; a run's summaries key off its LAST one.
@@ -469,28 +547,38 @@ struct TranscriptModel: Equatable {
                         lastRunId = runId
                     }
                 }
+                let run = message.metadata?["run_id"]
+                let live = midTurn && (run == nil || activeRunId == nil
+                    ? index >= activeTurnStart : run == activeRunId)
                 let items = assistantItems(
                     of: message,
-                    toolResults: pairedResults[message.metadata?["run_id"]] ?? [:],
+                    toolResults: pairedResults[run] ?? [:],
                     fallbackToolResults: globalResults,
-                    groupTools: processes[message.metadata?["run_id"] ?? ""] == nil
-                        && index < activeTurnStart && message.status == .final
-                        && !actionIds.contains(message.id),
+                    groupTools: processes[run ?? ""] == nil && !live && index < activeTurnStart
+                        && message.status == .final && !actionIds.contains(message.id),
                 )
                 // Pure tool_result carriers fold into their call's block
                 // and leave no row of their own (WebUI parity).
                 if items.isEmpty {
                     continue
                 }
-                if let run = message.metadata?["run_id"], let finals = processes[run],
-                   items.contains(where: { isProcessItem($0, isFinal: finals.contains(message.id)) })
-                {
-                    renderableProcessRuns.insert(run)
+                if let run, let finals = processes[run] {
+                    if items.contains(where: { isProcessItem($0, isFinal: finals.contains(message.id)) }) {
+                        renderableProcessRuns.insert(run)
+                    }
+                    for case let .tool(tool) in items {
+                        if tool.commandFailed {
+                            runsWithCommandFailures.insert(run)
+                        }
+                        if let callId = tool.callId {
+                            processTools[run, default: []].append(.init(id: callId, name: tool.name, target: tool.target))
+                        }
+                    }
                 }
                 rows.append(.message(MessageRowModel(
                     message: message,
                     items: items,
-                    showActions: actionIds.contains(message.id),
+                    showActions: actionIds.contains(message.id), isLiveProcess: live,
                 )))
             default:
                 rows.append(.message(MessageRowModel(message: message, items: [], showActions: false)))
@@ -498,8 +586,10 @@ struct TranscriptModel: Equatable {
         }
         emitSummary()
         // Require actual renderable process content, not whitespace/model-only parts.
-        processes = processes.filter { renderableProcessRuns.contains($0.key) }
-        return TranscriptModel(rows: rows, processes: processes)
+        processes = processes.filter { renderableProcessRuns.contains($0.key) && !runsWithCommandFailures.contains($0.key) }
+        let processSummaries = processes.mapValues { _ in ProcessSummary(tools: []) }
+            .merging(processTools.filter { processes[$0.key] != nil }.mapValues(ProcessSummary.init)) { _, withTools in withTools }
+        return TranscriptModel(rows: rows, processes: processes, processSummaries: processSummaries)
     }
 
     /// Any missing, ambiguous or non-success result blocks folding the entire
@@ -672,11 +762,11 @@ extension Message {
 /// instead of on every view-body evaluation. Diff results are memoized
 /// by content, so repeated snapshot rebuilds (every turn end) do not
 /// re-run the DP.
-struct ToolRenderModel: Equatable {
+struct ToolRenderModel: Equatable, Sendable {
     var name = "tool"
     var callId: String?
     var target: String?
-    var status = Status.running
+    var status = Status.pending
     var durationMs: Int64?
     var errorMessage: String?
     /// Display excerpt: 600 chars + "\n…" for history; the live
@@ -692,6 +782,8 @@ struct ToolRenderModel: Equatable {
     var outputAttachments: [OutputAttachment] = []
     var commandOutputTruncated = false
     var commandOutputFormatted = false
+    var commandExitCode: Int?
+    var commandFailed = false
     /// Do not inherit the renderer's lenient status aliases or filtered media.
     /// Only an explicit historical success with no raw rich result is eligible.
     private var explicitPlainSuccess = false
@@ -719,19 +811,27 @@ struct ToolRenderModel: Equatable {
         !images.isEmpty || !deliveryArtifacts.isEmpty || (showsReview && needsReview)
     }
 
+    var needsAttention: Bool {
+        commandFailed || status == .failed || status == .cancelled || status == .unknown
+    }
+
+    var isVisibleDuringWork: Bool {
+        needsAttention || hasDelivery(showsReview: false)
+    }
+
     var canGroupReadOnlySuccess: Bool {
         explicitPlainSuccess && Self.readOnlyNames.contains(name)
             && callId?.isEmpty == false && status == .success && errorMessage == nil
             && images.isEmpty && artifacts.isEmpty && outputAttachments.isEmpty && diff == nil
     }
 
-    struct OutputAttachment: Equatable {
+    struct OutputAttachment: Equatable, Sendable {
         let name: String
         let artifact: ContentPart.Artifact
     }
 
-    enum Status {
-        case running, success, failed, cancelled
+    enum Status: Sendable {
+        case pending, running, awaitingResult, success, failed, cancelled, unknown
     }
 
     /// Finalized history block (snapshot rebuild).
@@ -746,14 +846,12 @@ struct ToolRenderModel: Equatable {
                 case "success", "ok", "done": status = .success
                 case "cancelled", "canceled": status = .cancelled
                 case "error", "timeout", "failed": status = .failed
-                default: status = .success
+                default: status = .unknown
                 }
             }
             errorMessage = result.error?.message
             // WebUI histCompletion: duration = finished_at − started_at.
             durationMs = result.durationMs
-        } else {
-            status = .running
         }
         target = Self.displayTarget(of: item)
         if let full = Self.fullOutputText(of: item) {
@@ -788,14 +886,13 @@ struct ToolRenderModel: Equatable {
         callId = state.id
         target = state.target
         switch state.status {
-        case .prepared, .running:
-            status = .running
-        case .success, .unknown:
-            status = .success
-        case .error, .timeout:
-            status = .failed
-        case .cancelled:
-            status = .cancelled
+        case .prepared, .scheduled: status = .pending
+        case .running: status = .running
+        case .awaitingResult: status = .awaitingResult
+        case .success: status = .success
+        case .error, .timeout: status = .failed
+        case .cancelled: status = .cancelled
+        case .unknown: status = .unknown
         }
         durationMs = state.durationMs
         errorMessage = state.errorMessage
@@ -834,15 +931,20 @@ struct ToolRenderModel: Equatable {
         }
         var status: [String] = []
         if let exitCode = json["exit_code"] as? Int {
+            commandExitCode = exitCode
+            commandFailed = exitCode != 0
             status.append("exit code: \(exitCode)")
         }
         if let signal = json["signal"] as? String, !signal.isEmpty {
+            commandFailed = true
             status.append("signal: \(signal)")
         }
         if json["timed_out"] as? Bool == true {
+            commandFailed = true
             status.append("timed out")
         }
         if json["cancelled"] as? Bool == true {
+            commandFailed = true
             status.append("cancelled")
         }
         if !status.isEmpty {

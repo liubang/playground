@@ -108,7 +108,7 @@ func TestAllRuntimeEventKindsValidate(t *testing.T) {
 		KindModelRequestStarted, KindModelTextDelta, KindModelReasoningDelta, KindModelToolCallDelta,
 		KindModelResponseCompleted, KindModelRequestFailed,
 		KindApprovalRequested, KindApprovalResolved,
-		KindToolPrepared, KindToolStarted, KindToolCompleted, KindToolProgress,
+		KindToolPrepared, KindToolStarted, KindToolCompleted, KindToolProgress, KindToolActivity,
 		KindBudgetUpdated, KindUsageUpdated,
 		KindReasoningChanged,
 		KindRunCancelRequested, KindRunCancelled, KindRunCompleted,

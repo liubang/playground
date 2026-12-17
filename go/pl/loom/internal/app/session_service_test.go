@@ -560,8 +560,8 @@ func TestSessionServiceSnapshotWatermarkHandoff(t *testing.T) {
 // the snapshot+SubscribeLatest resync path works.
 func TestSessionServiceSubscribeLatestAfterInvalidate(t *testing.T) {
 	model := fakes.NewFakeModel(fakes.ScriptEntry{Text: "answer", StopReason: domain.StopEndTurn})
-	svc, _ := newTestService(t, model)
-	ctx := context.Background()
+	svc, broker := newTestService(t, model)
+	ctx := t.Context()
 
 	h, err := svc.CreateSession(ctx, domain.WorkspaceID{})
 	if err != nil {
@@ -576,7 +576,11 @@ func TestSessionServiceSubscribeLatestAfterInvalidate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	// Simulate the pump losing events after the snapshot watermark.
+	// Simulate a gap beyond the snapshot watermark. An event with no live
+	// owner advances the broker without being added to any replay ring.
+	if err := broker.PublishEphemeral(domain.NewSessionID(), domain.RunID{}, 0, runtimeevent.KindRuntimeWarning, nil); err != nil {
+		t.Fatalf("publish gap event: %v", err)
+	}
 	svc.invalidateAll()
 	if _, err := svc.SubscribeEvents(ctx, h.ID, snap.EventSeq); !errors.Is(err, ErrCursorInvalid) {
 		t.Fatalf("SubscribeEvents(pre-gap cursor) error = %v, want ErrCursorInvalid", err)

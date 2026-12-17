@@ -27,6 +27,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -200,6 +201,10 @@ func mapWireError(code, message string) error {
 		return app.ErrTooManyTurns
 	case "binding_mismatch":
 		return errBindingMismatch
+	case "turn_changed":
+		return app.ErrStopTurnChanged
+	case "prompt_not_pending":
+		return app.ErrPromptNotPending
 	}
 	return fmt.Errorf("%s: %s", code, message)
 }
@@ -335,10 +340,12 @@ func (c *httpClient) submitPrompt(ctx context.Context, prompt string, images []d
 		return SubmitResult{}, err
 	}
 	var out struct {
-		Turn     int  `json:"turn"`
-		Steered  bool `json:"steered"`
-		Followup bool `json:"followup"`
-		QueueLen int  `json:"queue_len"`
+		Turn          int              `json:"turn"`
+		Steered       bool             `json:"steered"`
+		Followup      bool             `json:"followup"`
+		QueueLen      int              `json:"queue_len"`
+		QueueID       domain.MessageID `json:"queue_id"`
+		QueueRevision uint64           `json:"queue_revision"`
 	}
 	body := map[string]any{"prompt": prompt, "images": images}
 	if followup {
@@ -347,7 +354,14 @@ func (c *httpClient) submitPrompt(ctx context.Context, prompt string, images []d
 	if err := c.do(ctx, http.MethodPost, path+"/prompts", body, &out); err != nil {
 		return SubmitResult{}, err
 	}
-	return SubmitResult{Steered: out.Steered, Followup: out.Followup, QueueLen: out.QueueLen, Turn: out.Turn}, nil
+	return SubmitResult{
+		Turn:          out.Turn,
+		Steered:       out.Steered,
+		Followup:      out.Followup,
+		QueueLen:      out.QueueLen,
+		QueueID:       out.QueueID,
+		QueueRevision: out.QueueRevision,
+	}, nil
 }
 
 func (c *httpClient) CancelTurn(ctx context.Context) error {
@@ -356,6 +370,36 @@ func (c *httpClient) CancelTurn(ctx context.Context) error {
 		return err
 	}
 	return c.do(ctx, http.MethodPost, path+"/cancel", struct{}{}, nil)
+}
+
+func (c *httpClient) StopTurn(ctx context.Context, expectedTurn domain.TurnID, clearQueue bool) (StopResult, error) {
+	path, err := c.sessionPath()
+	if err != nil {
+		return StopResult{}, err
+	}
+	if !domain.HasPrefix(expectedTurn, "turn_") {
+		return StopResult{}, domain.NewError(domain.ErrInvalidInput, "invalid turn ID")
+	}
+	body := struct {
+		TurnID     string `json:"turn_id"`
+		ClearQueue bool   `json:"clear_queue,omitzero"`
+	}{TurnID: expectedTurn.String(), ClearQueue: clearQueue}
+	var out StopResult
+	if err := c.do(ctx, http.MethodPost, path+"/stop", body, &out); err != nil {
+		return StopResult{}, err
+	}
+	return out, nil
+}
+
+func (c *httpClient) WithdrawQueuedPrompt(ctx context.Context, promptID domain.MessageID) error {
+	path, err := c.sessionPath()
+	if err != nil {
+		return err
+	}
+	if !domain.HasPrefix(promptID, "msg_") {
+		return domain.NewError(domain.ErrInvalidInput, "invalid queued prompt ID")
+	}
+	return c.do(ctx, http.MethodDelete, path+"/prompts/"+url.PathEscape(promptID.String()), nil, nil)
 }
 
 // --- approvals & questions ---

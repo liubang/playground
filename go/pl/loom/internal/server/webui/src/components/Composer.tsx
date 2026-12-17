@@ -6,9 +6,14 @@
 // MAX_DIM) and submitted as base64 with the prompt; GIFs/small images keep their
 // original bytes. Mirrors the old components/composer.js.
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { AppController } from '../app/controller'
+import {
+  captureQueueClearTarget,
+  captureStopTarget,
+  type AppController,
+  type StopTarget,
+} from '../app/controller'
 import { useStore } from '../store/store'
 import { Icon, type IconName } from '../lib/icons'
 import { CtxGauge } from './CtxGauge'
@@ -92,7 +97,35 @@ interface AcItem {
 
 export function Composer({ controller }: { controller: AppController }) {
   const busy = useStore(controller.store, (s) => s.busy)
+  const sessionId = useStore(controller.store, (s) => s.sessionId)
+  const sessionLoading = useStore(controller.store, (s) => s.sessionLoading)
   const locked = useStore(controller.store, (s) => !!(s.readOnly || s.archived))
+  const turnId = useStore(controller.store, (s) => s.turnId)
+  const turnProtocol = useStore(controller.store, (s) => s.turnProtocol)
+  const sessionState = useStore(controller.store, (s) => s.sessionState)
+  const connState = useStore(controller.store, (s) => s.connState)
+  const hasQueuedPrompts = useStore(
+    controller.transcript.store,
+    () => controller.transcript.hasQueuedPrompts,
+  )
+  const { stopTarget, clearTarget } = useMemo(() => {
+    const state = controller.store.get()
+    return {
+      stopTarget: captureStopTarget(state),
+      clearTarget: captureQueueClearTarget(state, hasQueuedPrompts),
+    }
+  }, [
+    controller,
+    sessionId,
+    busy,
+    sessionLoading,
+    locked,
+    turnId,
+    turnProtocol,
+    sessionState,
+    connState,
+    hasQueuedPrompts,
+  ])
   const readOnlyLabel = useStore(controller.store, (s) => s.readOnlyLabel)
   const imagesEnabled = useStore(controller.store, (s) => s.imagesEnabled)
   const imagesDisabledReason = useStore(controller.store, (s) => s.imagesDisabledReason)
@@ -106,6 +139,12 @@ export function Composer({ controller }: { controller: AppController }) {
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [focused, setFocused] = useState(false)
   const [picker, setPicker] = useState<'' | 'model' | 'reasoning' | 'approval'>('')
+  const [stopChoice, setStopChoice] = useState<StopTarget | null>(null)
+  const closeStopChoice = useCallback(() => setStopChoice(null), [])
+  // Keep an open choice bound to its original turn even across a relay;
+  // only switching sessions or losing write access dismisses it.
+  useEffect(closeStopChoice, [closeStopChoice, sessionId, locked])
+  const stopMenu = !locked && stopChoice?.sessionId === sessionId ? stopChoice : null
   const taRef = useRef<HTMLTextAreaElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -557,25 +596,82 @@ export function Composer({ controller }: { controller: AppController }) {
           </div>
           <div className="composer-actions">
             <CtxGauge controller={controller} />
-            {/* send/stop are one two-state button: while busy the primary button
-                becomes cancel (same spot, same shape — avoids the hierarchy mess
-                of a red stop + teal send side by side) */}
+            {(stopMenu || clearTarget) && (
+              <button
+                id="stop-options"
+                type="button"
+                className="icon-btn"
+                aria-label={stopTarget ? 'Stop options' : 'Queue options'}
+                title={stopTarget ? 'Stop options' : 'Queue options'}
+                aria-haspopup="menu"
+                aria-expanded={!!stopMenu}
+                onClick={() => {
+                  setPicker('')
+                  setStopChoice(stopMenu ? null : clearTarget)
+                }}
+              >
+                <Icon name="caret-down" />
+              </button>
+            )}
             <button
               id="send-btn"
+              type="button"
               className={'send-btn' + (busy ? ' is-stop' : '')}
-              title={
-                busy
-                  ? 'Cancel current turn'
-                  : 'Send (Enter) · Ctrl+Enter to queue · Shift+Enter for newline'
+              aria-label={
+                sessionState === 'cancelling'
+                  ? 'Stopping this turn'
+                  : busy
+                    ? 'Stop and keep queue'
+                    : 'Send'
               }
-              disabled={locked}
-              onClick={() => (busy ? controller.cancelTurn() : submit())}
+              title={
+                sessionState === 'cancelling'
+                  ? 'Stopping this turn'
+                  : busy
+                    ? stopTarget
+                      ? 'Stop and keep queue (Esc)'
+                      : 'Waiting for the current turn to sync'
+                    : 'Send (Enter) · Ctrl+Enter to queue · Shift+Enter for newline'
+              }
+              disabled={locked || sessionLoading || (busy && !stopTarget)}
+              onClick={() => {
+                if (stopTarget) void controller.stopTurn(stopTarget)
+                else if (!busy) submit()
+              }}
             >
               <Icon name={busy ? 'stop' : 'arrow-up'} />
             </button>
           </div>
         </div>
       </div>
+      {stopMenu && (
+        <PickerMenu anchorId="stop-options" navKeys autoFocus onClose={closeStopChoice}>
+          {stopTarget && (
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              onClick={() => {
+                closeStopChoice()
+                void controller.stopTurn(stopMenu)
+              }}
+            >
+              Stop and keep queue
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            onClick={() => {
+              closeStopChoice()
+              void controller.stopTurn(stopMenu, true)
+            }}
+          >
+            {stopTarget ? 'Stop and clear queue' : 'Clear queue'}
+          </button>
+        </PickerMenu>
+      )}
       {picker === 'model' && (
         <PickerMenu anchorId="model-btn" navKeys onClose={() => setPicker('')}>
           <ModelMenu
@@ -637,7 +733,7 @@ export function Composer({ controller }: { controller: AppController }) {
   )
 }
 
-// PickerMenu — shared popover for model/reasoning/approval: anchored above the
+// PickerMenu — shared composer popover: anchored above the
 // trigger button (the composer sits at the viewport bottom, so opening downward
 // would be clipped); closes on outside click / Esc / window blur.
 // navKeys (picker menu open): ↑/↓ cycle focus through menu items, Enter/Space natively
@@ -647,11 +743,13 @@ function PickerMenu({
   anchorId,
   onClose,
   navKeys,
+  autoFocus,
   children,
 }: {
   anchorId: string
   onClose: () => void
   navKeys?: boolean
+  autoFocus?: boolean
   children: React.ReactNode
 }) {
   const popRef = useRef<HTMLDivElement>(null)
@@ -669,6 +767,7 @@ function PickerMenu({
       })
     }
     place()
+    if (autoFocus) popRef.current?.querySelector<HTMLElement>('.menu-item')?.focus()
     const onDocClick = (e: MouseEvent) => {
       const t = e.target as Node
       if (popRef.current?.contains(t)) return
@@ -677,8 +776,10 @@ function PickerMenu({
       onClose()
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
+        e.preventDefault()
         onClose()
+        if (autoFocus) document.getElementById(anchorId)?.focus()
         return
       }
       if (!navKeys || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return
@@ -699,16 +800,16 @@ function PickerMenu({
     }
     const onBlur = () => onClose()
     document.addEventListener('click', onDocClick)
-    document.addEventListener('keydown', onKey)
+    document.addEventListener('keydown', onKey, true)
     window.addEventListener('blur', onBlur)
     window.addEventListener('resize', place)
     return () => {
       document.removeEventListener('click', onDocClick)
-      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('keydown', onKey, true)
       window.removeEventListener('blur', onBlur)
       window.removeEventListener('resize', place)
     }
-  }, [anchorId, onClose, navKeys])
+  }, [anchorId, onClose, navKeys, autoFocus])
 
   return createPortal(
     <div
