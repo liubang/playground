@@ -27,8 +27,17 @@ final class TranscriptModelTests: XCTestCase {
         Message(id: id, role: .assistant, status: .final, parts: parts, createdAt: nil)
     }
 
-    private func call(_ id: String, name: String = "read_file") -> ContentPart {
-        .toolCall(ContentPart.ToolCall(id: id, name: name, arguments: nil))
+    private func call(_ id: String, name: String = "read_file", arguments: JSONValue? = nil) -> ContentPart {
+        .toolCall(ContentPart.ToolCall(id: id, name: name, arguments: arguments))
+    }
+
+    private func planCall(_ id: String, statuses: [String] = ["completed", "completed"]) -> ContentPart {
+        call(id, name: "update_task", arguments: .object([
+            "action": .string("plan"),
+            "plan": .array(statuses.enumerated().map { index, status in
+                .object(["goal": .string("Step \(index + 1)"), "status": .string(status)])
+            }),
+        ]))
     }
 
     private func result(_ callId: String, status: String = "success") -> ContentPart {
@@ -163,6 +172,49 @@ final class TranscriptModelTests: XCTestCase {
             }; return true
         }
         XCTAssertEqual(expanded, model.rows)
+    }
+
+    func testDetailedAnswerSentWithClosingPlanStaysVisibleBesideRecap() {
+        let thought = ContentPart.Reasoning(text: "Check the report", redacted: nil, durationMs: 10)
+        let report = "## Full report\n\n[Download CSV](https://example.com/report.csv)"
+        let messages = [
+            user("u", "Generate a report"),
+            runMessage("work", [.text("Fetching data"), call("query"), result("query", status: "error")]),
+            runMessage("report", [.reasoning(thought), .text(report), planCall("close")]),
+            runMessage("plan-result", [result("close")]),
+            runMessage("final", [.text("Report ready.")]),
+        ]
+        let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
+        let folded = model.projectedRows(expandedRuns: [])
+        XCTAssertEqual(folded.map(\.id), ["u", "process-r", "report", "final"])
+        guard let row = folded.first(where: { $0.id == "report" }), case let .message(reportRow) = row
+        else { return XCTFail("missing detailed report") }
+        XCTAssertEqual(reportRow.items, [.markdown(report)])
+        XCTAssertEqual(reportRow.message, messages[2])
+        XCTAssertEqual(model.processSummaries["r"]?.issueLabel, "1 failed")
+        XCTAssertEqual(model.toolLocation(callId: "close", runId: "r")?.rowId, "report")
+
+        let expanded = model.projectedRows(expandedRuns: ["r"]).filter { $0.id != "process-r" }
+        XCTAssertEqual(expanded, model.rows)
+        XCTAssertEqual(model.projectedRows(expandedRuns: []), folded)
+    }
+
+    func testClosingPlanProseStaysFoldedWhenItIsNotSuccessfulTerminalBookkeeping() {
+        var steer = user("steer", "also check")
+        steer.metadata = ["kind": "steer", "run_id": "r"]
+        let cases: [(label: String, parts: [ContentPart], tail: [Message], visible: [String])] = [
+            ("unfinished plan", [planCall("p", statuses: ["completed", "in_progress"]), result("p")], [], []),
+            ("failed plan", [planCall("p"), result("p", status: "error")], [], []),
+            ("mixed tools", [planCall("p"), result("p"), call("t"), result("t")], [], []),
+            ("continued work", [planCall("p"), result("p")], [runMessage("tool", [call("t"), result("t")])], []),
+            ("user steer", [planCall("p"), result("p")], [steer], ["steer"]),
+        ]
+        for example in cases {
+            let messages = [runMessage("work", [.text("Still working")] + example.parts)]
+                + example.tail + [runMessage("final", [.text("Actual answer")])]
+            let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
+            XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["process-r"] + example.visible + ["final"], example.label)
+        }
     }
 
     func testProcessIsFlatOrderedAcrossSteerAndKeepsSummaryVisible() {

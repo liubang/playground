@@ -255,6 +255,7 @@ struct TranscriptModel: Equatable {
     static let empty = TranscriptModel(rows: [])
 
     let rows: [Row]
+    /// For each foldable run, the message IDs whose answer content stays visible.
     var processes: [String: Set<String>] = [:]
     var processSummaries: [String: ProcessSummary] = [:]
     var pendingApprovalRows: [String: String] = [:] // approval ID → message ID
@@ -448,7 +449,7 @@ struct TranscriptModel: Equatable {
             }
         }
         let pairedResults = resultsByRun.mapValues { results in results.compactMapValues { $0.last } }
-        // Never infer a final answer from prose, position, or a user/steer boundary.
+        // Only an explicit terminal answer can make a run eligible to fold.
         var processes: [String: Set<String>] = [:]
         let byId = Dictionary(grouping: messages, by: \.id)
         let continuationRuns = Set(messages.filter(\.isInternalContinuation).compactMap { $0.metadata?["run_id"] })
@@ -467,14 +468,7 @@ struct TranscriptModel: Equatable {
                       else { return false }
                       return message.role == .assistant && message.status == .final
                           && message.metadata?["run_id"] == run
-                          && message.parts.contains { part in
-                              switch part {
-                              case let .text(text): !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              case .image: true
-                              case let .artifact(artifact): !artifact.modelOnly
-                              default: false
-                              }
-                          }
+                          && message.parts.contains(where: isAnswerPart)
                   }),
                   !(byRun[run] ?? []).contains(where: { $0.status != .final }),
                   toolsAreComplete(messages: byRun[run] ?? [], results: resultsByRun[run] ?? [:])
@@ -501,6 +495,7 @@ struct TranscriptModel: Equatable {
         {
             processes.removeValue(forKey: run)
         }
+        preserveClosingTaskAnswers(messages: messages, processes: &processes)
         // WebUI closeTurn: the action row attaches to the LAST text
         // segment of a finished turn — settled at the next user message,
         // and at the transcript tail only when no turn is in flight.
@@ -653,6 +648,77 @@ struct TranscriptModel: Equatable {
             pendingApprovalRows: pendingApprovalRows, pendingApprovalRuns: pendingApprovalRuns,
             approvalToolOwners: approvalToolOwners,
         )
+    }
+
+    private static func isAnswerPart(_ part: ContentPart) -> Bool {
+        switch part {
+        case let .text(text): !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .image: true
+        case let .artifact(artifact): !artifact.modelOnly
+        default: false
+        }
+    }
+
+    /// The model can deliver its answer while closing a task, then send a short
+    /// tool-free recap. Keep both bodies without exposing earlier progress or
+    /// changing which terminal answers the server explicitly recorded.
+    private static func preserveClosingTaskAnswers(
+        messages: [Message], processes: inout [String: Set<String>],
+    ) {
+        guard !processes.isEmpty else { return }
+        for (index, message) in messages.enumerated() {
+            guard message.role == .assistant, let run = message.metadata?["run_id"],
+                  let finals = processes[run], finals.contains(message.id)
+            else { continue }
+            var answerIds: [String] = []
+            var succeeded: Set<String> = []
+            closing: for previous in messages[..<index].reversed() {
+                guard previous.role == .assistant, previous.metadata?["run_id"] == run,
+                      !finals.contains(previous.id)
+                else { break }
+                var calls: [ContentPart.ToolCall] = []
+                var resultOnly = true
+                for part in previous.parts {
+                    if case let .toolResult(result) = part {
+                        guard result.status == "success", result.error == nil else { break closing }
+                        succeeded.insert(result.callId)
+                    } else {
+                        resultOnly = false
+                        if case let .toolCall(call) = part {
+                            calls.append(call)
+                        }
+                    }
+                }
+                if resultOnly {
+                    continue
+                }
+                // Only consecutive bookkeeping batches with successful results
+                // before the recap qualify. Other work ends the answer suffix.
+                guard !calls.isEmpty, Set(calls.map(\.id)) == succeeded,
+                      calls.allSatisfy(isClosingTaskCall)
+                else { break }
+                succeeded.removeAll(keepingCapacity: true)
+                if previous.parts.contains(where: isAnswerPart) {
+                    answerIds.append(previous.id)
+                }
+            }
+            if !answerIds.isEmpty {
+                processes[run]?.formUnion(answerIds)
+            }
+        }
+    }
+
+    private static func isClosingTaskCall(_ call: ContentPart.ToolCall) -> Bool {
+        guard call.name == "update_task", let arguments = call.arguments else { return false }
+        switch arguments["action"]?.stringValue {
+        case "plan":
+            guard case let .array(items)? = arguments["plan"], !items.isEmpty else { return false }
+            return items.allSatisfy { $0["status"]?.stringValue == "completed" }
+        case "goal":
+            return arguments["status"]?.stringValue == "complete"
+        default:
+            return false
+        }
     }
 
     /// Folding needs exactly one known, terminal, same-run result per call.
