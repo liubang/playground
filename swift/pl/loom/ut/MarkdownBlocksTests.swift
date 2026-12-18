@@ -709,6 +709,26 @@ final class MarkdownBlocksTests: XCTestCase {
         }
     }
 
+    func testInlineCodeInheritsTextColorButKeepsLinkStyle() throws {
+        typealias Style = AttributeScopes.SwiftUIAttributes
+        let source = "打开 `local.swift` 或 [`remote.swift`](https://example.com/remote.swift)。"
+        let rendered = renderInlineMarkdown(source)
+        let local = try XCTUnwrap(rendered.runs.first { String(rendered[$0.range].characters) == "local.swift" })
+        XCTAssertTrue(local.inlinePresentationIntent?.contains(.code) == true)
+        XCTAssertNil(local[Style.ForegroundColorAttribute.self])
+        XCTAssertNotNil(local[Style.BackgroundColorAttribute.self])
+        XCTAssertNotNil(local[Style.FontAttribute.self])
+
+        // Foundation can expose a linked code label as just a link run.
+        let linked = try XCTUnwrap(rendered.runs.first { $0.link != nil })
+        XCTAssertEqual(linked.link?.absoluteString, "https://example.com/remote.swift")
+        XCTAssertEqual(String(rendered[linked.range].characters), "remote.swift")
+        XCTAssertNotNil(linked[Style.ForegroundColorAttribute.self])
+        XCTAssertNotNil(linked[Style.UnderlineStyleAttribute.self])
+        XCTAssertNil(linked[Style.BackgroundColorAttribute.self])
+        XCTAssertEqual(LiveInlineCache().render(source), rendered)
+    }
+
     /// Regression test: MarkdownCache.inline must preserve SwiftUIAttributes
     /// (especially SwiftUI.Font on inline code and bold text) on cache hits.
     func testInlineMarkdownCachePreservesSwiftUIFontAttributes() throws {

@@ -365,8 +365,10 @@ final class SessionStore {
 
     private(set) var modelName = ""
     private(set) var providerName = ""
-    /// Composer pickers (the server applies them from the next turn on).
-    private(set) var reasoningEffort = "default"
+    /// A session override, not the model's effective default effort. Choosing
+    /// the same effort explicitly must still persist across model changes.
+    private(set) var reasoningOverride: String?
+    private(set) var effectiveReasoningEffort: String?
     private(set) var approvalModeStatus: SessionApprovalModeResponse?
     private(set) var approvalModeLoadError: String?
     private(set) var changingApprovalMode = false
@@ -563,8 +565,7 @@ final class SessionStore {
     private(set) var planIdentity = UUID()
     private(set) var usage: Usage?
     private(set) var occupancy: Int64?
-    /// Gauge denominator: snapshot.window.effective (the compaction
-    /// accounting), falling back to the legacy context_window field.
+    /// Effective context capacity, falling back to the legacy context_window field.
     private(set) var contextWindow: Int?
     private(set) var window: ContextWindow?
     private(set) var turnCount = 0
@@ -710,18 +711,19 @@ final class SessionStore {
         )
     }
 
+    /// Keep the raw ratio for diagnostics even if occupancy exceeds the window.
     var occupancyFraction: Double? {
-        guard let occupancy, let contextWindow, contextWindow > 0 else { return nil }
-        return min(1, Double(occupancy) / Double(contextWindow))
+        guard let occupancy, occupancy >= 0, let contextWindow, contextWindow > 0 else { return nil }
+        return Double(occupancy) / Double(contextWindow)
     }
 
-    /// The gauge's red threshold (WebUI CtxGauge): compact_trigger /
-    /// effective, defaulting to 0.8 when the server omits the trigger.
+    /// Compaction threshold relative to the effective window.
+    /// Older servers that omit this threshold use 80%.
     var compactTriggerRatio: Double {
-        guard let trigger = window?.compactTrigger, let effective = window?.effective,
-              trigger > 0, effective > 0
+        guard let trigger = window?.compactTrigger, let contextWindow,
+              trigger > 0, contextWindow > 0
         else { return 0.8 }
-        return Double(trigger) / Double(effective)
+        return Double(trigger) / Double(contextWindow)
     }
 
     // MARK: Artifacts (WebUI fetchArtifactURL + LRU cache)
@@ -1066,9 +1068,16 @@ final class SessionStore {
         let parts = ref.split(separator: "/", maxSplits: 1).map(String.init)
         guard parts.count == 2 else { return }
         do {
-            try await api.setModel(sessionId, provider: parts[0], model: parts[1])
+            let response = try await api.setModel(sessionId, provider: parts[0], model: parts[1])
             providerName = parts[0]
             modelName = parts[1]
+            if reasoningOverride == nil {
+                effectiveReasoningEffort = response.meta?.reasoning?.label
+            }
+            if let newWindow = response.window {
+                window = newWindow
+                contextWindow = newWindow.effective
+            }
         } catch {
             lastError = error.localizedDescription
         }
@@ -1076,11 +1085,18 @@ final class SessionStore {
 
     func pickReasoning(_ effort: String) async {
         do {
-            try await api.setReasoning(sessionId, effort: effort)
-            reasoningEffort = effort
+            let response = try await api.setReasoning(sessionId, effort: effort)
+            let overridden = response.overridden ?? (effort != "default")
+            applyReasoning(response.effective?.label ?? (overridden ? effort : nil), overridden: overridden)
         } catch {
             lastError = error.localizedDescription
         }
+    }
+
+    private func applyReasoning(_ effort: String?, overridden: Bool) {
+        let effective = effort.flatMap { $0.isEmpty || $0 == "default" ? nil : $0 }
+        effectiveReasoningEffort = effective
+        reasoningOverride = overridden ? effective : nil
     }
 
     var canChangeApprovalMode: Bool {
@@ -1410,11 +1426,7 @@ final class SessionStore {
         state = snap.state
         modelName = snap.modelName
         providerName = snap.providerName ?? ""
-        // The reasoning dial rides the snapshot (WebUI applySnapshotMeta): the
-        // server seeds every new session from the persisted process-level
-        // preference, so without this the composer capsule always fell back to
-        // the "default" label while the session actually ran the seeded dial.
-        reasoningEffort = snap.reasoningEffort.flatMap { $0.isEmpty ? nil : $0 } ?? "default"
+        applyReasoning(snap.reasoningEffort, overridden: snap.reasoningOverridden == true)
         closingReview = nil
         turnSummaries = snap.turnSummaries ?? []
         // Some older terminal frames/snapshots omit timing. Keep the already
@@ -2214,11 +2226,9 @@ final class SessionStore {
             setPlan(tryDecode(PlanPayload.self, from: event))
 
         case .reasoningChanged:
-            // The dial moved in another attached client (/reasoning or a picker)
-            // — mirror it live (WebUI reasoning.changed); an empty effort
-            // renders as "default".
+            // Mirror the effective dial and whether another client set an override.
             if let payload = tryDecode(ReasoningChangedPayload.self, from: event) {
-                reasoningEffort = payload.effective?.effort.flatMap { $0.isEmpty ? nil : $0 } ?? "default"
+                applyReasoning(payload.effective?.label, overridden: payload.overridden == true)
             }
 
         case .steerQueued:

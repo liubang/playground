@@ -113,7 +113,6 @@ struct ChatView: View {
                 .allowsHitTesting(viewMode == .chat)
                 .accessibilityHidden(viewMode != .chat)
             }
-            Hairline(axis: .horizontal)
             StatusBarView(store: store, version: version, gutter: gutter)
         }
     }
@@ -362,29 +361,31 @@ private struct SessionHeaderView: View {
         .frame(height: Theme.sessionHeaderHeight)
         .overlay(alignment: .bottom) {
             Hairline(axis: .horizontal)
+                .opacity(0.65)
                 .allowsHitTesting(false)
         }
     }
 
     private var titleCluster: some View {
         VStack(alignment: .leading, spacing: 2) {
+            Text(displayTitle)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Theme.heading)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .accessibilityAddTraits(.isHeader)
+                .help(displayTitle)
             ViewThatFits(in: .horizontal) {
                 sessionMetadata(compact: false)
                 sessionMetadata(compact: true)
             }
-            Text(displayTitle)
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(Theme.fg)
-                .lineLimit(1)
-                .accessibilityAddTraits(.isHeader)
-                .help(displayTitle)
         }
     }
 
     private func sessionMetadata(compact: Bool) -> some View {
         HStack(spacing: 7) {
             Label(workspaceName ?? LoomCopy.defaultWorkspace, systemImage: "folder")
-                .font(.system(size: Theme.textXs, weight: .medium))
+                .font(.system(size: Theme.textXs))
                 .foregroundStyle(Theme.muted)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -398,13 +399,6 @@ private struct SessionHeaderView: View {
             SessionNavigationTab(title: "会话", active: viewMode == .chat) { viewMode = .chat }
             SessionNavigationTab(title: "执行", active: viewMode != .chat) { viewMode = lastExecutionMode }
                 .help("查看时间线和执行图")
-        }
-        .padding(3)
-        .background(Theme.bg1, in: .rect(cornerRadius: Theme.radiusMd))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.lineSoft)
-                .allowsHitTesting(false)
         }
         .fixedSize()
     }
@@ -733,6 +727,7 @@ private struct TranscriptView: View {
     }
 
     var body: some View {
+        let preservesReadingPosition = isReading && awayFromBottom && approvalScroll == nil && locateTask == nil
         ScrollViewReader { proxy in
             ScrollView {
                 // NOT LazyVStack: a lazy container estimates unmaterialized
@@ -758,6 +753,11 @@ private struct TranscriptView: View {
 
                     ForEach(visibleRows) { row in
                         transcriptRow(row, proxy: proxy)
+                            .transformAnchorPreference(key: TranscriptRowBounds.self, value: .bounds) { anchors, bounds in
+                                if preservesReadingPosition {
+                                    anchors[row.id] = bounds
+                                }
+                            }
                     }
 
                     liveTranscriptTail
@@ -816,12 +816,19 @@ private struct TranscriptView: View {
                 .padding(.top, 24)
                 .conversationColumn(gutter: gutter)
                 .environment(\.transcriptScrollRequest, approvalScroll)
-                .background {
-                    TranscriptInputObserver(
-                        enabled: isReading && observesProcessInput,
-                        onScroll: { stopFollowingApproval() },
-                        onSelection: { store.setTranscriptSelectingText($0) },
-                    )
+                .backgroundPreferenceValue(TranscriptRowBounds.self) { anchors in
+                    GeometryReader { geometry in
+                        TranscriptInputObserver(
+                            enabled: isReading && observesProcessInput,
+                            readingLayout: TranscriptReadingLayout(
+                                rows: anchors.mapValues { geometry[$0] },
+                                tailWindow: tailWindow,
+                                hasInlineApproval: !store.transcript.pendingApprovalRows.isEmpty,
+                            ),
+                            onScroll: { stopFollowingApproval() },
+                            onSelection: { store.setTranscriptSelectingText($0) },
+                        )
+                    }
                 }
             }
             // Follow the tail while streaming, but do not let content-size
@@ -1073,6 +1080,7 @@ private struct TranscriptView: View {
     private func revealLatest(proxy: ScrollViewProxy) {
         if let approval = pendingApprovalAnchor {
             locateTask?.cancel()
+            locateTask = nil
             if case let .message(rowId) = approval.placement {
                 materializeRow(rowId)
             }
@@ -1090,6 +1098,7 @@ private struct TranscriptView: View {
         } else {
             stopFollowingApproval()
             locateTask?.cancel()
+            locateTask = nil
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                 proxy.scrollTo(Self.bottomId, anchor: .bottom)
             }
@@ -1238,6 +1247,7 @@ private struct TranscriptView: View {
                 guard !Task.isCancelled else { return }
                 proxy.scrollTo(targetId, anchor: anchor)
             }
+            locateTask = nil
         }
     }
 
@@ -1426,22 +1436,36 @@ struct ProcessDisclosure: View {
     }
 }
 
+private struct TranscriptRowBounds: PreferenceKey {
+    static let defaultValue: [String: Anchor<CGRect>] = [:]
+
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, newer in newer })
+    }
+}
+
+private struct TranscriptReadingLayout: Equatable {
+    var rows: [String: CGRect] = [:]
+    var tailWindow = 0
+    var hasInlineApproval = false
+}
+
 /// Follow native user scrolling and transcript text selection without
 /// turning unrelated buttons or keys into a persistent fold preference.
 @MainActor
 private struct TranscriptInputObserver: NSViewRepresentable {
     let enabled: Bool
+    let readingLayout: TranscriptReadingLayout
     let onScroll: @MainActor () -> Void
     let onSelection: @MainActor (Bool) -> Void
 
     func makeNSView(context _: Context) -> TranscriptInputEventView {
-        let view = TranscriptInputEventView()
-        view.update(enabled: enabled, onScroll: onScroll, onSelection: onSelection)
-        return view
+        TranscriptInputEventView()
     }
 
     func updateNSView(_ view: TranscriptInputEventView, context _: Context) {
         view.update(enabled: enabled, onScroll: onScroll, onSelection: onSelection)
+        view.updateReadingLayout(readingLayout)
     }
 
     static func dismantleNSView(_ view: TranscriptInputEventView, coordinator _: ()) {
@@ -1460,6 +1484,14 @@ private final class TranscriptInputEventView: NSView {
     private var mouseTracking = false
     private var endTrackingTimer: Timer?
     private var selectionReported = false
+    private var readingLayout = TranscriptReadingLayout()
+    private var previousReadingLayout = TranscriptReadingLayout()
+    private var readingAdjustment: Task<Void, Never>?
+    private var liveScrolling = false
+
+    override var isFlipped: Bool {
+        true
+    }
 
     override var acceptsFirstResponder: Bool {
         false
@@ -1492,7 +1524,9 @@ private final class TranscriptInputEventView: NSView {
             stopObserving()
             observedScroll = scroll
             let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(willStartLiveScroll), name: NSScrollView.willStartLiveScrollNotification, object: scroll)
             center.addObserver(self, selector: #selector(didScroll), name: NSScrollView.didLiveScrollNotification, object: scroll)
+            center.addObserver(self, selector: #selector(didEndLiveScroll), name: NSScrollView.didEndLiveScrollNotification, object: scroll)
             center.addObserver(self, selector: #selector(selectionChanged), name: NSTextView.didChangeSelectionNotification, object: nil)
         }
         guard monitor == nil else { return }
@@ -1505,6 +1539,9 @@ private final class TranscriptInputEventView: NSView {
     private func stopObserving() {
         NotificationCenter.default.removeObserver(self)
         observedScroll = nil
+        liveScrolling = false
+        readingLayout = TranscriptReadingLayout()
+        resetReadingAnchor()
         selectedTextView = nil
         mouseTracking = false
         selectionReported = false
@@ -1516,9 +1553,71 @@ private final class TranscriptInputEventView: NSView {
         }
     }
 
+    func updateReadingLayout(_ layout: TranscriptReadingLayout) {
+        guard enabled, layout != readingLayout else { return }
+        readingLayout = layout
+        guard !liveScrolling, let scroll = observedScroll, !layout.rows.isEmpty, !previousReadingLayout.rows.isEmpty,
+              layout.tailWindow == previousReadingLayout.tailWindow,
+              layout.hasInlineApproval || previousReadingLayout.hasInlineApproval
+        else {
+            resetReadingAnchor()
+            return
+        }
+        guard readingAdjustment == nil else { return }
+        let viewport = convert(scroll.contentView.bounds, from: scroll.contentView)
+        let origin = scroll.contentView.bounds.origin
+        // After an inline approval reflows, retain the top stable row and
+        // its offset. Backfill has its own behavior when the reader reaches
+        // the top, and an explicit or native scroll takes precedence.
+        readingAdjustment = Task { @MainActor [weak self, weak scroll] in
+            guard let self, !Task.isCancelled else { return }
+            defer {
+                previousReadingLayout = readingLayout
+                readingAdjustment = nil
+            }
+            guard let scroll, scroll === observedScroll, scroll.contentView.bounds.origin == origin else { return }
+            restoreReadingAnchor(in: scroll, viewport: viewport)
+        }
+    }
+
+    private func restoreReadingAnchor(in scroll: NSScrollView, viewport: NSRect) {
+        let rows = readingLayout.rows
+        let anchor = previousReadingLayout.rows.lazy.filter { id, frame in
+            guard frame.maxY > viewport.minY, frame.minY < viewport.maxY, let updated = rows[id] else { return false }
+            // A row that reflowed internally is not a stable reference.
+            return abs(updated.height - frame.height) < 0.5
+        }.min { $0.value.minY < $1.value.minY }
+        guard let (id, oldFrame) = anchor, let newFrame = readingLayout.rows[id] else { return }
+        let delta = newFrame.minY - oldFrame.minY
+        guard abs(delta) >= 0.5 else { return }
+        let clip = scroll.contentView
+        var bounds = clip.bounds
+        var origin = convert(bounds.origin, from: clip)
+        origin.y += delta
+        bounds.origin = clip.convert(origin, from: self)
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    private func resetReadingAnchor() {
+        readingAdjustment?.cancel()
+        readingAdjustment = nil
+        previousReadingLayout = readingLayout
+    }
+
+    @objc private func willStartLiveScroll(_: Notification) {
+        liveScrolling = true
+        resetReadingAnchor()
+    }
+
     @objc private func didScroll(_: Notification) {
         guard enabled, !isHiddenOrHasHiddenAncestor else { return }
+        resetReadingAnchor()
         onScroll?()
+    }
+
+    @objc private func didEndLiveScroll(_: Notification) {
+        liveScrolling = false
     }
 
     @objc private func selectionChanged(_ note: Notification) {
@@ -1638,50 +1737,119 @@ private struct TurnStatusView: View {
     }
 }
 
-// MARK: - Statusbar (.statusbar)
+// MARK: - Session status details
 
 private struct StatusBarView: View {
     let store: SessionStore
     var version: String
     var gutter: CGFloat
+    @State private var showingDetails = false
 
-    var body: some View {
-        HStack(spacing: 14) {
-            if let usageText {
-                Text(usageText)
-                    .font(Theme.monoXs)
-            }
-            if store.turnCount > 0 {
-                Text("第 \(store.turnCount) 轮")
-            }
-            Spacer()
-            // No "x / y context" figure here: it duplicated the composer
-            // gauge, whose hover card already carries the exact numbers
-            // (matching the WebUI's statusbar).
-            if !version.isEmpty {
-                Text(version)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(version)
-            }
-        }
-        .font(.system(size: Theme.textXs))
-        .foregroundStyle(Theme.muted)
-        .conversationColumn(gutter: gutter)
-        .frame(minHeight: 24)
-        .background(Theme.bg1)
-        .contentShape(Rectangle())
-        .windowDragSurface()
+    private static let title = "状态详情"
+    private static let detailsHint = "查看上下文占用、Token 用量和版本"
+
+    private var contextPercent: String? {
+        store.occupancyFraction.map { $0.formatted(.percent.precision(.fractionLength(0))) }
     }
 
-    /// Compact Token usage; detailed context usage is in the composer.
-    private var usageText: String? {
-        guard let usage = store.usage else { return nil }
-        var text = "输入 \(formatTokenCount(usage.inputTokens)) / 输出 \(formatTokenCount(usage.outputTokens)) Token"
-        if let context = usage.contextTokens, context > 0 {
-            let pct = min(100, Int(((Double(usage.cachedInputTokens ?? 0) / Double(context)) * 100).rounded()))
-            text += " · 缓存 \(pct)%"
+    private var contextWarning: String? {
+        // Warn shortly before the server's compaction threshold, not at a fixed
+        // occupancy: the threshold can differ by model and configuration.
+        guard let fraction = store.occupancyFraction, fraction >= min(store.compactTriggerRatio, 1) * 0.9,
+              let contextPercent else { return nil }
+        return "上下文占用较高 · \(contextPercent)"
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            GhostButton(size: Theme.textXs, minHeight: 26) {
+                showingDetails.toggle()
+            } label: {
+                if let contextWarning {
+                    Label(contextWarning, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(Theme.warningText)
+                } else {
+                    Label(Self.title, systemImage: "info.circle")
+                }
+            }
+            .help(Self.detailsHint)
+            .accessibilityLabel(contextWarning ?? Self.title)
+            .accessibilityHint(Self.detailsHint)
+            .popover(isPresented: $showingDetails, arrowEdge: .top) {
+                details
+            }
+
+            // Only the empty space drags the window; it must not steal button clicks.
+            Color.clear
+                .frame(height: 26)
+                .contentShape(Rectangle())
+                .windowDragSurface()
+                .accessibilityHidden(true)
         }
-        return text
+        .conversationColumn(gutter: gutter)
+        .padding(.bottom, 3)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(Self.title)
+                .font(.system(size: Theme.textMd, weight: .semibold))
+                .foregroundStyle(Theme.fg)
+                .accessibilityAddTraits(.isHeader)
+
+            contextDetails
+            if let usage = store.usage {
+                detailRow("输入", value: "\(formatTokenCount(usage.inputTokens)) Token")
+                detailRow("输出", value: "\(formatTokenCount(usage.outputTokens)) Token")
+                if let context = usage.contextTokens, context > 0 {
+                    let cached = Double(usage.cachedInputTokens ?? 0) / Double(context)
+                    detailRow("缓存比例", value: min(max(cached, 0), 1).formatted(.percent.precision(.fractionLength(0))))
+                }
+            } else if contextPercent == nil {
+                Text("暂无用量数据")
+            }
+            if store.turnCount > 0 {
+                detailRow("当前轮次", value: "第 \(store.turnCount) 轮")
+            }
+            if !version.isEmpty {
+                detailRow("版本", value: version)
+            }
+        }
+        .font(.system(size: Theme.textSm))
+        .foregroundStyle(Theme.muted)
+        .padding(14)
+        .frame(width: 312, alignment: .leading)
+        .background(Theme.bg1)
+    }
+
+    @ViewBuilder private var contextDetails: some View {
+        if let fraction = store.occupancyFraction, let contextPercent,
+           let occupancy = store.occupancy, let window = store.contextWindow
+        {
+            VStack(alignment: .leading, spacing: 5) {
+                detailRow(LoomCopy.contextUsage, value: contextPercent)
+                ProgressView(value: min(fraction, 1))
+                    .tint(contextWarning == nil ? Theme.primary : Theme.warningText)
+                    .accessibilityHidden(true)
+                Text("\(formatTokenCount(occupancy)) / \(formatTokenCount(Int64(window))) Token")
+                    .monospacedDigit()
+                if let trigger = store.window?.compactTrigger, trigger > 0 {
+                    Text("约在 \(formatTokenCount(Int64(trigger))) Token 时压缩上下文")
+                }
+            }
+        }
+    }
+
+    private func detailRow(_ label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label).fixedSize()
+            Spacer(minLength: 4)
+            Text(value)
+                .foregroundStyle(Theme.fg)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

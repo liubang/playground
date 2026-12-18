@@ -49,7 +49,7 @@ struct ComposerTextView: NSViewRepresentable {
     var focusRequest: Int
     /// The editor is kept mounted in Activity but cannot take keyboard focus there.
     var isActive: Bool
-    /// The text view's first-responder changes (drives the halo).
+    /// The text view's first-responder changes (drives the focus outline).
     var onFocusChange: (Bool) -> Void
     /// Bare-Return handler: return true when the keystroke was consumed
     /// (message sent); false falls through to inserting a newline — the
@@ -295,8 +295,7 @@ final class ComposerNSTextView: NSTextView {
 
     /// Drawn inside the text container's own origin so it shares the
     /// caret's and typed text's coordinate space exactly — no hand-tuned
-    /// overlay paddings. tokens.css: placeholder = muted at 70%. The 1pt
-    /// leading offset keeps the (insertion-point-centered) caret from
+    /// overlay paddings. The 1pt leading offset keeps the caret from
     /// touching the first hint glyph; against typed text the offset is
     /// imperceptible since the placeholder is gone by then.
     var placeholder = "" {
@@ -384,7 +383,7 @@ final class ComposerNSTextView: NSTextView {
         style.lineBreakMode = .byTruncatingTail
         let attributes: [NSAttributedString.Key: Any] = [
             .font: contentFont,
-            .foregroundColor: Theme.AppKit.muted.withAlphaComponent(0.7),
+            .foregroundColor: Theme.AppKit.muted,
             .paragraphStyle: style,
         ]
         let inset = textContainerInset

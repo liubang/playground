@@ -18,14 +18,11 @@ import SwiftUI
 /// Sidebar (shell.css, tuned for native): a bg1 column holding the
 /// WORKSPACES bar, the New session / filter pair (⌥⌘F focuses the
 /// filter; filtering hides empty groups and force-expands collapsed
-/// ones), per-workspace session groups (caret + name + count badge —
-/// hidden at zero; new/delete fade into a fixed trailing slot on
-/// hover; a faint hierarchy guide is always on; collapse state
-/// persists), compact single-line session rows (a fixed leading slot
-/// keeps every title on the same axis; the trailing timestamp swaps
-/// for actions on hover), and a footer with the Archive toggle and
-/// ghost buttons. The active row reads at a glance: bg3 fill +
-/// primary accent bar + medium title, versus hover's faint bg2 wash.
+/// ones), per-workspace groups with persisted collapse state, and a
+/// footer with Archive and utility actions. Counts are secondary to
+/// workspace names; timestamps live in session tooltips. Rows keep
+/// status and actions in fixed slots so hovering never shifts a title.
+/// The active session uses a tinted title and a leading accent bar.
 /// ⌘-click marks rows for the batch bar (archive/delete) pinned above
 /// the footer.
 struct SidebarView: View {
@@ -87,10 +84,8 @@ struct SidebarView: View {
             workspaceBar
                 .frame(height: Theme.paneToolbarHeight)
                 .padding(.horizontal, 12)
-            Hairline(axis: .horizontal)
 
-            // New session and the filter read as a pair: same insets,
-            // same height, 8pt apart.
+            // Keep the primary action and the session filter together.
             HStack(spacing: 4) {
                 newSessionButton
                 if list.workspaces.count > 1 {
@@ -98,7 +93,7 @@ struct SidebarView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.top, 10)
+            .padding(.top, 2)
             .padding(.bottom, 8)
 
             MiniSearchField(
@@ -289,9 +284,7 @@ struct SidebarView: View {
     private var sessionTree: some View {
         let collapsed = collapsedGroups
         return ScrollView {
-            // spacing 0: the inter-group rhythm lives on WorkspaceGroup
-            // itself (8pt bottom), so collapsed runs still read as
-            // sections instead of one undifferentiated list.
+            // WorkspaceGroup owns its bottom spacing, even while collapsed.
             LazyVStack(spacing: 0) {
                 if let error = list.loadError {
                     Label(error, systemImage: "exclamationmark.triangle")
@@ -323,6 +316,7 @@ struct SidebarView: View {
                 }
             }
             .padding(.horizontal, 10)
+            .padding(.top, 6)
         }
         .frame(maxHeight: .infinity)
     }
@@ -771,13 +765,11 @@ private struct WorkspaceGroup: View {
                 }
             }
         }
-        // The 8pt group rhythm: sections read as sections even when a
-        // run of groups is collapsed.
-        .padding(.bottom, 8)
+        .padding(.bottom, 6)
         .onHover { hovered = $0 }
     }
 
-    /// .ws-node: caret + name + count; hover reveals new/delete.
+    /// Hover or keyboard focus reveals workspace actions.
     private var groupHeader: some View {
         HStack(spacing: 0) {
             headerButton
@@ -861,6 +853,14 @@ private struct WorkspaceGroup: View {
         hovered || headerFocused || focusedAction != nil
     }
 
+    private var workspaceNameColor: Color {
+        guard isCollapsed else { return Theme.fg }
+        if hasActive {
+            return Theme.primaryText
+        }
+        return showActions ? Theme.fg : Theme.muted
+    }
+
     private var headerLabel: some View {
         HStack(spacing: 6) {
             Image(systemName: "chevron.right")
@@ -870,26 +870,24 @@ private struct WorkspaceGroup: View {
                 .frame(width: 12)
 
             Text(name)
-                .font(.system(size: Theme.textMd, weight: .semibold))
-                .foregroundStyle(hasActive && isCollapsed ? Theme.primaryText : Theme.fg)
+                .font(.system(size: Theme.textMd, weight: hasActive ? .semibold : .medium))
+                .foregroundStyle(workspaceNameColor)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(1)
 
-            // Count as a capsule (macOS sidebar idiom); it steps up a
-            // shade while the header itself is hover-highlighted.
-            // Zero-count groups stay quiet — the badge's only job is
-            // "there's something here".
+            Spacer(minLength: 2)
+
+            // Counts are useful before expanding a group; don't repeat them beside its visible sessions.
             if !sessions.isEmpty {
-                Text("\(sessions.count)")
+                Text(sessions.count, format: .number)
                     .font(.system(size: Theme.textXs).monospacedDigit())
                     .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(hovered ? Theme.bg3 : Theme.bg2, in: Capsule())
+                    .fixedSize()
+                    .padding(.trailing, 6)
+                    .opacity(isCollapsed || showActions ? 1 : 0)
+                    .accessibilityHidden(true)
             }
-
-            Spacer(minLength: 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -951,21 +949,30 @@ private struct SessionRow: View {
         archivedView ? "取消归档" : "归档"
     }
 
-    /// Live status dot: awaiting_approval gets an amber breathing light
-    /// (needs attention the most), running/cancelling get green; other
-    /// states show nothing, keeping the list quiet (WebUI SessionItem).
-    private var statusState: String? {
+    /// Only states that are active or need attention get a status dot.
+    private var activity: (title: String, color: Color)? {
         switch session.state {
-        case "awaiting_approval": "attn"
-        case "running", "cancelling": "run"
+        case "awaiting_approval": (LoomCopy.awaitingApproval, Theme.warning)
+        case "running": (LoomCopy.running, Theme.success)
+        case "cancelling": (LoomCopy.stopping, Theme.success)
         default: nil
         }
+    }
+
+    private var lastActivityTime: String? {
+        // Match the order of the sidebar list, which sorts by last update.
+        (session.updatedAt ?? session.createdAt).map { relativeTime($0) }
+    }
+
+    private var rowAccessibilityValue: String {
+        [isMarked ? "已加入批量选择" : nil, activity?.title, lastActivityTime]
+            .compactMap(\.self).joined(separator: "，")
     }
 
     var body: some View {
         rowButton
             .accessibilityLabel(title)
-            .accessibilityValue(isMarked ? "已加入批量选择" : "")
+            .accessibilityValue(rowAccessibilityValue)
             .accessibilityAddTraits(isActive ? .isSelected : [])
             .accessibilityHint("打开会话。可在操作菜单中选择、归档或删除会话。")
             .accessibilityAction(named: toggleActionTitle) { onToggleMark() }
@@ -1052,11 +1059,8 @@ private struct SessionRow: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(Theme.primary)
-                } else if let statusState {
-                    PulsingDot(
-                        color: statusState == "attn" ? Theme.warning : Theme.success,
-                        size: 7,
-                    )
+                } else if let activity {
+                    PulsingDot(color: activity.color, size: 7)
                 } else if isChild {
                     // Branch glyph for a subagent-derived session (cpu
                     // read as "processor", not "child").
@@ -1074,25 +1078,11 @@ private struct SessionRow: View {
                 .foregroundStyle(isActive ? Theme.primaryText : Theme.fg)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .layoutPriority(1)
-
-            Spacer(minLength: 4)
-
-            // Fixed-width trailing slot: the compact timestamp; hover
-            // swaps in archive + delete. Reserving the width keeps the
-            // title from re-truncating on hover.
-            // The list is sorted by updatedAt — show the same
-            // timestamp the ordering is based on.
-            Text(relativeTime(session.updatedAt ?? session.createdAt))
-                .font(.system(size: 10.5).monospacedDigit())
-                .foregroundStyle(Theme.muted)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .opacity(showActions ? 0 : 1)
-                .accessibilityHidden(true)
-                .frame(width: 50, alignment: .trailing)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 10)
+        // Keep room for archive/delete without retruncating the title on hover.
+        .padding(.trailing, 46)
         .padding(.vertical, 5)
         // Quiet selection wash; the thin semantic accent keeps the current
         // session discoverable in either appearance. Batch marks retain bg2.
@@ -1141,6 +1131,12 @@ private struct SessionRow: View {
         }
         if let model = session.modelName, !model.isEmpty {
             extras.append(model)
+        }
+        if let activity {
+            extras.append(activity.title)
+        }
+        if let lastActivityTime {
+            extras.append("更新：\(lastActivityTime)")
         }
         return extras.isEmpty ? title : "\(title) · \(extras.joined(separator: " · "))"
     }

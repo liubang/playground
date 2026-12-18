@@ -1523,6 +1523,73 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertEqual(storeB2.composerDraft, "b's draft")
     }
 
+    func testReasoningPickerDistinguishesModelDefaultsFromSessionOverrides() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"idle","session_id":"s","model_name":"test","turn_count":0,"event_seq":1,"reasoning_effort":"medium"}
+        """#.utf8))
+        let path = "/v1/sessions/s/reasoning"
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"Effective":{"effort":"medium"},"Overridden":true}"#)
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        XCTAssertNil(store.reasoningOverride)
+        XCTAssertEqual(store.effectiveReasoningEffort, "medium")
+
+        // Choosing the same effort explicitly changes the session preference.
+        await store.pickReasoning("medium")
+        XCTAssertEqual(store.reasoningOverride, "medium")
+        XCTAssertTrue(LifecycleURLProtocol.commands.contains("POST \(path)"))
+
+        frames.yield(event(2, "reasoning.changed", #"{"effective":{"effort":"low"},"overridden":true}"#))
+        try await waitFor { store.reasoningOverride == "low" }
+
+        let modelPath = "/v1/sessions/s/model"
+        LifecycleURLProtocol.respond(to: modelPath, status: 200, json: #"{"Meta":{"Reasoning":{"Effort":"high"}},"Window":{"effective":80000,"compact_trigger":60000}}"#)
+        await store.pickModel("provider/other")
+        XCTAssertEqual(store.modelName, "other")
+        XCTAssertEqual(store.effectiveReasoningEffort, "low")
+        XCTAssertEqual(store.reasoningOverride, "low")
+        XCTAssertEqual(store.contextWindow, 80000)
+
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"Effective":{"effort":"high"},"Overridden":false}"#)
+        await store.pickReasoning("default")
+        XCTAssertNil(store.reasoningOverride)
+        XCTAssertEqual(store.effectiveReasoningEffort, "high")
+
+        LifecycleURLProtocol.respond(to: modelPath, status: 200, json: #"{"Meta":{"Reasoning":{"Effort":"medium"}}}"#)
+        await store.pickModel("provider/test")
+        XCTAssertNil(store.reasoningOverride)
+        XCTAssertEqual(store.effectiveReasoningEffort, "medium")
+
+        frames.yield(event(3, "reasoning.changed", #"{"effective":{"budget_tokens":8000},"overridden":false}"#))
+        try await waitFor { store.effectiveReasoningEffort == "budget:8000" }
+        XCTAssertNil(store.reasoningOverride)
+    }
+
+    func testContextUsageCanExceedTheEffectiveWindow() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"idle","session_id":"s","model_name":"test","turn_count":1,"event_seq":1,
+         "occupancy":115000,"context_window":128000,"window":{"effective":100000,"compact_trigger":78000}}
+        """#.utf8))
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        XCTAssertEqual(try XCTUnwrap(store.occupancyFraction), 1.15, accuracy: 0.0001)
+        XCTAssertEqual(store.compactTriggerRatio, 0.78, accuracy: 0.0001)
+
+        frames.yield(event(2, "context.usage", #"{"occupancy_tokens":60000}"#))
+        try await waitFor { store.occupancy == 60000 }
+        XCTAssertEqual(try XCTUnwrap(store.occupancyFraction), 0.6, accuracy: 0.0001)
+    }
+
     func testApprovalModeWriteCannotCrossSessionsOrOverwriteReattachedState() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
@@ -1730,17 +1797,17 @@ final class SessionLifecycleTests: XCTestCase {
         scroll.reflectScrolledClipView(scroll.contentView)
     }
 
-    private var approvalScrollHistory: String {
-        (0 ..< 60).map { index in
+    private func approvalScrollHistory(rowCount: Int = 60) -> String {
+        (0 ..< rowCount).map { index in
             #"{"id":"later-\#(index)","role":"system","status":"final","parts":[{"kind":"text","text":"Later transcript row"}]}"#
         }.joined(separator: ",")
     }
 
-    private func chatSnapshotForApprovalScroll() -> Data {
+    private func chatSnapshotForApprovalScroll(rowCount: Int = 60) -> Data {
         Data(#"""
         {"state":"running","session_id":"s","run_id":"r","model_name":"test","turn_count":1,"event_seq":1,
         "messages":[{"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[
-        {"kind":"tool_call","tool_call":{"id":"c","name":"run_cmd"}}]},\#(approvalScrollHistory)]}
+        {"kind":"tool_call","tool_call":{"id":"c","name":"run_cmd"}}]},\#(approvalScrollHistory(rowCount: rowCount))]}
         """#.utf8)
     }
 
@@ -1753,7 +1820,7 @@ final class SessionLifecycleTests: XCTestCase {
         {"state":"idle","session_id":"s","model_name":"test","turn_count":1,"event_seq":\#(sequence),
         "messages":[{"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[
           {"kind":"tool_call","tool_call":{"id":"c","name":"run_cmd"}},
-          {"kind":"tool_result","tool_result":{"call_id":"c","status":"error","error":{"code":"permission_denied","message":"Approval denied"}}}]},\#(approvalScrollHistory),
+          {"kind":"tool_result","tool_result":{"call_id":"c","status":"error","error":{"code":"permission_denied","message":"Approval denied"}}}]},\#(approvalScrollHistory()),
           {"id":"final","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"Done"}]}],
         "turn_closures":[\#(completedChatClosure)]}
         """#.utf8)
@@ -1865,26 +1932,39 @@ final class SessionLifecycleTests: XCTestCase {
         let frames = LifecycleFrames()
         let store = makeStore(api, frames: frames)
         defer { store.stop() }
-        LifecycleURLProtocol.respond(body: chatSnapshotForApprovalScroll())
+        // Fit inside the first rendered page to isolate approval reflow from
+        // progressive history backfill, which other tests exercise.
+        LifecycleURLProtocol.respond(body: chatSnapshotForApprovalScroll(rowCount: 28))
         let window = hostChat(store)
         defer { window.close() }
         store.start()
         try await waitFor {
-            guard let scroll = self.transcriptScrollView(in: window),
+            guard frames.attachments.count == 1, let scroll = self.transcriptScrollView(in: window),
                   let document = scroll.documentView, document.bounds.height > scroll.bounds.height + 500
             else { return false }
-            return frames.attachments.count == 1
+            if self.transcriptBottomGap(scroll) > 2 {
+                self.scrollTranscript(scroll, toBottomGap: 0)
+                return false
+            }
+            return store.processState.followingBottom
         }
         let scroll = try XCTUnwrap(transcriptScrollView(in: window))
         scrollTranscript(scroll, toBottomGap: 400)
-        // Give the transcript's geometry observer the same offset it would see
-        // after the user scrolls, before delivering the approval event.
+        // Observe the new reading position before delivering the approval event.
         try await waitFor { !store.processState.followingBottom && abs(self.transcriptBottomGap(scroll) - 400) < 2 }
+        let document = try XCTUnwrap(scroll.documentView)
+        let previousHeight = document.bounds.height
+        // The suffix after the tool row is unchanged. Measure from the reading
+        // edge, so a shorter viewport is not mistaken for a scroll.
+        let readingPosition = transcriptBottomGap(scroll) + scroll.documentVisibleRect.height
         frames.yield(chatApprovalEvent(2, id: "review", callId: "c"))
-        try await waitFor { store.transcript.pendingApprovalRows["review"] == "tools" }
+        try await waitFor {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return store.transcript.pendingApprovalRows["review"] == "tools" && document.bounds.height > previousHeight
+        }
         // Allow the new layout and any programmatic scroll to settle.
         try await Task.sleep(for: .milliseconds(400))
-        XCTAssertEqual(transcriptBottomGap(scroll), 400, accuracy: 2)
+        XCTAssertEqual(transcriptBottomGap(scroll) + scroll.documentVisibleRect.height, readingPosition, accuracy: 2)
         XCTAssertFalse(store.processState.followingBottom)
     }
 

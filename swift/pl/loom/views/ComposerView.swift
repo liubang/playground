@@ -15,12 +15,8 @@
 import AppKit
 import SwiftUI
 
-/// Message composer, after the WebUI's composer.css: the plan panel
-/// pinned above, then a bg1 composer box (radius 12) holding the
-/// textarea, and a quiet bottom bar without a divider, with the
-/// model/reasoning/approval picker capsules on the left, and on the
-/// right a quiet context gauge, a secondary Stop button during a turn,
-/// and a labeled Send/Queue primary action.
+/// The plan sits above the writing surface. Settings are secondary to the editor,
+/// with distinct send, queue, and stop actions on the trailing edge.
 /// Return sends, ⇧Return inserts a newline (⌘Return also sends). While
 /// a turn is busy the prompt is steered into the session queue by the
 /// server. The input text lives in SessionStore.composerDraft so an
@@ -39,15 +35,12 @@ struct ComposerView: View {
     /// see ComposerTextView.focusRequest for why this isn't a FocusState.
     @State private var focusToken = 0
     @ScaledMetric(relativeTo: .body) private var inputFontSize: CGFloat = Theme.textLg
-    /// The ctx-gauge's instant hover card (system tooltips lag 1–2s,
-    /// which reads as "no hover feedback at all").
-    @State private var gaugeCardShown = false
-    @State private var gaugeHoverTask: Task<Void, Never>?
     @State private var steerQueueExpanded = false
     @State private var stopSelection: StopSelection?
     @State private var approvalConfirmationID: UUID?
     @State private var sendHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         VStack(spacing: 8) {
@@ -76,10 +69,8 @@ struct ComposerView: View {
             }
 
             if let plan = store.plan, !plan.items.isEmpty {
-                PlanPanel(plan: plan)
+                PlanPanel(plan: plan, isActive: editorActive)
                     .id(store.planIdentity)
-                    .frame(maxWidth: .infinity)
-                    .padding(.bottom, 4)
             }
 
             VStack(spacing: 0) {
@@ -111,33 +102,23 @@ struct ComposerView: View {
                 // only keeps the SwiftUI-side layout in agreement.
                 .frame(minHeight: ComposerScrollView.minHeight, maxHeight: ComposerScrollView.maxHeight)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 15)
-                .padding(.vertical, 4)
-                .padding(.top, 6)
+                .padding(.horizontal, 13)
+                .padding(.top, 10)
+                .padding(.bottom, 9)
                 .accessibilityLabel(LoomCopy.messageInput)
                 .accessibilityHint(store.isBusy ? "回车加入队列，Shift 加回车换行" : "回车发送，Shift 加回车换行")
 
-                Hairline(axis: .horizontal)
-                    .padding(.horizontal, 12)
                 controlBar
             }
-            .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusXl))
-            // Keep the hover card unclipped and out of the bar's layout.
-            .overlay(
+            .background(Theme.bg2, in: .rect(cornerRadius: Theme.radiusXl))
+            .overlay {
                 RoundedRectangle(cornerRadius: Theme.radiusXl)
-                    .strokeBorder(editorFocused ? Theme.primary.opacity(0.65) : Theme.line, lineWidth: 1)
-                    .allowsHitTesting(false),
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusXl + 1.5)
-                    .strokeBorder(Theme.primary.opacity(editorFocused ? 0.12 : 0), lineWidth: 3)
-                    .padding(-1.5)
-                    .allowsHitTesting(false),
-            )
-            .shadow(
-                color: editorFocused ? Theme.primary.opacity(0.08) : .clear,
-                radius: editorFocused ? 10 : 0,
-            )
+                    .strokeBorder(
+                        editorFocused ? Theme.primaryText.opacity(contrast == .increased ? 1 : 0.6) : Theme.line,
+                        lineWidth: editorFocused && contrast == .increased ? 2 : 1,
+                    )
+                    .allowsHitTesting(false)
+            }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: editorFocused)
             if editorActive, store.changingApprovalMode || (!store.acceptsPrompt && store.state != .cancelling) {
                 composerStatus
@@ -156,8 +137,6 @@ struct ComposerView: View {
         .onChange(of: editorActive) { _, active in
             if !active {
                 editorFocused = false
-                gaugeHoverTask?.cancel()
-                gaugeCardShown = false
                 stopSelection = nil
                 dismissApprovalConfirmation()
             }
@@ -187,15 +166,11 @@ struct ComposerView: View {
     private var controlBar: some View {
         HStack(spacing: 6) {
             modelPicker
-            reasoningPicker.layoutPriority(1)
-            // Do not turn permission scope into an unlabeled glyph as the panels narrow.
-            approvalPicker.layoutPriority(2)
+            // Keep the mode readable even when a long model name needs to truncate.
+            approvalPicker.fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 4)
 
             HStack(spacing: 6) {
-                if let fraction = store.occupancyFraction {
-                    contextGauge(fraction: fraction)
-                }
                 if store.isBusy || store.requestingStop || store.canStopAndClearQueue {
                     stopButton
                 }
@@ -204,38 +179,7 @@ struct ComposerView: View {
             .fixedSize()
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-    }
-
-    private func contextGauge(fraction: Double) -> some View {
-        CtxGauge(fraction: fraction, hotThreshold: store.compactTriggerRatio)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(LoomCopy.contextUsage)
-            .accessibilityValue(gaugeFacts.joined(separator: "。"))
-            .overlay(alignment: .topTrailing) {
-                if gaugeCardShown {
-                    GaugeDetailCard(facts: gaugeFacts)
-                        .alignmentGuide(.top) { $0[.bottom] + 12 }
-                        .accessibilityHidden(true)
-                        .allowsHitTesting(false)
-                }
-            }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: gaugeCardShown)
-            .onHover { inside in
-                // Debounce in both directions so passing over the gauge doesn't flash the card.
-                gaugeHoverTask?.cancel()
-                gaugeHoverTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(inside ? 150 : 200))
-                    guard !Task.isCancelled else { return }
-                    gaugeCardShown = inside
-                }
-            }
-            .onDisappear {
-                gaugeHoverTask?.cancel()
-                gaugeHoverTask = nil
-                gaugeCardShown = false
-            }
-            .zIndex(1)
+        .padding(.bottom, 10)
     }
 
     // MARK: Queued steering
@@ -299,7 +243,7 @@ struct ComposerView: View {
 
             Hairline(axis: .horizontal)
         }
-        .background(Theme.bg2.opacity(0.35))
+        .background(Theme.bg1.opacity(0.6))
     }
 
     private func queuedPromptRow(_ prompt: QueuedPrompt, position: Int) -> some View {
@@ -412,7 +356,7 @@ struct ComposerView: View {
         } else {
             stopping ? LoomCopy.stopping : "停止本轮"
         }
-        return GhostButton(size: 11, hoverColor: Theme.errorText, minWidth: 28, minHeight: 30) {
+        return GhostButton(size: 11, hoverColor: Theme.errorText, hoverBackground: Theme.bg3, minWidth: 28, minHeight: 30) {
             _ = stop()
         } label: {
             HStack(spacing: 4) {
@@ -487,29 +431,33 @@ struct ComposerView: View {
     }
 
     private var submitButton: some View {
-        Button { _ = send() } label: {
+        let queues = store.isBusy
+        return Button { _ = send() } label: {
             HStack(spacing: 5) {
-                if store.sendingPrompt {
-                    ProgressView().controlSize(.mini)
-                        .frame(width: 12, height: 12)
-                } else {
-                    Image(systemName: store.isBusy ? "arrow.turn.down.right" : "arrow.up")
-                        .font(.system(size: 11, weight: .semibold))
+                Group {
+                    if store.sendingPrompt {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: queues ? "arrow.turn.down.right" : "arrow.up")
+                            .font(.system(size: queues ? 11 : 14, weight: .semibold))
+                    }
                 }
-                Text(store.sendingPrompt ? "发送中…" : store.isBusy ? "加入队列" : "发送")
-                    .font(.system(size: Theme.textSm, weight: .semibold))
+                .frame(width: 14, height: 14)
+                if queues {
+                    Text("加入队列")
+                        .font(.system(size: Theme.textSm, weight: .semibold))
+                }
             }
             .fixedSize()
-            .padding(.horizontal, 10)
-            .frame(minWidth: 66, minHeight: 30)
+            .padding(.horizontal, queues ? 11 : 0)
+            .frame(minWidth: 34, minHeight: 34)
             .foregroundStyle(canSend ? Theme.onAccent : Theme.muted)
-            .background(canSend ? (sendHovered ? Theme.primaryHover : Theme.primary) : Theme.bg2,
-                        in: .rect(cornerRadius: Theme.radiusMd))
-            .contentShape(Rectangle())
+            .background(canSend ? (sendHovered ? Theme.primaryHover : Theme.primary) : Theme.bg3, in: Capsule())
+            .contentShape(Capsule())
             .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusMd)
+                Capsule()
                     .strokeBorder(sendFocused ? Theme.primaryText : .clear, lineWidth: 2)
-                    .padding(-2)
+                    .padding(-3)
                     .allowsHitTesting(false)
             }
         }
@@ -519,8 +467,8 @@ struct ComposerView: View {
         .disabled(!canSend)
         // When the editor is focused it handles the shortcuts itself, including IME preedit.
         .keyboardShortcut(windowShortcutsEnabled ? KeyboardShortcut(.return, modifiers: .command) : nil)
-        .help(store.isBusy ? "加入队列（↩）· 换行（⇧↩）" : "发送消息（↩）· 换行（⇧↩）")
-        .accessibilityLabel(store.sendingPrompt ? "正在发送消息" : store.isBusy ? "将消息加入队列" : "发送消息")
+        .help(queues ? "加入队列（↩）· 换行（⇧↩）" : "发送消息（↩）· 换行（⇧↩）")
+        .accessibilityLabel(store.sendingPrompt ? "正在发送消息" : queues ? "将消息加入队列" : "发送消息")
     }
 
     private var composerStatus: some View {
@@ -546,61 +494,116 @@ struct ComposerView: View {
         )
     }
 
-    @ViewBuilder private var modelPicker: some View {
-        if !models.isEmpty {
-            PickerCapsule(
-                title: "模型",
-                icon: "square.3.layers.3d",
-                label: currentModelRef.isEmpty ? "选择模型" : currentModelRef,
-                shortLabel: currentModelRef.split(separator: "/", maxSplits: 1).last.map(String.init),
-                allowsIconOnly: true,
-                help: currentModelRef.isEmpty ? "切换模型" : "切换模型（当前：\(currentModelRef)）",
-            ) { close in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(models, id: \.self) { model in
-                            let ref = "\(model.provider)/\(model.name)"
-                            PickerMenuItem(
-                                // Always qualify with the provider: a bare name hides
-                                // ownership, and conditional qualification flips form
-                                // whenever a duplicate name appears or disappears.
-                                title: "\(model.provider) / \(model.name)",
-                                detail: model.contextWindow.map { formatContextWindow($0) },
-                                isCurrent: ref == currentModelRef,
-                            ) {
-                                close()
-                                Task { await store.pickModel(ref) }
-                            }
+    private var modelPicker: some View {
+        let ref = currentModelRef
+        // A bare session model may itself contain a slash (e.g. a routed model).
+        let name = store.modelName.isEmpty
+            ? ref.split(separator: "/", maxSplits: 1).last.map(String.init) ?? ""
+            : store.modelName
+        let effort = store.reasoningOverride ?? "default"
+        let effortLabel = LoomCopy.reasoningEffort(effort)
+        let hasNamesake = models.contains { $0.name == name && ref != "\($0.provider)/\($0.name)" }
+        let label = if name.isEmpty {
+            models.isEmpty ? "推理设置" : "选择模型"
+        } else {
+            hasNamesake ? ref : name
+        }
+        let modelDefault = store.effectiveReasoningEffort.map(LoomCopy.reasoningEffort)
+        let shownEffort = if effort == "default", let modelDefault {
+            "默认（\(modelDefault)）"
+        } else {
+            effortLabel
+        }
+        let detail = ref.isEmpty ? "推理强度：\(shownEffort)" : "\(ref) · 推理强度：\(shownEffort)"
+        return PickerCapsule(
+            title: "模型与推理",
+            icon: "square.3.layers.3d",
+            label: label,
+            badge: effort == "default" ? nil : "推理：\(effortLabel)",
+            spokenValue: detail,
+            popoverWidth: 344,
+            help: detail,
+        ) { close in
+            VStack(alignment: .leading, spacing: 8) {
+                if !ref.isEmpty || !models.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        pickerHeading("模型")
+                        if !ref.isEmpty {
+                            Text(ref)
+                                .font(.system(size: Theme.textSm))
+                                .foregroundStyle(Theme.fg)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
                         }
                     }
+                    .padding(.horizontal, 8)
                 }
-                .frame(maxHeight: 320)
+                if !models.isEmpty {
+                    modelOptions(current: ref, close: close)
+                    Hairline(axis: .horizontal)
+                        .padding(.horizontal, 8)
+                }
+                reasoningOptions(current: effort, close: close)
             }
+            .padding(.vertical, 4)
         }
     }
 
-    private var reasoningPicker: some View {
-        let effort = LoomCopy.reasoningEffort(store.reasoningEffort)
-        return PickerCapsule(
-            title: "推理强度",
-            icon: "lightbulb",
-            label: effort,
-            labelPrefix: "推理",
-            allowsIconOnly: true,
-            isOn: store.reasoningEffort != "default",
-            help: "推理强度：\(effort)",
-        ) { close in
-            ForEach(ReasoningOption.values, id: \.self) { option in
-                PickerMenuItem(
-                    title: LoomCopy.reasoningEffort(option),
-                    desc: ReasoningOption.hint(for: option),
-                    isCurrent: store.reasoningEffort == option,
-                ) {
-                    close()
-                    Task { await store.pickReasoning(option) }
+    private func modelOptions(current: String, close: @escaping () -> Void) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(models, id: \.self) { model in
+                    let ref = "\(model.provider)/\(model.name)"
+                    PickerMenuItem(
+                        title: "\(model.provider) / \(model.name)",
+                        detail: model.contextWindow.map { formatTokenCount(Int64($0)) },
+                        isCurrent: ref == current,
+                    ) {
+                        close()
+                        Task { await store.pickModel(ref) }
+                    }
                 }
             }
         }
+        .frame(maxHeight: 220)
+    }
+
+    private func reasoningOptions(current: String, close: @escaping () -> Void) -> some View {
+        let selection = Binding(get: { current }, set: { option in
+            guard option != current else { return }
+            close()
+            Task { await store.pickReasoning(option) }
+        })
+        return VStack(alignment: .leading, spacing: 6) {
+            pickerHeading("推理强度")
+                .accessibilityHidden(true)
+            Picker("推理强度", selection: selection) {
+                if !ReasoningOption.values.contains(current) {
+                    Text(LoomCopy.reasoningEffort(current)).tag(current)
+                }
+                ForEach(ReasoningOption.values, id: \.self) { option in
+                    Text(LoomCopy.reasoningEffort(option)).tag(option)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            let hint = if current == "default", let effective = store.effectiveReasoningEffort {
+                "跟随模型配置，当前为「\(LoomCopy.reasoningEffort(effective))」。"
+            } else {
+                ReasoningOption.hint(for: current)
+            }
+            Text(hint)
+                .font(.system(size: Theme.textXs))
+                .foregroundStyle(Theme.hint)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private func pickerHeading(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: Theme.textXs, weight: .semibold))
+            .foregroundStyle(Theme.muted)
     }
 
     private var approvalPicker: some View {
@@ -608,14 +611,13 @@ struct ComposerView: View {
         let mode = status?.mode
         let generation = store.approvalModeGeneration
         let unavailable = store.approvalModeLoadError != nil || store.connection == .drained
-        let label = mode?.label ?? (unavailable ? "不可用" : "加载中…")
+        let label = mode?.label ?? (unavailable ? "审批不可用" : "正在加载审批…")
         return PickerCapsule(
             title: "审批模式",
             icon: mode?.icon ?? "shield",
             label: label,
-            labelPrefix: "审批",
             isWarn: mode == .fullAccess,
-            maxPopoverWidth: 320,
+            popoverWidth: 320,
             help: "审批模式：\(label)（仅限此会话）",
         ) { close in
             if store.changingApprovalMode {
@@ -678,7 +680,7 @@ struct ComposerView: View {
     // MARK: Submit
 
     private var placeholder: String {
-        store.isBusy ? "输入后续消息…" : "给 Loom 发消息…"
+        store.isBusy ? "输入后续消息…" : "输入消息…"
     }
 
     private var editorActive: Bool {
@@ -719,28 +721,6 @@ struct ComposerView: View {
         }
         return true
     }
-
-    private func formatContextWindow(_ value: Int) -> String {
-        formatTokenCount(Int64(value))
-    }
-
-    /// The gauge hover card's facts: occupancy, then the one fact
-    /// that drives decisions — when compaction hits. (Compact target
-    /// and nominal window are server internals; a four-row card was
-    /// taller than the composer is deep and read as clutter.)
-    private var gaugeFacts: [String] {
-        guard let occupancy = store.occupancy,
-              let effective = store.contextWindow, effective > 0
-        else { return [LoomCopy.contextUsage] }
-        let pct = Int((Double(occupancy) / Double(effective)) * 100)
-        var facts = [
-            "上下文占用：\(formatTokenCount(occupancy)) / \(formatTokenCount(Int64(effective))) Token（\(pct)%）",
-        ]
-        if let trigger = store.window?.compactTrigger, trigger > 0 {
-            facts.append("约 \(formatTokenCount(Int64(trigger))) Token 时压缩")
-        }
-        return facts
-    }
 }
 
 // MARK: - Picker options
@@ -748,11 +728,11 @@ struct ComposerView: View {
 private enum ReasoningOption {
     static let values = ["default", "auto", "off", "low", "medium", "high"]
 
-    static func hint(for value: String) -> String? {
+    static func hint(for value: String) -> String {
         switch value {
-        case "default": "跟随模型设置。"
+        case "default": "跟随模型设置。自动模式在规划时使用高强度，执行时使用低强度。"
         case "auto": "规划时使用高强度，执行时使用低强度。"
-        default: nil
+        default: "从下一轮开始使用所选强度。"
         }
     }
 }
@@ -783,22 +763,21 @@ extension SessionApprovalMode {
     }
 }
 
-// MARK: - Picker capsule (.picker-btn) + popover menu (.menu)
+// MARK: - Composer settings popovers
 
-/// Composer setting button with a popover that closes when an option is selected.
+/// Quiet until hovered or open; a permission warning stays visible in either state.
 private struct PickerCapsule<Content: View>: View {
     let title: String
     let icon: String
     let label: String
-    var labelPrefix: String?
-    var shortLabel: String?
-    var allowsIconOnly = false
-    var isOn = false
+    var badge: String?
+    var spokenValue: String?
     var isWarn = false
-    var maxPopoverWidth: CGFloat?
+    var popoverWidth: CGFloat
     var help: String
     @ViewBuilder var content: (_ close: @escaping () -> Void) -> Content
 
+    @Environment(\.isEnabled) private var isEnabled
     @State private var open = false
     @State private var hovered = false
     @FocusState private var focused: Bool
@@ -807,24 +786,36 @@ private struct PickerCapsule<Content: View>: View {
         Button {
             open.toggle()
         } label: {
-            HStack(spacing: 5) {
-                settingLabel
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: Theme.textXs, weight: .medium))
+                    .fixedSize()
+                Text(label)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: Theme.textXs, weight: .medium))
+                        .lineLimit(1)
+                        .foregroundStyle(Theme.primaryText)
+                        .layoutPriority(1)
+                }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(Theme.hint)
+                    .foregroundStyle(isWarn ? Theme.warningText : Theme.muted)
                     .fixedSize()
             }
             .font(.system(size: Theme.textSm, weight: .medium))
-            .foregroundStyle(foreground)
+            .foregroundStyle(isWarn ? Theme.warningText : Theme.fg)
             .padding(.horizontal, 8)
-            .frame(height: 28)
+            .frame(minHeight: 30)
             .background(
-                isWarn ? Theme.warning.opacity(hovered ? 0.2 : 0.12) : hovered ? Theme.bg3 : Theme.bg2,
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
+                isWarn ? Theme.bg1 : (hovered || open ? Theme.bg3 : .clear),
+                in: .rect(cornerRadius: Theme.radiusMd),
             )
             .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusSm)
-                    .strokeBorder(open || focused ? Theme.primaryText : .clear)
+                RoundedRectangle(cornerRadius: Theme.radiusMd)
+                    .strokeBorder(outline, lineWidth: focused ? 2 : 1)
                     .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
@@ -832,58 +823,30 @@ private struct PickerCapsule<Content: View>: View {
         .buttonStyle(.plain)
         .focused($focused)
         .onHover { hovered = $0 }
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled {
+                open = false
+            }
+        }
         .help(help)
         .accessibilityLabel(title)
-        .accessibilityValue(label)
+        .accessibilityValue(spokenValue ?? label)
         .popover(isPresented: $open, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
                 content { open = false }
             }
             .padding(6)
-            .frame(minWidth: 220, maxWidth: maxPopoverWidth, alignment: .leading)
+            .frame(width: popoverWidth, alignment: .leading)
             .background(Theme.bg1)
             .presentationCompactAdaptation(.popover)
         }
     }
 
-    private var settingLabel: some View {
-        ViewThatFits(in: .horizontal) {
-            if let labelPrefix {
-                namedLabel("\(labelPrefix)：\(label)")
-            }
-            if allowsIconOnly {
-                namedLabel(label)
-                if let shortLabel, shortLabel != label {
-                    namedLabel(shortLabel)
-                }
-                settingIcon
-            } else {
-                namedLabel(label)
-            }
-        }
-    }
-
-    private func namedLabel(_ text: String) -> some View {
-        HStack(spacing: 5) {
-            settingIcon
-            Text(text).lineLimit(1)
-        }
-    }
-
-    private var settingIcon: some View {
-        Image(systemName: icon)
-            .font(.system(size: Theme.textXs, weight: .medium))
-            .fixedSize()
-    }
-
-    private var foreground: Color {
-        if isWarn {
-            return Theme.warningText
-        }
-        if isOn {
+    private var outline: Color {
+        if open || focused {
             return Theme.primaryText
         }
-        return Theme.fg
+        return isWarn ? Theme.warningText.opacity(hovered ? 0.65 : 0.4) : .clear
     }
 }
 
@@ -955,25 +918,18 @@ private struct PickerMenuItem: View {
 
 // MARK: - Plan panel
 
-/// A live progress rail rather than a todo card. The header has two jobs:
-/// collapsed it is the "now playing" line — breathing node + current step
-/// + its ticking elapsed time + n/N, no card chrome; expanded it switches
-/// to the plan title and the timeline unfolds beneath, its left rail
-/// doubling as the progress bar (done segments solid, the active segment
-/// primary, upcoming dashed) with each node occluding the rail via an
-/// opaque base. The current step lives in exactly one place per state;
-/// a brief row flash guides the eye to it on unfold. The first appearance
-/// shows the whole plan and folds into the rail after a few seconds;
-/// completed plans linger briefly, then retire.
+/// A one-line progress summary above the composer. Expand it to inspect the plan
+/// and step timings. A completed plan retires only when it isn't being inspected.
 struct PlanPanel: View {
     let plan: PlanPayload
+    let isActive: Bool
 
-    @State private var expanded = true
+    @State private var expanded = false
+    @FocusState private var headerFocused: Bool
     @State private var retiring = false
     @State private var retired = false
     @State private var hovered = false
     @State private var retirementTask: Task<Void, Never>?
-    @State private var autoCollapseTask: Task<Void, Never>?
     /// Row flash guiding the eye from the header text to the highlighted
     /// active row when the list unfolds.
     @State private var flashedStep: Int?
@@ -1024,22 +980,8 @@ struct PlanPanel: View {
                             .transition(.opacity)
                     }
                 }
-                // Chrome follows intent: none in the steady state (a soft
-                // hover wash only), a stitched card while inspecting.
-                .background {
-                    if expanded {
-                        RoundedRectangle(cornerRadius: Theme.radiusLg).fill(Theme.bg1)
-                    } else if hovered {
-                        RoundedRectangle(cornerRadius: Theme.radiusMd).fill(Theme.bg2.opacity(0.35))
-                    }
-                }
-                .overlay {
-                    if expanded {
-                        RoundedRectangle(cornerRadius: Theme.radiusLg)
-                            .strokeBorder(Theme.lineSoft, lineWidth: 1)
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: expanded ? Theme.radiusLg : Theme.radiusMd))
+                .background(hovered && !expanded ? Theme.bg2 : Theme.bg1, in: .rect(cornerRadius: Theme.radiusLg))
+                .clipShape(.rect(cornerRadius: Theme.radiusLg))
                 .opacity(retiring ? 0 : 1)
                 .offset(y: retiring && !reduceMotion ? 3 : 0)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: retiring)
@@ -1047,22 +989,29 @@ struct PlanPanel: View {
         }
         .onAppear {
             if allDone {
-                expanded = false
                 finishedAt = Date()
             }
-            scheduleAutoCollapse()
             updateRetirement()
         }
         .onChange(of: allDone) { _, done in
-            if done {
-                finishedAt = Date()
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { expanded = false }
+            finishedAt = done ? Date() : nil
+            if done, !isActive {
+                expanded = false
+            }
+            updateRetirement()
+        }
+        .onChange(of: isActive) { _, active in
+            if !active {
+                hovered = false
+                headerFocused = false
+                if allDone {
+                    expanded = false
+                }
             }
             updateRetirement()
         }
         .onChange(of: currentIndex) { _, _ in currentSince = Date() }
         .onChange(of: expanded) { _, isExpanded in
-            autoCollapseTask?.cancel()
             if isExpanded, let currentIndex {
                 flashTask?.cancel()
                 flashedStep = currentIndex
@@ -1076,7 +1025,6 @@ struct PlanPanel: View {
         }
         .onDisappear {
             retirementTask?.cancel()
-            autoCollapseTask?.cancel()
             flashTask?.cancel()
         }
     }
@@ -1097,7 +1045,7 @@ struct PlanPanel: View {
         if let currentIndex {
             return items[currentIndex].goal
         }
-        return items.first?.goal ?? "执行计划"
+        return items.first { Self.renderStatus($0.status) != "done" }?.goal ?? "执行计划"
     }
 
     private var headerTint: Color {
@@ -1127,13 +1075,9 @@ struct PlanPanel: View {
                     // Step advance = a departure-board flip, not a silent swap.
                     .id(headerText)
                     .transition(.opacity)
-                if !expanded, currentIndex != nil, !allDone {
-                    PlanElapsedText(since: currentSince)
-                }
-                if !expanded, allDone, let finishedAt {
+                if expanded, let finishedAt {
                     Text("总用时 \(formatElapsedTime(max(0, finishedAt.timeIntervalSince(startedAt))))")
                         .font(.system(size: Theme.textXs))
-                        .monospacedDigit()
                         .foregroundStyle(Theme.muted)
                         .monospacedDigit()
                 }
@@ -1144,21 +1088,21 @@ struct PlanPanel: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(Theme.muted)
-                    .rotationEffect(.degrees(expanded ? 0 : -90))
+                    .rotationEffect(.degrees(expanded ? 180 : 0))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover {
-            hovered = $0
-            if $0 {
-                autoCollapseTask?.cancel() // reading the plan: don't fold it away
-            }
-        }
+        .focused($headerFocused)
+        .onHover { hovered = $0 }
+        .onChange(of: hovered) { _, _ in updateRetirement() }
+        .onChange(of: headerFocused) { _, _ in updateRetirement() }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: currentIndex)
+        .help(headerText)
         .accessibilityLabel("\(headerText)，共 \(items.count) 步，已完成 \(doneCount) 步")
+        .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
         .accessibilityHint(expanded ? "收起执行计划" : "展开执行计划")
     }
 
@@ -1239,31 +1183,19 @@ struct PlanPanel: View {
 
     // MARK: Lifecycle
 
-    /// The first appearance shows the full plan so the user can vet what
-    /// the agent intends to do, then folds into the single-line rail.
-    private func scheduleAutoCollapse() {
-        guard !allDone else { return }
-        autoCollapseTask?.cancel()
-        autoCollapseTask = Task {
-            do {
-                try await Task.sleep(for: .seconds(6))
-                guard !Task.isCancelled, !hovered, !allDone else { return }
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { expanded = false }
-            } catch {
-                // Toggled or hovered first: the user owns the state now.
-            }
-        }
-    }
-
     private func updateRetirement() {
         retirementTask?.cancel()
         retirementTask = nil
-        guard allDone, !expanded else {
+        guard allDone else {
             retiring = false
             retired = false
             return
         }
         guard !retired else { return }
+        guard !isActive || (!expanded && !hovered && !headerFocused) else {
+            retiring = false
+            return
+        }
         retirementTask = Task {
             do {
                 try await Task.sleep(for: .milliseconds(2200))
@@ -1371,107 +1303,5 @@ private struct PlanElapsedText: View {
                 .foregroundStyle(Theme.muted)
                 .monospacedDigit()
         }
-    }
-}
-
-// MARK: - Context gauge (.ctx-gauge)
-
-/// Instant hover card for the ctx-gauge: occupancy plus the
-/// compaction schedule, without the system tooltip's 1–2s delay.
-private struct GaugeDetailCard: View {
-    let facts: [String]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(Array(facts.enumerated()), id: \.offset) { index, fact in
-                Text(fact)
-                    .font(.system(size: Theme.textXs, weight: index == 0 ? .semibold : .regular))
-                    .foregroundStyle(index == 0 ? Theme.fg : Theme.muted)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.bg2, lineWidth: 1),
-        )
-        .shadow(color: .black.opacity(0.3), radius: 8, y: 2)
-        .fixedSize()
-    }
-}
-
-/// A quiet 28px ring (in a 32px layout frame, so hit/hover area and
-/// bar geometry don't move) that starts showing the percentage inside
-/// at 40%, warms to amber at 60% and to red at the compact-trigger
-/// ratio (≈80%). The ring is deliberately smaller than the 32px send
-/// button: it is ambient information, not a peer action, and a
-/// twin-sized circle would claim equal visual rank.
-struct CtxGauge: View {
-    let fraction: Double
-    var hotThreshold = 0.8
-
-    private static let warm = 0.6
-    /// Below this the arc alone carries the value (a number would be
-    /// noise at 2% anyway); from here up the percentage rides inside
-    /// the ring — earlier than the amber level, so the exact figure
-    /// is on screen before compaction looms.
-    private static let showPercent = 0.4
-    /// Ring geometry: 28px outer diameter, 2.5px stroke. SwiftUI
-    /// strokes CENTER on the shape's path, so the circle itself is
-    /// drawn at (outer - lineWidth) to land the stroke's outer edge
-    /// exactly on 28px instead of spilling 1.25px past it.
-    private static let ringOuter: CGFloat = 28
-    private static let ringLine: CGFloat = 2.5
-    /// Below this the arc would be sub-pixel noise; the bare track
-    /// already says "gauge, idle".
-    private static let arcFloor = 0.005
-    /// Below this the arc draws with a BUTT cap — a short tick flush
-    /// with the track, a deliberate "dial just started" mark. A round
-    /// cap at these trims renders as a stray floating DOT instead
-    /// (a loading-artifact look, not information).
-    private static let tickCeiling = 0.06
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        ZStack {
-            // bg3, not bg2: the track must read as "a dial, currently
-            // empty" even with no arc — bg2 on the composer's bg1 is
-            // nearly invisible and the gauge reads as missing.
-            Circle()
-                .stroke(Theme.bg3, lineWidth: Self.ringLine)
-            // Near-zero occupancy: hide the arc outright (see arcFloor);
-            // tiny occupancy draws as a tick (see tickCeiling).
-            if fraction >= Self.arcFloor {
-                Circle()
-                    .trim(from: 0, to: min(max(fraction, 0), 1))
-                    .stroke(ringColor, style: StrokeStyle(
-                        lineWidth: Self.ringLine,
-                        lineCap: fraction < Self.tickCeiling ? .butt : .round,
-                    ))
-                    .rotationEffect(.degrees(-90))
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: fraction)
-            }
-            if fraction >= Self.showPercent {
-                Text("\(Int(fraction * 100))%")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(ringColor)
-                    // Ø21 inner: "100%" only fits scaled down a notch.
-                    .minimumScaleFactor(0.7)
-                    .lineLimit(1)
-            }
-        }
-        .frame(width: Self.ringOuter - Self.ringLine, height: Self.ringOuter - Self.ringLine)
-        .frame(width: 32, height: 32)
-    }
-
-    private var ringColor: Color {
-        if fraction >= hotThreshold {
-            return Theme.error
-        }
-        if fraction >= Self.warm {
-            return Theme.warning
-        }
-        return Theme.gaugeIdle
     }
 }

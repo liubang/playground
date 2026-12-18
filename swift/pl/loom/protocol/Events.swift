@@ -96,6 +96,34 @@ struct ReasoningChangedPayload: Decodable, Sendable {
 
     struct Effective: Decodable, Sendable {
         let effort: String?
+        let budgetTokens: Int64?
+
+        /// Runtime events use the domain's JSON tags. The model switch
+        /// response instead includes config metadata with Go field names.
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            effort = try fields.decodeIfPresent(String.self, forKey: .effort)
+                ?? fields.decodeIfPresent(String.self, forKey: .configEffort)
+            budgetTokens = try fields.decodeIfPresent(Int64.self, forKey: .budgetTokens)
+                ?? fields.decodeIfPresent(Int64.self, forKey: .configBudgetTokens)
+        }
+
+        var label: String? {
+            if let effort, !effort.isEmpty {
+                return effort
+            }
+            if let budgetTokens, budgetTokens > 0 {
+                return "budget:\(budgetTokens)"
+            }
+            return nil
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case effort
+            case budgetTokens = "budget_tokens"
+            case configEffort = "Effort"
+            case configBudgetTokens = "BudgetTokens"
+        }
     }
 }
 

@@ -15,13 +15,8 @@
 import AppKit
 import SwiftUI
 
-/// Block-split markdown rendering, styled after the WebUI's `.md` rules
-/// (blocks.css): prose at 14.5/1.7, distinct heading levels, inline
-/// code in orange on --bg2 chips, fenced blocks as bg1+border panels.
-/// VStack transcripts re-evaluate every row's body on each streaming
-/// frame; markdown parsing is the hot path, so both block splitting
-/// and inline attribute rendering are memoized by source string (the
-/// same memoization strategy as SyntaxHighlighter).
+/// Block and inline caches for MarkdownText. Parsing is the hot path when
+/// the transcript reevaluates rows on streaming frames.
 private enum MarkdownCache {
     final class BlocksBox: NSObject {
         let value: [MarkdownText.Block]
@@ -236,41 +231,57 @@ struct MarkdownText: View {
 
     var body: some View {
         let blocks = resolvedBlocks
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                switch block {
-                case let .prose(markdown):
-                    ProseText(markdown: markdown, cursor: streamCursor && index == blocks.count - 1, live: live)
-                        .frame(maxWidth: Theme.proseWidth, alignment: .leading)
-                case let .heading(level, text):
-                    HeadingText(level: level, text: text)
-                        .frame(maxWidth: Theme.proseWidth, alignment: .leading)
-                case let .list(items):
-                    MarkdownListView(items: items)
-                        .frame(maxWidth: Theme.proseWidth, alignment: .leading)
-                case let .code(language, code):
-                    CodeBlockView(language: language, code: code, deferHighlight: live)
-                case let .table(header, rows):
-                    MarkdownTableView(header: header, rows: rows)
-                case let .quote(text):
-                    QuoteText(text: text)
-                        .frame(maxWidth: Theme.proseWidth, alignment: .leading)
-                case .rule:
-                    // Keep the thematic break on the prose measure.
-                    Rectangle()
-                        .fill(Theme.bg2)
-                        .frame(maxWidth: Theme.proseWidth)
-                        .frame(height: 1)
-                }
+                blockView(block, cursor: streamCursor && index == blocks.count - 1)
+                    .padding(.top, index == 0 ? 0 : blockGap(before: block, after: blocks[index - 1]))
             }
             // A non-prose tail (a growing code block) can't carry the
             // cursor inline — it takes its own line after the block.
             if streamCursor, let last = blocks.last, !last.isProse {
                 StreamCursorGlyph()
+                    .padding(.top, 8)
             }
         }
         .tint(Theme.primaryText)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func blockView(_ block: Block, cursor: Bool) -> some View {
+        switch block {
+        case let .prose(markdown):
+            ProseText(markdown: markdown, cursor: cursor, live: live)
+                .frame(maxWidth: Theme.proseWidth, alignment: .leading)
+        case let .heading(level, text):
+            HeadingText(level: level, text: text)
+                .frame(maxWidth: Theme.proseWidth, alignment: .leading)
+        case let .list(items):
+            MarkdownListView(items: items)
+                .frame(maxWidth: Theme.proseWidth, alignment: .leading)
+        case let .code(language, code):
+            CodeBlockView(language: language, code: code, deferHighlight: live)
+        case let .table(header, rows):
+            MarkdownTableView(header: header, rows: rows)
+        case let .quote(text):
+            QuoteText(text: text)
+                .frame(maxWidth: Theme.proseWidth, alignment: .leading)
+        case .rule:
+            Rectangle()
+                .fill(Theme.bg2)
+                .frame(maxWidth: Theme.proseWidth)
+                .frame(height: 1)
+        }
+    }
+
+    /// More space above a heading than below it ties it to the content it introduces.
+    private func blockGap(before block: Block, after previous: Block) -> CGFloat {
+        if case .heading = previous {
+            return 8
+        }
+        if case let .heading(level, _) = block {
+            return level <= 2 ? 24 : 20
+        }
+        return 14
     }
 
     /// Sealed sources go through the shared memoization; live ones
@@ -630,6 +641,8 @@ struct MarkdownText: View {
 
 // MARK: - Prose
 
+private let proseLineSpacing: CGFloat = 6.5
+
 private struct ProseText: View {
     let markdown: String
     /// Append the streaming cursor at the end of this paragraph.
@@ -657,7 +670,7 @@ private struct ProseText: View {
             // Keep regular-weight prose readable in either appearance.
             .font(.system(size: Theme.textLg, weight: .regular))
             .foregroundStyle(Theme.fg)
-            .lineSpacing(8.5) // ≈ the WebUI's 1.8 line-height
+            .lineSpacing(proseLineSpacing)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -787,10 +800,8 @@ func stableProsePrefixSplit(_ markdown: String) -> String.Index? {
     return split
 }
 
-/// Inline markdown → AttributedString with the WebUI's .md styling:
-/// orange mono chips for inline code, distinct heading levels.
-/// Shared by prose paragraphs (size textLg) and table cells (textMd)
-/// — pass the surrounding point size so strong-emphasis runs match it.
+/// Inline Markdown shared by prose, headings and table cells. Use the
+/// surrounding point size to keep inline code and strong emphasis in scale.
 func renderInlineMarkdown(_ source: String, size: CGFloat = Theme.textLg) -> AttributedString {
     let key = "\(size)|\(source)" as NSString
     if let cached = MarkdownCache.inline.object(forKey: key) {
@@ -894,13 +905,14 @@ private func parseInlineMarkdown(_ source: String, size: CGFloat) -> AttributedS
             parsed[run.range][SwiftUIAttrs.ForegroundColorAttribute.self] = Theme.primaryText
             parsed[run.range][SwiftUIAttrs.UnderlineStyleAttribute.self] = .single
         }
-        // Inline code keeps its mono type, including inside link labels.
+        // Let paths and commands inherit the surrounding text color.
+        // A code span that is also a link uses the link's underline and tint instead of a fill.
         if run.inlinePresentationIntent?.contains(.code) == true {
-            parsed[run.range][SwiftUIAttrs.BackgroundColorAttribute.self] = Theme.bg2
             if run.link == nil {
-                parsed[run.range][SwiftUIAttrs.ForegroundColorAttribute.self] = Theme.highlightText
+                parsed[run.range][SwiftUIAttrs.BackgroundColorAttribute.self] = Theme.inlineCodeBackground
             }
-            parsed[run.range][SwiftUIAttrs.FontAttribute.self] = Theme.monoSm
+            parsed[run.range][SwiftUIAttrs.FontAttribute.self] =
+                Font.system(size: max(Theme.textSm, size - 1), design: .monospaced)
             continue
         }
         if let intent = run.presentationIntent,
@@ -939,13 +951,13 @@ private struct HeadingText: View {
     let text: String
 
     var body: some View {
-        Text(renderInlineMarkdown(text, size: markdownHeadingSize(level)))
-            .font(.system(size: markdownHeadingSize(level), weight: .semibold))
-            .foregroundStyle(Theme.fg)
+        let size = markdownHeadingSize(level)
+        Text(renderInlineMarkdown(text, size: size))
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(Theme.heading)
             .lineSpacing(5)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, level <= 2 ? 8 : 4)
             .accessibilityHeading(level == 1 ? .h1 : (level == 2 ? .h2 : (level == 3 ? .h3 : .h4)))
     }
 }
@@ -960,7 +972,7 @@ private struct QuoteText: View {
         Text(renderInlineMarkdown(text))
             .font(.system(size: Theme.textLg, weight: .regular))
             .foregroundStyle(Theme.muted)
-            .lineSpacing(8.5)
+            .lineSpacing(proseLineSpacing)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 12)
@@ -978,15 +990,15 @@ private struct MarkdownListView: View {
 
     var body: some View {
         let markerWidth = markerWidth
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
                     marker(item)
                         .frame(width: markerWidth, alignment: .trailing)
                     Text(renderInlineMarkdown(item.text))
                         .font(.system(size: Theme.textLg, weight: .regular))
                         .foregroundStyle(Theme.fg)
-                        .lineSpacing(8.5)
+                        .lineSpacing(proseLineSpacing)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }

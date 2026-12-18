@@ -264,8 +264,7 @@ struct RootView: View {
         let drawerWidth: CGFloat? = explorerVisible && !dockedExplorer ? min(explorerWidth, width * 0.45) : nil
 
         return VStack(spacing: 0) {
-            windowToolbar(list: list)
-            Hairline(axis: .horizontal)
+            windowToolbar(list: list, sidebarWidth: widths.sidebar)
             HStack(spacing: 0) {
                 if sidebarVisible {
                     sessionSidebar(list: list)
@@ -340,7 +339,7 @@ struct RootView: View {
         }
     }
 
-    private func windowToolbar(list: SessionListStore) -> some View {
+    private func windowToolbar(list: SessionListStore, sidebarWidth: CGFloat) -> some View {
         HStack(spacing: 6) {
             if !isFullScreen {
                 Color.clear
@@ -350,22 +349,21 @@ struct RootView: View {
                     .accessibilityHidden(true)
             }
             sidebarToggle
-            HStack {
-                Text("Loom")
-                    .font(.system(size: Theme.textSm, weight: .semibold))
-                    .foregroundStyle(Theme.hint)
-                Spacer(minLength: 0)
-            }
-            .padding(.leading, 3)
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .windowDragSurface()
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .windowDragSurface()
+                .accessibilityHidden(true)
             appearanceToggle
             explorerToggle(list: list)
         }
         .padding(.horizontal, 10)
         .frame(height: Theme.windowToolbarHeight)
-        .background(Theme.bg1)
+        // Continue the sidebar surface through the title bar, leaving the
+        // conversation canvas uninterrupted behind the window controls.
+        .background(alignment: .leading) {
+            Theme.bg1.frame(width: sidebarWidth)
+        }
     }
 
     private var appearanceToggle: some View {

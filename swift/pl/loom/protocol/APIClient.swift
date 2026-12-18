@@ -257,24 +257,42 @@ struct APIClient: Sendable {
 
     // MARK: - Session model / reasoning (composer pickers)
 
-    /// POST /v1/sessions/{id}/model — takes effect on the next turn.
-    func setModel(_ id: String, provider: String, model: String) async throws {
-        struct SetModelResponse: Decodable { let modelName: String? }
-        let response: SetModelResponse = try await post(
-            "/v1/sessions/\(id)/model",
-            json: ["provider": provider, "model": model],
-        )
-        _ = response
+    struct SetModelResponse: Decodable, Sendable {
+        let meta: Meta?
+        let window: ContextWindow?
+
+        struct Meta: Decodable, Sendable {
+            let reasoning: ReasoningChangedPayload.Effective?
+
+            enum CodingKeys: String, CodingKey {
+                case reasoning = "Reasoning"
+            }
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case meta = "Meta"
+            case window = "Window"
+        }
     }
 
-    /// POST /v1/sessions/{id}/reasoning — effort: default/off/low/medium/high.
-    func setReasoning(_ id: String, effort: String) async throws {
-        struct SetReasoningResponse: Decodable { let effort: String? }
-        let response: SetReasoningResponse = try await post(
-            "/v1/sessions/\(id)/reasoning",
-            json: ["effort": effort],
-        )
-        _ = response
+    struct SetReasoningResponse: Decodable, Sendable {
+        let effective: ReasoningChangedPayload.Effective?
+        let overridden: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case effective = "Effective"
+            case overridden = "Overridden"
+        }
+    }
+
+    /// POST /v1/sessions/{id}/model — takes effect on the next turn.
+    func setModel(_ id: String, provider: String, model: String) async throws -> SetModelResponse {
+        try await post("/v1/sessions/\(id)/model", json: ["provider": provider, "model": model])
+    }
+
+    /// POST /v1/sessions/{id}/reasoning — sets or clears the session override.
+    func setReasoning(_ id: String, effort: String) async throws -> SetReasoningResponse {
+        try await post("/v1/sessions/\(id)/reasoning", json: ["effort": effort])
     }
 
     // MARK: - Artifacts

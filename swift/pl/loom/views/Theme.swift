@@ -35,6 +35,9 @@ enum Theme {
     // Text
     static let fg = adaptive(dark: fgHex.dark, light: fgHex.light)
     static let muted = adaptive(dark: mutedHex.dark, light: mutedHex.light)
+    // Headings have more contrast without taking on an interaction color.
+    static let heading = adaptive(dark: 0xE4D9C0, light: 0x37464C)
+    static let inlineCodeBackground = bg3.opacity(0.26)
     static let line = bg3
     static let lineSoft = bg2
 
@@ -83,14 +86,6 @@ enum Theme {
         light: mixHex(mutedHex.light, fgHex.light, by: 0.2),
     )
 
-    /// tokens.css color-mix(--muted 70%, --fg): the ctx-gauge's idle
-    /// ring — brighter than muted so the gauge reads as active, not as
-    /// a disabled placeholder next to the send button.
-    static let gaugeIdle = adaptive(
-        dark: mixHex(mutedHex.dark, fgHex.dark, by: 0.3),
-        light: mixHex(mutedHex.light, fgHex.light, by: 0.3),
-    )
-
     // Typography (tokens.css --text-* scale)
     static let textXs: CGFloat = 11.5
     static let textSm: CGFloat = 12.5
@@ -108,13 +103,13 @@ enum Theme {
     static let radiusXl: CGFloat = 16
 
     // Window chrome and content headers occupy separate tiers.
-    static let windowToolbarHeight: CGFloat = 36
-    static let sessionHeaderHeight: CGFloat = 56
+    static let windowToolbarHeight: CGFloat = 34
+    static let sessionHeaderHeight: CGFloat = 46
     static let paneToolbarHeight: CGFloat = 34
     static let contentWidth: CGFloat = 840
-    static let proseWidth: CGFloat = 660
+    static let proseWidth: CGFloat = 620
     static let minConversationWidth: CGFloat = 520
-    static let sidebarWidth: CGFloat = 260
+    static let sidebarWidth: CGFloat = 244
     static let conversationGutter: CGFloat = 28
     static let compactConversationGutter: CGFloat = 20
     /// Sidebar drag-resize clamp (SidebarDivider).
