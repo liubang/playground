@@ -788,7 +788,7 @@ private extension SessionApprovalMode {
     var hint: String {
         switch self {
         case .requestApproval: "Ask you when a tool needs approval."
-        case .autoReview: "Let a review model decide approval requests without prompting you."
+        case .autoReview: "Let a review model decide eligible requests. MCP tools need explicit opt-in in Settings."
         case .fullAccess: "Run without sandbox isolation or approval prompts in this session."
         }
     }

@@ -225,7 +225,7 @@ const (
 
 var approvalPresets = [...]ChoiceItem{
 	{Label: approvalModeRequest, Desc: "Ask you when approval is required"},
-	{Label: approvalModeReview, Desc: "Send approval requests to an automatic reviewer"},
+	{Label: approvalModeReview, Desc: "Review eligible calls automatically (MCP tools need opt-in)"},
 	{Label: approvalModeFull, Desc: "Run tools without the sandbox or approval prompts"},
 }
 

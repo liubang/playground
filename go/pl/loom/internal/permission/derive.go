@@ -63,9 +63,8 @@ type Derivation struct {
 	WritePath string
 	// ToolName is the call's tool name (tool bindings, MCP handling).
 	ToolName string
-	// ForcedAsk is set for calls whose cost cannot be modeled as
-	// capabilities (third-party MCP tools beyond read-only, provider
-	// quota spenders): they always ask in interactive modes.
+	// ForcedAsk explains additional context for calls requiring approval,
+	// including effects or costs outside the command sandbox.
 	ForcedAsk string
 }
 
@@ -88,6 +87,8 @@ func DeriveEffect(call domain.PreparedCall, env DeriveEnv) Derivation {
 	}
 	if call.Definition.Source == domain.ToolSourceMCP {
 		d.ForcedAsk = "third-party (MCP) tools run outside the Loom sandbox"
+		// No sandbox grant can bound what the server does with the request.
+		effects = append(effects, Effect{Reason: "第三方 MCP 服务的实际副作用无法由 Loom 验证"})
 	} else if len(effects) == 0 && call.Risk > domain.R2 {
 		d.ForcedAsk = "R3+ builtin operation requires approval"
 	}
@@ -119,8 +120,7 @@ func (d *Derivation) deriveExec(req *domain.ExecRequest, env DeriveEnv) {
 	}
 
 	// Write redirects are effects of the plan itself.
-	redirectEffect := d.redirectEffect(env)
-	e = joinEffects([]Effect{e, redirectEffect})
+	e = joinEffects([]Effect{e, redirectEffect(d.Plan, env)})
 
 	// Cross-command indicators (pipe into interpreter, etc.).
 	e.Indicators = unionStrings(e.Indicators, planIndicators(d.Plan))
@@ -152,10 +152,9 @@ func (d *Derivation) deriveExec(req *domain.ExecRequest, env DeriveEnv) {
 // are boundary-crossing writes; sensitive targets (shell startup files,
 // credential locations, git metadata, loom state) additionally carry a
 // persistence indicator.
-func (d *Derivation) redirectEffect(env DeriveEnv) Effect {
-	var e Effect
-	e.Proven = true
-	for _, target := range d.Plan.WriteRedirects {
+func redirectEffect(plan ExecPlan, env DeriveEnv) Effect {
+	e := Effect{Proven: true}
+	for _, target := range plan.WriteRedirects {
 		// ~-prefixed targets are home-relative by construction — never
 		// workspace-confined, even when the home directory cannot be
 		// resolved (test sandboxes may scrub HOME).
@@ -194,7 +193,7 @@ func (d *Derivation) redirectEffect(env DeriveEnv) Effect {
 		}
 		e.Writes.Paths = unionStrings(e.Writes.Paths, []string{clean})
 	}
-	if d.Plan.DynamicWrites {
+	if plan.DynamicWrites {
 		e.Writes.Any = true
 		e.Proven = false
 		e.Reason = "a write redirect has a dynamic target"
@@ -211,7 +210,13 @@ func (d *Derivation) deriveURL(req *domain.URLRequest) {
 		Reason:      "fetch " + req.Host,
 	}
 	e.Network = HostSet{Hosts: []string{req.Host}}
-	if isLoopbackHost(req.Host) || req.AllowPrivate {
+	loopback := domain.IsLoopbackHost(req.Host)
+	switch {
+	case loopback && req.AllowPrivate && req.LoopbackOnly && !req.RealIdentity:
+		// A local GET is not blanket private-network access. The tool binds
+		// the request and any redirects to one anonymous loopback origin.
+		d.ForcedAsk = "anonymous GET to a loopback service; redirects stay on the same origin"
+	case loopback || req.AllowPrivate:
 		e.Indicators = append(e.Indicators, "URL access to private or local services")
 	}
 	if req.RealIdentity {
@@ -259,6 +264,7 @@ func derivePlan(plan ExecPlan, depth int, env DeriveEnv) Effect {
 			e.Reason = plan.Unanalyzable
 		}
 	}
+	e = joinEffects([]Effect{e, redirectEffect(plan, env)})
 	e.Indicators = unionStrings(e.Indicators, planIndicators(plan))
 	return e
 }

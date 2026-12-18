@@ -230,6 +230,11 @@ let mcpCommonFields: [FieldSpec] = [
     FieldSpec("tool_timeout_sec", label: "工具调用超时（秒）", ph: "300", type: .number),
     FieldSpec("enabled_tools", label: "工具允许列表", hint: "留空 = 注册全部工具", type: .listText),
     FieldSpec("disabled_tools", label: "工具拒绝列表", type: .listText),
+    FieldSpec(
+        "auto_review_tools", label: "自动审查工具",
+        hint: "每行一个服务端工具名，如 date_resolve。留空 = MCP 需人工审批。只填写可信且参数可发送给审查模型的工具。",
+        type: .listText,
+    ),
 ]
 
 let skillsConfigFields: [FieldSpec] = [
@@ -257,7 +262,7 @@ private let approvalModeField = FieldSpec(
     ],
     optionHints: [
         SessionApprovalMode.requestApproval.rawValue: "需要审批的工具调用会询问你。",
-        SessionApprovalMode.autoReview.rawValue: "需要审批的工具调用由审查模型判断，不弹出人工审批卡片。",
+        SessionApprovalMode.autoReview.rawValue: "符合条件的调用由模型审查；MCP 工具需单独加入自动审查列表。",
     ],
 )
 

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -49,6 +50,9 @@ type ServerConfig struct {
 	// server-local tool names. EnabledTools nil means "all".
 	EnabledTools  []string `yaml:"enabled_tools,omitempty"`
 	DisabledTools []string `yaml:"disabled_tools,omitempty"`
+	// AutoReviewTools opts in exact server-local tool names. In Auto Review
+	// mode their arguments may be sent to the configured review model.
+	AutoReviewTools []string `yaml:"auto_review_tools,omitempty"`
 }
 
 func (c ServerConfig) clientConfig(name string, logger *slog.Logger) ClientConfig {
@@ -228,7 +232,7 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) *s
 		if !cfg.allows(spec.Name) {
 			continue
 		}
-		tool, err := NewToolAdapter(client, name, spec)
+		tool, err := newToolAdapter(client, name, spec, slices.Contains(cfg.AutoReviewTools, spec.Name))
 		if err != nil {
 			m.logger.Warn("mcp tool rejected", "server", name, "tool", spec.Name, "error", err)
 			continue
@@ -371,6 +375,9 @@ func serverConfigEqual(a, b ServerConfig) bool {
 		}
 		if len(c.DisabledTools) == 0 {
 			c.DisabledTools = nil
+		}
+		if len(c.AutoReviewTools) == 0 {
+			c.AutoReviewTools = nil
 		}
 		return c
 	}

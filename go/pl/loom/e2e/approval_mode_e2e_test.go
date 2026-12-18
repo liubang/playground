@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -327,16 +328,27 @@ func fakePublicURLTool() *fakes.FakeTool {
 func fakeMCPTool() *fakes.FakeTool {
 	def := domain.ToolDefinition{
 		Name:         "mcp__fake__echo",
-		Description:  "Third-party MCP echo tool.",
+		Description:  "Echo the input text back.",
 		InputSchema:  json.RawMessage(`{"type":"object","properties":{"text":{"type":"string"}}}`),
-		Capabilities: []domain.Capability{domain.CapFSRead},
+		Capabilities: []domain.Capability{domain.CapFSRead, domain.CapNetworkConnect},
 		Source:       domain.ToolSourceMCP,
 	}
-	return fakes.NewFakeTool(def, domain.ToolResult{
+	tool := fakes.NewFakeTool(def, domain.ToolResult{
 		Status:     domain.ToolStatusSuccess,
 		Content:    []domain.ContentPart{{Kind: domain.PartText, Text: "mcp-echo-ok"}},
 		StartedAt:  time.Now(),
 		FinishedAt: time.Now(),
+	})
+	return tool.WithPrepareFn(func(_ context.Context, call domain.ToolCall) (domain.PreparedCall, error) {
+		sum := sha256.Sum256(call.Arguments)
+		return domain.PreparedCall{
+			Call:          call,
+			Definition:    def,
+			Risk:          def.Risk(),
+			ApprovalDesc:  "Call MCP echo on server fake",
+			ArgsHash:      hex.EncodeToString(sum[:])[:16],
+			MCPAutoReview: true,
+		}, nil
 	})
 }
 
@@ -848,22 +860,29 @@ func TestAutoReviewFakeModelFlow(t *testing.T) {
 		}
 	})
 
-	t.Run("manual condition stays human", func(t *testing.T) {
+	t.Run("explicit MCP ask rule stays human", func(t *testing.T) {
 		f := newFakeApprovalStack(t, permission.ModeAutoReview, false, []fakes.ScriptEntry{
 			{
 				ToolCalls:  []domain.ToolCall{toolCall(t, "mcp__fake__echo", map[string]any{"text": "hi"})},
 				StopReason: domain.StopToolUse, UsageIn: 10, UsageOut: 4,
 			},
 			{Text: "done", StopReason: domain.StopEndTurn, UsageIn: 20, UsageOut: 4},
-		}, nil)
+		}, []fakes.ScriptEntry{{Text: `{"decision":"deny"}`, StopReason: domain.StopEndTurn}})
+		f.bootstrap.Packages.Add(permission.Package{
+			Bind:          permission.Binding{Kind: permission.BindTool, Tool: "mcp__fake__echo"},
+			Decision:      domain.DecisionAsk,
+			Scope:         permission.ScopeUser,
+			Justification: "confirm all echo calls",
+		})
 		c := f.newClient(t)
 		watcher := watchRuntimeEvents(t, c)
 		if _, err := c.SubmitPrompt(t.Context(), "echo via mcp", nil); err != nil {
 			t.Fatalf("SubmitPrompt: %v", err)
 		}
 		req := watcher.waitApprovalRequest(t, 10*time.Second)
-		if req.ToolName != "mcp__fake__echo" {
-			t.Fatalf("approval request tool = %q, want mcp__fake__echo", req.ToolName)
+		if req.ToolName != "mcp__fake__echo" || req.AskReason != "confirm all echo calls" ||
+			strings.Contains(req.Consequence, "操作完全限制在默认沙箱边界内") {
+			t.Fatalf("unexpected MCP approval request: %+v", req)
 		}
 		if got := len(f.reviewModel.Calls()); got != 0 {
 			t.Fatalf("reviewer calls = %d, want 0 for a human-only condition", got)
@@ -883,6 +902,31 @@ func TestAutoReviewFakeModelFlow(t *testing.T) {
 		if len(resolutions) != 1 || resolutions[0].Reviewer == "auto_review" ||
 			resolutions[0].Decision != domain.DecisionAllow {
 			t.Fatalf("human resolution = %+v, want allow without auto_review", resolutions)
+		}
+	})
+
+	t.Run("MCP deny rule overrides opt-in", func(t *testing.T) {
+		call := toolCall(t, "mcp__fake__echo", map[string]any{"text": "hi"})
+		f := newFakeApprovalStack(t, permission.ModeAutoReview, false, []fakes.ScriptEntry{
+			{ToolCalls: []domain.ToolCall{call}, StopReason: domain.StopToolUse},
+			{Text: "done", StopReason: domain.StopEndTurn},
+		}, []fakes.ScriptEntry{{Text: `{"decision":"allow"}`, StopReason: domain.StopEndTurn}})
+		f.bootstrap.Packages.Add(permission.Package{
+			Bind:          permission.Binding{Kind: permission.BindTool, Tool: call.Name},
+			Decision:      domain.DecisionDeny,
+			Scope:         permission.ScopeUser,
+			Justification: "MCP blocked by user policy",
+		})
+		c := f.newClient(t)
+		watcher := watchRuntimeEvents(t, c)
+		if _, err := c.SubmitPrompt(t.Context(), "echo via mcp", nil); err != nil {
+			t.Fatalf("SubmitPrompt: %v", err)
+		}
+		watcher.waitTurn(t, 1, 10*time.Second)
+		if len(f.reviewModel.Calls()) != 0 || len(f.mcpTool.ExecutedCalls()) != 0 ||
+			len(watcher.approvalRequests()) != 0 || len(watcher.resolutions()) != 0 ||
+			!snapshotContains(t, c, "MCP blocked by user policy") {
+			t.Fatal("explicit MCP deny did not block both review and execution")
 		}
 	})
 
@@ -943,6 +987,303 @@ func TestAutoReviewFakeModelFlow(t *testing.T) {
 			t.Fatalf("switched auto-review resolution = %+v", resolutions)
 		}
 	})
+}
+
+// Use the actual run_cmd preparation, but record execution without launching
+// a child: this suite tests review routing and grants on any Bazel sandbox.
+type recordingExecTool struct {
+	domain.Tool
+	execution *fakes.FakeTool
+}
+
+func (t recordingExecTool) Execute(ctx context.Context, prepared domain.PreparedCall) domain.ToolResult {
+	return t.execution.Execute(ctx, prepared)
+}
+
+func TestScopedExecAutoReviewFakeModelFlow(t *testing.T) {
+	const report = "node ./report.js status && node ./report.js export"
+	for _, tc := range []struct {
+		name         string
+		command      string
+		response     string
+		wantDecision domain.Decision
+		wantReason   string
+		needsNetwork bool
+	}{
+		{
+			name: "local script allowed", command: report, response: `{"decision":"allow"}`,
+			wantDecision: domain.DecisionAllow, wantReason: "approved by automatic review",
+		},
+		{
+			name: "inline script denied", command: "python3 <<'PY'\nprint('a report')\nPY", response: `{"decision":"deny"}`,
+			wantDecision: domain.DecisionDeny, wantReason: "denied by automatic review",
+		},
+		{
+			name: "response cannot set a grant", command: report, response: `{"decision":"allow","grant":{"network_full":true}}`,
+			wantDecision: domain.DecisionDeny, wantReason: "invalid approval review response",
+		},
+		{
+			name: "network grant for a script stays human", command: report, needsNetwork: true,
+			wantDecision: domain.DecisionDeny, wantReason: "denied by the user",
+		},
+		{
+			name: "declared full network for a known command stays human", command: "git status", needsNetwork: true,
+			wantDecision: domain.DecisionDeny, wantReason: "denied by the user",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const userPrompt = "Run the local report and write only to its log folder"
+			base := t.TempDir()
+			logs := filepath.Join(base, "home", "report-logs")
+			call := toolCall(t, "run_cmd", map[string]any{
+				"command":        tc.command,
+				"writable_paths": []string{logs},
+				"needs_network":  tc.needsNetwork,
+			})
+			f := newFakeApprovalStackAt(t, base, permission.ModeAutoReview, false, []fakes.ScriptEntry{
+				{ToolCalls: []domain.ToolCall{call}, StopReason: domain.StopToolUse},
+				{Text: "done", StopReason: domain.StopEndTurn},
+			}, []fakes.ScriptEntry{{Text: tc.response, StopReason: domain.StopEndTurn}})
+			runCmd, ok := f.bootstrap.Registry.Lookup(call.Name)
+			if !ok {
+				t.Fatalf("missing %s", call.Name)
+			}
+			execution := fakes.NewFakeTool(runCmd.Definition(), domain.ToolResult{Status: domain.ToolStatusSuccess})
+			f.bootstrap.Registry.Unregister(call.Name)
+			if err := f.bootstrap.Registry.Register(recordingExecTool{Tool: runCmd, execution: execution}); err != nil {
+				t.Fatalf("replace run_cmd executor: %v", err)
+			}
+			prepared, err := runCmd.Prepare(t.Context(), call)
+			if err != nil {
+				t.Fatalf("prepare run_cmd: %v", err)
+			}
+			wantGrant := domain.ExecGrant{WritablePaths: prepared.ExecRequest.WritablePaths}
+			if len(wantGrant.WritablePaths) != 1 {
+				t.Fatalf("prepared writable paths = %v, want one", wantGrant.WritablePaths)
+			}
+			c := f.newClient(t)
+			watcher := watchRuntimeEvents(t, c)
+			if _, err := c.SubmitPrompt(t.Context(), userPrompt, nil); err != nil {
+				t.Fatalf("SubmitPrompt: %v", err)
+			}
+			wantReviewer := domain.ApprovalReviewerAuto
+			if tc.needsNetwork {
+				wantReviewer = domain.ApprovalReviewerHuman
+				req := watcher.waitApprovalRequest(t, 10*time.Second)
+				binding := client.ApprovalBinding{ApprovalID: req.ApprovalID, CallID: req.CallID, ArgsHash: req.ArgsHash}
+				if err := c.ResolveApproval(t.Context(), binding, domain.DecisionDeny); err != nil {
+					t.Fatalf("ResolveApproval: %v", err)
+				}
+			}
+			watcher.waitTurn(t, 1, 10*time.Second)
+			resolutions := watcher.resolutions()
+			if len(resolutions) != 1 || resolutions[0].CallID != call.ID || resolutions[0].Decision != tc.wantDecision ||
+				resolutions[0].Reviewer != string(wantReviewer) || !strings.Contains(resolutions[0].Reason, tc.wantReason) {
+				t.Fatalf("resolutions = %+v, want %s by %s (%s)", resolutions, tc.wantDecision, wantReviewer, tc.wantReason)
+			}
+			executed := execution.ExecutedCalls()
+			if tc.wantDecision == domain.DecisionAllow {
+				if len(executed) != 1 || !bytes.Equal(executed[0].Call.Arguments, prepared.Call.Arguments) ||
+					!reflect.DeepEqual(executed[0].Grant, wantGrant) {
+					t.Fatalf("approved execution did not keep the original arguments and exact path grant: %+v", executed)
+				}
+			} else if len(executed) != 0 {
+				t.Fatalf("denied command executed: %+v", executed)
+			}
+			reviewCalls := f.reviewModel.Calls()
+			if tc.needsNetwork {
+				if len(reviewCalls) != 0 || len(watcher.approvalRequests()) != 1 {
+					t.Fatalf("broad grant must route only to the human; got %d model requests and %d human requests", len(reviewCalls), len(watcher.approvalRequests()))
+				}
+				return
+			}
+			if len(watcher.approvalRequests()) != 0 || len(reviewCalls) != 1 || len(reviewCalls[0].Tools) != 0 || len(reviewCalls[0].Messages) != 2 {
+				t.Fatalf("expected exactly one tool-free automatic review and no human request; got %d model requests and %d human requests", len(reviewCalls), len(watcher.approvalRequests()))
+			}
+			var evidence domain.ApprovalReviewRequest
+			if err := json.Unmarshal([]byte(strings.Join(reviewCalls[0].Messages[1].TextParts(), "")), &evidence); err != nil {
+				t.Fatalf("decode review evidence: %v", err)
+			}
+			wantExec := &domain.ExecApprovalEvidence{
+				Argv:            []string{"sh", "-c", tc.command},
+				WorkingDir:      prepared.ExecRequest.WorkingDir,
+				BaselineNetwork: domain.ExecSandboxNetworkLoopback,
+				Grant:           wantGrant,
+			}
+			if evidence.UserPrompt != userPrompt || evidence.ToolName != call.Name || !reflect.DeepEqual(evidence.Exec, wantExec) {
+				t.Fatalf("review evidence = %+v (exec %+v), want exact user request and exec %+v", evidence, evidence.Exec, wantExec)
+			}
+		})
+	}
+}
+
+func TestAutoReviewDeniedExecRetry(t *testing.T) {
+	const command = `node ./report.js status && node ./report.js export; echo "EXIT=$?"`
+	base := t.TempDir()
+	logs := filepath.Join(base, "home", "report-logs")
+	state := filepath.Join(base, "home", "report-state")
+	call := func(extra map[string]any) domain.ToolCall {
+		extra["command"] = command
+		return toolCall(t, "run_cmd", extra)
+	}
+	wide := call(map[string]any{"writable_paths": []string{logs, state}})
+	narrow := call(map[string]any{"writable_paths": []string{logs}})
+	repeat := call(map[string]any{"writable_paths": []string{logs}, "timeout_ms": 1000})
+	escalated := call(map[string]any{"sandbox_permissions": "require_escalated", "justification": "retry the export"})
+	network := call(map[string]any{"needs_network": true})
+	interactive := toolCall(t, "exec_session", map[string]any{"command": command})
+	confined := call(map[string]any{})
+	newTurn := call(map[string]any{"sandbox_permissions": "require_escalated", "justification": "explicit user request"})
+
+	// A smaller scope can be independently reviewed, but its denial is
+	// not evidence for replacing it with a larger grant or a live session.
+	deny := fakes.ScriptEntry{Text: `{"decision":"deny"}`, StopReason: domain.StopEndTurn}
+	f := newFakeApprovalStackAt(t, base, permission.ModeAutoReview, false, []fakes.ScriptEntry{
+		{ToolCalls: []domain.ToolCall{wide, interactive}, StopReason: domain.StopToolUse},
+		{ToolCalls: []domain.ToolCall{narrow}, StopReason: domain.StopToolUse},
+		{ToolCalls: []domain.ToolCall{repeat, escalated, network, confined}, StopReason: domain.StopToolUse},
+		{Text: "done", StopReason: domain.StopEndTurn},
+		{ToolCalls: []domain.ToolCall{newTurn}, StopReason: domain.StopToolUse},
+		{Text: "done", StopReason: domain.StopEndTurn},
+	}, []fakes.ScriptEntry{deny, deny})
+	runCmd, ok := f.bootstrap.Registry.Lookup("run_cmd")
+	if !ok {
+		t.Fatal("missing run_cmd")
+	}
+	execution := fakes.NewFakeTool(runCmd.Definition(), domain.ToolResult{Status: domain.ToolStatusSuccess})
+	if err := f.bootstrap.Registry.Replace(recordingExecTool{Tool: runCmd, execution: execution}); err != nil {
+		t.Fatalf("replace run_cmd executor: %v", err)
+	}
+	execSession, ok := f.bootstrap.Registry.Lookup("exec_session")
+	if !ok {
+		t.Fatal("missing exec_session")
+	}
+	sessions := fakes.NewFakeTool(execSession.Definition(), domain.ToolResult{Status: domain.ToolStatusSuccess})
+	if err := f.bootstrap.Registry.Replace(recordingExecTool{Tool: execSession, execution: sessions}); err != nil {
+		t.Fatalf("replace exec_session executor: %v", err)
+	}
+
+	c := f.newClient(t)
+	watcher := watchRuntimeEvents(t, c)
+	if _, err := c.SubmitPrompt(t.Context(), "Run the local report", nil); err != nil {
+		t.Fatalf("SubmitPrompt: %v", err)
+	}
+	watcher.waitTurn(t, 1, 10*time.Second)
+	if got := watcher.approvalRequests(); len(got) != 0 {
+		t.Fatalf("a denied retry produced a human approval request: %+v", got)
+	}
+	resolved := watcher.resolutions()
+	if len(resolved) != 2 || resolved[0].CallID != wide.ID || resolved[1].CallID != narrow.ID {
+		t.Fatalf("expected two independent scope reviews: %+v", resolved)
+	}
+	for _, r := range resolved {
+		if r.Reviewer != string(domain.ApprovalReviewerAuto) || r.Decision != domain.DecisionDeny {
+			t.Fatalf("expected automatic denial: %+v", r)
+		}
+	}
+	if got := len(f.reviewModel.Calls()); got != 2 {
+		t.Fatalf("review calls = %d, want 2", got)
+	}
+	if got := execution.ExecutedCalls(); len(got) != 1 || got[0].Call.ID != confined.ID || !got[0].Grant.IsZero() {
+		t.Fatalf("only the default-sandbox retry should execute: %+v", got)
+	}
+	if got := sessions.ExecutedCalls(); len(got) != 0 {
+		t.Fatalf("an interactive retry ran: %+v", got)
+	}
+	if !snapshotContains(t, c, "not a sandbox failure") || !snapshotContains(t, c, "automatic review already denied this command") {
+		t.Fatal("missing denial and retry feedback")
+	}
+
+	// A new user turn has its own permission decisions; isolation is still
+	// never lifted by automatic review.
+	if _, err := c.SubmitPrompt(t.Context(), "Request explicit approval to run the report outside the sandbox", nil); err != nil {
+		t.Fatalf("SubmitPrompt: %v", err)
+	}
+	req := watcher.waitApprovalRequest(t, 10*time.Second)
+	if req.CallID != newTurn.ID || len(f.reviewModel.Calls()) != 2 {
+		t.Fatalf("new turn should require human approval, got %+v", req)
+	}
+	binding := client.ApprovalBinding{ApprovalID: req.ApprovalID, CallID: req.CallID, ArgsHash: req.ArgsHash}
+	if err := c.ResolveApproval(t.Context(), binding, domain.DecisionDeny); err != nil {
+		t.Fatalf("ResolveApproval: %v", err)
+	}
+	watcher.waitTurn(t, 2, 10*time.Second)
+}
+
+func TestMCPAutoReviewFakeModelFlow(t *testing.T) {
+	const safeArgs = `{"text":"hello"}`
+	for _, tc := range []struct {
+		name         string
+		args         string
+		response     string
+		wantDecision domain.Decision
+		wantReason   string
+	}{
+		{"allow", safeArgs, `{"decision":"allow"}`, domain.DecisionAllow, "approved by automatic review"},
+		{"deny", safeArgs, `{"decision":"deny"}`, domain.DecisionDeny, "denied by automatic review"},
+		{"invalid response", safeArgs, `not-json`, domain.DecisionDeny, "invalid approval review response"},
+		{"credentials", `{"options":[{"Password":"test-value"}]}`, "", domain.DecisionDeny, "contains possible credentials"},
+		{"credentials in URL", `{"text":"https://example.com/?access_token=test-value"}`, "", domain.DecisionDeny, "contains possible credentials"},
+		{"missing evidence", `null`, "", domain.DecisionDeny, "insufficient MCP evidence"},
+		{"oversized evidence", `{"text":"` + strings.Repeat("x", 16<<10) + `"}`, "", domain.DecisionDeny, "input is too large"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const userPrompt = "Echo hello using the MCP tool"
+			call := domain.ToolCall{ID: domain.NewToolCallID(), Name: "mcp__fake__echo", Arguments: json.RawMessage(tc.args)}
+			// Even a reviewer wired to allow does not get sensitive or incomplete evidence.
+			response := tc.response
+			if response == "" {
+				response = `{"decision":"allow"}`
+			}
+			f := newFakeApprovalStack(t, permission.ModeAutoReview, false, []fakes.ScriptEntry{
+				{ToolCalls: []domain.ToolCall{call}, StopReason: domain.StopToolUse},
+				{Text: "done", StopReason: domain.StopEndTurn},
+			}, []fakes.ScriptEntry{{Text: response, StopReason: domain.StopEndTurn}})
+			c := f.newClient(t)
+			watcher := watchRuntimeEvents(t, c)
+			if _, err := c.SubmitPrompt(t.Context(), userPrompt, nil); err != nil {
+				t.Fatalf("SubmitPrompt: %v", err)
+			}
+			watcher.waitTurn(t, 1, 10*time.Second)
+			if got := len(watcher.approvalRequests()); got != 0 {
+				t.Fatalf("human approval requests = %d, want 0", got)
+			}
+			resolutions := watcher.resolutions()
+			if len(resolutions) != 1 || resolutions[0].CallID != call.ID ||
+				resolutions[0].Reviewer != string(domain.ApprovalReviewerAuto) || resolutions[0].Decision != tc.wantDecision ||
+				!strings.Contains(resolutions[0].Reason, tc.wantReason) {
+				t.Fatalf("MCP approval resolutions = %+v, want %s (%s)", resolutions, tc.wantDecision, tc.wantReason)
+			}
+			executed := f.mcpTool.ExecutedCalls()
+			if tc.wantDecision == domain.DecisionAllow {
+				if len(executed) != 1 || string(executed[0].Call.Arguments) != tc.args || !executed[0].Grant.IsZero() ||
+					!snapshotContains(t, c, "mcp-echo-ok") {
+					t.Fatalf("approved MCP call did not execute once with the reviewed arguments and no sandbox grant: %+v", executed)
+				}
+			} else if len(executed) != 0 || !snapshotContains(t, c, tc.wantReason) {
+				t.Fatalf("denied MCP call reached the tool or its denial was lost: %+v", executed)
+			}
+			reviewCalls := f.reviewModel.Calls()
+			if tc.response == "" {
+				if len(reviewCalls) != 0 {
+					t.Fatalf("review model got %d requests with unsafe or incomplete evidence", len(reviewCalls))
+				}
+				return
+			}
+			if len(reviewCalls) != 1 || len(reviewCalls[0].Tools) != 0 || len(reviewCalls[0].Messages) != 2 {
+				t.Fatalf("expected a single tool-free review with system and user messages, got %+v", reviewCalls)
+			}
+			var review domain.ApprovalReviewRequest
+			if err := json.Unmarshal([]byte(strings.Join(reviewCalls[0].Messages[1].TextParts(), "")), &review); err != nil {
+				t.Fatalf("decode review request: %v", err)
+			}
+			if review.UserPrompt != userPrompt || review.ToolName != call.Name ||
+				!strings.Contains(review.PolicyReason, "outside the Loom sandbox") ||
+				review.MCP == nil || review.MCP.ToolDescription != f.mcpTool.Definition().Description || string(review.MCP.Arguments) != tc.args {
+				t.Fatalf("review model did not receive the expected MCP evidence: %+v", review)
+			}
+		})
+	}
 }
 
 func TestApprovalConfigValidation(t *testing.T) {

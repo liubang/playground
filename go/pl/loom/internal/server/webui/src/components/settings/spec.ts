@@ -243,6 +243,12 @@ export const MCP_COMMON_FIELDS: FieldSpec[] = [
     hint: '留空注册全部工具',
   },
   { key: 'disabled_tools', label: '工具黑名单', type: 'list-text' },
+  {
+    key: 'auto_review_tools',
+    label: '自动审查工具',
+    type: 'list-text',
+    hint: '每行一个服务端工具名，如 date_resolve。留空 = MCP 需人工审批。只填写可信且参数可发送给审查模型的工具。',
+  },
 ]
 
 export const TABS: TabSpec[] = [
@@ -382,7 +388,7 @@ export const TABS: TabSpec[] = [
             ],
             optionHints: {
               'request-approval': '需要审批的工具调用会询问你。Full access 只能在会话中单独开启。',
-              'auto-review': '需要审批的工具调用由审查模型决定，不弹出人工审批卡片。',
+              'auto-review': '符合条件的调用由模型审查；MCP 工具需单独加入自动审查列表。',
             },
           },
           {

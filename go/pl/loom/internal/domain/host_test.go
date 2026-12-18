@@ -21,12 +21,14 @@ import "testing"
 
 func TestCanonicalHost(t *testing.T) {
 	valid := map[string]string{
-		"example.com":     "example.com",
-		"  EXAMPLE.com. ": "example.com",
-		"api.example.com": "api.example.com",
-		"127.0.0.1":       "127.0.0.1",
-		"xn--nxasmq6b.cn": "xn--nxasmq6b.cn",
-		"weather.com.cn":  "weather.com.cn",
+		"example.com":      "example.com",
+		"  EXAMPLE.com. ":  "example.com",
+		"api.example.com":  "api.example.com",
+		"127.0.0.1":        "127.0.0.1",
+		"0:0:0:0:0:0:0:1":  "::1",
+		"::ffff:127.0.0.1": "127.0.0.1",
+		"xn--nxasmq6b.cn":  "xn--nxasmq6b.cn",
+		"weather.com.cn":   "weather.com.cn",
 	}
 	for in, want := range valid {
 		got, err := CanonicalHost(in)
@@ -40,7 +42,7 @@ func TestCanonicalHost(t *testing.T) {
 	invalid := []string{
 		"", "   ", ".", ".example.com", "example..com",
 		"https://example.com", "example.com/path", "example.com:443",
-		"user@example.com", "*.example.com",
+		"user@example.com", "*.example.com", "[::1]", "::1%lo0",
 	}
 	for _, in := range invalid {
 		if got, err := CanonicalHost(in); err == nil {
@@ -55,6 +57,7 @@ func TestHostFromURL(t *testing.T) {
 		"http://WWW.Example.COM:8080/x":    "www.example.com",
 		"https://example.com":              "example.com",
 		" https://api.example.com/v1?q=y ": "api.example.com",
+		"http://[::1]:8080/health":         "::1",
 	}
 	for in, want := range valid {
 		got, ok := HostFromURL(in)

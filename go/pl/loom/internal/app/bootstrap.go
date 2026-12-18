@@ -632,10 +632,9 @@ func (b *Bootstrap) fullAccessAllowed(resolved *config.ResolvedConfig) bool {
 // manager's live tool set: tools of removed/failed servers are
 // unregistered, tools of newly connected servers registered. MCP tool
 // names carry the mcp__{server}__ prefix, so registry diffing never
-// touches built-in tools. Note: a turn that already captured a removed
-// server's tool keeps the adapter, but its client is closed — an
-// in-flight call to a removed server fails; the tool simply disappears
-// from subsequent turns.
+// touches built-in tools. A reconnect can replace an adapter without
+// changing its name; new lookups must see its current connection and
+// review opt-in. Old adapters cannot execute once their client is closed.
 func (b *Bootstrap) SyncMCPTools() {
 	want := make(map[string]domain.Tool)
 	if mcpMgr := b.MCP(); mcpMgr != nil {
@@ -643,22 +642,14 @@ func (b *Bootstrap) SyncMCPTools() {
 			want[t.Definition().Name] = t
 		}
 	}
-	have := make(map[string]bool)
 	for _, def := range b.Registry.List() {
-		if strings.HasPrefix(def.Name, "mcp__") {
-			have[def.Name] = true
-		}
-	}
-	for name := range have {
-		if _, ok := want[name]; !ok {
-			b.Registry.Unregister(name)
+		if _, ok := want[def.Name]; !ok && strings.HasPrefix(def.Name, "mcp__") {
+			b.Registry.Unregister(def.Name)
 		}
 	}
 	for name, t := range want {
-		if !have[name] {
-			if err := b.Registry.Register(t); err != nil && b.Logger != nil {
-				b.Logger.Warn("mcp: failed to register tool", "tool", name, "error", err)
-			}
+		if err := b.Registry.Replace(t); err != nil && b.Logger != nil {
+			b.Logger.Warn("mcp: failed to register tool", "tool", name, "error", err)
 		}
 	}
 }

@@ -96,6 +96,7 @@ type ToolAdapter struct {
 	serverName string
 	toolName   string // server-local name sent on the wire
 	def        domain.ToolDefinition
+	autoReview bool
 	key        [32]byte
 }
 
@@ -106,8 +107,13 @@ type adapterFingerprint struct {
 	Risk      domain.RiskLevel `json:"risk"`
 }
 
-// NewToolAdapter adapts spec into a domain.Tool wired to client.
+// NewToolAdapter adapts spec into a domain.Tool wired to client, with
+// automatic review disabled until a user configuration opts it in.
 func NewToolAdapter(client *Client, serverName string, spec ToolSpec) (*ToolAdapter, error) {
+	return newToolAdapter(client, serverName, spec, false)
+}
+
+func newToolAdapter(client *Client, serverName string, spec ToolSpec, autoReview bool) (*ToolAdapter, error) {
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, domain.NewError(domain.ErrInvalidInput, "mcp tool name is required")
 	}
@@ -120,6 +126,9 @@ func NewToolAdapter(client *Client, serverName string, spec ToolSpec) (*ToolAdap
 	inputSchema = ensurePropertiesKey(inputSchema)
 
 	description := strings.TrimSpace(spec.Description)
+	// A placeholder description is not sufficient review evidence. Hints
+	// can tighten the user opt-in, never enable review on their own.
+	autoReview = autoReview && description != "" && (spec.Annotations == nil || !spec.Annotations.DestructiveHint)
 	if description == "" {
 		description = fmt.Sprintf("MCP tool %q from server %q.", spec.Name, serverName)
 	} else {
@@ -141,7 +150,7 @@ func NewToolAdapter(client *Client, serverName string, spec ToolSpec) (*ToolAdap
 	if _, err := rand.Read(key[:]); err != nil {
 		return nil, domain.NewError(domain.ErrInternal, "failed to initialize tool verifier", domain.WithCause(err))
 	}
-	return &ToolAdapter{client: client, serverName: serverName, toolName: spec.Name, def: def, key: key}, nil
+	return &ToolAdapter{client: client, serverName: serverName, toolName: spec.Name, def: def, autoReview: autoReview, key: key}, nil
 }
 
 // ensurePropertiesKey inserts "properties":{} into an object schema that
@@ -176,6 +185,9 @@ func (t *ToolAdapter) Prepare(ctx context.Context, call domain.ToolCall) (domain
 	if err := ctx.Err(); err != nil {
 		return domain.PreparedCall{}, err
 	}
+	if t.client != nil && t.client.closed.Load() {
+		return domain.PreparedCall{}, domain.NewError(domain.ErrUnavailable, "mcp: server connection is closed")
+	}
 	if err := call.Validate(); err != nil {
 		return domain.PreparedCall{}, domain.NewError(domain.ErrInvalidInput, "invalid tool call", domain.WithCause(err))
 	}
@@ -192,9 +204,10 @@ func (t *ToolAdapter) Prepare(ctx context.Context, call domain.ToolCall) (domain
 			Name:      t.def.Name,
 			Arguments: append(json.RawMessage(nil), call.Arguments...),
 		},
-		Definition:   t.def,
-		Risk:         t.def.Risk(),
-		ApprovalDesc: fmt.Sprintf("Call MCP tool %s on server %s", t.toolName, t.serverName),
+		Definition:    t.def,
+		Risk:          t.def.Risk(),
+		ApprovalDesc:  fmt.Sprintf("Call MCP tool %s on server %s", t.toolName, t.serverName),
+		MCPAutoReview: t.autoReview,
 	}
 	prepared.ArgsHash = t.sign(prepared)
 	return prepared, nil

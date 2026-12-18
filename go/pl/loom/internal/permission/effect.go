@@ -26,7 +26,6 @@ package permission
 
 import (
 	"fmt"
-	"net"
 	"strings"
 
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
@@ -44,20 +43,6 @@ import (
 type HostSet struct {
 	Any   bool     `json:"any,omitempty"`
 	Hosts []string `json:"hosts,omitempty"`
-}
-
-// isLoopbackHost reports whether h names a loopback endpoint the default
-// sandbox already permits (localhost, 127.0.0.0/8, ::1). Requiring a
-// network capability for loopback would prompt for what the sandbox
-// already treats as confined.
-func isLoopbackHost(h string) bool {
-	if h == "localhost" {
-		return true
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
 }
 
 // IsZero reports whether no network is required.

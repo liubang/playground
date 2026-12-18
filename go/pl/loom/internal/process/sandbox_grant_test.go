@@ -247,7 +247,8 @@ func withArgs(spec CommandSpec, args ...string) CommandSpec {
 // non-seatbelt sandboxes pass through untouched.
 func TestWidenSandboxClones(t *testing.T) {
 	base := SeatbeltSandbox{}
-	widened := widenSandbox(base, Grant{NetworkFull: true, WritablePaths: []string{"/tmp/extra"}, GUIOpen: true})
+	granted := filepath.Join(workspacepkg.Canonicalize(t.TempDir()), "output ")
+	widened := widenSandbox(base, Grant{NetworkFull: true, WritablePaths: []string{granted}, GUIOpen: true})
 	s, ok := widened.(SeatbeltSandbox)
 	if !ok {
 		t.Fatalf("widenSandbox returned %T, want SeatbeltSandbox", widened)
@@ -258,7 +259,7 @@ func TestWidenSandboxClones(t *testing.T) {
 	if !s.allowGUIOpen {
 		t.Fatal("widened sandbox must allow GUI open")
 	}
-	if base.allowNetwork || base.allowGUIOpen {
+	if base.allowNetwork || base.allowGUIOpen || len(base.grantedWritablePaths) != 0 {
 		t.Fatal("base sandbox must be unchanged")
 	}
 	profile, err := s.profile(SandboxSpec{ExecutablePath: "/bin/echo", WorkingDir: "/tmp", WorkspaceRoot: "/tmp"})
@@ -268,8 +269,11 @@ func TestWidenSandboxClones(t *testing.T) {
 	if !strings.Contains(profile, "(allow network*)") {
 		t.Fatalf("widened profile missing full network:\n%s", profile)
 	}
-	if !strings.Contains(profile, `(allow file-write* (subpath "`+workspacepkg.Canonicalize("/tmp/extra")+`"))`) {
-		t.Fatalf("widened profile missing extra writable path:\n%s", profile)
+	if !strings.Contains(profile, `(allow file-write* (subpath "`+granted+`"))`) {
+		t.Fatalf("widened profile missing exact extra writable path:\n%s", profile)
+	}
+	if strings.Contains(profile, `(allow file-write* (subpath "`+strings.TrimSpace(granted)+`"))`) {
+		t.Fatalf("widened profile authorized a different path:\n%s", profile)
 	}
 	for _, rule := range guiOpenAllowRules {
 		if !strings.Contains(profile, rule) {
@@ -282,6 +286,25 @@ func TestWidenSandboxClones(t *testing.T) {
 	}
 	if got := widenSandbox(UnsupportedSandbox{Reason: "x"}, Grant{NetworkFull: true, WritablePaths: []string{"/tmp"}}); got != (UnsupportedSandbox{Reason: "x"}) {
 		t.Fatalf("widenSandbox(UnsupportedSandbox) = %v, want unchanged", got)
+	}
+}
+
+func TestSeatbeltProfileRejectsChangedGrant(t *testing.T) {
+	root := workspacepkg.Canonicalize(t.TempDir())
+	approved := filepath.Join(root, "report")
+	sandbox := widenSandbox(SeatbeltSandbox{}, Grant{WritablePaths: []string{approved}}).(SeatbeltSandbox)
+	if err := os.Symlink(workspacepkg.Canonicalize(t.TempDir()), approved); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := sandbox.profile(SandboxSpec{ExecutablePath: "/bin/echo", WorkingDir: root, WorkspaceRoot: root})
+	if err == nil || profile != "" {
+		t.Fatalf("profile must reject a changed write target: profile=%q, err=%v", profile, err)
+	}
+}
+
+func TestSeatbeltQuote(t *testing.T) {
+	if got, want := seatbeltQuote(`/reports/"quarter"\notes`), `"/reports/\"quarter\"\\notes"`; got != want {
+		t.Errorf("quoted path = %s, want %s", got, want)
 	}
 }
 

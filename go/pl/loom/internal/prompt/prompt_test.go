@@ -102,6 +102,16 @@ func TestBuildDeclaresWebFetchCapabilityAndNoGatekeeping(t *testing.T) {
 	assert.Contains(t, text, "do not self-limit by your \"coding assistant\" role")
 }
 
+func TestBuildDistinguishesApprovalDenialFromSandboxFailure(t *testing.T) {
+	b := NewBuilder("/ws", WithEnvProvider(staticEnvProvider{env: testEnvironment()}), noRules)
+	text, _, err := b.Build(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, text, "Try commands in the sandbox first")
+	assert.Contains(t, text, "an observed sandbox failure that narrower permissions cannot address")
+	assert.Contains(t, text, "An approval or policy denial means that call did not run")
+	assert.Contains(t, text, "Do not retry the denied operation with the same or broader permissions")
+}
+
 func TestBuildDeclaresWorkflowAndConciseRules(t *testing.T) {
 	b := NewBuilder("/ws", WithEnvProvider(staticEnvProvider{env: testEnvironment()}), noRules)
 	text, _, err := b.Build(context.Background())

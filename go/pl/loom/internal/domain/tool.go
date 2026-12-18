@@ -263,6 +263,10 @@ type PreparedCall struct {
 	// fingerprint: grants are decided by the policy, never by the model.
 	// Zero value = the default sandbox.
 	Grant ExecGrant `json:"grant,omitempty"`
+	// MCPAutoReview records that the user opted this tool into model review
+	// and allowed its call evidence to be shared with the review provider.
+	// It is set by the MCP adapter, not supplied in tool arguments.
+	MCPAutoReview bool `json:"-"`
 	// ExecRequest is the typed execution contract of process-spawning
 	// tools (run_cmd, exec_session). The producing tool fills it during
 	// Prepare and covers it by its signature, so the policy layer
@@ -305,6 +309,11 @@ type URLRequest struct {
 	RealIdentity bool `json:"real_identity,omitempty"`
 	// AllowPrivate marks an HTTP request that can reach local services.
 	AllowPrivate bool `json:"allow_private,omitempty"`
+	// URL is the exact initial target when the tool has a concrete URL.
+	URL string `json:"url,omitempty"`
+	// LoopbackOnly marks an anonymous GET for which the tool enforces
+	// loopback IPs and same-origin redirects (same scheme, host and port).
+	LoopbackOnly bool `json:"loopback_only,omitzero"`
 }
 
 // WriteRequest describes a file write the policy layer can classify
@@ -330,6 +339,10 @@ type WriteRequest struct {
 type ExecRequest struct {
 	// Argv is [program, ...args] as executed (before shell unwrapping).
 	Argv []string `json:"argv"`
+	// WorkingDir is the resolved working directory. HasEnvOverrides marks
+	// calls whose effects can depend on environment values not sent for review.
+	WorkingDir      string `json:"working_dir,omitempty"`
+	HasEnvOverrides bool   `json:"has_env_overrides,omitzero"`
 	// Escalated marks a request to run outside the sandbox.
 	Escalated bool `json:"escalated,omitempty"`
 	// NeedsNetwork marks a declared need for outbound network inside the

@@ -64,6 +64,7 @@ var (
 	errTooManyRedirects = errors.New("too many redirects")
 	errRedirectScheme   = errors.New("redirect to unsupported scheme")
 	errRedirectUserinfo = errors.New("redirect to URL with userinfo")
+	errRedirectOrigin   = errors.New("redirect outside the approved loopback origin")
 )
 
 type fetchArgs struct {
@@ -119,6 +120,7 @@ func NewWebFetchTool(validator *workspacepkg.PathValidator, artifacts domain.Art
 			"To DOWNLOAD a file (PDF, archive, image, dataset), pass save_to: the raw body is written to that path " +
 			"(created or overwritten, binary-safe, cache bypassed) and only metadata is returned. " +
 			"Private/loopback/link-local destinations are blocked unless allow_private=true. " +
+			"An allow_private GET from a loopback host without save_to can only follow same-origin redirects. " +
 			"Successful responses are cached for 15 minutes; large content is truncated with the full text stored as an artifact.",
 		InputSchema:  json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"url":{"type":"string","minLength":1,"maxLength":2048},"format":{"type":"string","enum":["markdown","text","raw"]},"max_bytes":{"type":"integer","minimum":1024,"maximum":1048576},"timeout_ms":{"type":"integer","minimum":1000,"maximum":60000},"allow_private":{"type":"boolean"},"save_to":{"type":"string","minLength":1,"maxLength":4096,"description":"Download the raw body to this path instead of returning content (workspace-relative or approved absolute path)."}},"required":["url"]}`),
 		Capabilities: []domain.Capability{domain.CapNetworkConnect},
@@ -160,8 +162,19 @@ func (t *WebFetchTool) Prepare(ctx context.Context, call domain.ToolCall) (domai
 	if err != nil {
 		return domain.PreparedCall{}, domain.NewError(domain.ErrInternal, "failed to encode canonical arguments", domain.WithCause(err))
 	}
-	approvalDesc := fmt.Sprintf("Fetch %s (GET)", args.URL)
-	opts := toolkit.PrepareOptions{ApprovalDesc: approvalDesc}
+	host, ok := domain.HostFromURL(args.URL)
+	if !ok {
+		return domain.PreparedCall{}, domain.NewError(domain.ErrInvalidInput, "url must include a valid host")
+	}
+	opts := toolkit.PrepareOptions{
+		ApprovalDesc: fmt.Sprintf("Fetch %s (GET)", args.URL),
+		URLRequest: &domain.URLRequest{
+			Host:         host,
+			URL:          args.URL,
+			AllowPrivate: args.AllowPrivate,
+			LoopbackOnly: args.loopbackOnly(host),
+		},
+	}
 	if args.SaveTo != "" {
 		resolved, external, err := t.validator.ResolveWrite(args.SaveTo)
 		if err != nil {
@@ -169,22 +182,18 @@ func (t *WebFetchTool) Prepare(ctx context.Context, call domain.ToolCall) (domai
 		}
 		opts.WritePaths = []string{resolved.Absolute}
 		opts.WriteRequest = &domain.WriteRequest{Path: resolved.Absolute, OutsideRoots: external}
-		approvalDesc = fmt.Sprintf("Download %s → %s", args.URL, resolved.Display)
+		opts.ApprovalDesc = fmt.Sprintf("Download %s → %s", args.URL, resolved.Display)
 		if external {
-			approvalDesc += " [outside workspace]"
+			opts.ApprovalDesc += " [outside workspace]"
 		}
 	}
-	// Extract the canonical host for the typed URLRequest (signed by the
-	// fingerprint below), so the policy layer evaluates domain rules from
-	// the typed field instead of re-parsing the arguments
-	// (docs/BROWSER_DESIGN.md §5.3). Only http/https URLs reach here
-	// (validateFetchArgs rejects other schemes).
-	var urlReq *domain.URLRequest
-	if host, ok := domain.HostFromURL(args.URL); ok {
-		urlReq = &domain.URLRequest{Host: host, AllowPrivate: args.AllowPrivate}
-	}
-	opts.URLRequest = urlReq
 	return t.base.PrepareCall(ctx, call, canonical, opts)
+}
+
+// loopbackOnly is shared by Prepare and execution: the policy may delegate
+// review only for the same narrow access that the transport will enforce.
+func (a fetchArgs) loopbackOnly(host string) bool {
+	return a.AllowPrivate && a.SaveTo == "" && domain.IsLoopbackHost(host)
 }
 
 func (t *WebFetchTool) Execute(ctx context.Context, prepared domain.PreparedCall) domain.ToolResult {
@@ -201,7 +210,9 @@ func (t *WebFetchTool) Execute(ctx context.Context, prepared domain.PreparedCall
 		return t.executeDownload(ctx, prepared, args, startedAt)
 	}
 
-	cacheKey := args.URL + "\x1f" + args.Format
+	// A result obtained under a private-address exception must not be
+	// reused by a request that did not have that exception.
+	cacheKey := fmt.Sprintf("%t\x1f%s\x1f%s", args.AllowPrivate, args.Format, args.URL)
 	if entry, ok := t.cache.Get(cacheKey); ok {
 		return toolkit.SuccessResult(prepared.Call.ID, startedAt, t.buildOutput(ctx, args, entry, "hit"))
 	}
@@ -350,8 +361,21 @@ type rawResponse struct {
 // first checked address for the connection, which closes the DNS-rebinding
 // window and covers every redirect hop.
 func (t *WebFetchTool) doRequest(ctx context.Context, args fetchArgs) (rawResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, args.URL, nil)
+	if err != nil {
+		return rawResponse{}, domain.NewError(domain.ErrInvalidInput, "failed to build request", domain.WithCause(err))
+	}
+	host, err := domain.CanonicalHost(req.URL.Hostname())
+	if err != nil {
+		return rawResponse{}, domain.NewError(domain.ErrInvalidInput, "url must include a valid host")
+	}
+	loopbackOnly := args.loopbackOnly(host)
+	dial := GuardedDialFunc(t.resolver, args.AllowPrivate)
+	if loopbackOnly {
+		dial = dialWithIPPolicy(t.resolver.LookupIPAddr, netip.Addr.IsLoopback)
+	}
 	transport := &http.Transport{
-		DialContext:         GuardedDialFunc(t.resolver, args.AllowPrivate),
+		DialContext:         dial,
 		TLSHandshakeTimeout: dialTimeout,
 		ForceAttemptHTTP2:   true,
 	}
@@ -368,20 +392,22 @@ func (t *WebFetchTool) doRequest(ctx context.Context, args fetchArgs) (rawRespon
 			if req.URL.User != nil {
 				return errRedirectUserinfo
 			}
+			if loopbackOnly && (req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host)) {
+				return errRedirectOrigin
+			}
 			return nil
 		},
 	}
 	defer transport.CloseIdleConnections()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, args.URL, nil)
-	if err != nil {
-		return rawResponse{}, domain.NewError(domain.ErrInvalidInput, "failed to build request", domain.WithCause(err))
-	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/*,application/json,application/xml;q=0.9,*/*;q=0.1")
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if loopbackOnly && errors.Is(err, errBlockedAddress) {
+			return rawResponse{}, domain.NewError(domain.ErrSecurity, "loopback fetch resolved to a non-loopback address", domain.WithCause(err))
+		}
 		return rawResponse{}, mapRequestError(err)
 	}
 	defer resp.Body.Close()
@@ -449,6 +475,12 @@ func GuardedDialFunc(resolver *net.Resolver, allowPrivate bool) func(ctx context
 }
 
 func guardedDialFunc(lookup lookupFunc, allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return dialWithIPPolicy(lookup, func(ip netip.Addr) bool {
+		return allowPrivate || IsPublicIP(ip) || isFakeIPAddr(ip)
+	})
+}
+
+func dialWithIPPolicy(lookup lookupFunc, allow func(netip.Addr) bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -466,7 +498,7 @@ func guardedDialFunc(lookup lookupFunc, allowPrivate bool) func(ctx context.Cont
 			if !ok {
 				return nil, fmt.Errorf("dns lookup returned an invalid address for %s", host)
 			}
-			if allowPrivate || IsPublicIP(ip.Unmap()) || isFakeIPAddr(ip.Unmap()) {
+			if allow(ip.Unmap()) {
 				continue
 			}
 			return nil, fmt.Errorf("%w: %s resolves to %s", errBlockedAddress, host, ip.Unmap())
@@ -649,6 +681,8 @@ func mapRequestError(err error) error {
 		return domain.NewError(domain.ErrUnavailable, "redirect target uses an unsupported scheme")
 	case errors.Is(err, errRedirectUserinfo):
 		return domain.NewError(domain.ErrUnavailable, "redirect target must not contain userinfo")
+	case errors.Is(err, errRedirectOrigin):
+		return domain.NewError(domain.ErrSecurity, errRedirectOrigin.Error())
 	case errors.Is(err, context.DeadlineExceeded):
 		return domain.NewError(domain.ErrTimeout, "request timed out", domain.WithRetryable(true), domain.WithCause(err))
 	case errors.Is(err, context.Canceled):

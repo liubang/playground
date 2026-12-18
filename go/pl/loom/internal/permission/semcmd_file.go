@@ -210,7 +210,7 @@ func isCriticalRoot(arg string) bool {
 	}
 	switch strings.ToLower(arg) {
 	case "/bin", "/sbin", "/usr", "/etc", "/var", "/system", "/library",
-		"/users", "/boot", "/opt", "/private", "/volumes", "/cores":
+		"/users", "/boot", "/opt", "/private", "/volumes", "/cores", "/private/etc", "/private/var":
 		return true
 	}
 	return false

@@ -4162,6 +4162,135 @@ func TestLoopBlocksRegistryDefinitionDriftWithSecurityError(t *testing.T) {
 	}
 }
 
+func TestExecGrantCovers(t *testing.T) {
+	logs := filepath.Join(t.TempDir(), "logs")
+	parent := domain.ExecGrant{WritablePaths: []string{logs}}
+	child := domain.ExecGrant{WritablePaths: []string{filepath.Join(logs, "report")}}
+	for _, tc := range []struct {
+		name  string
+		outer domain.ExecGrant
+		inner domain.ExecGrant
+		want  bool
+	}{
+		{"default sandbox", parent, domain.ExecGrant{}, true},
+		{"same directory", parent, parent, true},
+		{"child directory", parent, child, true},
+		{"parent directory", child, parent, false},
+		{"similar prefix", parent, domain.ExecGrant{WritablePaths: []string{logs + "-other"}}, false},
+		{"extra directory", child, domain.ExecGrant{WritablePaths: []string{child.WritablePaths[0], logs + "-other"}}, false},
+		{"outbound network", parent, domain.ExecGrant{NetworkFull: true}, false},
+		{"GUI access", parent, domain.ExecGrant{GUIOpen: true}, false},
+		{"outside sandbox", parent, domain.ExecGrant{Unsandboxed: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := execGrantCovers(tc.outer, tc.inner); got != tc.want {
+				t.Errorf("execGrantCovers(%+v, %+v) = %t, want %t", tc.outer, tc.inner, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoopMCPAutoReviewRechecksAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		duringReview    bool
+		replacementHash string
+		replacementOpt  bool
+	}{
+		{name: "opt-in revoked while persisting approval request", replacementHash: "original"},
+		{name: "reconnected during review", duringReview: true, replacementHash: "reconnected", replacementOpt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			const name = "mcp__test__echo"
+			call := domain.ToolCall{ID: domain.NewToolCallID(), Name: name, Arguments: json.RawMessage(`{"text":"hello"}`)}
+			def := newTestToolDefinition(name, []domain.Capability{domain.CapNetworkConnect})
+			def.Source = domain.ToolSourceMCP
+			newTool := func(hash string, optIn bool) *fakes.FakeTool {
+				return fakes.NewFakeTool(def, domain.ToolResult{Status: domain.ToolStatusSuccess}).WithPrepareFn(
+					func(_ context.Context, call domain.ToolCall) (domain.PreparedCall, error) {
+						return domain.PreparedCall{
+							Call: call, Definition: def, Risk: def.Risk(), ArgsHash: hash,
+							ApprovalDesc: "Echo text", MCPAutoReview: optIn,
+						}, nil
+					},
+				)
+			}
+			original, replacement := newTool("original", true), newTool(tc.replacementHash, tc.replacementOpt)
+			registry := NewToolRegistry()
+			if err := registry.Register(original); err != nil {
+				t.Fatal(err)
+			}
+			replace := func() {
+				if err := registry.Replace(replacement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store := &approvalCommitStore{FakeStore: fakes.NewFakeStore(), onRequest: func() {
+				if !tc.duringReview {
+					replace()
+				}
+			}}
+			reviewed := false
+			reviewer := approvalReviewerFunc(func(_ context.Context, req domain.ApprovalReviewRequest) (domain.Decision, string) {
+				reviewed = true
+				if req.MCP == nil || !tc.duringReview {
+					t.Fatal("reviewer received unexpected evidence")
+				}
+				replace()
+				return domain.DecisionAllow, "approved"
+			})
+			run := newTestRun(domain.DefaultLimits())
+			mustCreateSession(t, store, run.SessionID)
+			model := fakes.NewFakeModel(
+				fakes.ScriptEntry{ToolCalls: []domain.ToolCall{call}, StopReason: domain.StopToolUse},
+				fakes.ScriptEntry{Text: "done", StopReason: domain.StopEndTurn},
+			)
+			loop := &Loop{Run: run, Model: model, Store: store, Registry: registry, Policy: askAllPolicy{}, Reviewer: reviewer, Prompt: "Echo hello"}
+			if err := loop.Execute(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if reviewed != tc.duringReview || len(original.ExecutedCalls())+len(replacement.ExecutedCalls()) != 0 {
+				t.Fatalf("reviewed = %t, want %t; a stale call must never execute", reviewed, tc.duringReview)
+			}
+			events, err := store.LoadEvents(ctx, run.SessionID, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			idx := eventIndex(events, domain.EventPermissionResolved)
+			if idx < 0 {
+				t.Fatal("missing permission resolution")
+			}
+			resolved := decodePermissionResolvedPayload(t, events[idx].Payload)
+			if resolved.CallID != call.ID || resolved.Reviewer != domain.ApprovalReviewerAuto || resolved.Decision != domain.DecisionDeny ||
+				resolved.Reason != "MCP automatic review authorization changed" {
+				t.Fatalf("unexpected resolution: %+v", resolved)
+			}
+		})
+	}
+}
+
+type approvalReviewerFunc func(context.Context, domain.ApprovalReviewRequest) (domain.Decision, string)
+
+func (f approvalReviewerFunc) ReviewApproval(ctx context.Context, req domain.ApprovalReviewRequest) (domain.Decision, string) {
+	return f(ctx, req)
+}
+
+type approvalCommitStore struct {
+	*fakes.FakeStore
+	onRequest func()
+}
+
+func (s *approvalCommitStore) AppendEventsAndCheckpoint(ctx context.Context, id domain.SessionID, version int64, events []domain.Event, checkpoint domain.Checkpoint) error {
+	if err := s.FakeStore.AppendEventsAndCheckpoint(ctx, id, version, events, checkpoint); err != nil {
+		return err
+	}
+	if eventIndex(events, domain.EventPermissionRequested) >= 0 {
+		s.onRequest()
+	}
+	return nil
+}
+
 type callbackApprover struct {
 	mu       sync.Mutex
 	decision domain.Decision

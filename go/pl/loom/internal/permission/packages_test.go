@@ -243,11 +243,15 @@ func TestPackageSetAddPackages(t *testing.T) {
 
 func TestNormalizeHostPattern(t *testing.T) {
 	tests := map[string]string{
-		"Example.COM":              "example.com",
-		"https://example.com/path": "example.com",
-		"example.com:8080":         "example.com",
-		"*.Example.com":            "*.example.com",
-		"example.com.":             "example.com",
+		"Example.COM":                         "example.com",
+		"https://example.com/path":            "example.com",
+		"example.com:8080":                    "example.com",
+		"*.Example.com":                       "*.example.com",
+		"example.com.":                        "example.com",
+		"https://[0:0:0:0:0:0:0:1]:8080/path": "::1",
+		"[::1]:8080":                          "::1",
+		"::1":                                 "::1",
+		"::ffff:127.0.0.1":                    "127.0.0.1",
 	}
 	for in, want := range tests {
 		got, err := normalizeHostPattern(in)
@@ -265,6 +269,9 @@ func TestNormalizeHostPattern(t *testing.T) {
 func TestHostMatchesPattern(t *testing.T) {
 	if !hostMatchesPattern("example.com", "example.com") {
 		t.Error("exact host must match")
+	}
+	if !hostMatchesPattern("::1", "0:0:0:0:0:0:0:1") || !hostMatchesPattern("127.0.0.1", "::ffff:127.0.0.1") {
+		t.Error("equivalent IP literals must match exact host rules")
 	}
 	if hostMatchesPattern("example.com", "sub.example.com") {
 		t.Error("exact host must not match subdomain")

@@ -121,7 +121,13 @@ func hostMatchesPattern(pattern, host string) bool {
 		suffix := pattern[1:] // ".example.com"
 		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
 	}
-	return pattern == host
+	if pattern == host {
+		return true
+	}
+	// Proxy callers may supply an unnormalized IP literal. Keep exact-IP
+	// rules consistent with the URL contract (including mapped IPv4).
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().String() == pattern
 }
 
 // PackageSet is the evaluated rule set: every package from every layer.
@@ -323,7 +329,20 @@ func packageBinds(p Package, d Derivation, allowRequiresAllSteps bool) bool {
 		}
 		return false
 	case BindPath:
-		return d.WritePath != "" && writablePathCovered([]string{p.Bind.Path}, d.WritePath)
+		bound := []string{p.Bind.Path}
+		if d.WritePath != "" && writablePathCovered(bound, d.WritePath) {
+			return true
+		}
+		// A command's extra write grant is a subtree, not a single write
+		// target. An ask/deny on any part of that subtree still applies.
+		if p.Decision == domain.DecisionAsk || p.Decision == domain.DecisionDeny {
+			for _, path := range d.Effect.Writes.Paths {
+				if writablePathCovered(bound, path) || writablePathCovered([]string{path}, p.Bind.Path) {
+					return true
+				}
+			}
+		}
+		return false
 	case BindTool:
 		return d.ToolName != "" && p.Bind.Tool == d.ToolName
 	}

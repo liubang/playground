@@ -68,7 +68,7 @@ const APPROVAL_OPTIONS: { value: ApprovalMode; label: string; hint: string }[] =
   {
     value: 'auto-review',
     label: 'Approve for me',
-    hint: 'Let a reviewer decide which actions to allow without prompting you.',
+    hint: 'Let a review model decide eligible requests. MCP tools need explicit opt-in in Settings.',
   },
   {
     value: 'full-access',

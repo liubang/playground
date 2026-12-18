@@ -127,10 +127,8 @@ func TestDeriveHeredocShellRecursive(t *testing.T) {
 }
 
 func TestDeriveHeredocInterpreter(t *testing.T) {
-	// A STATIC heredoc feeding a non-shell interpreter is unanalyzable
-	// code, but its body is inline in the command text — exactly as
-	// reviewable as -c inline code, so it is unprovable WITHOUT the
-	// stdin-execution indicator (which would force an approval).
+	// The analyzer does not understand Python, but the static heredoc
+	// body is available to the reviewer in the full command.
 	d := deriveExec([]string{"bash", "-c", "python3 <<'EOF'\nimport os\nEOF"})
 	if d.Effect.Proven {
 		t.Fatal("heredoc-fed python3 must be unprovable")
@@ -138,8 +136,8 @@ func TestDeriveHeredocInterpreter(t *testing.T) {
 	if len(d.Effect.Indicators) != 0 {
 		t.Fatalf("static-heredoc python3 must not carry an indicator: %v", d.Effect.Indicators)
 	}
-	if !d.Effect.OpaquePayload {
-		t.Fatal("heredoc-fed python3 must stay opaque (never categorically remembered)")
+	if d.Effect.OpaquePayload {
+		t.Fatal("a static heredoc is not an opaque payload")
 	}
 }
 
@@ -330,8 +328,8 @@ func TestDeriveMCP(t *testing.T) {
 		if d.ForcedAsk == "" {
 			t.Fatalf("MCP risk %d must force an ask", risk)
 		}
-		if d.Effect.CrossesBoundary() {
-			t.Fatalf("MCP without a typed contract must not derive capabilities: %+v", d.Effect)
+		if d.Effect.Proven || d.Effect.Reason == "" || d.Effect.CrossesBoundary() {
+			t.Fatalf("MCP without a typed contract must report unverified effects without deriving capabilities: %+v", d.Effect)
 		}
 	}
 	// A typed contract on an MCP call is still derived, alongside the
@@ -342,7 +340,7 @@ func TestDeriveMCP(t *testing.T) {
 		Risk:        domain.R3,
 		ExecRequest: &domain.ExecRequest{Argv: []string{"git", "push"}},
 	}, DeriveEnv{})
-	if d.ForcedAsk == "" || d.Effect.Consequence != ConsequenceSharedState {
+	if d.ForcedAsk == "" || d.Effect.Proven || d.Effect.Consequence != ConsequenceSharedState {
 		t.Fatalf("typed MCP derivation = %+v", d)
 	}
 }
@@ -387,7 +385,7 @@ func TestDeriveNoRawFallback(t *testing.T) {
 		Definition: domain.ToolDefinition{Name: "mcp__fs__write_file", Source: domain.ToolSourceMCP},
 		Risk:       domain.R2,
 	}, DeriveEnv{})
-	if d.ForcedAsk == "" || !reflect.DeepEqual(d.Effect, Effect{Proven: true}) || d.WritePath != "" {
+	if d.ForcedAsk == "" || d.Effect.Proven || !d.Effect.GapGrant().IsZero() || d.WritePath != "" {
 		t.Fatalf("MCP raw call = %+v", d)
 	}
 }

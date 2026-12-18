@@ -44,6 +44,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -318,18 +319,19 @@ func normalizeHostPattern(raw string) (string, error) {
 			return "", fmt.Errorf("host pattern %q is not a valid host or URL", raw)
 		}
 		h = u.Hostname()
+	} else if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	} else if inner, ok := strings.CutPrefix(h, "["); ok && strings.HasSuffix(inner, "]") {
+		h = strings.TrimSuffix(inner, "]")
 	}
-	if i := strings.LastIndex(h, ":"); i >= 0 && !strings.Contains(h, "]") {
-		h = h[:i] // strip port
-	}
-	h = strings.TrimSuffix(strings.TrimSpace(h), ".")
-	if h == "" || strings.ContainsAny(h, "/?#@ ") {
+	host, err := domain.CanonicalHost(h)
+	if err != nil || strings.ContainsAny(host, "?# \t\r\n") {
 		return "", fmt.Errorf("host pattern %q is not a valid host", raw)
 	}
 	if wildcard {
-		return "*." + h, nil
+		return "*." + host, nil
 	}
-	return h, nil
+	return host, nil
 }
 
 // normalizePackagePath canonicalizes a binding path: "~" expands, the result

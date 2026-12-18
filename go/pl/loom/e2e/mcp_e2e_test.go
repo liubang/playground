@@ -177,6 +177,7 @@ func TestE2EMCPConfigResolution(t *testing.T) {
 			StartupTimeoutSec: 15,
 			ToolTimeoutSec:    60,
 			EnabledTools:      []string{"echo"},
+			AutoReviewTools:   []string{"echo"},
 		},
 	})
 	resolved, err := config.Load(home, config.LoadOptions{RequireProviders: true}, os.LookupEnv)
@@ -203,6 +204,9 @@ func TestE2EMCPConfigResolution(t *testing.T) {
 	}
 	if len(srv.EnabledTools) != 1 || srv.EnabledTools[0] != "echo" {
 		t.Fatalf("enabled_tools = %v, want [echo]", srv.EnabledTools)
+	}
+	if len(srv.AutoReviewTools) != 1 || srv.AutoReviewTools[0] != "echo" {
+		t.Fatalf("auto_review_tools = %v, want [echo]", srv.AutoReviewTools)
 	}
 }
 
@@ -333,6 +337,34 @@ func TestE2EMCPBootstrapIntegration(t *testing.T) {
 	text := result.Content[0].Text
 	if text != "echo: hello mcp" {
 		t.Fatalf("Execute() text = %q, want %q", text, "echo: hello mcp")
+	}
+
+	// A reload can change review consent without changing the tool name.
+	if prepared.MCPAutoReview {
+		t.Fatal("new MCP tools must not opt in by default")
+	}
+	cfg := resolved.MCP.Servers["echo"]
+	for _, tc := range []struct {
+		optIn []string
+	}{
+		{[]string{"echo"}},
+		{nil},
+	} {
+		cfg.AutoReviewTools = tc.optIn
+		bootstrap.MCPManager.Reconcile(t.Context(), map[string]config.MCPServer{"echo": cfg})
+		bootstrap.SyncMCPTools()
+		current, ok := bootstrap.Registry.Lookup(def.Name)
+		if !ok {
+			t.Fatalf("%s missing after reconcile", def.Name)
+		}
+		fresh, err := current.Prepare(t.Context(), prepared.Call)
+		if err != nil || fresh.MCPAutoReview != (len(tc.optIn) != 0) || fresh.ArgsHash == prepared.ArgsHash {
+			t.Fatalf("reconciled MCP call = %+v, err = %v, opt-in = %v", fresh, err, tc.optIn)
+		}
+		if _, err := tool.Prepare(t.Context(), prepared.Call); err == nil {
+			t.Fatal("a disconnected MCP adapter could still prepare an approval")
+		}
+		tool, prepared = current, fresh
 	}
 }
 

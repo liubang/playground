@@ -294,6 +294,8 @@ providers:
 #   viewport_height: 720          # 默认 720（320-4096）
 
 # MCP 服务器（command = stdio / url = streamable HTTP，二选一）：
+# auto_review_tools 可列出允许自动审查的服务端工具名；仅对 auto-review 模式有效，
+# 调用参数会作为证据提交审查模型。只配置可信且参数可外发的工具。
 # mcp_servers:
 #   filesystem:
 #     command: npx

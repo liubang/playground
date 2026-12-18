@@ -274,11 +274,32 @@ func TestControllerMemoryLoopPersistsExecutionSourceAcrossSessions(t *testing.T)
 		}
 		return c
 	}
-	first := newController(newBootstrap())
-	if _, err := first.SubmitPrompt(ctx, "Remember both my project and personal preferences"); err != nil {
-		t.Fatal(err)
+	submitAndWait := func(c *Controller, prompt string) {
+		t.Helper()
+		events, unsubscribe := c.broker.Subscribe()
+		defer unsubscribe()
+		deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		submitted, err := c.SubmitPrompt(deadline, prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			select {
+			case evt, ok := <-events:
+				if !ok {
+					t.Fatal("event stream closed before turn.finished")
+				}
+				if evt.Kind == runtimeevent.KindTurnFinished && evt.Turn == submitted.Turn {
+					return
+				}
+			case <-deadline.Done():
+				t.Fatalf("no turn.finished for turn %d: %v (state %s)", submitted.Turn, deadline.Err(), c.State())
+			}
+		}
 	}
-	waitForIdle(t, first)
+	first := newController(newBootstrap())
+	submitAndWait(first, "Remember both my project and personal preferences")
 	repo := proc.Store.(*session.SQLiteStore)
 	inspection, err := repo.InspectSession(ctx, first.sessionID)
 	if err != nil {
@@ -337,10 +358,7 @@ func TestControllerMemoryLoopPersistsExecutionSourceAcrossSessions(t *testing.T)
 	if second.sessionID == first.sessionID {
 		t.Fatal("test must use separate sessions")
 	}
-	if _, err := second.SubmitPrompt(ctx, "What preferences did I ask you to remember?"); err != nil {
-		t.Fatal(err)
-	}
-	waitForIdle(t, second)
+	submitAndWait(second, "What preferences did I ask you to remember?")
 	calls := model.Calls()
 	if len(calls) != 3 {
 		t.Fatalf("model requests = %d, want 3", len(calls))

@@ -32,8 +32,8 @@ func decodeSpec(t *testing.T, raw string) ToolSpec {
 
 // readOnlyHint promises "no side effects" but not "no network": a read-only
 // search/fetch tool can still exfiltrate content to an external endpoint, so
-// it must NOT land on the auto-approved R1 tier (REVIEW H12).
-func TestCapabilitiesForSpecReadOnlyIsNotAutoApprovable(t *testing.T) {
+// it must NOT land on the approval-free R1 tier (REVIEW H12).
+func TestCapabilitiesForSpecReadOnlyStillRequiresApproval(t *testing.T) {
 	spec := decodeSpec(t, `{"name":"search","annotations":{"readOnlyHint":true}}`)
 	caps := capabilitiesForSpec(spec)
 
@@ -49,6 +49,33 @@ func TestCapabilitiesForSpecReadOnlyIsNotAutoApprovable(t *testing.T) {
 	def := domain.ToolDefinition{Name: "mcp__srv__search", Capabilities: caps, Source: domain.ToolSourceMCP}
 	if got := def.Risk(); got != domain.R3 {
 		t.Fatalf("readOnly risk = %d, want R3 (approval required)", got)
+	}
+}
+
+func TestToolAdapterOptInRequiresReviewableMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"described", `{"name":"lookup","description":"Look up a value by ID"}`, true},
+		{"undescribed", `{"name":"lookup"}`, false},
+		{"destructive", `{"name":"lookup","description":"Overwrite the record","annotations":{"destructiveHint":true}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool, err := newToolAdapter(nil, "example", decodeSpec(t, tc.raw), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepared, err := tool.Prepare(t.Context(), domain.ToolCall{
+				ID:        domain.NewToolCallID(),
+				Name:      tool.Definition().Name,
+				Arguments: json.RawMessage(`{"id":"test"}`),
+			})
+			if err != nil || prepared.MCPAutoReview != tc.want {
+				t.Fatalf("Prepare() auto-review = %t, err = %v; want %t", prepared.MCPAutoReview, err, tc.want)
+			}
+		})
 	}
 }
 

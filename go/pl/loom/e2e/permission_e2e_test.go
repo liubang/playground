@@ -495,6 +495,19 @@ func TestApprovalModeParsingAndPolicyEligibility(t *testing.T) {
 		}
 	})
 
+	t.Run("MCP requires a reviewer decision without a sandbox grant", func(t *testing.T) {
+		call := domain.PreparedCall{
+			Call:          domain.ToolCall{Name: "mcp__fake__tool"},
+			Definition:    domain.ToolDefinition{Name: "mcp__fake__tool", Source: domain.ToolSourceMCP},
+			Risk:          domain.R3,
+			MCPAutoReview: true,
+		}
+		verdict := auto.Evaluate(call)
+		if verdict.Decision != domain.DecisionAsk || verdict.HumanOnly || !verdict.Grant.IsZero() {
+			t.Fatalf("MCP verdict = %+v, want reviewer-eligible ask without grants", verdict)
+		}
+	})
+
 	t.Run("egress deny rule wins before review", func(t *testing.T) {
 		call := domain.PreparedCall{
 			Call:       domain.ToolCall{Name: "web_fetch"},
@@ -507,23 +520,15 @@ func TestApprovalModeParsingAndPolicyEligibility(t *testing.T) {
 		}
 	})
 
-	t.Run("manual-only conditions stay human", func(t *testing.T) {
-		cases := map[string]domain.PreparedCall{
-			"escalation": {
-				Call:        domain.ToolCall{Name: "run_cmd"},
-				Definition:  domain.ToolDefinition{Name: "run_cmd", Source: domain.ToolSourceBuiltin},
-				ExecRequest: &domain.ExecRequest{Argv: []string{"make", "deploy"}, Escalated: true},
-			},
-			"mcp": {
-				Call:       domain.ToolCall{Name: "mcp__fake__tool"},
-				Definition: domain.ToolDefinition{Name: "mcp__fake__tool", Source: domain.ToolSourceMCP},
-			},
+	t.Run("escalation stays human", func(t *testing.T) {
+		call := domain.PreparedCall{
+			Call:        domain.ToolCall{Name: "run_cmd"},
+			Definition:  domain.ToolDefinition{Name: "run_cmd", Source: domain.ToolSourceBuiltin},
+			ExecRequest: &domain.ExecRequest{Argv: []string{"make", "deploy"}, Escalated: true},
 		}
-		for name, call := range cases {
-			verdict := auto.Evaluate(call)
-			if verdict.Decision != domain.DecisionAsk || !verdict.HumanOnly {
-				t.Fatalf("%s verdict = %+v, want ask with HumanOnly=true", name, verdict)
-			}
+		verdict := auto.Evaluate(call)
+		if verdict.Decision != domain.DecisionAsk || !verdict.HumanOnly {
+			t.Fatalf("escalation verdict = %+v, want ask with HumanOnly=true", verdict)
 		}
 	})
 

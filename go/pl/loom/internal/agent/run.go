@@ -30,6 +30,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -1325,6 +1326,9 @@ type Loop struct {
 	// approvals holds the exact verdict that produced each prepared grant.
 	// An approval never authorizes a later, re-evaluated operation.
 	approvals map[domain.ToolCallID]domain.Verdict
+	// deniedExecGrants keeps the last automatically denied scope per command
+	// for this run. Further attempts must strictly narrow that scope.
+	deniedExecGrants map[execApprovalKey]domain.ExecGrant
 	// repairedArgs marks calls whose transcript arguments carry the
 	// malformed-arguments placeholder while routing substituted a repaired
 	// payload: the freshness re-Prepare (executeTools) must baseline those
@@ -1421,6 +1425,10 @@ func NewOverlayRegistry(parent *ToolRegistry) *ToolRegistry {
 // replacement. In an overlay, a name already present in the parent is
 // shadowed locally; only a duplicate in the local map is an error.
 func (r *ToolRegistry) Register(t domain.Tool) error {
+	return r.register(t, false)
+}
+
+func (r *ToolRegistry) register(t domain.Tool, replace bool) error {
 	if t == nil {
 		return fmt.Errorf("register nil tool")
 	}
@@ -1430,11 +1438,17 @@ func (r *ToolRegistry) Register(t domain.Tool) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.tools[def.Name]; exists {
+	if _, exists := r.tools[def.Name]; exists && !replace {
 		return fmt.Errorf("tool %q already registered", def.Name)
 	}
 	r.tools[def.Name] = t
 	return nil
+}
+
+// Replace atomically installs a validated tool in the local registry,
+// including when the name was already registered. It never mutates parents.
+func (r *ToolRegistry) Replace(t domain.Tool) error {
+	return r.register(t, true)
 }
 
 // Unregister removes a locally-registered tool; unknown names are no-ops.
@@ -2411,6 +2425,9 @@ func (l *Loop) routeToolCalls(ctx context.Context) error {
 		// The grant is policy-decided, not model-influenced: it rides the
 		// prepared call into Execute (run_cmd maps it onto the sandbox).
 		prepared.Grant = verdict.Grant
+		if (verdict.Decision == domain.DecisionAllow || verdict.Decision == domain.DecisionAsk) && l.rejectDeniedExecRetry(ctx, tc, prepared) {
+			continue
+		}
 		switch verdict.Decision {
 		case domain.DecisionAllow:
 			l.prepared[tc.ID] = prepared
@@ -2641,8 +2658,14 @@ func (l *Loop) awaitApproval(ctx context.Context) error {
 			return l.cancelRun(ctx, err)
 		}
 		prepared := l.prepared[tc.ID]
+		if l.rejectDeniedExecRetry(ctx, tc, prepared) {
+			continue
+		}
 		reviewer := domain.ApprovalReviewerHuman
-		if l.Reviewer != nil && !verdict.HumanOnly {
+		// MCP opt-in also authorizes disclosure to the review provider. Do
+		// not rely solely on a policy's verdict for that consent.
+		reviewEligible := !verdict.HumanOnly && (prepared.Definition.Source != domain.ToolSourceMCP || prepared.MCPAutoReview)
+		if l.Reviewer != nil && reviewEligible {
 			reviewer = domain.ApprovalReviewerAuto
 		} else if l.Approver == nil {
 			l.rejectApproval(ctx, tc, prepared, "tool call denied: human approval is unavailable")
@@ -2668,10 +2691,7 @@ func (l *Loop) awaitApproval(ctx context.Context) error {
 		var decision domain.Decision
 		var reason, actor string
 		if reviewer == domain.ApprovalReviewerAuto {
-			decision, reason = l.Reviewer.ReviewApproval(ctx, domain.ApprovalReviewRequest{
-				UserPrompt: cmp.Or(l.ReviewPrompt, l.Prompt), ToolName: prepared.Call.Name,
-				Description: prepared.ApprovalDesc, Consequence: verdict.Consequence, PolicyReason: verdict.Reason,
-			})
+			decision, reason = l.reviewApproval(ctx, prepared, verdict)
 		} else {
 			var err error
 			decision, err = l.Approver.RequestApproval(ctx, domain.ApprovalRequest{
@@ -2706,7 +2726,9 @@ func (l *Loop) awaitApproval(ctx context.Context) error {
 		if decision == domain.DecisionDeny {
 			message := userDeniedMessage(verdict.Reason)
 			if reviewer == domain.ApprovalReviewerAuto {
-				message = "tool call denied: " + reason + "; use a confined alternative or ask the user how to proceed"
+				l.rememberDeniedExec(prepared)
+				message = "tool call not executed: " + cmp.Or(reason, "denied by automatic review") +
+					"; this is an approval decision, not a sandbox failure. Do not retry with the same or broader permissions or outside the sandbox; use a more confined alternative or report the blocker."
 			}
 			l.rejectApproval(ctx, tc, prepared, message)
 		}
@@ -2717,6 +2739,121 @@ func (l *Loop) awaitApproval(ctx context.Context) error {
 	}
 	_, err := l.Run.TransitionTo(domain.PhaseExecutingTools)
 	return err
+}
+
+func (l *Loop) reviewApproval(ctx context.Context, prepared domain.PreparedCall, verdict domain.Verdict) (domain.Decision, string) {
+	req := domain.ApprovalReviewRequest{
+		UserPrompt: cmp.Or(l.ReviewPrompt, l.Prompt), ToolName: prepared.Call.Name,
+		Description: prepared.ApprovalDesc, Consequence: verdict.Consequence, PolicyReason: verdict.Reason,
+	}
+	if prepared.Definition.Source != domain.ToolSourceMCP {
+		if exec := prepared.ExecRequest; exec != nil {
+			// Override values can change what the command executes. Do not
+			// disclose them or let a model decide from incomplete evidence.
+			if exec.HasEnvOverrides {
+				return domain.DecisionDeny, "commands with environment overrides cannot be reviewed automatically"
+			}
+			req.Description = "Execute the following command"
+			grant := verdict.Grant
+			grant.WritablePaths = slices.Clone(grant.WritablePaths)
+			req.Exec = &domain.ExecApprovalEvidence{
+				Argv:            slices.Clone(exec.Argv),
+				WorkingDir:      exec.WorkingDir,
+				BaselineNetwork: verdict.BaselineNetwork,
+				Grant:           grant,
+			}
+		}
+		if prepared.URLRequest != nil {
+			req.URL = new(*prepared.URLRequest)
+		}
+		if prepared.WriteRequest != nil {
+			req.Write = new(*prepared.WriteRequest)
+		}
+		return l.Reviewer.ReviewApproval(ctx, req)
+	}
+	const changed = "MCP automatic review authorization changed"
+	// Check after persisting the request, before handing evidence to the
+	// reviewer. Reconnects and opt-in changes invalidate the signature.
+	if !l.mcpReviewStillAuthorized(ctx, prepared) {
+		return domain.DecisionDeny, changed
+	}
+	req.MCP = &domain.MCPApprovalEvidence{
+		ToolDescription: prepared.Definition.Description,
+		Arguments:       bytes.Clone(prepared.Call.Arguments),
+	}
+	decision, reason := l.Reviewer.ReviewApproval(ctx, req)
+	if decision == domain.DecisionAllow && !l.mcpReviewStillAuthorized(ctx, prepared) {
+		return domain.DecisionDeny, changed
+	}
+	return decision, reason
+}
+
+func (l *Loop) mcpReviewStillAuthorized(ctx context.Context, reviewed domain.PreparedCall) bool {
+	tool, ok := l.Registry.Lookup(reviewed.Call.Name)
+	if !ok {
+		return false
+	}
+	fresh, err := tool.Prepare(ctx, reviewed.Call)
+	return err == nil && fresh.Definition.Source == domain.ToolSourceMCP && fresh.MCPAutoReview && fresh.ArgsHash == reviewed.ArgsHash
+}
+
+type execApprovalKey struct {
+	workingDir string
+	argvHash   [sha256.Size]byte
+}
+
+func commandApprovalKey(exec *domain.ExecRequest) execApprovalKey {
+	// Prepared argv describes the operation without call IDs, justification,
+	// timeouts, or permission flags. Both process tools use the same argv.
+	argv, _ := json.Marshal(exec.Argv) // A slice of strings always marshals.
+	return execApprovalKey{workingDir: exec.WorkingDir, argvHash: sha256.Sum256(argv)}
+}
+
+func (l *Loop) rememberDeniedExec(prepared domain.PreparedCall) {
+	if prepared.ExecRequest == nil {
+		return
+	}
+	if l.deniedExecGrants == nil {
+		l.deniedExecGrants = make(map[execApprovalKey]domain.ExecGrant)
+	}
+	grant := prepared.Grant
+	grant.WritablePaths = slices.Clone(grant.WritablePaths)
+	l.deniedExecGrants[commandApprovalKey(prepared.ExecRequest)] = grant
+}
+
+// rejectDeniedExecRetry also runs after routing: processing this batch's
+// approvals may have denied a command already queued for review or execution.
+func (l *Loop) rejectDeniedExecRetry(ctx context.Context, tc domain.ToolCall, prepared domain.PreparedCall) bool {
+	if len(l.deniedExecGrants) == 0 || prepared.ExecRequest == nil {
+		return false
+	}
+	denied, ok := l.deniedExecGrants[commandApprovalKey(prepared.ExecRequest)]
+	grant := prepared.Grant
+	// An interactive session adds future input, so starting one is not a
+	// narrower retry even if its initial command gets a smaller grant.
+	if !ok || (tc.Name == "run_cmd" && !grant.Unsandboxed && execGrantCovers(denied, grant) && !execGrantCovers(grant, denied)) {
+		return false
+	}
+	l.rejectApproval(ctx, tc, prepared, "tool call blocked: automatic review already denied this command; only a strictly narrower sandboxed retry is permitted in this turn")
+	return true
+}
+
+func execGrantCovers(outer, inner domain.ExecGrant) bool {
+	if outer.Unsandboxed {
+		return true
+	}
+	if inner.Unsandboxed || (inner.NetworkFull && !outer.NetworkFull) || (inner.GUIOpen && !outer.GUIOpen) {
+		return false
+	}
+	for _, target := range inner.WritablePaths {
+		if !slices.ContainsFunc(outer.WritablePaths, func(root string) bool {
+			rel, err := filepath.Rel(root, target)
+			return err == nil && filepath.IsLocal(rel)
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *Loop) rejectApproval(ctx context.Context, tc domain.ToolCall, prepared domain.PreparedCall, reason string) {
@@ -2771,7 +2908,7 @@ func (l *Loop) executeTools(ctx context.Context) error {
 		}
 
 		prepared, ok := l.prepared[tc.ID]
-		if !ok {
+		if !ok || l.rejectDeniedExecRetry(ctx, tc, prepared) {
 			continue
 		}
 

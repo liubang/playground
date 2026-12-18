@@ -26,6 +26,8 @@ package permission
 import (
 	"net/url"
 	"strings"
+
+	"github.com/liubang/playground/go/pl/loom/internal/domain"
 )
 
 // credentialPathHints are path fragments whose presence in a network
@@ -63,10 +65,11 @@ func hostOfURL(raw string) (string, bool) {
 		raw = "https://" + raw // curl accepts scheme-less hosts
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" {
+	if err != nil {
 		return "", false
 	}
-	return strings.ToLower(u.Hostname()), true
+	host, err := domain.CanonicalHost(u.Hostname())
+	return host, err == nil
 }
 
 // curlOpts covers curl's common option grammar. Unknown options fail the
@@ -138,7 +141,7 @@ func semDeriveCurl(argv []string, _ DeriveEnv) (Effect, bool) {
 		if host, isURL := hostOfURL(pos); isURL {
 			// Loopback targets are sandbox-permitted: not a network
 			// requirement, but kept in NamedHosts for deny matching.
-			if !isLoopbackHost(host) {
+			if !domain.IsLoopbackHost(host) {
 				e.Network.Hosts = unionStrings(e.Network.Hosts, []string{host})
 			}
 			e.NamedHosts = unionStrings(e.NamedHosts, []string{host})
@@ -154,6 +157,9 @@ func semDeriveCurl(argv []string, _ DeriveEnv) (Effect, bool) {
 		// curl without a URL reads config/stdin for targets — the
 		// destination is not statically provable.
 		e.Network = HostSet{Any: true}
+	}
+	if opts.Has("-u", "--user", "-U", "--proxy-user", "-b", "--cookie", "--oauth2-bearer") {
+		e.Indicators = append(e.Indicators, "curl uses explicit authentication or cookies")
 	}
 	for _, arg := range credentialArgs(argv[1:]) {
 		e.Indicators = append(e.Indicators, exfilIndicator("curl", arg))
@@ -214,7 +220,7 @@ func semDeriveWget(argv []string, _ DeriveEnv) (Effect, bool) {
 	e := Effect{Proven: true, Consequence: ConsequenceConfined, Reason: "wget"}
 	for _, pos := range opts.Positional {
 		if host, isURL := hostOfURL(pos); isURL {
-			if !isLoopbackHost(host) {
+			if !domain.IsLoopbackHost(host) {
 				e.Network.Hosts = unionStrings(e.Network.Hosts, []string{host})
 			}
 			e.NamedHosts = unionStrings(e.NamedHosts, []string{host})
@@ -225,6 +231,9 @@ func semDeriveWget(argv []string, _ DeriveEnv) (Effect, bool) {
 		e.Network = HostSet{Any: true}
 	} else if len(e.NamedHosts) == 0 && !opts.Has("--version", "-V", "--help", "-h") {
 		e.Network = HostSet{Any: true}
+	}
+	if opts.Has("--password", "--http-password", "--proxy-password", "--load-cookies") {
+		e.Indicators = append(e.Indicators, "wget uses explicit authentication or cookies")
 	}
 	for _, arg := range credentialArgs(argv[1:]) {
 		e.Indicators = append(e.Indicators, exfilIndicator("wget", arg))

@@ -202,6 +202,12 @@ func (t *BrowserTool) Prepare(ctx context.Context, call domain.ToolCall) (domain
 	var urlReq *domain.URLRequest
 	if args.URL != "" {
 		urlReq = extractURLRequest(args.URL)
+		if urlReq == nil {
+			return domain.PreparedCall{}, domain.NewError(domain.ErrInvalidInput, "url must include a valid host")
+		}
+		urlReq.URL = args.URL
+		// An externally managed Chrome may be using a real profile.
+		urlReq.RealIdentity = t.manager.CdpURL() != ""
 	}
 
 	risk := riskForAction(args.Action)

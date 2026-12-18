@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -184,21 +185,17 @@ func NewRunCmdToolWithArtifacts(
 	}
 	def := domain.ToolDefinition{
 		Name: "run_cmd",
-		// Keep the sandbox policy HERE, once: the property descriptions
-		// stay terse and cross-reference these rules instead of repeating
-		// them (every definition byte rides on every model request).
+		// Keep this consistent with the runtime sandbox guidance in prompt.
 		Description: "Execute a shell command inside a sandbox and return stdout, stderr, exit code and timing. " +
 			"Runs via 'sh -c' — pipes, redirection, '&&' chaining, globs and quoting all work " +
-			"(e.g. {\"command\":\"go test ./...\"} · {\"command\":\"curl -sI https://example.com\",\"needs_network\":true}). " +
+			"(e.g. {\"command\":\"go test ./...\"}). " +
 			"Set working_dir instead of prefixing the command with 'cd ... &&'. " +
 			"Output beyond max_output_tokens is stored as a readable artifact with a head/tail preview. " +
 			"env entries are filtered by a security allowlist; dropped keys are reported in the result's note field. " +
-			"The sandbox denies outbound network/DNS, GUI opens, and writes outside the workspace and temp dir: " +
-			"when a command needs one of these, set the matching scoped flag — needs_network, needs_gui_open or writable_paths " +
-			"(each a lightweight, rememberable approval) — and reserve sandbox_permissions='require_escalated' " +
-			"(with a justification; runs OUTSIDE the sandbox with the full user environment) for failures none of them explain. " +
-			"Never hand a sandbox-blocked command to the user before offering the matching approval.",
-		InputSchema:  json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"command":{"type":"string","minLength":1,"maxLength":32768,"description":"The shell command, exactly as typed in a terminal."},"working_dir":{"type":"string","minLength":1,"maxLength":4096,"default":".","description":"Run directory, relative to the workspace root."},"env":{"type":"object","maxProperties":64,"additionalProperties":{"type":"string","maxLength":8192},"description":"Extra environment variables."},"timeout_ms":{"type":"integer","minimum":1,"maximum":600000,"default":120000,"description":"Kill the command after this many milliseconds."},"max_output_tokens":{"type":"integer","minimum":1,"maximum":262144,"default":8192,"description":"Maximum stdout/stderr tokens returned inline (1 token is roughly 4 bytes). Prefer source-side filtering (head/grep/--filter) over raising this: inline output re-enters the model context on every subsequent call."},"sandbox_permissions":{"type":"string","enum":["use_default","require_escalated"],"default":"use_default","description":"'require_escalated' runs OUTSIDE the sandbox after explicit approval; requires justification; do not set needs_network/needs_gui_open/writable_paths on the same call — escalated runs already have full network, GUI and write access."},"needs_network":{"type":"boolean","description":"Grant outbound network/DNS inside the sandbox after a lightweight approval (credentials stay unreadable)."},"needs_gui_open":{"type":"boolean","description":"Allow opening URLs/apps (macOS 'open', Apple Events) inside the sandbox after a lightweight approval."},"writable_paths":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":4096},"description":"Extra absolute directories ('~/' expands) writable inside the sandbox after a lightweight approval; only for write targets the command cannot state literally (shell variables, command substitution) that come back denied; never credential locations."},"justification":{"type":"string","minLength":1,"maxLength":240,"description":"Short note shown at approval time; required with require_escalated, informational otherwise."},"read_only":{"type":"boolean","description":"Declare the command performs NO writes or mutations, local or remote (queries/inspection only). Statically validated; passing calls may execute concurrently with other read-only calls. Set it on independent queries — never on commands with side effects."}},"required":["command"]}`),
+			"Use the default sandbox first and request only the capability the command needs: needs_network, needs_gui_open or writable_paths. " +
+			"Use sandbox_permissions='require_escalated' only for an explicit user request or an observed sandbox failure that scoped permissions cannot address. " +
+			"A denied approval is not a sandbox failure; do not escalate a denied call.",
+		InputSchema:  json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"command":{"type":"string","minLength":1,"maxLength":32768,"description":"The shell command, exactly as typed in a terminal."},"working_dir":{"type":"string","minLength":1,"maxLength":4096,"default":".","description":"Run directory, relative to the workspace root."},"env":{"type":"object","maxProperties":64,"additionalProperties":{"type":"string","maxLength":8192},"description":"Extra environment variables."},"timeout_ms":{"type":"integer","minimum":1,"maximum":600000,"default":120000,"description":"Kill the command after this many milliseconds."},"max_output_tokens":{"type":"integer","minimum":1,"maximum":262144,"default":8192,"description":"Maximum stdout/stderr tokens returned inline (1 token is roughly 4 bytes). Prefer source-side filtering (head/grep/--filter) over raising this: inline output re-enters the model context on every subsequent call."},"sandbox_permissions":{"type":"string","enum":["use_default","require_escalated"],"default":"use_default","description":"'require_escalated' runs OUTSIDE the sandbox after explicit approval; requires justification; do not set needs_network/needs_gui_open/writable_paths on the same call — escalated runs already have full network, GUI and write access."},"needs_network":{"type":"boolean","description":"Request outbound network/DNS inside the sandbox. Has no effect when outbound access is already configured, including proxy mode."},"needs_gui_open":{"type":"boolean","description":"Allow opening URLs/apps (macOS 'open', Apple Events) inside the sandbox after a lightweight approval."},"writable_paths":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":4096},"description":"Request specific extra writable directories inside the sandbox ('~/' expands). Use for paths not apparent from the command, such as a script's log directory; never credential locations."},"justification":{"type":"string","minLength":1,"maxLength":240,"description":"Short note shown at approval time; required with require_escalated, informational otherwise."},"read_only":{"type":"boolean","description":"Declare the command performs NO writes or mutations, local or remote (queries/inspection only). Statically validated; passing calls may execute concurrently with other read-only calls. Set it on independent queries — never on commands with side effects."}},"required":["command"]}`),
 		Capabilities: []domain.Capability{domain.CapProcessExec},
 		Source:       domain.ToolSourceBuiltin,
 	}
@@ -237,7 +234,7 @@ func (t *RunCmdTool) Prepare(ctx context.Context, call domain.ToolCall) (domain.
 	if err != nil {
 		return domain.PreparedCall{}, err
 	}
-	args, _, err := validateArgs(t.validator, rawArgs)
+	args, cwd, err := validateArgs(t.validator, rawArgs)
 	if err != nil {
 		return domain.PreparedCall{}, err
 	}
@@ -261,11 +258,13 @@ func (t *RunCmdTool) Prepare(ctx context.Context, call domain.ToolCall) (domain.
 		// The typed execution contract the policy layer classifies on
 		// (REVIEW M17/A2); covered by the signature.
 		ExecRequest: &domain.ExecRequest{
-			Argv:          []string{"sh", "-c", args.Command},
-			Escalated:     args.SandboxPermissions == toolkit.SandboxRequireEscalated,
-			NeedsNetwork:  args.NeedsNetwork,
-			NeedsGUIOpen:  args.NeedsGUIOpen,
-			WritablePaths: append([]string(nil), args.WritablePaths...),
+			Argv:            []string{"sh", "-c", args.Command},
+			WorkingDir:      cwd.Absolute,
+			HasEnvOverrides: len(args.Env) != 0,
+			Escalated:       args.SandboxPermissions == toolkit.SandboxRequireEscalated,
+			NeedsNetwork:    args.NeedsNetwork,
+			NeedsGUIOpen:    args.NeedsGUIOpen,
+			WritablePaths:   slices.Clone(args.WritablePaths),
 		},
 	})
 	if err != nil {
@@ -724,7 +723,7 @@ func sandboxGuidanceNote(stderr string, timedOut, escalated, egressProxy bool) s
 		"PREFER retrying the SAME command with writable_paths=[that directory] — after a lightweight approval it runs INSIDE the sandbox with exactly those directories writable. " +
 		"Only when neither scoped flag explains the failure (TTY, credential files like SSO tokens the sandbox hides), " +
 		"retry with sandbox_permissions='require_escalated' and a short justification — after approval it runs OUTSIDE the sandbox with the full user environment. " +
-		"Do not give up or ask the user to run it themselves before offering the matching approval."
+		"If approval is denied, the retry did not run; do not request broader access for it."
 	// proxyAdvice replaces networkAdvice under sandbox.network=proxy:
 	// needs_network is a no-op in that posture (the proxy IS the network
 	// answer), and escalation must be flagged as bypassing both the
@@ -735,7 +734,7 @@ func sandboxGuidanceNote(stderr string, timedOut, escalated, egressProxy bool) s
 		"PREFER retrying the SAME command with writable_paths=[that directory] — after a lightweight approval it runs INSIDE the sandbox with exactly those directories writable. " +
 		"Only when neither that nor a proxy-env explanation covers the failure (TTY, credential files like SSO tokens the sandbox hides), " +
 		"retry with sandbox_permissions='require_escalated' and a short justification — after approval it runs OUTSIDE the sandbox with the full user environment, bypassing the egress filter AND its connection log. " +
-		"Do not give up or ask the user to run it themselves before offering the matching approval."
+		"If approval is denied, the retry did not run; do not request broader access for it."
 	advice := networkAdvice
 	if egressProxy {
 		advice = proxyAdvice
@@ -799,8 +798,8 @@ func sandboxGuidanceNote(stderr string, timedOut, escalated, egressProxy bool) s
 			if strings.Contains(lower, p) {
 				return "the loom egress proxy denied this destination by domain policy (a deny rule, or the address-class guard: " +
 					"loopback/link-local/cloud-metadata targets are refused unless an explicit allow rule names the IP literal); the attempt is logged. " +
-					"If the destination is legitimate, ask the user to allow the host with a domain rule. " +
-					"Otherwise retry the SAME command with sandbox_permissions='require_escalated' and a short justification only when bypassing the egress filter AND its connection log is acceptable."
+					"If the destination is legitimate, explain the denial and ask the user to review the domain rule. " +
+					"Do not bypass the egress filter or its connection log by retrying outside the sandbox."
 			}
 		}
 		if strings.Contains(lower, "received http code 407 from proxy") {

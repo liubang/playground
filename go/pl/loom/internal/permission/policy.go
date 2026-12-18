@@ -45,7 +45,14 @@ func (p Policy) Evaluate(call domain.PreparedCall) domain.Verdict {
 		d.Effect.NamedHosts = unionStrings(d.Effect.NamedHosts, d.Effect.Network.Hosts)
 		d.Effect.Network = HostSet{}
 	}
-	return p.decide(d, call)
+	v := p.decide(d, call)
+	if v.Decision == domain.DecisionAsk && call.ExecRequest != nil {
+		v.BaselineNetwork = domain.ExecSandboxNetworkLoopback
+		if p.SandboxNetwork {
+			v.BaselineNetwork = domain.ExecSandboxNetworkConfigured
+		}
+	}
+	return v
 }
 
 // AttachPackages replaces the builtin/user restrictions and the supplied

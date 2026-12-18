@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/liubang/playground/go/pl/loom/internal/process/egress"
@@ -46,9 +47,10 @@ func NewPlatformSandbox(opts PlatformSandboxOptions) Sandbox {
 
 // SeatbeltSandbox wraps execution in macOS sandbox-exec.
 type SeatbeltSandbox struct {
-	allowNetwork  bool
-	allowGUIOpen  bool
-	writablePaths []string
+	allowNetwork         bool
+	allowGUIOpen         bool
+	writablePaths        []string
+	grantedWritablePaths []string
 	// proxy, when set, is the egress proxy wired into this sandbox: the
 	// profile keeps direct outbound denied, grants the trustd exception
 	// Go TLS verification needs, and Prepare appends the proxy
@@ -79,12 +81,10 @@ func widenSandbox(base Sandbox, grant Grant) Sandbox {
 	// silently produce a sandbox with neither proxy env nor network).
 	// NetworkFull is a no-op under the proxy: the proxy IS the network
 	// answer, and a full allow would route around its policy and logs.
-	return SeatbeltSandbox{
-		allowNetwork:  s.allowNetwork || (grant.NetworkFull && s.proxy == nil),
-		allowGUIOpen:  s.allowGUIOpen || grant.GUIOpen,
-		writablePaths: uniqueCleanPaths(append(append([]string(nil), s.writablePaths...), grant.WritablePaths...)),
-		proxy:         s.proxy,
-	}
+	s.allowNetwork = s.allowNetwork || (grant.NetworkFull && s.proxy == nil)
+	s.allowGUIOpen = s.allowGUIOpen || grant.GUIOpen
+	s.grantedWritablePaths = append(slices.Clone(s.grantedWritablePaths), grant.WritablePaths...)
+	return s
 }
 
 // guiOpenAllowRules are the minimal seatbelt rules that let a sandboxed
@@ -185,6 +185,16 @@ func (s SeatbeltSandbox) profile(spec SandboxSpec) (string, error) {
 	// ExtraWritableDirs, shared with the file-tool path validator.
 	writePaths = append(writePaths, ExtraWritableDirs()...)
 	writePaths = uniqueCleanPaths(writePaths)
+	for _, path := range s.grantedWritablePaths {
+		// Do not trim or resolve a grant into a different path at launch.
+		// A changed target needs a fresh policy decision.
+		if !filepath.IsAbs(path) || strings.ContainsRune(path, 0) || workspacepkg.Canonicalize(path) != path {
+			return "", fmt.Errorf("granted writable path is no longer canonical: %q", path)
+		}
+		writePaths = append(writePaths, path)
+	}
+	slices.Sort(writePaths)
+	writePaths = slices.Compact(writePaths)
 
 	var lines []string
 	lines = append(
@@ -314,6 +324,6 @@ func sensitiveUnlinkDenies() []string {
 }
 
 func seatbeltQuote(path string) string {
-	replacer := strings.NewReplacer(`\\`, `\\\\`, `"`, `\\"`)
+	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 	return `"` + replacer.Replace(path) + `"`
 }

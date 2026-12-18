@@ -19,12 +19,13 @@ package domain
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 )
 
-// CanonicalHost validates and canonicalizes a bare hostname: lowercase, no
-// scheme/userinfo/path/port, no leading or trailing dot. It is the single
+// CanonicalHost validates and canonicalizes a bare hostname or IP literal:
+// no scheme/userinfo/path/port, zone, brackets, or leading/trailing dot. It is the single
 // host-normalization implementation shared by the tool side (building the
 // typed URLRequest during Prepare) and the policy side (domain rules,
 // session domain memory), so the two can never drift apart.
@@ -34,13 +35,26 @@ func CanonicalHost(host string) (string, error) {
 	if h == "" {
 		return "", fmt.Errorf("host is empty")
 	}
-	if strings.ContainsAny(h, "/:@*") {
-		return "", fmt.Errorf("host %q must be a bare hostname (no scheme, path, port, userinfo, or wildcards)", host)
+	if ip, err := netip.ParseAddr(h); err == nil && ip.Zone() == "" {
+		return ip.Unmap().String(), nil
+	}
+	if strings.ContainsAny(h, "/:@*[]%") {
+		return "", fmt.Errorf("host %q must be a bare hostname or IP (no scheme, path, port, zone, userinfo, or wildcards)", host)
 	}
 	if strings.HasPrefix(h, ".") || strings.HasSuffix(h, ".") || strings.Contains(h, "..") {
 		return "", fmt.Errorf("host %q is not a valid hostname", host)
 	}
 	return h, nil
+}
+
+// IsLoopbackHost reports whether a canonical host is localhost or a loopback
+// IP literal. A caller must still check IP addresses resolved at dial time.
+func IsLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Zone() == "" && ip.Unmap().IsLoopback()
 }
 
 // HostFromURL extracts the canonical host from a URL string. Only http and

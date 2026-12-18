@@ -273,6 +273,22 @@ func TestExtractURLRequest(t *testing.T) {
 	}
 }
 
+func TestPrepareNavigateExternalBrowserIdentity(t *testing.T) {
+	for _, endpoint := range []string{"", "http://localhost:9222"} {
+		m, err := NewManager("/bin/true", endpoint, 0, 0, 0)
+		require.NoError(t, err)
+		t.Cleanup(m.Close)
+		tool, err := NewBrowserTool(m, &mockArtifactStore{}, 0, 0)
+		require.NoError(t, err)
+		const target = "https://example.com/path?q=one"
+		call, err := tool.Prepare(t.Context(), newToolCall(t, "browser", browserArgs{Action: "navigate", URL: target}))
+		require.NoError(t, err)
+		require.NotNil(t, call.URLRequest)
+		assert.Equal(t, target, call.URLRequest.URL)
+		assert.Equal(t, endpoint != "", call.URLRequest.RealIdentity)
+	}
+}
+
 // --- NewBrowserTool tests ---
 
 func TestNewBrowserTool_NilManager(t *testing.T) {

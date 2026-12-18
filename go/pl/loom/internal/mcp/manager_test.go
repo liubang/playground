@@ -25,6 +25,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/liubang/playground/go/pl/loom/internal/domain"
 )
 
 // TestManagerHelperProcess is the MCP server subprocess: re-executed with
@@ -176,6 +178,43 @@ func TestManagerReconcile(t *testing.T) {
 	// stay/change-me/new each expose the echo tool.
 	if got := len(m.Tools()); got != 3 {
 		t.Fatalf("Tools() = %d, want 3", got)
+	}
+}
+
+func TestManagerAutoReviewTools(t *testing.T) {
+	m := NewManager(nil)
+	t.Cleanup(func() { _ = m.Close() })
+	ctx := testCtx(t)
+	for _, tc := range []struct {
+		name     string
+		tools    []string
+		wantAuto bool
+	}{
+		{name: "unset"},
+		{name: "opted in", tools: []string{"echo"}, wantAuto: true},
+		{name: "opt-in revoked"},
+		{name: "not a wildcard", tools: []string{"*"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := helperServerConfig(t)
+			cfg.AutoReviewTools = tc.tools
+			m.Reconcile(ctx, map[string]ServerConfig{"echo": cfg})
+			tools := m.Tools()
+			if len(tools) != 1 {
+				t.Fatalf("Tools() = %d, want one", len(tools))
+			}
+			prepared, err := tools[0].Prepare(t.Context(), domain.ToolCall{
+				ID:        domain.NewToolCallID(),
+				Name:      "mcp__echo__echo",
+				Arguments: json.RawMessage(`{"text":"hi","auto_review":true}`),
+			})
+			if err != nil {
+				t.Fatalf("Prepare(): %v", err)
+			}
+			if prepared.MCPAutoReview != tc.wantAuto {
+				t.Fatalf("MCPAutoReview = %t, want %t", prepared.MCPAutoReview, tc.wantAuto)
+			}
+		})
 	}
 }
 

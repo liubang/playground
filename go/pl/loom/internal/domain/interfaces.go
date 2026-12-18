@@ -19,6 +19,7 @@ package domain
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"time"
@@ -389,14 +390,34 @@ const (
 	ApprovalReviewerAuto  ApprovalReviewerKind = "auto_review"
 )
 
-// ApprovalReviewRequest is the context available to the independent reviewer.
-// It has no tool handles, execution grant, raw arguments or tool outputs.
+// ApprovalReviewRequest is evidence for the independent reviewer. It carries
+// no tool handles or outputs. Policy alone selects execution capabilities.
 type ApprovalReviewRequest struct {
-	UserPrompt   string `json:"user_request"`
-	ToolName     string `json:"tool"`
-	Description  string `json:"operation"`
-	Consequence  string `json:"consequence"`
-	PolicyReason string `json:"policy_reason"`
+	UserPrompt   string                `json:"user_request"`
+	ToolName     string                `json:"tool"`
+	Description  string                `json:"operation"`
+	Consequence  string                `json:"consequence"`
+	PolicyReason string                `json:"policy_reason"`
+	Exec         *ExecApprovalEvidence `json:"exec,omitempty"`
+	URL          *URLRequest           `json:"url_request,omitempty"`
+	Write        *WriteRequest         `json:"write_request,omitempty"`
+	MCP          *MCPApprovalEvidence  `json:"mcp,omitempty"`
+}
+
+// ExecApprovalEvidence describes one command without truncating its arguments
+// or exposing environment variables. Grant is a copy for inspection only.
+type ExecApprovalEvidence struct {
+	Argv            []string           `json:"argv"`
+	WorkingDir      string             `json:"working_dir"`
+	BaselineNetwork ExecSandboxNetwork `json:"baseline_network,omitempty"`
+	Grant           ExecGrant          `json:"grant"`
+}
+
+// MCPApprovalEvidence provides the evidence missing from an MCP call's generic
+// operation summary. The reviewer validates and bounds it before model use.
+type MCPApprovalEvidence struct {
+	ToolDescription string          `json:"tool_description"`
+	Arguments       json.RawMessage `json:"arguments"`
 }
 
 // ApprovalReviewer decides on a policy-eligible request. It returns an allow

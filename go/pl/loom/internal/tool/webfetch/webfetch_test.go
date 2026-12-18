@@ -366,6 +366,48 @@ func TestExecuteRedirects(t *testing.T) {
 	}
 }
 
+func TestLoopbackFetchRedirectCannotLeaveOrigin(t *testing.T) {
+	var otherHits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		otherHits.Add(1)
+		fmt.Fprint(w, "other server")
+	}))
+	t.Cleanup(other.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/health", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	result := execute(t, newTestTool(t, nil), privateArgs(srv))
+	if result.Error == nil || result.Error.Code != string(domain.ErrSecurity) || otherHits.Load() != 0 {
+		t.Fatalf("cross-origin redirect was not blocked before the second request: %+v, hits=%d", result, otherHits.Load())
+	}
+}
+
+func TestPrepareLoopbackScope(t *testing.T) {
+	tool := newTestTool(t, nil)
+	for _, tc := range []struct {
+		url        string
+		saveTo     string
+		allow      bool
+		wantScoped bool
+	}{
+		{"http://localhost:3000/health", "", true, true},
+		{"http://127.0.0.1:3000/health", "", true, true},
+		{"http://[::1]:3000/health", "", true, true},
+		{"http://localhost:3000/health", "", false, false},
+		{"http://localhost:3000/health", "health.txt", true, false},
+		{"http://192.0.2.1:3000/health", "", true, false},
+		{"https://example.com/doc", "", false, false},
+	} {
+		args := fetchArgs{URL: tc.url, SaveTo: tc.saveTo, AllowPrivate: tc.allow}
+		call, err := tool.Prepare(t.Context(), newToolCall(t, "web_fetch", args))
+		if err != nil || call.URLRequest == nil || call.URLRequest.URL != tc.url || call.URLRequest.LoopbackOnly != tc.wantScoped {
+			t.Fatalf("Prepare(%+v) URL request = %+v, err=%v; want exact URL and loopback_only=%v", args, call.URLRequest, err, tc.wantScoped)
+		}
+	}
+}
+
 func TestExecuteTruncationStoresArtifact(t *testing.T) {
 	body := strings.Repeat("abcdefghij\n", 400) // 4400 bytes
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -488,18 +530,18 @@ func TestExecuteSSRFGuard(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// localhost resolves to a loopback address: allowed past Prepare (it is a
-	// DNS name, not a literal IP) but must be blocked by the dial-time guard.
+	// A successful private fetch must not populate the cache entry used by
+	// a call without the private-address exception.
+	tool := newTestTool(t, nil)
 	port := server.URL[strings.LastIndex(server.URL, ":"):]
-	result := execute(t, newTestTool(t, nil), fetchArgs{URL: "http://localhost" + port})
-	if result.Status != domain.ToolStatusError || result.Error.Code != string(domain.ErrSecurity) {
-		t.Fatalf("expected security error for loopback destination, got %+v", result)
-	}
-
-	// With allow_private the same destination is reachable.
-	result = execute(t, newTestTool(t, nil), fetchArgs{URL: "http://localhost" + port, AllowPrivate: true})
-	if result.Status != domain.ToolStatusSuccess {
+	args := fetchArgs{URL: "http://localhost" + port, AllowPrivate: true}
+	if result := execute(t, tool, args); result.Status != domain.ToolStatusSuccess {
 		t.Fatalf("allow_private fetch failed: %+v", result.Error)
+	}
+	args.AllowPrivate = false
+	result := execute(t, tool, args)
+	if result.Error == nil || result.Error.Code != string(domain.ErrSecurity) {
+		t.Fatalf("expected security error for loopback destination, got %+v", result)
 	}
 }
 
@@ -915,6 +957,24 @@ func TestGuardedDialFuncMixedPrivateBlocked(t *testing.T) {
 	_, err := dial(context.Background(), "tcp", "mixed:443")
 	if err == nil || !errors.Is(err, errBlockedAddress) {
 		t.Fatalf("mixed public+private must be blocked, got: %v", err)
+	}
+}
+
+func TestLoopbackDialRejectsNonLoopbackAnswers(t *testing.T) {
+	for _, ip := range []string{"192.0.2.1", "192.168.1.1", "198.18.0.1", "fe80::1"} {
+		t.Run(ip, func(t *testing.T) {
+			lookup := func(_ context.Context, _ string) ([]net.IPAddr, error) {
+				return []net.IPAddr{{IP: mustParseIP("127.0.0.1")}, {IP: mustParseIP(ip)}}, nil
+			}
+			dial := dialWithIPPolicy(lookup, netip.Addr.IsLoopback)
+			conn, err := dial(t.Context(), "tcp", "localhost:8080")
+			if conn != nil {
+				conn.Close()
+			}
+			if !errors.Is(err, errBlockedAddress) {
+				t.Fatalf("mixed loopback and %s answer must be blocked before dialing, got %v", ip, err)
+			}
+		})
 	}
 }
 

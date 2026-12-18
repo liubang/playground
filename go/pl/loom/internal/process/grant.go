@@ -27,8 +27,8 @@ type Grant struct {
 	Unsandboxed bool
 	// NetworkFull allows outbound network and DNS inside the sandbox.
 	NetworkFull bool
-	// WritablePaths are additional absolute paths writable inside the
-	// sandbox. Protected workspace subpaths stay excluded regardless.
+	// WritablePaths are additional canonical absolute paths writable inside
+	// the sandbox. Protected workspace subpaths stay excluded regardless.
 	WritablePaths []string
 	// GUIOpen allows the sandboxed command to drive macOS GUI applications
 	// via `open` (LaunchServices + Apple Events; docs/BROWSER_DESIGN.md §4).

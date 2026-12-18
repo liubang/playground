@@ -236,9 +236,10 @@ func (t *ExecSessionTool) Prepare(ctx context.Context, call domain.ToolCall) (do
 		return domain.PreparedCall{}, err
 	}
 
+	var cwd string
 	if args.Action == actionStart {
 		cmd := args.commandSpec()
-		if _, err = validateCommandArgs(t.validator, &cmd); err != nil {
+		if cwd, err = validateCommandArgs(t.validator, &cmd); err != nil {
 			return domain.PreparedCall{}, err
 		}
 		// Fold the normalized command fields back into the canonical args.
@@ -258,9 +259,11 @@ func (t *ExecSessionTool) Prepare(ctx context.Context, call domain.ToolCall) (do
 		opts.WritePaths = []string{t.validator.Root()}
 		// Use the same execution policy and single-call grants as run_cmd.
 		opts.ExecRequest = &domain.ExecRequest{
-			Argv:         []string{"sh", "-c", args.Command},
-			Escalated:    args.SandboxPermissions == toolkit.SandboxRequireEscalated,
-			NeedsGUIOpen: args.NeedsGUIOpen,
+			Argv:            []string{"sh", "-c", args.Command},
+			WorkingDir:      cwd,
+			HasEnvOverrides: len(args.Env) != 0,
+			Escalated:       args.SandboxPermissions == toolkit.SandboxRequireEscalated,
+			NeedsGUIOpen:    args.NeedsGUIOpen,
 		}
 	}
 	prepared, err := t.base.PrepareCall(ctx, call, canonical, opts)

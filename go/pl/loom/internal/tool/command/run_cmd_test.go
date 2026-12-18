@@ -1071,8 +1071,8 @@ func TestSandboxGuidanceNote(t *testing.T) {
 			if strings.Contains(note, "needs_network=true") {
 				t.Errorf("sandboxGuidanceNote(%q, proxy) = %q, must not recommend the no-op needs_network", stderr, note)
 			}
-			if !strings.Contains(note, "connection log") {
-				t.Errorf("sandboxGuidanceNote(%q, proxy) = %q, want the escalation bypass warning", stderr, note)
+			if !strings.Contains(note, "Do not bypass the egress filter or its connection log") || strings.Contains(note, "require_escalated") {
+				t.Errorf("sandboxGuidanceNote(%q, proxy) = %q, must not recommend bypassing a domain policy denial", stderr, note)
 			}
 		}
 		// A hand-rolled proxy request without the token gets the 407 hint.

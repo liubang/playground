@@ -1349,6 +1349,12 @@ func (s *SessionService) subscribeLocked(ctx context.Context, h *SessionHandle, 
 	if h.Controller.sessionCtx.Err() != nil {
 		h.mu.Unlock()
 		s.wg.Done()
+		// The subscription may have reserved its slot before a service-wide
+		// shutdown cancelled the controller. Only an individual retirement
+		// should return a retryable session conflict.
+		if s.isClosing() {
+			return nil, ErrDraining
+		}
 		return nil, errSessionRetiring
 	}
 	subID := h.nextSubID

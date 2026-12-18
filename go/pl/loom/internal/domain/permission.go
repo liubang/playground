@@ -66,6 +66,15 @@ func (g ExecGrant) Summary() string {
 	return out
 }
 
+// ExecSandboxNetwork describes the default network reach before any per-call
+// grant. Configured outbound access may be filtered by a proxy.
+type ExecSandboxNetwork string
+
+const (
+	ExecSandboxNetworkLoopback   ExecSandboxNetwork = "loopback-only"
+	ExecSandboxNetworkConfigured ExecSandboxNetwork = "configured-outbound"
+)
+
 // Verdict is the policy layer's judgment on a prepared call; a resolved
 // verdict always carries a valid Decision.
 type Verdict struct {
@@ -76,6 +85,8 @@ type Verdict struct {
 	Source      string
 	Reason      string
 	Consequence string
+	// BaselineNetwork is reviewer evidence, not an execution grant.
+	BaselineNetwork ExecSandboxNetwork
 	// HumanOnly marks requests that an automatic reviewer cannot approve.
 	HumanOnly bool
 }
