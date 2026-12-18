@@ -21,6 +21,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <gflags/gflags.h>
 #include <string>
 #include <thread>
@@ -90,6 +91,15 @@ int main(int argc, char* argv[]) {
     if (FLAGS_model.empty()) {
         std::fprintf(stderr, "error: --model is required (see --help)\n");
         return 1;
+    }
+
+    // bRPC reads these once on first IOBuf use. Do not enable unauthenticated
+    // profiling by default on a non-loopback listener, or override the operator's env.
+    const bool loopback =
+        FLAGS_listen == "127.0.0.1" || FLAGS_listen == "localhost" || FLAGS_listen == "[::1]";
+    if (::setenv("IOBUF_PROFILER_SAMPLE_RATE", "1", 0) != 0 ||
+        (loopback && ::setenv("ENABLE_IOBUF_PROFILER", "1", 0) != 0)) {
+        PLOG(WARNING) << "Could not set IOBuf profiler defaults";
     }
 
     pl::mllm::Engine::Options engine_opts;

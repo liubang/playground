@@ -137,3 +137,240 @@ diff --git a/src/brpc/details/ssl_helper.cpp b/src/brpc/details/ssl_helper.cpp
          const int len = ASN1_STRING_to_UTF8((unsigned char**)&str, 
                                              X509_NAME_ENTRY_get_data(entry));
          if (len >= 0) {
+diff --git a/src/butil/iobuf_profiler.cpp b/src/butil/iobuf_profiler.cpp
+--- a/src/butil/iobuf_profiler.cpp
++++ b/src/butil/iobuf_profiler.cpp
+@@ -23,6 +23,11 @@
+ #include "butil/fast_rand.h"
+ #include "butil/hash.h"
+ #include <execinfo.h>
++#if defined(OS_MACOSX)
++#include <mach-o/dyld.h>
++#include <mach-o/loader.h>
++#include <mach/vm_prot.h>
++#endif
+ 
+ extern int BAIDU_WEAK GetStackTrace(void** result, int max_depth, int skip_count);
+ 
+@@ -46,7 +51,7 @@ static uint g_iobuf_profiler_sample_rate = 100;
+ // 2. IOBUF_PROFILER_SAMPLE_RATE: set value between (0, 100] to control sample rate.
+ static void InitGlobalIOBufProfilerInfo() {
+     const char* enabled = getenv("ENABLE_IOBUF_PROFILER");
+-    g_iobuf_profiler_enabled = enabled && strcmp("1", enabled) == 0 && ::GetStackTrace != nullptr;
++    g_iobuf_profiler_enabled = enabled && strcmp("1", enabled) == 0;
+     if (!g_iobuf_profiler_enabled) {
+         return;
+     }
+@@ -187,12 +192,55 @@ IOBufRefSampleSharedPtr IOBufSample::CopyAndSharedWithDestroyer(IOBufSample* ref) {
+     return { Copy(ref), detail::Destroyer() };
+ }
+ 
++#if defined(OS_MACOSX)
++static void AppendIOBufMemoryMap(std::ostream& os) {
++    // pprof subtracts the Mach-O __TEXT address from the start of each mapping
++    // to recover the ASLR slide. macOS does not have /proc/self/maps.
++    os << "--- Memory map: ---\n" << std::hex;
++    const uint32_t count = _dyld_image_count();
++    for (uint32_t i = 0; i < count; ++i) {
++        const mach_header* header = _dyld_get_image_header(i);
++        const char* name = _dyld_get_image_name(i);
++        if (!header || header->magic != MH_MAGIC_64 || !name) {
++            continue;
++        }
++        const intptr_t slide = _dyld_get_image_vmaddr_slide(i);
++        uint64_t text_start = 0;
++        uint64_t text_end = 0;
++        const char* next = reinterpret_cast<const char*>(header) + sizeof(mach_header_64);
++        for (uint32_t cmd = 0; cmd < header->ncmds; ++cmd) {
++            const auto* load = reinterpret_cast<const load_command*>(next);
++            next += load->cmdsize;
++            if (load->cmd != LC_SEGMENT_64) {
++                continue;
++            }
++            const auto* segment = reinterpret_cast<const segment_command_64*>(load);
++            const uint64_t start = segment->vmaddr + slide;
++            if (strncmp(segment->segname, SEG_TEXT, sizeof(segment->segname)) == 0) {
++                text_start = start;
++                text_end = std::max(text_end, start + segment->vmsize);
++            } else if (segment->initprot & VM_PROT_EXECUTE) {
++                text_end = std::max(text_end, start + segment->vmsize);
++            }
++        }
++        if (text_start && text_end > text_start) {
++            os << "0x" << text_start << "-0x" << text_end << ": " << name << '\n';
++        }
++    }
++    os << std::dec;
++}
++#endif
++
+ void IOBufProfiler::Flush2Disk(const char* filename) {
+     if (!filename) {
+         LOG(ERROR) << "Parameter [filename] is NULL";
+         return;
+     }
+     // Serialize contentions in _stack_map into _disk_buf.
++#if defined(OS_MACOSX)
++    _disk_buf.append("--- contentionz 1 ---\ncycles/second=1000000000\n");
++#else
+     _disk_buf.append("--- contention\ncycles/second=1000000000\n");
++#endif
+     butil::IOBufBuilder os;
+     {
+@@ -199,6 +247,13 @@ void IOBufProfiler::Flush2Disk(const char* filename) {
+         BAIDU_SCOPED_LOCK(_mutex);
+         for (auto it = _stack_map.begin(); it != _stack_map.end(); ++it) {
+             const IOBufRefSampleSharedPtr& c = it->second;
++#if defined(OS_MACOSX)
++            // Google's legacy parser accepts only non-negative counts. For
++            // this snapshot, report stacks still holding references.
++            if (c->count <= 0) {
++                continue;
++            }
++#endif
+             if (c->nframes == 0) {
+                 LOG_EVERY_SECOND(WARNING) << "Invalid stack with nframes=0, count=" << c->count;
+                 continue;
+@@ -210,8 +265,12 @@ void IOBufProfiler::Flush2Disk(const char* filename) {
+             os << "\n";
+         }
+     }
++#if defined(OS_MACOSX)
++    AppendIOBufMemoryMap(os);
++#endif
+     _disk_buf.append(os.buf().movable());
+ 
++#if !defined(OS_MACOSX)
+     // Append /proc/self/maps to the end of the contention file, required by
+     // pprof.pl, otherwise the functions in sys libs are not interpreted.
+     butil::IOPortal mem_maps;
+@@ -234,6 +293,7 @@ void IOBufProfiler::Flush2Disk(const char* filename) {
+     } else {
+         PLOG(ERROR) << "Fail to open /proc/self/maps";
+     }
++#endif
+     // Write _disk_buf into _filename
+     butil::File::Error error;
+     butil::FilePath file_path(filename);
+@@ -301,7 +361,12 @@ void SubmitIOBufSample(IOBuf::Block* block, int64_t ref) {
+     auto sample = IOBufSample::New();
+     sample->block = block;
+     sample->count = ref;
+-    sample->nframes = GetStackTrace(sample->stack, arraysize(sample->stack), 0);
++    // Keep gperftools when linked, but allow IOBuf profiling in ASan builds too.
++    if (::GetStackTrace != nullptr) {
++        sample->nframes = ::GetStackTrace(sample->stack, arraysize(sample->stack), 0);
++    } else {
++        sample->nframes = ::backtrace(sample->stack, arraysize(sample->stack));
++    }
+     IOBufProfiler::GetInstance()->Submit(sample);
+ }
+ 
+diff --git a/src/brpc/builtin/hotspots_service.cpp b/src/brpc/builtin/hotspots_service.cpp
+--- a/src/brpc/builtin/hotspots_service.cpp
++++ b/src/brpc/builtin/hotspots_service.cpp
+@@ -24,6 +24,7 @@
+ #include "butil/popen.h"                         // butil::read_command_output
+ #include "butil/fd_guard.h"                      // butil::fd_guard
+ #include "butil/iobuf_profiler.h"
++#include "butil/string_splitter.h"
+ #include "brpc/log.h"
+ #include "brpc/controller.h"
+ #include "brpc/server.h"
+@@ -374,18 +375,38 @@
+ }
+ 
+ #if defined(OS_MACOSX)
+-static const char* s_pprof_binary_path = nullptr;
++static std::string s_pprof_binary_path;
++
+ static bool check_GOOGLE_PPROF_BINARY_PATH() {
+-    char* str = getenv("GOOGLE_PPROF_BINARY_PATH");
+-    if (str == nullptr) {
+-        return false;
++    const char* configured = getenv("GOOGLE_PPROF_BINARY_PATH");
++    if (configured && *configured) {
++        if (access(configured, X_OK) != 0 || butil::DirectoryExists(butil::FilePath(configured))) {
++            return false;
++        }
++        s_pprof_binary_path = configured;
++        return true;
+     }
+-    butil::fd_guard fd(open(str, O_RDONLY));
+-    if (fd < 0) {
+-        return false;
++    for (butil::StringSplitter dir(getenv("PATH"), ':'); dir; ++dir) {
++        std::string candidate = dir.field_sp().as_string() + "/pprof";
++        if (access(candidate.c_str(), X_OK) == 0 && !butil::DirectoryExists(butil::FilePath(candidate))) {
++            s_pprof_binary_path = std::move(candidate);
++            return true;
++        }
+     }
+-    s_pprof_binary_path = strdup(str);
+-    return true;
++    return false;
++}
++
++static std::string QuotePProfArgument(const std::string& argument) {
++    std::string quoted(1, '\'');
++    for (char c : argument) {
++        if (c == '\'') {
++            quoted.append("'\\''");
++        } else {
++            quoted.push_back(c);
++        }
++    }
++    quoted.push_back('\'');
++    return quoted;
+ }
+ 
+ static bool has_GOOGLE_PPROF_BINARY_PATH() {
+@@ -503,11 +524,15 @@
+     cmd_builder << " 2>&1 ";
+ #elif defined(OS_MACOSX)
+-    cmd_builder << s_pprof_binary_path << " "
++    cmd_builder << QuotePProfArgument(s_pprof_binary_path) << " "
+                 << DisplayTypeToPProfArgument(display_type)
+-                << ((show_ccount || type == PROFILING_IOBUF) ? " --contention " : "");
++                << ((show_ccount || type == PROFILING_IOBUF) ? " -contentions " : "");
+     if (base_name) {
+-        cmd_builder << "-base " << *base_name << ' ';
++        cmd_builder << "-base " << QuotePProfArgument(*base_name) << ' ';
+     }
+-    cmd_builder << GetProgramPath() << " " << prof_name << " 2>&1 ";
++    // IOBuf profiles already carry the Mach-O image mapping (including ASLR).
++    if (type != PROFILING_IOBUF) {
++        cmd_builder << QuotePProfArgument(GetProgramPath()) << " ";
++    }
++    cmd_builder << QuotePProfArgument(prof_name) << " 2>&1 ";
+ #endif
+ 
+@@ -725,7 +750,7 @@
+ 
+ #if defined(OS_MACOSX)
+     if (!has_GOOGLE_PPROF_BINARY_PATH()) {
+-        os << "no GOOGLE_PPROF_BINARY_PATH in env"
++        os << "pprof not found (set GOOGLE_PPROF_BINARY_PATH or add pprof to PATH)"
+            << (use_html ? "</body></html>" : "\n");
+         os.move_to(resp);
+         cntl->http_response().set_status_code(HTTP_STATUS_FORBIDDEN);
+@@ -860,7 +885,7 @@
+     } else if (type == PROFILING_IOBUF) {
+         enabled = butil::IsIOBufProfilerEnabled();
+         if (!enabled) {
+-            extra_desc = " (no ENABLE_IOBUF_PROFILER=1 in env or no link tcmalloc )";
++            extra_desc = " (set ENABLE_IOBUF_PROFILER=1 at startup)";
+         }
+     }  else if (type == PROFILING_HEAP) {
+         enabled = IsHeapProfilerEnabled();
+@@ -874,8 +899,8 @@
+     const char* const type_str = ProfilingType2String(type);
+ 
+ #if defined(OS_MACOSX)
+-    if (!has_GOOGLE_PPROF_BINARY_PATH()) {
++    if (enabled && !has_GOOGLE_PPROF_BINARY_PATH()) {
+         enabled = false;
+-        extra_desc = "(no GOOGLE_PPROF_BINARY_PATH in env)";
++        extra_desc = " (pprof not found; set GOOGLE_PPROF_BINARY_PATH or add pprof to PATH)";
+     }
+ #endif

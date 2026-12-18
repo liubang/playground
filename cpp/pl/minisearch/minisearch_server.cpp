@@ -17,8 +17,10 @@
 
 #include <atomic>
 #include <brpc/server.h>
+#include <butil/logging.h>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <gflags/gflags.h>
 #include <memory>
 #include <sys/stat.h>
@@ -82,8 +84,8 @@ int main(int argc, char* argv[]) {
     gflags::ParseCommandLineFlags(&argc, &argv, true);
 
     // 部署边界（DESIGN.md §10.4）：非回环监听必须开认证；认证需要 key 持久化目录。
-    const bool loopback =
-        FLAGS_listen == "127.0.0.1" || FLAGS_listen == "localhost" || FLAGS_listen == "::1";
+    const bool loopback = FLAGS_listen == "127.0.0.1" || FLAGS_listen == "localhost" ||
+                          FLAGS_listen == "::1" || FLAGS_listen == "[::1]";
     if (!loopback && !FLAGS_auth) {
         LOG(ERROR) << "refusing to start: non-loopback --listen requires --auth=true";
         return -1;
@@ -91,6 +93,13 @@ int main(int argc, char* argv[]) {
     if (FLAGS_auth && FLAGS_data_dir.empty()) {
         LOG(ERROR) << "refusing to start: --auth=true requires --data_dir for key storage";
         return -1;
+    }
+
+    // bRPC reads these once on first IOBuf use. Do not enable unauthenticated
+    // profiling by default on a non-loopback listener, or override the operator's env.
+    if (::setenv("IOBUF_PROFILER_SAMPLE_RATE", "1", 0) != 0 ||
+        (loopback && ::setenv("ENABLE_IOBUF_PROFILER", "1", 0) != 0)) {
+        PLOG(WARNING) << "Could not set IOBuf profiler defaults";
     }
 
     // 初始化 Embedding 客户端（可选）
@@ -191,7 +200,8 @@ int main(int argc, char* argv[]) {
     brpc::ServerOptions options;
     options.idle_timeout_sec = FLAGS_idle_timeout_s;
 
-    const std::string address = FLAGS_listen + ":" + std::to_string(FLAGS_port);
+    const std::string address =
+        (FLAGS_listen == "::1" ? "[::1]" : FLAGS_listen) + ":" + std::to_string(FLAGS_port);
     if (server.Start(address.c_str(), &options) != 0) {
         LOG(ERROR) << "Failed to start server on " << address;
         return -1;
