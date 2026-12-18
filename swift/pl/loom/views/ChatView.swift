@@ -648,21 +648,20 @@ private struct TranscriptView: View {
 
     private static let bottomId = "transcript-bottom"
 
-    private var followingApproval: Bool {
-        if case .approval? = approvalScroll?.target {
-            return true
-        }
-        return false
-    }
-
     /// At rest the sentinel's top sits just inside the viewport's
     /// bottom edge; requiring it to pass 8pt BEYOND means only a
     /// deliberate scroll-up reveals the button (fractional pinning
     /// and rubber-banding never flash it).
     private func updateAwayFromBottom() {
+        guard scrollFrame.height > 0, sentinelMinY != 0 else { return }
         awayFromBottom = sentinelMinY > scrollFrame.maxY + 8
-        if #available(macOS 15.0, *), scrollFrame.height > 0, sentinelMinY != 0 {
-            store.setTranscriptFollowingBottom(isReading && !awayFromBottom)
+        // A programmatic jump to an approval (and back) is still following
+        // the turn, even though it briefly moves away from the physical tail.
+        if !awayFromBottom, approvalScroll?.target == .bottom {
+            approvalScroll = nil
+        }
+        if isReading {
+            store.setTranscriptFollowingBottom(!awayFromBottom || approvalScroll != nil)
         }
     }
 
@@ -772,34 +771,27 @@ private struct TranscriptView: View {
                 .padding(.top, 24)
                 .conversationColumn(gutter: gutter)
                 .environment(\.transcriptScrollRequest, approvalScroll)
-            }
-            // Pins the view to the latest content, including while a turn
-            // streams — but releases as soon as the user scrolls up, unlike
-            // a scrollToBottom-on-every-change loop. Backfilled history is
-            // inserted ABOVE the visible region, so the anchor's exact
-            // VStack heights keep the pinned end stable while it grows.
-            .defaultScrollAnchor(.bottom)
-            .modifier(ProcessReadingIntent {
-                // Explicit wheel/trackpad input, not a changing layout sentinel.
-                stopFollowingApproval()
-                store.holdCurrentProcessOpen()
-            })
-            .background {
-                ProcessInputObserver(enabled: isReading && observesProcessInput) { scrolled in
-                    // A wheel event also covers macOS 14, which has no scroll phases.
-                    if scrolled {
-                        stopFollowingApproval()
-                    }
-                    store.holdCurrentProcessOpen()
+                .background {
+                    TranscriptInputObserver(
+                        enabled: isReading && observesProcessInput,
+                        onScroll: { stopFollowingApproval() },
+                        onSelection: { store.setTranscriptSelectingText($0) },
+                    )
                 }
             }
+            // Follow the tail while streaming, but do not let content-size
+            // changes (such as a fallback approval at the tail) snap a reader
+            // out of history. The approval marker handles explicit jumps.
+            .defaultScrollAnchor(awayFromBottom ? nil : .bottom)
             .onChange(of: isReading) { _, reading in
-                updateAwayFromBottom()
                 if !reading {
-                    stopFollowingApproval()
-                    store.holdCurrentProcessOpen()
-                } else if !awayFromBottom, pendingApprovalAnchor != nil {
-                    revealLatest(proxy: proxy)
+                    approvalScroll = nil
+                    store.setTranscriptSelectingText(false)
+                } else {
+                    updateAwayFromBottom()
+                    if !awayFromBottom, pendingApprovalAnchor != nil {
+                        revealLatest(proxy: proxy)
+                    }
                 }
             }
             .onGeometryChange(for: CGRect.self) { proxy in
@@ -885,7 +877,7 @@ private struct TranscriptView: View {
                 }
                 // The bottom anchor follows content size, not a card that
                 // appeared higher in the transcript or moved into a saved row.
-                if followingApproval || (approval != nil && !awayFromBottom) {
+                if approvalScroll != nil || (approval != nil && !awayFromBottom) {
                     revealLatest(proxy: proxy)
                 }
             }
@@ -909,9 +901,8 @@ private struct TranscriptView: View {
             }
             .onDisappear {
                 observesProcessInput = false
-                stopFollowingApproval()
-                store.holdCurrentProcessOpen()
-                store.setTranscriptFollowingBottom(false)
+                approvalScroll = nil
+                store.setTranscriptSelectingText(false)
                 locateTask?.cancel()
                 locateTask = nil
                 toolRevealRequest = nil
@@ -922,18 +913,20 @@ private struct TranscriptView: View {
     @ViewBuilder private func transcriptRow(_ row: TranscriptModel.Row, proxy: ScrollViewProxy) -> some View {
         switch row {
         case let .process(runId, expanded):
-            ProcessDisclosure(
-                expanded: expanded, summary: store.transcript.processSummaries[runId],
-                keepsOpenForApproval: store.transcript.pendingApprovalRuns.contains(runId),
-                toggle: {
-                    let previousCount = store.projectedRows.count
-                    store.setProcessExpanded(runId: runId, expanded: !expanded)
-                    if backfilling {
-                        tailWindow += max(0, store.projectedRows.count - previousCount)
-                    }
-                },
-                onLocate: { locate(.tool(runId: runId, callId: $0), proxy: proxy) },
-            )
+            if let summary = store.transcript.processSummaries[runId] {
+                ProcessDisclosure(
+                    expanded: expanded, summary: summary,
+                    keepsOpenForApproval: store.transcript.pendingApprovalRuns.contains(runId),
+                    toggle: {
+                        let previousCount = store.projectedRows.count
+                        store.setProcessExpanded(runId: runId, expanded: !expanded)
+                        if backfilling {
+                            tailWindow += max(0, store.projectedRows.count - previousCount)
+                        }
+                    },
+                    onLocate: { locate(.tool(runId: runId, callId: $0), proxy: proxy) },
+                )
+            }
         case let .message(model):
             messageRow(model, id: row.id)
         case let .delivery(model):
@@ -1037,11 +1030,16 @@ private struct TranscriptView: View {
                 materializeRow(rowId)
             }
             approvalScroll = TranscriptScrollRequest(target: .approval(approval.id))
+            store.setTranscriptFollowingBottom(true)
         } else if canInteract, let question = store.pendingQuestions.first {
             stopFollowingApproval()
             scrollTo("question-\(question.id)", anchor: .top, proxy: proxy)
-        } else if followingApproval {
-            approvalScroll = TranscriptScrollRequest(target: .bottom)
+        } else if approvalScroll?.target != nil {
+            if !awayFromBottom {
+                approvalScroll = nil
+            } else if approvalScroll?.target != .bottom {
+                approvalScroll = TranscriptScrollRequest(target: .bottom)
+            }
         } else {
             stopFollowingApproval()
             locateTask?.cancel()
@@ -1054,6 +1052,7 @@ private struct TranscriptView: View {
     private func stopFollowingApproval() {
         guard approvalScroll != nil else { return }
         approvalScroll = nil
+        updateAwayFromBottom()
     }
 
     /// The jump-to-bottom button: a plain arrow at rest, but a tinted
@@ -1284,42 +1283,49 @@ private final class TranscriptScrollMarkerView: NSView {
     }
 }
 
-private struct ProcessDisclosure: View {
+struct ProcessDisclosure: View {
     let expanded: Bool
-    let summary: ProcessSummary?
+    let summary: ProcessSummary
     let keepsOpenForApproval: Bool
     let toggle: () -> Void
     let onLocate: (String) -> Void
-    @State private var hovered = false
-    @FocusState private var focused: Bool
+
+    var title: String {
+        guard let ms = summary.durationMs else { return "执行过程" }
+        let seconds = ms / 1000
+        if seconds == 0 {
+            return "用时不到 1 秒"
+        }
+        let hours = seconds / 3600
+        let minutes = seconds / 60 % 60
+        let remainder = seconds % 60
+        let paddedSeconds = remainder.formatted(.number.precision(.integerLength(2)))
+        if hours > 0 {
+            return "用时 \(hours) 小时 \(minutes) 分 \(paddedSeconds) 秒"
+        }
+        if minutes > 0 {
+            return "用时 \(minutes) 分 \(paddedSeconds) 秒"
+        }
+        return "用时 \(seconds) 秒"
+    }
 
     var body: some View {
-        HStack(spacing: 8) {
-            Button(action: toggle) {
-                HStack(spacing: 7) {
+        HStack(spacing: 6) {
+            GhostButton(size: Theme.textSm, minWidth: 24, minHeight: 24, action: toggle) {
+                HStack(spacing: 6) {
+                    Text(title).monospacedDigit()
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
-                    Text(summary?.label ?? "Processing details")
-                        .lineLimit(1)
+                        .accessibilityHidden(true)
                 }
-                .font(.system(size: Theme.textSm, weight: .medium))
-                .foregroundStyle(hovered || focused ? Theme.fg : Theme.muted)
-                .padding(.horizontal, 8)
-                .frame(minHeight: 28)
-                .contentShape(Rectangle())
-                .background(hovered ? Theme.bg2 : Theme.bg1, in: .rect(cornerRadius: Theme.radiusSm))
-                .overlay(RoundedRectangle(cornerRadius: Theme.radiusSm).strokeBorder(focused ? Theme.muted : Theme.lineSoft))
+                .lineLimit(1)
             }
-            .buttonStyle(.plain)
-            .focused($focused)
-            .onHover { hovered = $0 }
             .disabled(keepsOpenForApproval)
-            .help(keepsOpenForApproval ? "An approval is waiting in this process" :
-                (expanded ? "Hide this turn's process" : "Show this turn's process"))
-            .accessibilityLabel("Process: \(summary?.label ?? "Processing details")")
-            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            .help(keepsOpenForApproval ? "等待审批，暂不能折叠" : (expanded ? "收起执行过程" : "展开执行过程"))
+            .accessibilityLabel(summary.durationMs == nil ? title : "执行过程，\(title)")
+            .accessibilityValue(expanded ? "已展开" : "已折叠")
 
-            if let summary, let issue = summary.firstIssue {
+            if let issue = summary.firstIssue {
                 Button { onLocate(issue.id) } label: {
                     Label(summary.issueLabel, systemImage: "exclamationmark.triangle")
                         .font(.system(size: Theme.textSm, weight: .medium))
@@ -1334,9 +1340,9 @@ private struct ProcessDisclosure: View {
                 .fixedSize()
             }
 
-            if let tools = summary?.tools, !tools.isEmpty {
+            if expanded, !summary.tools.isEmpty {
                 Menu {
-                    ForEach(tools) { tool in
+                    ForEach(summary.tools) { tool in
                         Button { onLocate(tool.id) } label: {
                             let name = tool.target.map { "\(tool.name) · \($0)" } ?? tool.name
                             switch tool.status {
@@ -1364,33 +1370,40 @@ private struct ProcessDisclosure: View {
     }
 }
 
-/// Observe input before a drag selection can outlive the running turn. This
-/// background view neither receives clicks nor changes the first responder.
+/// Follow native user scrolling and transcript text selection without
+/// turning unrelated buttons or keys into a persistent fold preference.
 @MainActor
-private struct ProcessInputObserver: NSViewRepresentable {
+private struct TranscriptInputObserver: NSViewRepresentable {
     let enabled: Bool
-    let interact: @MainActor (_ scrolled: Bool) -> Void
+    let onScroll: @MainActor () -> Void
+    let onSelection: @MainActor (Bool) -> Void
 
-    func makeNSView(context _: Context) -> ProcessInputEventView {
-        let view = ProcessInputEventView()
-        view.update(enabled: enabled, interact: interact)
+    func makeNSView(context _: Context) -> TranscriptInputEventView {
+        let view = TranscriptInputEventView()
+        view.update(enabled: enabled, onScroll: onScroll, onSelection: onSelection)
         return view
     }
 
-    func updateNSView(_ nsView: ProcessInputEventView, context _: Context) {
-        nsView.update(enabled: enabled, interact: interact)
+    func updateNSView(_ view: TranscriptInputEventView, context _: Context) {
+        view.update(enabled: enabled, onScroll: onScroll, onSelection: onSelection)
     }
 
-    static func dismantleNSView(_ nsView: ProcessInputEventView, coordinator _: ()) {
-        nsView.update(enabled: false, interact: nil)
+    static func dismantleNSView(_ view: TranscriptInputEventView, coordinator _: ()) {
+        view.update(enabled: false, onScroll: nil, onSelection: nil)
     }
 }
 
 @MainActor
-private final class ProcessInputEventView: NSView {
+private final class TranscriptInputEventView: NSView {
     private var monitor: Any?
+    private weak var observedScroll: NSScrollView?
+    private weak var selectedTextView: NSTextView?
     private var enabled = false
-    private var interact: (@MainActor (Bool) -> Void)?
+    private var onScroll: (@MainActor () -> Void)?
+    private var onSelection: (@MainActor (Bool) -> Void)?
+    private var mouseTracking = false
+    private var endTrackingTimer: Timer?
+    private var selectionReported = false
 
     override var acceptsFirstResponder: Bool {
         false
@@ -1400,9 +1413,12 @@ private final class ProcessInputEventView: NSView {
         nil
     }
 
-    func update(enabled: Bool, interact: (@MainActor (Bool) -> Void)?) {
+    func update(
+        enabled: Bool, onScroll: (@MainActor () -> Void)?, onSelection: (@MainActor (Bool) -> Void)?,
+    ) {
         self.enabled = enabled
-        self.interact = enabled ? interact : nil
+        self.onScroll = onScroll
+        self.onSelection = onSelection
         updateMonitor()
     }
 
@@ -1412,50 +1428,99 @@ private final class ProcessInputEventView: NSView {
     }
 
     private func updateMonitor() {
-        guard enabled, window != nil else {
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
-                self.monitor = nil
-            }
+        guard enabled, window != nil, let scroll = enclosingScrollView else {
+            stopObserving()
             return
         }
+        if observedScroll !== scroll {
+            stopObserving()
+            observedScroll = scroll
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(didScroll), name: NSScrollView.didLiveScrollNotification, object: scroll)
+            center.addObserver(self, selector: #selector(selectionChanged), name: NSTextView.didChangeSelectionNotification, object: nil)
+        }
         guard monitor == nil else { return }
-        let events: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]
-        monitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
-            // AppKit delivers local monitors synchronously on the main thread;
-            // do not defer the hold until after text selection has started.
-            MainActor.assumeIsolated {
-                self?.observe(event)
-            }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            MainActor.assumeIsolated { self?.observe(event) }
             return event
         }
     }
 
-    private func observe(_ event: NSEvent) {
-        guard enabled, let window, event.window === window,
-              !isHiddenOrHasHiddenAncestor else { return }
-        // Keyboard selection can use a field editor outside this NSView's
-        // ancestry. Conservatively protect the whole same window for keyDown.
-        guard event.type == .keyDown || bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
-        interact?(event.type == .scrollWheel)
-    }
-}
-
-/// Scroll phases report user input; geometry alone also changes during layout.
-/// On older systems without phases, automatic folding stays disabled.
-private struct ProcessReadingIntent: ViewModifier {
-    let interact: () -> Void
-
-    func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) {
-            content.onScrollPhaseChange { _, phase in
-                if phase == .tracking || phase == .interacting {
-                    interact()
-                }
-            }
-        } else {
-            content
+    private func stopObserving() {
+        NotificationCenter.default.removeObserver(self)
+        observedScroll = nil
+        selectedTextView = nil
+        mouseTracking = false
+        selectionReported = false
+        endTrackingTimer?.invalidate()
+        endTrackingTimer = nil
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
         }
+    }
+
+    @objc private func didScroll(_: Notification) {
+        guard enabled, !isHiddenOrHasHiddenAncestor else { return }
+        onScroll?()
+    }
+
+    @objc private func selectionChanged(_ note: Notification) {
+        guard let textView = note.object as? NSTextView, let document = observedScroll?.documentView,
+              textView.isDescendant(of: document)
+        else { return }
+        selectedTextView = textView.selectedRange().length > 0 ? textView : nil
+        reportSelection()
+    }
+
+    private func observe(_ event: NSEvent) {
+        guard enabled, let window, event.window === window, let scroll = observedScroll,
+              !isHiddenOrHasHiddenAncestor else { return }
+        if event.type == .leftMouseDown {
+            let clip = scroll.contentView
+            mouseTracking = clip.bounds.contains(clip.convert(event.locationInWindow, from: nil))
+            if mouseTracking {
+                // Native tracking may consume mouse-up without sendEvent. Watch
+                // the button only for this gesture; a normal click never pins a run.
+                endTrackingTimer?.invalidate()
+                let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+                    MainActor.assumeIsolated {
+                        if NSEvent.pressedMouseButtons & 1 == 0 || self == nil {
+                            timer.invalidate()
+                            self?.finishMouseTracking()
+                        }
+                    }
+                }
+                endTrackingTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            } else {
+                selectedTextView = nil
+            }
+            reportSelection()
+        } else if mouseTracking {
+            // Allow AppKit to settle the selection before checking it.
+            Task { @MainActor [weak self] in self?.finishMouseTracking() }
+        }
+    }
+
+    private func finishMouseTracking() {
+        endTrackingTimer?.invalidate()
+        endTrackingTimer = nil
+        mouseTracking = false
+        let responder = window?.firstResponder as? NSTextView
+        if let document = observedScroll?.documentView, let responder,
+           responder.isDescendant(of: document), responder.selectedRange().length > 0
+        {
+            selectedTextView = responder
+        }
+        reportSelection()
+    }
+
+    private func reportSelection() {
+        let selecting = mouseTracking || (selectedTextView?.selectedRange().length ?? 0) > 0
+        guard selecting != selectionReported else { return }
+        selectionReported = selecting
+        onSelection?(selecting)
     }
 }
 

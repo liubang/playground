@@ -1449,6 +1449,10 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 			return err
 		}
 	}
+	if resumed && run != nil {
+		// Recovery may have prepared this run well before the prompt arrived.
+		run.ResetTurnWallTime()
+	}
 	if run == nil {
 		run = agent.NewRun(c.sessionID, c.bootstrap.Resolved().Limits, clock)
 		// A fresh session may not exist until its first prompt; bind it to

@@ -601,9 +601,17 @@ func (r *Run) Terminate(outcome domain.Outcome, finalAnswerMessageIDs ...domain.
 	if outcome != domain.OutcomeSucceeded {
 		finalAnswerMessageIDs = nil
 	}
+	// Take a terminal reading rather than reusing the last budget sample.
+	var durationMs int64
+	if !r.turnStartedAt.IsZero() {
+		if elapsed := r.Clock.Since(r.turnStartedAt); elapsed > 0 {
+			durationMs = max(1, elapsed.Milliseconds())
+		}
+	}
 	evt := r.newEvent(evtType, domain.RunTerminalPayload{
 		RunState: r.State, RunID: r.ID,
 		FinalAnswerMessageIDs: slices.Clone(finalAnswerMessageIDs),
+		DurationMs:            durationMs,
 	})
 	r.pendingEvents = append(r.pendingEvents, evt)
 	return []domain.Event{evt}, nil
@@ -903,6 +911,12 @@ func (r *Run) CheckBudget() domain.CheckResult {
 func (r *Run) ResetUsageForNewTurn() {
 	r.Usage.Turns = 0
 	r.Usage.ToolCalls = 0
+	r.ResetTurnWallTime()
+}
+
+// ResetTurnWallTime starts timing a prepared run when it receives a prompt.
+// A restored run may sit idle between recovery and actual execution.
+func (r *Run) ResetTurnWallTime() {
 	r.Usage.WallTime = 0
 	if r.Clock != nil {
 		r.turnStartedAt = r.Clock.Now()

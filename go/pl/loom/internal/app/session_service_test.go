@@ -296,7 +296,7 @@ func TestReadonlyTurnClosureSnapshotReplayAndShare(t *testing.T) {
 		t.Fatalf("readonly closures=%+v summaries=%+v", snapshot.TurnClosures, snapshot.TurnSummaries)
 	}
 	closure := snapshot.TurnClosures[0]
-	if closure.Outcome != domain.OutcomeSucceeded || len(closure.FinalAnswerMessageIDs) != 1 {
+	if closure.Outcome != domain.OutcomeSucceeded || len(closure.FinalAnswerMessageIDs) != 1 || closure.DurationMs <= 0 {
 		t.Fatalf("closure=%+v", closure)
 	}
 	found := false

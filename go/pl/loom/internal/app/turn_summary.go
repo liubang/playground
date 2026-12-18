@@ -87,7 +87,9 @@ func closureFromEvent(evt domain.Event) (runtimeevent.TurnClosure, bool) {
 		(evt.Type == domain.EventRunCompleted && (payload.Outcome == domain.OutcomeFailed || payload.Outcome == domain.OutcomeCancelled)) {
 		return runtimeevent.TurnClosure{}, false
 	}
-	closure := runtimeevent.TurnClosure{RunID: payload.RunID, Outcome: payload.Outcome}
+	closure := runtimeevent.TurnClosure{
+		RunID: payload.RunID, Outcome: payload.Outcome, DurationMs: max(0, payload.DurationMs),
+	}
 	if payload.Outcome == domain.OutcomeSucceeded {
 		for _, id := range payload.FinalAnswerMessageIDs {
 			if id.IsZero() {
@@ -102,12 +104,16 @@ func closureFromEvent(evt domain.Event) (runtimeevent.TurnClosure, bool) {
 func appendTurnClosure(closures []runtimeevent.TurnClosure, closure runtimeevent.TurnClosure) []runtimeevent.TurnClosure {
 	for i, existing := range closures {
 		if existing.RunID == closure.RunID {
-			if existing.Outcome != closure.Outcome || !slices.Equal(existing.FinalAnswerMessageIDs, closure.FinalAnswerMessageIDs) {
+			durationConflict := existing.DurationMs > 0 && closure.DurationMs > 0 && existing.DurationMs != closure.DurationMs
+			if existing.Outcome != closure.Outcome || durationConflict ||
+				!slices.Equal(existing.FinalAnswerMessageIDs, closure.FinalAnswerMessageIDs) {
 				// Conflicting committed terminals must fail closed, rather than
 				// silently preserving the first success and its fold references.
 				closures[i] = runtimeevent.TurnClosure{
 					RunID: closure.RunID, Outcome: domain.OutcomeCompletedUnverified,
 				}
+			} else if existing.DurationMs == 0 && closure.DurationMs > 0 {
+				closures[i].DurationMs = closure.DurationMs
 			}
 			return closures
 		}

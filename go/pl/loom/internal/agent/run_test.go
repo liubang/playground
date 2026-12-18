@@ -191,6 +191,38 @@ func TestTerminalContinuationDoesNotAcceptFinal(t *testing.T) {
 	}
 }
 
+func TestTerminalDurationReanchorsAtExecutionAndIncludesApprovalWait(t *testing.T) {
+	clock := domain.NewFakeClock(time.Unix(1, 0))
+	run := RestoreRun(domain.NewRunID(), domain.NewSessionID(),
+		domain.RunState{Lifecycle: domain.LifecycleActive, Phase: domain.PhasePreparing},
+		domain.Plan{}, domain.Usage{Turns: 2, InputTokens: 100}, domain.DefaultLimits(), nil, 0, clock)
+
+	// An already prepared continuation is idle until a prompt actually starts.
+	clock.Advance(time.Hour)
+	run.ResetTurnWallTime()
+	if run.Usage.Turns != 2 || run.Usage.InputTokens != 100 {
+		t.Fatalf("reset timing changed existing usage: %+v", run.Usage)
+	}
+	clock.Advance(4 * time.Second)
+	run.CheckBudget() // only a sample, not the completed duration
+	if _, err := run.Suspend(domain.SuspensionApproval); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(2 * time.Minute)
+	if _, err := run.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(2 * time.Second)
+	events, err := run.Terminate(domain.OutcomeSucceeded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload domain.RunTerminalPayload
+	if err := json.Unmarshal(events[0].Payload, &payload); err != nil || payload.DurationMs != 126_000 {
+		t.Fatalf("terminal duration = %dms, want 126000ms (err=%v)", payload.DurationMs, err)
+	}
+}
+
 func TestTerminalFailureAndCancellationDropReferences(t *testing.T) {
 	for _, outcome := range []domain.Outcome{domain.OutcomeFailed, domain.OutcomeCancelled} {
 		run := newTestRun(domain.DefaultLimits())

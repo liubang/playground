@@ -486,11 +486,18 @@ struct TurnClosure: Decodable, Sendable, Equatable {
     var runId: String? = nil
     var outcome: String? = nil
     var finalAnswerMessageIds: [String]? = nil
+    var durationMs: Int64? = nil
 
     enum CodingKeys: String, CodingKey {
         case runId = "run_id"
         case outcome
         case finalAnswerMessageIds = "final_answer_message_ids"
+        case durationMs = "duration_ms"
+    }
+
+    func hasSameTerminal(as other: Self) -> Bool {
+        runId == other.runId && outcome == other.outcome
+            && (finalAnswerMessageIds ?? []) == (other.finalAnswerMessageIds ?? [])
     }
 }
 

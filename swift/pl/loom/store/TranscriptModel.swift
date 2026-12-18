@@ -39,16 +39,15 @@ func currentModelReference(provider: String, model: String, defaultRef: String?)
     return provider.isEmpty ? model : "\(provider)/\(model)"
 }
 
-/// Owned by one warm SessionStore, not a view. Confirmed historical runs
-/// default to collapsed; observed live runs respect sticky reading protection.
+/// Owned by one warm SessionStore. Auto-fold protection is temporary;
+/// a deliberate toggle on a completed turn is a separate, lasting choice.
 struct TurnProcessState: Equatable {
-    var followingBottom = false
-    var holdOpen = false
+    private(set) var followingBottom = true
+    private(set) var selectingText = false
     private(set) var observedRuns: Set<String> = []
-    private var heldRuns: Set<String> = []
-    private var currentRun: String?
     private(set) var expandedRuns: Set<String> = []
-    private var decisions: [String: Bool] = [:]
+    private var decidedRuns: Set<String> = []
+    private var deferredRuns: Set<String> = []
     private var runOrder: [String] = []
     static let maximumRuns = 400
     var retainedRunCount: Int {
@@ -60,47 +59,44 @@ struct TurnProcessState: Equatable {
         runOrder.append(run)
         while runOrder.count > Self.maximumRuns {
             let evicted = runOrder.removeFirst()
-            decisions.removeValue(forKey: evicted)
+            decidedRuns.remove(evicted)
+            deferredRuns.remove(evicted)
             expandedRuns.remove(evicted)
             observedRuns.remove(evicted)
-            heldRuns.remove(evicted)
-        }
-    }
-
-    mutating func beginRun(_ run: String?) {
-        if holdOpen, let currentRun {
-            heldRuns.insert(currentRun)
-        }
-        currentRun = run
-        holdOpen = !followingBottom
-        if let run {
-            retain(run)
-            observedRuns.insert(run)
         }
     }
 
     mutating func observeRun(_ run: String) {
-        if currentRun != run {
-            if holdOpen, let currentRun {
-                heldRuns.insert(currentRun)
-            }
-            currentRun = run
-        }
+        guard !observedRuns.contains(run) else { return }
         retain(run)
         observedRuns.insert(run)
     }
 
-    mutating func endRun() {
-        if holdOpen, let currentRun {
-            heldRuns.insert(currentRun)
-        }
-        currentRun = nil
-        holdOpen = false
+    private var canFold: Bool {
+        followingBottom && !selectingText
+    }
+
+    mutating func setFollowingBottom(_ following: Bool) -> Bool {
+        followingBottom = following
+        return foldDeferredIfSafe()
+    }
+
+    mutating func setSelectingText(_ selecting: Bool) -> Bool {
+        selectingText = selecting
+        return foldDeferredIfSafe()
+    }
+
+    private mutating func foldDeferredIfSafe() -> Bool {
+        guard canFold, !deferredRuns.isEmpty else { return false }
+        expandedRuns.subtract(deferredRuns)
+        deferredRuns.removeAll()
+        return true
     }
 
     mutating func setExpanded(runId: String, expanded: Bool) {
         retain(runId)
-        decisions[runId] = expanded
+        decidedRuns.insert(runId)
+        deferredRuns.remove(runId)
         if expanded {
             expandedRuns.insert(runId)
         } else {
@@ -109,10 +105,14 @@ struct TurnProcessState: Equatable {
     }
 
     mutating func reconcile(eligibleRuns: Set<String>) {
-        for run in eligibleRuns.sorted() where decisions[run] == nil {
-            let protected = heldRuns.contains(run) || (holdOpen && (currentRun == nil || currentRun == run))
-            let keepLiveOpen = observedRuns.contains(run) && (!followingBottom || protected)
-            setExpanded(runId: run, expanded: keepLiveOpen)
+        // Cold history needs no state entry; leave the bounded cache for
+        // runs we saw live and explicit user choices.
+        for run in eligibleRuns.intersection(observedRuns).subtracting(decidedRuns) {
+            decidedRuns.insert(run)
+            if !canFold {
+                deferredRuns.insert(run)
+                expandedRuns.insert(run)
+            }
         }
     }
 }
@@ -127,38 +127,14 @@ struct ProcessSummary: Equatable {
         let status: ToolRenderModel.Status
     }
 
-    private enum Kind: CaseIterable {
-        case read, search, command, edit, other
-
-        init(toolName: String) {
-            switch toolName {
-            case "read_file", "list_dir", "web_fetch", "kb_read", "read_skill", "view_image": self = .read
-            case "glob", "grep", "search", "search_text", "web_search", "kb_search": self = .search
-            case "run_cmd", "exec_session", "write_stdin": self = .command
-            case "edit", "write", "write_file", "apply_patch", "multi_edit", "MultiEdit": self = .edit
-            default: self = .other
-            }
-        }
-
-        func label(count: Int) -> String {
-            let (singular, plural) = switch self {
-            case .read: ("read", "reads")
-            case .search: ("search", "searches")
-            case .command: ("command", "commands")
-            case .edit: ("edit", "edits")
-            case .other: ("other step", "other steps")
-            }
-            return "\(count) \(count == 1 ? singular : plural)"
-        }
-    }
-
     let tools: [Tool]
-    let label: String
+    let durationMs: Int64?
     let issueLabel: String
     let firstIssue: Tool?
 
-    init(tools: [Tool]) {
+    init(tools: [Tool], durationMs: Int64?) {
         self.tools = tools
+        self.durationMs = durationMs.flatMap { $0 > 0 ? $0 : nil }
         var failed = 0
         var cancelled = 0
         var firstIssue: Tool?
@@ -173,10 +149,6 @@ struct ProcessSummary: Equatable {
         self.firstIssue = firstIssue
         issueLabel = [failed > 0 ? "\(failed) failed" : nil, cancelled > 0 ? "\(cancelled) cancelled" : nil]
             .compactMap(\.self).joined(separator: " · ")
-        let counts = tools.reduce(into: [Kind: Int]()) { $0[Kind(toolName: $1.name), default: 0] += 1 }
-        label = tools.isEmpty ? "Processing details" : Kind.allCases.compactMap { kind in
-            counts[kind].map { kind.label(count: $0) }
-        }.joined(separator: " · ")
     }
 }
 
@@ -483,6 +455,7 @@ struct TranscriptModel: Equatable {
         let conservativeActiveRun = activeRunId ?? messages.last(where: {
             $0.role == .assistant && $0.metadata?["run_id"] != nil
         })?.metadata?["run_id"]
+        var processDurations: [String: Int64] = [:]
         for closure in turnClosures {
             guard let run = closure.runId, !run.isEmpty,
                   closure.outcome == "succeeded",
@@ -519,6 +492,7 @@ struct TranscriptModel: Equatable {
                 }
             if hasProcess {
                 processes[run] = finals
+                processDurations[run] = closure.durationMs
             }
         }
         // Conflicting/duplicate terminal records are not trustworthy.
@@ -672,7 +646,7 @@ struct TranscriptModel: Equatable {
         processes = processes.filter { renderableProcessRuns.contains($0.key) }
         var processSummaries: [String: ProcessSummary] = [:]
         for run in processes.keys {
-            processSummaries[run] = ProcessSummary(tools: processTools[run] ?? [])
+            processSummaries[run] = ProcessSummary(tools: processTools[run] ?? [], durationMs: processDurations[run])
         }
         return TranscriptModel(
             rows: rows, processes: processes, processSummaries: processSummaries,

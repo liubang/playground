@@ -543,6 +543,7 @@ type TurnClosure struct {
 	RunID                 domain.RunID       `json:"run_id"`
 	Outcome               domain.Outcome     `json:"outcome"`
 	FinalAnswerMessageIDs []domain.MessageID `json:"final_answer_message_ids,omitempty"`
+	DurationMs            int64              `json:"duration_ms,omitzero"`
 }
 
 type TurnFinishedPayload struct {

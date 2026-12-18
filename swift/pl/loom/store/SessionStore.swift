@@ -410,13 +410,16 @@ final class SessionStore {
     private var conflictingClosures: [TurnClosure] = []
 
     func setTranscriptFollowingBottom(_ following: Bool) {
-        processState.followingBottom = following
+        guard processState.followingBottom != following else { return }
+        if processState.setFollowingBottom(following) {
+            updateProjectedRows()
+        }
     }
 
-    /// Called only on explicit input, never on streaming/layout geometry alone.
-    func holdCurrentProcessOpen() {
-        if isBusy || draft != nil || activeRunId != nil {
-            processState.holdOpen = true
+    func setTranscriptSelectingText(_ selecting: Bool) {
+        guard processState.selectingText != selecting else { return }
+        if processState.setSelectingText(selecting) {
+            updateProjectedRows()
         }
     }
 
@@ -428,7 +431,6 @@ final class SessionStore {
     @discardableResult
     func revealTool(callId: String, runId: String? = nil) -> TranscriptModel.ToolLocation? {
         guard let location = transcript.toolLocation(callId: callId, runId: runId) else { return nil }
-        holdCurrentProcessOpen()
         if let run = location.processRunId {
             setProcessExpanded(runId: run, expanded: true)
         }
@@ -519,9 +521,6 @@ final class SessionStore {
     func setLiveProcessVisible(_ visible: Bool) {
         guard showsLiveProcess != visible else { return }
         showsLiveProcess = visible
-        if visible {
-            holdCurrentProcessOpen()
-        }
         updateProjectedRows()
     }
 
@@ -780,8 +779,7 @@ final class SessionStore {
     /// hold N streams for the rest of the app's lifetime.
     func pause() {
         guard !stopped else { return }
-        processState.followingBottom = false
-        holdCurrentProcessOpen()
+        setTranscriptSelectingText(false)
         loopEpoch += 1
         loopTask?.cancel()
         loopTask = nil
@@ -1400,7 +1398,7 @@ final class SessionStore {
         // Commit the snapshot's render inputs together, then build once.
         applyingSnapshot = true
         resetLiveActivity()
-        if !Self.isBusy(snap.state) || resetCursorOnSnapshot || turnId != snap.turnId
+        if resetCursorOnSnapshot || turnId != snap.turnId
             || (activeRunId != nil && snap.runId != nil && activeRunId != snap.runId)
         {
             showsLiveProcess = false
@@ -1415,13 +1413,30 @@ final class SessionStore {
         reasoningEffort = snap.reasoningEffort.flatMap { $0.isEmpty ? nil : $0 } ?? "default"
         closingReview = nil
         turnSummaries = snap.turnSummaries ?? []
-        turnClosures = snap.turnClosures ?? []
+        // Some older terminal frames/snapshots omit timing. Keep the already
+        // observed duration only when the canonical terminal facts still match.
+        let timedClosures = Dictionary(grouping: turnClosures.filter { ($0.durationMs ?? 0) > 0 }, by: \.runId)
+        turnClosures = (snap.turnClosures ?? []).map { closure in
+            guard (closure.durationMs ?? 0) <= 0,
+                  let previous = timedClosures[closure.runId], previous.count == 1,
+                  let timed = previous.first, closure.hasSameTerminal(as: timed)
+            else { return closure }
+            return timed
+        }
         let snapshotRuns = Set(turnClosures.compactMap(\.runId))
         conflictingClosures = conflictingClosures.filter { $0.runId.map(snapshotRuns.contains) ?? false }
         for conflict in conflictingClosures where !turnClosures.contains(conflict) {
             turnClosures.append(conflict)
         }
         messages = snap.messages ?? []
+        if !isBusy, showsLiveProcess, let completedRun = snap.runId ?? activeRunId,
+           turnClosures.contains(where: { $0.runId == completedRun })
+        {
+            processState.setExpanded(runId: completedRun, expanded: true)
+        }
+        if !isBusy {
+            showsLiveProcess = false
+        }
         if isBusy {
             // The current run may have no assistant history yet (missed turn.started).
             // Legacy snapshots may only borrow an identity not already closed.
@@ -1431,15 +1446,10 @@ final class SessionStore {
             activeRunId = snap.runId.flatMap { $0.isEmpty ? nil : $0 } ?? legacyRun
             if let activeRunId {
                 processState.observeRun(activeRunId)
-            } else {
-                let held = processState.holdOpen
-                processState.beginRun(nil)
-                processState.holdOpen = held || !processState.followingBottom
             }
         } else {
             previousStartRunId = nil
             activeRunId = nil
-            processState.endRun()
         }
         draft = nil
         setPlan(snap.plan)
@@ -1849,7 +1859,18 @@ final class SessionStore {
     @discardableResult
     private func retainTurnClosure(_ closure: TurnClosure) -> Bool {
         guard !turnClosures.contains(closure) else { return false }
-        let previous = turnClosures.filter { $0.runId == closure.runId }
+        let matches = turnClosures.indices.filter { turnClosures[$0].runId == closure.runId }
+        if matches.count == 1, let index = matches.first, turnClosures[index].hasSameTerminal(as: closure) {
+            let previous = turnClosures[index]
+            if (closure.durationMs ?? 0) <= 0 {
+                return false
+            }
+            if (previous.durationMs ?? 0) <= 0 {
+                turnClosures[index] = closure
+                return true
+            }
+        }
+        let previous = matches.map { turnClosures[$0] }
         if !previous.isEmpty {
             for evidence in previous + [closure] where !conflictingClosures.contains(evidence) {
                 conflictingClosures.append(evidence)
@@ -1903,7 +1924,7 @@ final class SessionStore {
             if let run {
                 guard !alreadyFinished, run != previousStartRunId,
                       activeRunId == nil || activeRunId == run else { return }
-                if isBusy {
+                if isBusy, activeRunId == nil {
                     activeRunId = run
                     processState.observeRun(run)
                 }
@@ -1938,7 +1959,6 @@ final class SessionStore {
             let payload = tryDecode(TurnStartedPayload.self, from: event)
             previousStartRunId = run
             activeRunId = nil
-            processState.beginRun(nil)
             resetLiveActivity()
             showsLiveProcess = false
             livePhase = .preparing
@@ -2279,6 +2299,9 @@ final class SessionStore {
                 setTurnFailure(error)
             }
             if let run {
+                if showsLiveProcess {
+                    processState.setExpanded(runId: run, expanded: true)
+                }
                 if let changes = finish?.changes, !changes.isEmpty {
                     closingReview = TurnSummary(
                         runId: run, turn: event.turn ?? turnCount, cancelled: turnFeedback == .cancelled,
@@ -2298,7 +2321,6 @@ final class SessionStore {
             activeRunId = nil
             pendingApprovals = []
             approvalSubmissions = [:]
-            processState.endRun()
             state = .idle
             turnRefreshRequested = true
             reconcileNeeded = true

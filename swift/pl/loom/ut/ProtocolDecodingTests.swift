@@ -144,6 +144,9 @@ final class ProtocolDecodingTests: XCTestCase {
         let missing = try decode(TurnClosure.self, #"{"run_id":"r"}"#)
         XCTAssertNil(missing.outcome)
         XCTAssertNil(missing.finalAnswerMessageIds)
+        XCTAssertNil(missing.durationMs)
+        let finish = try decode(TurnFinishedPayload.self, #"{"closure":{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["a"],"duration_ms":126000}}"#)
+        XCTAssertEqual(finish.closure?.durationMs, 126_000)
     }
 
     func testSnapshotAuthoritativeRunIdentityIsOptional() throws {

@@ -440,7 +440,7 @@ final class SessionLifecycleTests: XCTestCase {
         other.stop()
     }
 
-    func testPreviousRunStartEnvelopeBindsOnlyRealProgressAndTransfersSelectionHold() async throws {
+    func testPreviousRunStartEnvelopeBindsOnlyRealProgressDuringSelection() async throws {
         for (startRun, firstProgress) in [("r", "model.request_started"), ("r", "tool.progress"),
                                           ("", "model.request_started")]
         {
@@ -458,8 +458,8 @@ final class SessionLifecycleTests: XCTestCase {
             try await waitFor { store.draft?.turnIndex == 2 }
             XCTAssertNil(store.activeRunId)
             XCTAssertFalse(store.processState.observedRuns.contains("r"))
-            store.holdCurrentProcessOpen()
-            XCTAssertTrue(store.processState.holdOpen)
+            store.setTranscriptSelectingText(true)
+            XCTAssertTrue(store.processState.selectingText)
             // A high-sequence historical delta must neither bind nor mutate the draft.
             frames.yield(event(3, "model.text_delta", #"{"request_id":"old","delta":"stale"}"#, runId: "r"))
             frames.yield(event(4, firstProgress, #"{"request_id":"new"}"#, runId: "r2"))
@@ -467,7 +467,7 @@ final class SessionLifecycleTests: XCTestCase {
             XCTAssertTrue(store.draft?.isEmpty == true)
             XCTAssertTrue(store.processState.observedRuns.contains("r2"))
             XCTAssertFalse(store.processState.observedRuns.contains("r"))
-            XCTAssertTrue(store.processState.holdOpen)
+            XCTAssertTrue(store.processState.selectingText)
             let closures = #"{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"]},{"run_id":"r2","outcome":"succeeded","final_answer_message_ids":["final2"]}"#
             LifecycleURLProtocol.respond(body: receiptSnapshot(sequence: 5, closures: closures))
             frames.yield(event(5, "turn.finished", runId: "r2"))
@@ -636,7 +636,7 @@ final class SessionLifecycleTests: XCTestCase {
                 XCTAssertEqual(store.activeRunId, "r")
                 XCTAssertEqual(store.turnClosures.count, 1)
                 store.setTranscriptFollowingBottom(true)
-                store.holdCurrentProcessOpen()
+                store.setTranscriptSelectingText(true)
                 let generation = store.activityGeneration
                 frames.yield(event(4, "model.request_started", #"{"request_id":"current"}"#, runId: "r"))
                 frames.yield(event(5, "model.text_delta", #"{"request_id":"current","delta":"tail"}"#, runId: "r"))
@@ -644,7 +644,7 @@ final class SessionLifecycleTests: XCTestCase {
                 frames.yield(event(7, "runtime.warning", #"{"message":"progress barrier"}"#))
                 try await waitFor { store.notices.contains("progress barrier") }
                 XCTAssertEqual(store.activityGeneration, generation + 1)
-                XCTAssertTrue(store.processState.holdOpen)
+                XCTAssertTrue(store.processState.selectingText)
                 XCTAssertTrue(store.processState.observedRuns.contains("r"))
                 XCTAssertEqual(store.activeRunId, "r")
                 guard case let .text(text) = store.draft?.segments.first else {
@@ -725,7 +725,7 @@ final class SessionLifecycleTests: XCTestCase {
             }
             frames.yield(event(3, "model.text_delta", #"{"request_id":"new","delta":"fresh"}"#, runId: knownRun ? "r2" : nil))
             try await waitFor { store.streamRevision == 1 }
-            store.holdCurrentProcessOpen()
+            store.setTranscriptSelectingText(true)
             let reading = store.processState
             let generation = store.activityGeneration
             let original = #"{"closure":{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"]}}"#
@@ -843,7 +843,7 @@ final class SessionLifecycleTests: XCTestCase {
             XCTAssertTrue(store.processState.observedRuns.contains("r2"))
             XCTAssertFalse(store.messages.contains { $0.metadata?["run_id"] == "r2" })
             if protection == "input" {
-                store.holdCurrentProcessOpen()
+                store.setTranscriptSelectingText(true)
             } else if protection == "away" {
                 store.setTranscriptFollowingBottom(false)
             }
@@ -857,7 +857,10 @@ final class SessionLifecycleTests: XCTestCase {
             XCTAssertEqual(store.projectedRows.contains { $0.id == "work2" }, protection != "none")
             store.setTranscriptFollowingBottom(true)
             await store.refresh()
-            XCTAssertEqual(store.processState.expandedRuns.contains("r2"), protection != "none")
+            XCTAssertEqual(store.processState.expandedRuns.contains("r2"), protection == "input")
+            store.setTranscriptSelectingText(false)
+            XCTAssertFalse(store.processState.expandedRuns.contains("r2"))
+            XCTAssertFalse(store.projectedRows.contains { $0.id == "work2" })
         }
     }
 
@@ -910,7 +913,7 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertEqual(reopened.projectedRows.map(\.id), ["process-r", "final"])
     }
 
-    func testSwitchWhileBusyKeepsCompletedProcessOpen() async throws {
+    func testSwitchWhileBusyDoesNotPinCompletedProcessOpen() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
         let store = SessionStore(sessionId: "s", api: api)
@@ -923,10 +926,11 @@ final class SessionLifecycleTests: XCTestCase {
         await store.refresh()
         store.setTranscriptFollowingBottom(true)
         await store.refresh()
-        XCTAssertTrue(store.processState.expandedRuns.contains("r"))
+        XCTAssertFalse(store.processState.expandedRuns.contains("r"))
+        XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "final"])
     }
 
-    func testStoreInputStartDuringBusyPreventsFoldWithoutInputEnd() async throws {
+    func testStoreDefersFoldUntilTextSelectionEnds() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
         let store = SessionStore(sessionId: "s", api: api)
@@ -934,9 +938,7 @@ final class SessionLifecycleTests: XCTestCase {
         LifecycleURLProtocol.respond(body: processSnapshot(state: "running", sequence: 1, closure: false))
         await store.refresh()
         store.setTranscriptFollowingBottom(true)
-        // The background monitor holds at mouseDown/keyDown. There need not
-        // be a tap's onEnded (e.g. the user is still dragging a selection).
-        store.holdCurrentProcessOpen()
+        store.setTranscriptSelectingText(true)
         LifecycleURLProtocol.respond(body: processSnapshot(state: "idle", sequence: 2, closure: true))
         await store.refresh()
         XCTAssertTrue(store.processState.expandedRuns.contains("r"))
@@ -946,8 +948,7 @@ final class SessionLifecycleTests: XCTestCase {
         store.setTranscriptFollowingBottom(true)
         await store.refresh()
         XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "work", "final"])
-        // The hold is not a permanent expansion policy or a disabled toggle.
-        store.setProcessExpanded(runId: "r", expanded: false)
+        store.setTranscriptSelectingText(false)
         XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "final"])
     }
 
@@ -1729,14 +1730,32 @@ final class SessionLifecycleTests: XCTestCase {
         scroll.reflectScrolledClipView(scroll.contentView)
     }
 
-    private func chatSnapshotForApprovalScroll() -> Data {
-        let tail = (0 ..< 60).map { index in
+    private var approvalScrollHistory: String {
+        (0 ..< 60).map { index in
             #"{"id":"later-\#(index)","role":"system","status":"final","parts":[{"kind":"text","text":"Later transcript row"}]}"#
         }.joined(separator: ",")
-        return Data(#"""
+    }
+
+    private func chatSnapshotForApprovalScroll() -> Data {
+        Data(#"""
         {"state":"running","session_id":"s","run_id":"r","model_name":"test","turn_count":1,"event_seq":1,
         "messages":[{"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[
-        {"kind":"tool_call","tool_call":{"id":"c","name":"run_cmd"}}]},\#(tail)]}
+        {"kind":"tool_call","tool_call":{"id":"c","name":"run_cmd"}}]},\#(approvalScrollHistory)]}
+        """#.utf8)
+    }
+
+    private var completedChatClosure: String {
+        #"{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"],"duration_ms":126000}"#
+    }
+
+    private func completedChatSnapshot(sequence: UInt64) -> Data {
+        Data(#"""
+        {"state":"idle","session_id":"s","model_name":"test","turn_count":1,"event_seq":\#(sequence),
+        "messages":[{"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[
+          {"kind":"tool_call","tool_call":{"id":"c","name":"run_cmd"}},
+          {"kind":"tool_result","tool_result":{"call_id":"c","status":"error","error":{"code":"permission_denied","message":"Approval denied"}}}]},\#(approvalScrollHistory),
+          {"id":"final","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"Done"}]}],
+        "turn_closures":[\#(completedChatClosure)]}
         """#.utf8)
     }
 
@@ -1752,6 +1771,30 @@ final class SessionLifecycleTests: XCTestCase {
         """#, runId: "r")
     }
 
+    private func followEarlierApproval(_ store: SessionStore, frames: LifecycleFrames, window: NSWindow) async throws {
+        try await waitFor {
+            guard let scroll = self.transcriptScrollView(in: window),
+                  let document = scroll.documentView, document.bounds.height > scroll.bounds.height + 500
+            else { return false }
+            // Start at the tail, regardless of initial AppKit layout in XCTest.
+            if self.transcriptBottomGap(scroll) > 8 {
+                self.scrollTranscript(scroll, toBottomGap: 0)
+                return false
+            }
+            return store.processState.followingBottom && frames.attachments.count == 1
+        }
+
+        frames.yield(chatApprovalEvent(2, id: "review", callId: "c"))
+        try await waitFor { store.transcript.pendingApprovalRows["review"] == "tools" }
+        // The card belongs to the first row, above 60 follow-on rows. A
+        // plain snap to the transcript's bottom leaves it entirely offscreen.
+        try await waitFor {
+            guard let scroll = self.transcriptScrollView(in: window) else { return false }
+            return self.isApprovalVisible("review", in: scroll) && self.transcriptBottomGap(scroll) > 8
+        }
+        XCTAssertTrue(store.processState.followingBottom)
+    }
+
     func testChatAutomaticallyRevealsEarlierApprovalThenReturnsToLatest() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
@@ -1762,35 +1805,58 @@ final class SessionLifecycleTests: XCTestCase {
         let window = hostChat(store)
         defer { window.close() }
         store.start()
-        try await waitFor {
-            guard let scroll = self.transcriptScrollView(in: window),
-                  let document = scroll.documentView, document.bounds.height > scroll.bounds.height + 500
-            else { return false }
-            // Start at the tail, regardless of initial AppKit layout in XCTest.
-            if self.transcriptBottomGap(scroll) > 8 {
-                self.scrollTranscript(scroll, toBottomGap: 0)
-                return false
-            }
-            if #available(macOS 15.0, *), !store.processState.followingBottom {
-                return false
-            }
-            return frames.attachments.count == 1
-        }
+        try await followEarlierApproval(store, frames: frames, window: window)
 
-        frames.yield(chatApprovalEvent(2, id: "review", callId: "c"))
-        try await waitFor { store.transcript.pendingApprovalRows["review"] == "tools" }
-        // The card belongs to the first row, above 60 follow-on rows. A
-        // plain snap to the transcript's bottom leaves it entirely offscreen.
-        try await waitFor {
-            guard let scroll = self.transcriptScrollView(in: window) else { return false }
-            return self.isApprovalVisible("review", in: scroll)
-        }
-
+        LifecycleURLProtocol.respond(body: completedChatSnapshot(sequence: 4))
         frames.yield(chatApprovalVerdict(3, id: "review", callId: "c"))
+        frames.yield(event(4, "turn.finished", #"{"closure":\#(completedChatClosure)}"#, runId: "r"))
         try await waitFor {
             guard let scroll = self.transcriptScrollView(in: window) else { return false }
-            return store.pendingApprovals.isEmpty && self.transcriptBottomGap(scroll) <= 1
+            return store.transcript.processSummaries["r"] != nil && self.transcriptBottomGap(scroll) <= 1
         }
+        XCTAssertTrue(store.pendingApprovals.isEmpty)
+        XCTAssertEqual(store.transcript.processSummaries["r"]?.durationMs, 126_000)
+        XCTAssertEqual(store.transcript.processSummaries["r"]?.firstIssue?.id, "c")
+        XCTAssertEqual(store.projectedRows.first, .process(runId: "r", expanded: false))
+        XCTAssertFalse(store.projectedRows.contains { $0.id == "tools" })
+        XCTAssertEqual(store.projectedRows.last?.id, "final")
+
+        // The programmatic follow ends when the tail is reached. A regular
+        // scroll back into history must not be treated as following approvals.
+        let scroll = try XCTUnwrap(transcriptScrollView(in: window))
+        scrollTranscript(scroll, toBottomGap: 400)
+        try await waitFor { !store.processState.followingBottom }
+    }
+
+    func testChatCancelsApprovalFollowingOnUserScroll() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: chatSnapshotForApprovalScroll())
+        let window = hostChat(store)
+        defer { window.close() }
+        store.start()
+        try await followEarlierApproval(store, frames: frames, window: window)
+
+        // Programmatic scrolling produces the offset; this notification is
+        // what distinguishes a user's scroll from a layout-driven move.
+        let scroll = try XCTUnwrap(transcriptScrollView(in: window))
+        scrollTranscript(scroll, toBottomGap: 400)
+        NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scroll)
+        try await waitFor { !store.processState.followingBottom && abs(self.transcriptBottomGap(scroll) - 400) < 2 }
+
+        // The next approval has no saved tool row yet. Its fallback card
+        // extends the tail, but neither that resize nor resolving the first
+        // approval should bring the reader back to the bottom.
+        frames.yield(chatApprovalEvent(3, id: "next-review", callId: "next"))
+        try await waitFor { store.unmatchedApprovalTools.first?.callId == "next" }
+        frames.yield(chatApprovalVerdict(4, id: "review", callId: "c"))
+        try await waitFor { store.pendingApprovals.map(\.approvalId) == ["next-review"] }
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertGreaterThanOrEqual(transcriptBottomGap(scroll), 398)
+        XCTAssertFalse(store.processState.followingBottom)
     }
 
     func testChatKeepsHistoryPositionWhenAnApprovalArrives() async throws {

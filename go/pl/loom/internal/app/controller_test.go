@@ -50,8 +50,9 @@ func TestCommittedTurnClosureProjectionAndFailure(t *testing.T) {
 				store = terminalRejectingStore{base}
 			}
 			broker := runtimeevent.NewBroker()
-			controller := NewController(ControllerConfig{Bootstrap: testBootstrap(store, nil), Broker: broker, Approver: NewChannelApprover(), Clock: domain.RealClock{}})
-			run := agent.NewRun(domain.NewSessionID(), domain.DefaultLimits(), domain.RealClock{})
+			clock := domain.NewFakeClock(time.Unix(1, 0))
+			controller := NewController(ControllerConfig{Bootstrap: testBootstrap(store, nil), Broker: broker, Approver: NewChannelApprover(), Clock: clock})
+			run := agent.NewRun(domain.NewSessionID(), domain.DefaultLimits(), clock)
 			if err := store.CreateSession(t.Context(), run.SessionID, domain.WorkspaceID{}); err != nil {
 				t.Fatal(err)
 			}
@@ -59,6 +60,7 @@ func TestCommittedTurnClosureProjectionAndFailure(t *testing.T) {
 			controller.sessionID, controller.runID, controller.activeTurn = run.SessionID, run.ID, turnID
 			msg := domain.Message{ID: domain.NewMessageID(), Role: domain.RoleAssistant, Status: domain.MessageStatusFinal, Parts: []domain.ContentPart{{Kind: domain.PartText, Text: "answer"}}}
 			run.AddAssistantMessage(msg)
+			clock.Advance(126 * time.Second)
 			if _, err := run.Terminate(domain.OutcomeSucceeded, msg.ID); err != nil {
 				t.Fatal(err)
 			}
@@ -96,7 +98,8 @@ func TestCommittedTurnClosureProjectionAndFailure(t *testing.T) {
 			}
 			live, _ := json.Marshal(controller.turnClosures)
 			replayed, _ := json.Marshal(turnClosuresFromEvents(committed))
-			if string(live) != string(replayed) || len(controller.messages) != 1 || len(controller.turnClosures) != 1 {
+			if string(live) != string(replayed) || len(controller.messages) != 1 || len(controller.turnClosures) != 1 ||
+				controller.turnClosures[0].DurationMs != 126_000 {
 				t.Fatalf("live=%s replay=%s messages=%d", live, replayed, len(controller.messages))
 			}
 			for {
@@ -110,7 +113,8 @@ func TestCommittedTurnClosureProjectionAndFailure(t *testing.T) {
 					}
 					if evt.Kind == runtimeevent.KindTurnFinished {
 						var p runtimeevent.TurnFinishedPayload
-						if err := json.Unmarshal(evt.Payload, &p); err != nil || p.Closure == nil || p.Closure.RunID != run.ID || len(p.Closure.FinalAnswerMessageIDs) != 1 {
+						if err := json.Unmarshal(evt.Payload, &p); err != nil || p.Closure == nil || p.Closure.RunID != run.ID ||
+							len(p.Closure.FinalAnswerMessageIDs) != 1 || p.Closure.DurationMs != 126_000 {
 							t.Fatalf("finish=%+v err=%v", p, err)
 						}
 						return
@@ -125,16 +129,17 @@ func TestCommittedTurnClosureProjectionAndFailure(t *testing.T) {
 
 func TestTurnClosureConflictingTerminalsFailClosed(t *testing.T) {
 	runID := domain.NewRunID()
-	first := runtimeevent.TurnClosure{RunID: runID, Outcome: domain.OutcomeSucceeded, FinalAnswerMessageIDs: []domain.MessageID{domain.NewMessageID()}}
+	first := runtimeevent.TurnClosure{RunID: runID, Outcome: domain.OutcomeSucceeded, FinalAnswerMessageIDs: []domain.MessageID{domain.NewMessageID()}, DurationMs: 1234}
 	for _, conflicting := range []runtimeevent.TurnClosure{
-		{RunID: runID, Outcome: domain.OutcomeSucceeded, FinalAnswerMessageIDs: []domain.MessageID{domain.NewMessageID()}},
+		{RunID: runID, Outcome: domain.OutcomeSucceeded, FinalAnswerMessageIDs: []domain.MessageID{domain.NewMessageID()}, DurationMs: 1234},
 		{RunID: runID, Outcome: domain.OutcomeFailed},
+		{RunID: runID, Outcome: domain.OutcomeSucceeded, FinalAnswerMessageIDs: first.FinalAnswerMessageIDs, DurationMs: 5678},
 	} {
 		var events []domain.Event
 		for _, closure := range []runtimeevent.TurnClosure{first, first, conflicting, first} {
 			payload, err := json.Marshal(domain.RunTerminalPayload{
 				RunState: domain.RunState{Lifecycle: domain.LifecycleTerminal, Outcome: closure.Outcome},
-				RunID:    runID, FinalAnswerMessageIDs: closure.FinalAnswerMessageIDs,
+				RunID:    runID, FinalAnswerMessageIDs: closure.FinalAnswerMessageIDs, DurationMs: closure.DurationMs,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -146,11 +151,13 @@ func TestTurnClosureConflictingTerminalsFailClosed(t *testing.T) {
 			events = append(events, domain.Event{Type: typ, Payload: payload})
 		}
 		identical := turnClosuresFromEvents(events[:2])
-		if len(identical) != 1 || identical[0].Outcome != domain.OutcomeSucceeded || !slices.Equal(identical[0].FinalAnswerMessageIDs, first.FinalAnswerMessageIDs) {
+		if len(identical) != 1 || identical[0].Outcome != domain.OutcomeSucceeded || identical[0].DurationMs != first.DurationMs ||
+			!slices.Equal(identical[0].FinalAnswerMessageIDs, first.FinalAnswerMessageIDs) {
 			t.Fatalf("identical replay changed closure: %+v", identical)
 		}
 		replayed := turnClosuresFromEvents(events)
-		if len(replayed) != 1 || replayed[0].Outcome != domain.OutcomeCompletedUnverified || len(replayed[0].FinalAnswerMessageIDs) != 0 {
+		if len(replayed) != 1 || replayed[0].Outcome != domain.OutcomeCompletedUnverified ||
+			len(replayed[0].FinalAnswerMessageIDs) != 0 || replayed[0].DurationMs != 0 {
 			t.Fatalf("conflicting terminals retained fold references: %+v", replayed)
 		}
 		controller := &Controller{}
@@ -173,8 +180,8 @@ func TestTurnClosureLegacyInvalidAndBounded(t *testing.T) {
 	}
 	invalid, _ := json.Marshal(domain.RunTerminalPayload{RunState: terminal, RunID: domain.NewRunID(), FinalAnswerMessageIDs: []domain.MessageID{{}}})
 	closure, ok := closureFromEvent(domain.Event{Type: domain.EventRunCompleted, Payload: invalid})
-	if !ok || len(closure.FinalAnswerMessageIDs) != 0 {
-		t.Fatalf("invalid references: %+v", closure)
+	if !ok || len(closure.FinalAnswerMessageIDs) != 0 || closure.DurationMs != 0 {
+		t.Fatalf("invalid references or inferred duration: %+v", closure)
 	}
 	var events []domain.Event
 	for range turnSummariesCap + 5 {

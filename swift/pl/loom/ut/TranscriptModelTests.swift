@@ -117,10 +117,32 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertEqual(settled.rows.first, model.rows.first)
     }
 
-    func testPureQADoesNotCreateEmptyProcessEntry() {
-        let model = TranscriptModel.build(messages: [user("u", "hi"), runMessage("final", [.text("hello")])], midTurn: false, turnClosures: [successClosure])
+    func testPureQADoesNotCreateEmptyProcessEntryEvenWithDuration() {
+        var closure = successClosure
+        closure.durationMs = 126_000
+        let model = TranscriptModel.build(messages: [user("u", "hi"), runMessage("final", [.text("hello")])], midTurn: false, turnClosures: [closure])
         XCTAssertTrue(model.processes.isEmpty)
         XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["u", "final"])
+    }
+
+    @MainActor
+    func testProcessDisclosureUsesOnlyItsOwnTerminalDuration() throws {
+        let thought = ContentPart.Reasoning(text: "thinking", redacted: nil, durationMs: 1000)
+        let messages = [runMessage("work", [.reasoning(thought)]), runMessage("final", [.text("answer")])]
+        let examples: [(Int64?, String)] = [
+            (nil, "执行过程"), (0, "执行过程"), (-1, "执行过程"), (420, "用时不到 1 秒"),
+            (11000, "用时 11 秒"), (60000, "用时 1 分 00 秒"), (126_000, "用时 2 分 06 秒"),
+            (3_726_000, "用时 1 小时 2 分 06 秒"),
+        ]
+        for (elapsed, title) in examples {
+            var closure = successClosure
+            closure.durationMs = elapsed
+            let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [closure])
+            let summary = try XCTUnwrap(model.processSummaries["r"])
+            let disclosure = ProcessDisclosure(expanded: false, summary: summary, keepsOpenForApproval: false, toggle: {}, onLocate: { _ in })
+            XCTAssertEqual(disclosure.title, title)
+            XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["process-r", "final"])
+        }
     }
 
     func testFinalReasoningSeparatesFromBodyImagesArtifactsAndReconstructs() {
@@ -189,36 +211,32 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertTrue(invisible.processes.isEmpty)
     }
 
-    func testHoldOpenTransitionAndManualChoiceAreSticky() {
+    func testReadingDefersAutoFoldButManualChoicesSurviveReturningToLatest() {
         var state = TurnProcessState()
-        state.followingBottom = true
-        state.beginRun("r")
-        state.reconcile(eligibleRuns: []) // closure missing: no decision yet
-        state.reconcile(eligibleRuns: ["r"])
-        XCTAssertFalse(state.expandedRuns.contains("r"))
-        state.setExpanded(runId: "r", expanded: true)
-        state.beginRun("next")
-        state.reconcile(eligibleRuns: ["r", "next"])
-        XCTAssertTrue(state.expandedRuns.contains("r"))
-        state.setExpanded(runId: "r", expanded: false)
-        state.reconcile(eligibleRuns: ["r"])
-        XCTAssertFalse(state.expandedRuns.contains("r"))
-        var reader = TurnProcessState()
-        reader.followingBottom = true
-        reader.beginRun("r")
-        reader.holdOpen = true
-        reader.beginRun("next") // late closure cannot erase earlier reading intent
-        reader.reconcile(eligibleRuns: ["r"])
-        XCTAssertTrue(reader.expandedRuns.contains("r"))
-        var historical = TurnProcessState()
-        historical.followingBottom = true
-        historical.reconcile(eligibleRuns: ["old"])
-        XCTAssertFalse(historical.expandedRuns.contains("old"))
-        var away = TurnProcessState()
-        away.beginRun("r")
-        away.followingBottom = true
-        away.reconcile(eligibleRuns: ["r"])
-        XCTAssertTrue(away.expandedRuns.contains("r"))
+        XCTAssertFalse(state.setFollowingBottom(false))
+        state.observeRun("already-back-at-finish")
+        XCTAssertFalse(state.setFollowingBottom(true))
+        state.reconcile(eligibleRuns: ["already-back-at-finish"])
+        XCTAssertTrue(state.expandedRuns.isEmpty)
+
+        XCTAssertFalse(state.setFollowingBottom(false))
+        state.observeRun("resume-following")
+        state.observeRun("keep-open")
+        state.observeRun("close-manually")
+        let eligible: Set = ["resume-following", "keep-open", "close-manually", "old-history"]
+        state.reconcile(eligibleRuns: eligible)
+        XCTAssertEqual(state.expandedRuns, ["resume-following", "keep-open", "close-manually"])
+        state.setExpanded(runId: "keep-open", expanded: true)
+        state.setExpanded(runId: "close-manually", expanded: false)
+
+        XCTAssertFalse(state.setSelectingText(true))
+        XCTAssertFalse(state.setFollowingBottom(true)) // do not hide a selection under the pointer
+        XCTAssertEqual(state.expandedRuns, ["resume-following", "keep-open"])
+        XCTAssertTrue(state.setSelectingText(false))
+        XCTAssertEqual(state.expandedRuns, ["keep-open"])
+        XCTAssertFalse(state.setFollowingBottom(false))
+        state.reconcile(eligibleRuns: eligible) // duplicate snapshots do not reopen settled runs
+        XCTAssertEqual(state.expandedRuns, ["keep-open"])
     }
 
     func testCompletedToolIssuesAreSummarizedAndNavigableInSuccessfulRun() {
@@ -792,8 +810,7 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertTrue(state.expandedRuns.contains("history"))
         for index in 0 ..< 450 {
             let run = "run-\(index)"
-            state.beginRun(run)
-            state.holdOpen = true
+            state.observeRun(run)
             state.setExpanded(runId: run, expanded: true)
         }
         XCTAssertEqual(state.retainedRunCount, 400)
@@ -803,11 +820,10 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertTrue(state.expandedRuns.contains("run-449"))
         state.reconcile(eligibleRuns: ["run-449"])
         XCTAssertTrue(state.expandedRuns.contains("run-449"))
-        // macOS 14 never reports followingBottom: a live run remains open.
-        var legacyPlatform = TurnProcessState()
-        legacyPlatform.beginRun("live")
-        legacyPlatform.reconcile(eligibleRuns: ["live"])
-        XCTAssertTrue(legacyPlatform.expandedRuns.contains("live"))
+        var noGeometryYet = TurnProcessState()
+        noGeometryYet.observeRun("live")
+        noGeometryYet.reconcile(eligibleRuns: ["live"])
+        XCTAssertFalse(noGeometryYet.expandedRuns.contains("live"))
     }
 
     // MARK: Rows & pairing

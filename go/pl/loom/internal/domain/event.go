@@ -108,6 +108,9 @@ type RunTerminalPayload struct {
 	RunState
 	RunID                 RunID       `json:"run_id"`
 	FinalAnswerMessageIDs []MessageID `json:"final_answer_message_ids,omitempty"`
+	// Wall time of this prompt, including approval waits but excluding queue time.
+	// Zero denotes a missing measurement (including older events).
+	DurationMs int64 `json:"duration_ms,omitzero"`
 }
 
 // MessageEventPayload is the canonical payload envelope for transcript events.
