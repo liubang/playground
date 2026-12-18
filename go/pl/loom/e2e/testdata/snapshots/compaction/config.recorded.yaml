@@ -1,5 +1,5 @@
 approval:
-  mode: danger-only
+  mode: request-approval
 browser:
   screenshot_quality: 100
 context:
@@ -106,12 +106,6 @@ providers:
         wire_api: chat
     name: llm-image
     type: openai
-rules:
-  builtin: true
-  enabled: true
-  persist_remembered: true
-  project: true
-  project_allow: false
 runaway:
   max_consecutive_failures: 5
   max_repeated_calls: 3

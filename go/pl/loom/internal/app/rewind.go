@@ -214,6 +214,7 @@ func (c *Controller) handleRewind(cmd controllerCommand) {
 	c.turnChanges = nil
 	c.turnSummaries = turnSummariesFromEvents(inspection.Events)
 	c.turnClosures = turnClosuresFromEvents(inspection.Events)
+	c.approvalResults = approvalResultsFromEvents(inspection.Events)
 	c.lastUsage = run.Usage
 	c.resumedRun = run
 	c.resumed = true

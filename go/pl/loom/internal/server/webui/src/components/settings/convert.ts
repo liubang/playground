@@ -19,6 +19,10 @@ export function fillValue(spec: FieldSpec, value: unknown): ControlState {
       return value === true
     case 'flag-list':
       return Array.isArray(value) && value.length > 0
+    case 'select':
+      return spec.selectDefault === undefined
+        ? String(value)
+        : (spec.options?.find(([option]) => option === value)?.[0] ?? spec.selectDefault)
     case 'tristate':
       return value === '' || value === false || value === true
         ? value === ''
@@ -73,7 +77,12 @@ export function collectValue(spec: FieldSpec, state: ControlState, obj: Record<s
       break
     }
     case 'select': {
-      if (state !== '') setPath(obj, key, state)
+      if (
+        state !== '' &&
+        (spec.selectDefault === undefined || spec.options?.some(([option]) => option === state))
+      ) {
+        setPath(obj, key, state)
+      }
       break
     }
     case 'list-text': {

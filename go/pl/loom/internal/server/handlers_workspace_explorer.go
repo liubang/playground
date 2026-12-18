@@ -35,7 +35,6 @@ import (
 	"time"
 
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
-	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/workspace"
 )
 
@@ -819,57 +818,4 @@ func (s *Server) handleSearchWorkspaceFiles(w http.ResponseWriter, r *http.Reque
 		"matches":   matches,
 		"truncated": truncated,
 	})
-}
-
-// --- approval mode quick switch (composer picker) ---
-
-// handleGetWorkspaceApprovalMode serves GET /v1/workspaces/{id}/approval-mode:
-// the effective mode (live override or configured default). Reloaded pages
-// read this instead of the config file, so they never misreport a live
-// override set earlier in the process.
-func (s *Server) handleGetWorkspaceApprovalMode(w http.ResponseWriter, r *http.Request) {
-	id, err := parseWorkspaceIDParam(r.PathValue("id"))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	mode, err := s.svc.WorkspaceApprovalMode(r.Context(), id)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"mode": mode})
-}
-
-type setWorkspaceApprovalModeRequest struct {
-	Mode string `json:"mode"`
-}
-
-// handleSetWorkspaceApprovalMode serves POST /v1/workspaces/{id}/approval-mode.
-// The override applies to the workspace's live bootstrap (subsequent turns;
-// a turn already constructed keeps its captured policy) and is intentionally
-// NOT persisted — a config reload or process restart falls back to the
-// configured approval.mode.
-func (s *Server) handleSetWorkspaceApprovalMode(w http.ResponseWriter, r *http.Request) {
-	id, err := parseWorkspaceIDParam(r.PathValue("id"))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	var req setWorkspaceApprovalModeRequest
-	if err := decodeBody(w, r, &req); err != nil {
-		writeError(w, err)
-		return
-	}
-	mode, err := permission.ParseApprovalMode(strings.TrimSpace(req.Mode))
-	if err != nil {
-		writeError(w, invalidInput("invalid approval mode"))
-		return
-	}
-	if err := s.svc.SetWorkspaceApprovalMode(r.Context(), id, mode); err != nil {
-		writeError(w, err)
-		return
-	}
-	s.auditf("workspace.approval_mode", domain.SessionID{}, "workspace_id", id.String(), "mode", string(mode))
-	writeJSON(w, http.StatusOK, map[string]any{"mode": string(mode)})
 }

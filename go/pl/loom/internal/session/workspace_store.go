@@ -21,6 +21,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
@@ -201,10 +202,13 @@ func (s *SQLiteStore) SessionWorkspace(ctx context.Context, sessionID domain.Ses
 	err := s.db.QueryRowContext(ctx,
 		"SELECT workspace_id FROM sessions WHERE session_id = ?", sessionID.String()).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return domain.WorkspaceID{}, domain.NewError(domain.ErrUnavailable, "session not found")
+		return domain.WorkspaceID{}, domain.NewError(domain.ErrUnavailable, "session not found", domain.WithCause(os.ErrNotExist))
 	}
 	if err != nil {
 		return domain.WorkspaceID{}, storeError("load session workspace", err)
+	}
+	if raw == "" {
+		return domain.WorkspaceID{}, nil
 	}
 	return domain.ParseWorkspaceID(raw)
 }

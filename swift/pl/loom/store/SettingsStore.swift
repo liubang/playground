@@ -119,8 +119,6 @@ final class SettingsStore {
     private(set) var skillsLoaded = false
     private(set) var skillsError: String?
     private(set) var mcpStatus: [McpServerStatus] = []
-    private(set) var rulePacks: [RulePack]?
-    private(set) var rulePacksError: String?
     private(set) var environment: EnvironmentReport?
     private(set) var environmentError: String?
 
@@ -602,11 +600,12 @@ final class SettingsStore {
         let renames = detectProviderRenames(old: old, new: new)
         guard !renames.isEmpty else { return [] }
         var touched: [String] = []
-        if let def = draft.globals[defaultModelField.key]?.textValue, !def.isEmpty {
-            let updated = cascadeModelRef(def, renames: renames)
-            if updated != def {
-                draft.globals[defaultModelField.key] = .text(updated)
-                touched.append("默认模型")
+        for field in [defaultModelField, reviewModelField] {
+            guard let ref = draft.globals[field.key]?.textValue else { continue }
+            let updated = cascadeModelRef(ref, renames: renames)
+            if updated != ref {
+                draft.globals[field.key] = .text(updated)
+                touched.append(field.label ?? field.key)
             }
         }
         if let imageProvider = draft.globals["image.provider"]?.textValue,
@@ -872,43 +871,6 @@ final class SettingsStore {
         } catch {
             showMsg("重新连接失败：\(error.localizedDescription)", isError: true)
             ToastCenter.shared.post("重新连接失败：\(error.localizedDescription)")
-        }
-    }
-
-    /// force: the user clicked the refresh button — the result count
-    /// is toasted (WebUI RulePacks force load).
-    func loadRulePacks(force: Bool = false) async {
-        rulePacksError = nil
-        do {
-            let packs = try await api.listRulePacks()
-            rulePacks = packs
-            if force {
-                ToastCenter.shared.post("共 \(packs.count) 个规则包", info: true)
-            }
-        } catch {
-            rulePacksError = error.localizedDescription
-            showMsg("规则包加载失败：\(error.localizedDescription)", isError: true)
-            if force {
-                ToastCenter.shared.post("规则包加载失败：\(error.localizedDescription)")
-            }
-        }
-    }
-
-    func installRulePack(_ id: String, name: String, install: Bool) async {
-        do {
-            if install {
-                try await api.installRulePack(id)
-            } else {
-                try await api.uninstallRulePack(id)
-            }
-            ToastCenter.shared.post(
-                install ? "已启用 \(name)（立即生效）" : "已停用 \(name)（立即生效）",
-                info: true,
-            )
-            await loadRulePacks()
-        } catch {
-            showMsg("规则包操作失败：\(error.localizedDescription)", isError: true)
-            ToastCenter.shared.post((install ? "启用失败：" : "停用失败：") + error.localizedDescription)
         }
     }
 

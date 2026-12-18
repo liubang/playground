@@ -573,6 +573,18 @@ private struct StatusPill: View {
 // MARK: - Transcript (with the WebUI's edge scroll-fades)
 
 private struct TranscriptView: View {
+    /// The same ID can move from the fallback tool to the draft or saved row.
+    private struct ApprovalAnchor: Equatable {
+        enum Placement: Equatable {
+            case message(String)
+            case draft
+            case fallback
+        }
+
+        let id: String
+        let placement: Placement
+    }
+
     let store: SessionStore
     @Binding var locateRequest: LocateRequest?
     var isReading: Bool
@@ -585,15 +597,28 @@ private struct TranscriptView: View {
         !archived && !store.readOnly
     }
 
-    private var pendingAnchor: String? {
+    private var pendingApprovalAnchor: ApprovalAnchor? {
+        guard canInteract, let approval = store.pendingApprovals.first else { return nil }
+        let placement: ApprovalAnchor.Placement = if let rowId = store.transcript.pendingApprovalRows[approval.approvalId] {
+            .message(rowId)
+        } else if store.draft?.toolModels[approval.callId]?.approvals.pending.contains(approval) == true {
+            .draft
+        } else {
+            .fallback
+        }
+        return ApprovalAnchor(id: approval.scrollId, placement: placement)
+    }
+
+    private var approvalActions: ToolApprovalActions? {
         guard canInteract else { return nil }
-        if let approval = store.pendingApprovals.first {
-            return "approval-\(approval.approvalId)"
-        }
-        if let question = store.pendingQuestions.first {
-            return "question-\(question.id)"
-        }
-        return nil
+        return ToolApprovalActions(
+            shortcutsEnabled: isReading && !editorFocused && store.pendingRequestCount == 1
+                && ConfirmCenter.shared.current == nil,
+            resolvingIds: store.resolvingApprovalIds,
+            resolve: { request, decision in
+                Task { await store.resolveApproval(request, decision: decision) }
+            },
+        )
     }
 
     /// Tracks the bottom sentinel's visibility: scrolling up reveals
@@ -606,6 +631,9 @@ private struct TranscriptView: View {
     /// background sizing semantics that differ across macOS
     /// releases. Global frames have no such ambiguity.
     @State private var awayFromBottom = false
+    /// An inline approval may move a following reader away from the bottom.
+    /// Keep following the pending approvals (then the tail) until they scroll.
+    @State private var approvalScroll: TranscriptScrollRequest?
     @State private var observesProcessInput = false
     @State private var toolRevealRequest: ToolRevealRequest?
     @State private var locateSequence: UInt64 = 0
@@ -619,6 +647,13 @@ private struct TranscriptView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let bottomId = "transcript-bottom"
+
+    private var followingApproval: Bool {
+        if case .approval? = approvalScroll?.target {
+            return true
+        }
+        return false
+    }
 
     /// At rest the sentinel's top sits just inside the viewport's
     /// bottom edge; requiring it to pass 8pt BEYOND means only a
@@ -694,26 +729,8 @@ private struct TranscriptView: View {
                         closingReview(review)
                     }
 
-                    // Pending requests render IN the flow at the
-                    // transcript tail: the agent is parked waiting for
-                    // the answer, so nothing can arrive after them
-                    // (WebUI addApprovalCard/addQuestionCard append to
-                    // the block stream). Docking them above the
-                    // composer severed the question from the
-                    // conversation it belongs to.
+                    // Standalone questions stay at the turn's waiting point.
                     if canInteract {
-                        ForEach(store.pendingApprovals, id: \.approvalId) { approval in
-                            ApprovalCard(
-                                approval: approval,
-                                shortcutsEnabled: isReading && !editorFocused && store.pendingRequestCount == 1
-                                    && ConfirmCenter.shared.current == nil,
-                            ) { decision, always, trust in
-                                Task {
-                                    await store.resolveApproval(approval, decision: decision, always: always, trust: trust)
-                                }
-                            }
-                            .id("approval-\(approval.approvalId)")
-                        }
                         ForEach(store.pendingQuestions, id: \.id) { question in
                             QuestionCard(question: question) { selected, custom, skipped in
                                 Task {
@@ -737,12 +754,14 @@ private struct TranscriptView: View {
                         )
                     }
 
-                    // Bottom sentinel: its global (window) frame
-                    // drives the jump button's visibility (see
-                    // awayFromBottom).
+                    // Include the bottom inset in the scroll target; otherwise
+                    // jumping here leaves the viewport short of the actual tail.
+                    // Its global frame also drives the jump button's visibility.
                     Color.clear
                         .frame(height: 1)
+                        .padding(.bottom, 12)
                         .id(Self.bottomId)
+                        .modifier(TranscriptScrollTarget(target: .bottom))
                         .onGeometryChange(for: CGRect.self) { proxy in
                             proxy.frame(in: .global)
                         } action: { frame in
@@ -751,8 +770,8 @@ private struct TranscriptView: View {
                         }
                 }
                 .padding(.top, 24)
-                .padding(.bottom, 12)
                 .conversationColumn(gutter: gutter)
+                .environment(\.transcriptScrollRequest, approvalScroll)
             }
             // Pins the view to the latest content, including while a turn
             // streams — but releases as soon as the user scrolls up, unlike
@@ -762,18 +781,26 @@ private struct TranscriptView: View {
             .defaultScrollAnchor(.bottom)
             .modifier(ProcessReadingIntent {
                 // Explicit wheel/trackpad input, not a changing layout sentinel.
+                stopFollowingApproval()
                 store.holdCurrentProcessOpen()
             })
             .background {
-                ProcessInputObserver(enabled: isReading && observesProcessInput) {
+                ProcessInputObserver(enabled: isReading && observesProcessInput) { scrolled in
+                    // A wheel event also covers macOS 14, which has no scroll phases.
+                    if scrolled {
+                        stopFollowingApproval()
+                    }
                     store.holdCurrentProcessOpen()
                 }
             }
             .onChange(of: isReading) { _, reading in
-                if !reading {
-                    store.holdCurrentProcessOpen()
-                }
                 updateAwayFromBottom()
+                if !reading {
+                    stopFollowingApproval()
+                    store.holdCurrentProcessOpen()
+                } else if !awayFromBottom, pendingApprovalAnchor != nil {
+                    revealLatest(proxy: proxy)
+                }
             }
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
@@ -851,8 +878,19 @@ private struct TranscriptView: View {
                 }
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: awayFromBottom)
+            .onChange(of: pendingApprovalAnchor, initial: true) { _, approval in
+                guard isReading, canInteract else {
+                    stopFollowingApproval()
+                    return
+                }
+                // The bottom anchor follows content size, not a card that
+                // appeared higher in the transcript or moved into a saved row.
+                if followingApproval || (approval != nil && !awayFromBottom) {
+                    revealLatest(proxy: proxy)
+                }
+            }
             .onChange(of: reviewRequest) { _, _ in
-                guard isReading, pendingAnchor != nil else { return }
+                guard isReading, pendingCount > 0 else { return }
                 revealLatest(proxy: proxy)
             }
             .onChange(of: locateRequest) { _, request in
@@ -861,6 +899,7 @@ private struct TranscriptView: View {
                 locate(request, proxy: proxy)
             }
             .onChange(of: store.sessionId) { _, _ in
+                stopFollowingApproval()
                 locateTask?.cancel()
                 locateTask = nil
                 toolRevealRequest = nil
@@ -870,6 +909,7 @@ private struct TranscriptView: View {
             }
             .onDisappear {
                 observesProcessInput = false
+                stopFollowingApproval()
                 store.holdCurrentProcessOpen()
                 store.setTranscriptFollowingBottom(false)
                 locateTask?.cancel()
@@ -884,6 +924,7 @@ private struct TranscriptView: View {
         case let .process(runId, expanded):
             ProcessDisclosure(
                 expanded: expanded, summary: store.transcript.processSummaries[runId],
+                keepsOpenForApproval: store.transcript.pendingApprovalRuns.contains(runId),
                 toggle: {
                     let previousCount = store.projectedRows.count
                     store.setProcessExpanded(runId: runId, expanded: !expanded)
@@ -904,6 +945,7 @@ private struct TranscriptView: View {
                     if let callId {
                         locate(.tool(runId: run, callId: callId), proxy: proxy)
                     } else {
+                        stopFollowingApproval()
                         store.setProcessExpanded(runId: run, expanded: true)
                         scrollToRow(model.source.message.id, proxy: proxy)
                     }
@@ -923,6 +965,7 @@ private struct TranscriptView: View {
             artifactLoader: { await store.artifactData($0) },
             hidesInterruptedStatus: store.turnFeedback != nil && !store.isBusy && id == store.transcript.rows.last?.id,
             toolRevealRequest: toolRevealRequest?.rowId == id ? toolRevealRequest : nil,
+            approvalActions: store.transcript.pendingApprovalRows.values.contains(id) ? approvalActions : nil,
         )
         .equatable()
         .id("chat-row-\(id)")
@@ -943,14 +986,23 @@ private struct TranscriptView: View {
     }
 
     @ViewBuilder private var liveTranscriptTail: some View {
-        ForEach(store.visibleResolvedReceipts) { receipt in
-            ResolvedReceiptView(receipt: receipt)
+        ForEach(store.visibleQuestionReceipts) { receipt in
+            Text(receipt.skipped ? "Question skipped" : (receipt.summary ?? "Question answered"))
+                .font(.system(size: Theme.textMd))
+                .italic()
+                .foregroundStyle(Theme.muted)
+                .padding(.leading, 16)
         }
         if let draft = store.draft {
             DraftView(
                 draft: draft, showsProcess: store.showsLiveProcess,
-                artifactLoader: { await store.artifactData($0) },
+                artifactLoader: { await store.artifactData($0) }, approvalActions: approvalActions,
             )
+        }
+        if let approvalActions {
+            ForEach(store.unmatchedApprovalTools, id: \.approvals.pending.first?.approvalId) { tool in
+                ToolBlock(model: tool, approvalActions: approvalActions)
+            }
         }
     }
 
@@ -979,22 +1031,34 @@ private struct TranscriptView: View {
     }
 
     private func revealLatest(proxy: ScrollViewProxy) {
-        locateTask?.cancel()
-        if let pendingAnchor {
-            // Show the request's context first, not only the buttons at the tail.
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                proxy.scrollTo(pendingAnchor, anchor: .top)
+        if let approval = pendingApprovalAnchor {
+            locateTask?.cancel()
+            if case let .message(rowId) = approval.placement {
+                materializeRow(rowId)
             }
+            approvalScroll = TranscriptScrollRequest(target: .approval(approval.id))
+        } else if canInteract, let question = store.pendingQuestions.first {
+            stopFollowingApproval()
+            scrollTo("question-\(question.id)", anchor: .top, proxy: proxy)
+        } else if followingApproval {
+            approvalScroll = TranscriptScrollRequest(target: .bottom)
         } else {
+            stopFollowingApproval()
+            locateTask?.cancel()
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                 proxy.scrollTo(Self.bottomId, anchor: .bottom)
             }
         }
     }
 
+    private func stopFollowingApproval() {
+        guard approvalScroll != nil else { return }
+        approvalScroll = nil
+    }
+
     /// The jump-to-bottom button: a plain arrow at rest, but a tinted
-    /// "N ↓" capsule while unresolved requests wait at the tail —
-    /// off-screen pending cards are the one thing a scrolled-up
+    /// "N ↓" capsule while requests are waiting — off-screen
+    /// pending controls are the one thing a scrolled-up
     /// reader must not miss. A waiting approval escalates the tint to
     /// warning, mirroring the two cards' accents.
     @ViewBuilder private var jumpButtonLabel: some View {
@@ -1054,6 +1118,7 @@ private struct TranscriptView: View {
     ///    no longer at the bottom. (The WebUI's jump.ts polls for up
     ///    to 4s for the same class of race.)
     private func locate(_ request: LocateRequest, proxy: ScrollViewProxy) {
+        stopFollowingApproval()
         let callId: String?
         let runId: String?
         let fallbackTurn: Int?
@@ -1082,13 +1147,17 @@ private struct TranscriptView: View {
         }
     }
 
-    private func scrollToRow(
-        _ rowId: String, targetId: String? = nil, anchor: UnitPoint = .center, proxy: ScrollViewProxy,
-    ) {
+    private func materializeRow(_ rowId: String) {
         let rows = store.projectedRows
         if backfilling, let index = rows.firstIndex(where: { $0.id == rowId }) {
             tailWindow = max(tailWindow, rows.count - index)
         }
+    }
+
+    private func scrollToRow(
+        _ rowId: String, targetId: String? = nil, anchor: UnitPoint = .center, proxy: ScrollViewProxy,
+    ) {
+        materializeRow(rowId)
         let rowAnchor = "chat-row-\(rowId)"
         scrollTo(targetId ?? rowAnchor, first: rowAnchor, anchor: anchor, proxy: proxy)
     }
@@ -1122,9 +1191,103 @@ private struct TranscriptView: View {
     }
 }
 
+private struct TranscriptScrollRequest: Equatable {
+    let target: TranscriptScrollTarget.Target
+    let revision = UUID()
+}
+
+private extension EnvironmentValues {
+    @Entry var transcriptScrollRequest: TranscriptScrollRequest? = nil
+}
+
+/// Reveals the actual laid-out card (or tail). An approval can be nested
+/// inside a newly materialized history row, where ScrollViewProxy may not
+/// yet resolve its ID or the bottom anchor may overwrite the scroll.
+struct TranscriptScrollTarget: ViewModifier {
+    enum Target: Equatable {
+        case approval(String)
+        case bottom
+    }
+
+    let target: Target
+    @Environment(\.transcriptScrollRequest) private var request
+
+    func body(content: Content) -> some View {
+        content.background {
+            if let request, request.target == target {
+                TranscriptScrollMarker(target: target)
+                    .id(request.revision)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+private struct TranscriptScrollMarker: NSViewRepresentable {
+    let target: TranscriptScrollTarget.Target
+
+    func makeNSView(context _: Context) -> TranscriptScrollMarkerView {
+        let view = TranscriptScrollMarkerView()
+        if case let .approval(id) = target {
+            view.identifier = NSUserInterfaceItemIdentifier(id)
+        }
+        return view
+    }
+
+    func updateNSView(_: TranscriptScrollMarkerView, context _: Context) {}
+
+    static func dismantleNSView(_ view: TranscriptScrollMarkerView, coordinator _: ()) {
+        view.cancelReveal()
+    }
+}
+
+private final class TranscriptScrollMarkerView: NSView {
+    private var needsReveal = true
+    private var revealTask: Task<Void, Never>?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        scheduleReveal()
+    }
+
+    override func layout() {
+        super.layout()
+        scheduleReveal()
+    }
+
+    func cancelReveal() {
+        needsReveal = false
+        revealTask?.cancel()
+    }
+
+    private func scheduleReveal() {
+        guard needsReveal, window != nil, revealTask == nil else { return }
+        // Run after the layout pass, including the activity dock resizing the viewport.
+        revealTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { revealTask = nil }
+            guard !Task.isCancelled, window != nil, !bounds.isEmpty,
+                  let clipView = enclosingScrollView?.contentView, clipView.bounds.height > 0
+            else { return }
+
+            // For a card taller than the viewport, start at its title instead
+            // of scrolling directly to the decision buttons.
+            var target = bounds
+            target.size.height = min(target.height, clipView.bounds.height)
+            if !isFlipped {
+                target.origin.y = bounds.maxY - target.height
+            }
+            needsReveal = false
+            scrollToVisible(target)
+        }
+    }
+}
+
 private struct ProcessDisclosure: View {
     let expanded: Bool
     let summary: ProcessSummary?
+    let keepsOpenForApproval: Bool
     let toggle: () -> Void
     let onLocate: (String) -> Void
     @State private var hovered = false
@@ -1150,7 +1313,9 @@ private struct ProcessDisclosure: View {
             .buttonStyle(.plain)
             .focused($focused)
             .onHover { hovered = $0 }
-            .help(expanded ? "Hide this turn's process" : "Show this turn's process")
+            .disabled(keepsOpenForApproval)
+            .help(keepsOpenForApproval ? "An approval is waiting in this process" :
+                (expanded ? "Hide this turn's process" : "Show this turn's process"))
             .accessibilityLabel("Process: \(summary?.label ?? "Processing details")")
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
 
@@ -1204,7 +1369,7 @@ private struct ProcessDisclosure: View {
 @MainActor
 private struct ProcessInputObserver: NSViewRepresentable {
     let enabled: Bool
-    let interact: @MainActor () -> Void
+    let interact: @MainActor (_ scrolled: Bool) -> Void
 
     func makeNSView(context _: Context) -> ProcessInputEventView {
         let view = ProcessInputEventView()
@@ -1225,7 +1390,7 @@ private struct ProcessInputObserver: NSViewRepresentable {
 private final class ProcessInputEventView: NSView {
     private var monitor: Any?
     private var enabled = false
-    private var interact: (@MainActor () -> Void)?
+    private var interact: (@MainActor (Bool) -> Void)?
 
     override var acceptsFirstResponder: Bool {
         false
@@ -1235,7 +1400,7 @@ private final class ProcessInputEventView: NSView {
         nil
     }
 
-    func update(enabled: Bool, interact: (@MainActor () -> Void)?) {
+    func update(enabled: Bool, interact: (@MainActor (Bool) -> Void)?) {
         self.enabled = enabled
         self.interact = enabled ? interact : nil
         updateMonitor()
@@ -1255,7 +1420,8 @@ private final class ProcessInputEventView: NSView {
             return
         }
         guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+        let events: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]
+        monitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
             // AppKit delivers local monitors synchronously on the main thread;
             // do not defer the hold until after text selection has started.
             MainActor.assumeIsolated {
@@ -1271,7 +1437,7 @@ private final class ProcessInputEventView: NSView {
         // Keyboard selection can use a field editor outside this NSView's
         // ancestry. Conservatively protect the whole same window for keyDown.
         guard event.type == .keyDown || bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
-        interact?()
+        interact?(event.type == .scrollWheel)
     }
 }
 
@@ -1348,37 +1514,6 @@ private struct TurnStatusView: View {
             return true
         }
         return false
-    }
-}
-
-/// A resolved pending card's folded one-line record: the WebUI's
-/// .resolved block (✓/✗ + bold Allowed/Denied + actor) and its
-/// question notice (muted italic), both padded like the WebUI's
-/// notice rows.
-private struct ResolvedReceiptView: View {
-    let receipt: ResolvedReceipt
-
-    var body: some View {
-        Group {
-            switch receipt.kind {
-            case let .approval(allowed, actor):
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: allowed ? "checkmark" : "xmark")
-                        .font(.system(size: Theme.textSm, weight: .bold))
-                        .foregroundStyle(allowed ? Theme.successText : Theme.errorText)
-                    Text(allowed ? "Allowed " : "Denied ").fontWeight(.bold)
-                        + Text("approval · \(actor)")
-                }
-                .foregroundStyle(Theme.muted)
-                .accessibilityElement(children: .combine)
-            case let .question(skipped, summary):
-                Text(skipped ? "Question skipped" : (summary ?? "Question answered"))
-                    .italic()
-                    .foregroundStyle(Theme.muted)
-            }
-        }
-        .font(.system(size: Theme.textMd))
-        .padding(.leading, 16)
     }
 }
 

@@ -100,6 +100,8 @@ func mapError(err error) *statusError {
 		return &statusError{status: http.StatusConflict, code: "prompt_queue_full", message: err.Error()}
 	case errors.Is(err, app.ErrStopTurnChanged):
 		return &statusError{status: http.StatusConflict, code: "turn_changed", message: err.Error()}
+	case errors.Is(err, app.ErrApprovalBindingMismatch):
+		return &statusError{status: http.StatusConflict, code: "binding_mismatch", message: err.Error()}
 	case errors.Is(err, app.ErrTracingDisabled):
 		return &statusError{status: http.StatusServiceUnavailable, code: "tracing_disabled", message: err.Error()}
 	case errors.Is(err, app.ErrFeedbackTargetUnknown):
@@ -129,6 +131,8 @@ func mapError(err error) *statusError {
 				return &statusError{status: http.StatusNotFound, code: "not_found", message: msg}
 			}
 			return &statusError{status: http.StatusServiceUnavailable, code: "unavailable", message: msg}
+		case domain.ErrPermission:
+			return &statusError{status: http.StatusForbidden, code: "permission", message: msg}
 		case domain.ErrConflict:
 			return &statusError{status: http.StatusConflict, code: "conflict", message: msg}
 		case domain.ErrSessionArchived:
@@ -143,9 +147,12 @@ func mapError(err error) *statusError {
 		strings.Contains(msg, "cannot create new session in state"),
 		strings.Contains(msg, "not awaiting approval in state"):
 		return &statusError{status: http.StatusConflict, code: "not_idle", message: msg}
-	case strings.Contains(msg, "approval binding does not match"),
-		strings.Contains(msg, "unknown or already resolved question"):
+	case strings.Contains(msg, "unknown or already resolved question"):
 		return &statusError{status: http.StatusConflict, code: "binding_mismatch", message: msg}
+	case strings.Contains(msg, "full access"), strings.Contains(msg, "isolation"):
+		return &statusError{status: http.StatusForbidden, code: "permission", message: msg}
+	case strings.Contains(msg, "session is busy"), strings.Contains(msg, "cannot change approval mode"):
+		return &statusError{status: http.StatusConflict, code: "conflict", message: msg}
 	case strings.Contains(msg, "session not found"),
 		strings.Contains(msg, "no checkpoint"),
 		strings.Contains(msg, "no active session"):

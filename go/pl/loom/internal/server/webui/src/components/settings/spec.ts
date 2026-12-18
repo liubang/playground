@@ -26,6 +26,7 @@ export interface FieldSpec {
   ph?: string
   type?: FieldType
   options?: [string, string][]
+  selectDefault?: string // use this option when unset; only listed options can be saved
   optionHints?: Record<string, string>
   step?: number
   rows?: number
@@ -368,60 +369,38 @@ export const TABS: TabSpec[] = [
     icon: 'lock',
     sections: [
       [
-        '审批基线',
+        '审批',
         [
           {
             key: 'approval.mode',
-            label: '审批模式',
+            label: '默认审批模式',
             type: 'select',
-            // Option labels lead with the composer's friendly names
-            // (standard/dev/auto) so the settings page and the session
-            // page call the same mode by the same name; the config value
-            // stays visible in parentheses only for the default entry.
+            selectDefault: 'request-approval',
             options: [
-              ['', '默认（standard）'],
-              ['on-request', 'standard · 沙箱内/工作区内免审批'],
-              ['danger-only', 'dev · 仅危险操作弹审批'],
-              ['never', 'auto · 无人值守'],
+              ['request-approval', 'Request approval（默认）'],
+              ['auto-review', 'Approve for me'],
             ],
-            hint: '无规则/记忆命中时的决策策略',
             optionHints: {
-              '': 'standard（默认，配置值 on-request）：沙箱内命令、工作区内读写免审批；出沙箱提权/越界写入/外网/危险信号弹审批',
-              'on-request':
-                'standard：沙箱内命令、工作区内读写免审批；出沙箱提权/越界写入/外网/危险信号弹审批',
-              'danger-only':
-                'dev：仅明确危险的操作弹审批：危险站点黑名单、危险模式（curl|sh、凭证/启动文件写入等）、破坏性与共享状态后果（rm 关键目标、git push 等）；开发命令、正常站点与接口调用、出沙箱提权均自动放行',
-              never:
-                'auto（无人值守）：沙箱内放行，提权、越界写入与破坏性/共享状态操作直接拒绝，永不阻塞等待审批',
+              'request-approval': '需要审批的工具调用会询问你。Full access 只能在会话中单独开启。',
+              'auto-review': '需要审批的工具调用由审查模型决定，不弹出人工审批卡片。',
             },
           },
           {
-            key: 'approval.trust_user_urls',
-            label: '信任用户提供的 URL',
-            type: 'tristate',
-            def: '开',
-            hint: '自动放行用户在对话中提到的站点（web_fetch、浏览器导航）；规则层的 deny 仍然优先',
+            key: 'approval.review_model',
+            label: '自动审查模型',
+            ph: 'provider/model',
+            hint: '可选，留空由服务端选择审查模型。',
           },
         ],
       ],
       [
-        '规则层',
+        '沙箱隔离',
         [
-          { key: 'rules.enabled', label: '启用规则', type: 'tristate' },
-          { key: 'rules.builtin', label: '内置只读命令集', type: 'tristate' },
-          { key: 'rules.project', label: '项目层规则', type: 'tristate' },
           {
-            key: 'rules.project_allow',
-            label: '项目层允许 allow 规则',
-            type: 'tristate',
-            def: '关',
-            hint: '不可信仓库只能收紧、不能放宽',
-          },
-          {
-            key: 'rules.persist_remembered',
-            label: '持久化「始终允许」',
-            type: 'tristate',
-            hint: '写入用户层规则文件供后续会话继承',
+            key: 'sandbox.require_isolation',
+            label: '强制沙箱隔离',
+            type: 'bool',
+            hint: '开启后禁止使用 Full access，也禁止单次工具调用退出沙箱。',
           },
         ],
       ],
@@ -436,14 +415,14 @@ export const TABS: TabSpec[] = [
             type: 'select',
             options: [
               ['', '默认（off）'],
-              ['off', 'off · 逐次审批联网'],
+              ['off', 'off · 按需申请联网'],
               ['proxy', 'proxy · 代理过滤 + 连接日志'],
               ['full', 'full · 不限制'],
             ],
             hint: '沙箱内命令的出站网络策略；改动需重启 loom 生效',
             optionHints: {
-              '': 'off（默认）：出站与 DNS 默认拒绝，命令可声明 needs_network 经轻量审批后在沙箱内联网',
-              off: '出站与 DNS 默认拒绝，命令可声明 needs_network 经轻量审批后在沙箱内联网',
+              '': 'off（默认）：出站与 DNS 默认拒绝，命令可声明 needs_network 并按当前审批模式在沙箱内申请联网',
+              off: '出站与 DNS 默认拒绝，命令可声明 needs_network 并按当前审批模式在沙箱内申请联网',
               proxy:
                 '出站一律经由 loom egress 代理：按域名规则过滤并逐条记录连接日志，沙箱内直连保持拒绝',
               full: '直接放行全部出站：无过滤、无连接日志，可见性最弱',

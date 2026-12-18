@@ -25,7 +25,6 @@ import (
 
 	"github.com/liubang/playground/go/pl/loom/internal/app"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
-	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
 )
 
@@ -169,12 +168,12 @@ func (c *inprocClient) WithdrawQueuedPrompt(ctx context.Context, promptID domain
 	return c.service.WithdrawQueuedPrompt(ctx, h.ID, promptID)
 }
 
-func (c *inprocClient) ResolveApproval(ctx context.Context, binding ApprovalBinding, decision domain.Decision, hint *ApprovalRuleHint) (string, error) {
+func (c *inprocClient) ResolveApproval(ctx context.Context, binding ApprovalBinding, decision domain.Decision) error {
 	h, err := c.bound()
 	if err != nil {
-		return "", err
+		return err
 	}
-	return c.service.ResolveApproval(ctx, h.ID, binding, decision, hint, "")
+	return c.service.ResolveApproval(ctx, h.ID, binding, decision, "")
 }
 
 func (c *inprocClient) AnswerQuestion(ctx context.Context, id domain.EventID, answer domain.QuestionAnswer) (AnswerQuestionResult, error) {
@@ -215,6 +214,22 @@ func (c *inprocClient) SubscribeEvents(ctx context.Context, afterSeq uint64) (<-
 // process-level preference for future sessions — bypassing it (calling
 // the controller directly) silently made TUI switches non-persistent
 // while the HTTP frontends persisted.
+func (c *inprocClient) ApprovalMode(ctx context.Context) (ApprovalSettings, error) {
+	h, err := c.bound()
+	if err != nil {
+		return ApprovalSettings{}, err
+	}
+	return c.service.ApprovalMode(ctx, h.ID)
+}
+
+func (c *inprocClient) SetApprovalMode(ctx context.Context, mode string, confirmFullAccess bool) (ApprovalSettings, error) {
+	h, err := c.bound()
+	if err != nil {
+		return ApprovalSettings{}, err
+	}
+	return c.service.SetApprovalMode(ctx, h.ID, mode, confirmFullAccess)
+}
+
 func (c *inprocClient) SetModel(ctx context.Context, ref string) (SetModelResult, error) {
 	h, err := c.bound()
 	if err != nil {
@@ -317,20 +332,4 @@ func (c *inprocClient) ToolchainEnvironment(ctx context.Context) (*ToolchainRepo
 		return nil, err
 	}
 	return h.Controller.ToolchainEnvironment(ctx)
-}
-
-func (c *inprocClient) ListPackages(ctx context.Context) ([]permission.Package, error) {
-	h, err := c.bound()
-	if err != nil {
-		return nil, err
-	}
-	return h.Controller.ListPackages(ctx)
-}
-
-func (c *inprocClient) ForgetPackage(ctx context.Context, bind permission.Binding) error {
-	h, err := c.bound()
-	if err != nil {
-		return err
-	}
-	return h.Controller.ForgetPackage(ctx, bind)
 }

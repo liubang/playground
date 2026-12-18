@@ -20,7 +20,10 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
+	"sync"
 
 	"github.com/liubang/playground/go/pl/loom/internal/config"
 	"github.com/liubang/playground/go/pl/loom/internal/mcp"
@@ -52,25 +55,8 @@ func classifyConfigChanges(prev, next *config.ResolvedConfig) ConfigApplyReport 
 		return r
 	}
 	// Actively re-applied below (ApplyConfig).
-	if prev.Approval.Mode != next.Approval.Mode {
-		r.Immediate = append(r.Immediate, "approval.mode")
-	}
-	if prev.Approval.TrustUserURLs != next.Approval.TrustUserURLs {
-		r.Immediate = append(r.Immediate, "approval.trust_user_urls")
-	}
 	if !reflect.DeepEqual(prev.Tools.PathExtra, next.Tools.PathExtra) {
 		r.Immediate = append(r.Immediate, "tools.path_extra")
-	}
-	// The remembered-store switch opens/closes a process-level store;
-	// the other rule toggles ride ReloadPolicy.
-	if prev.Rules.PersistRemembered != next.Rules.PersistRemembered {
-		r.Restart = append(r.Restart, "rules.persist_remembered")
-	}
-	if prev.Rules.Enabled != next.Rules.Enabled ||
-		prev.Rules.Builtin != next.Rules.Builtin ||
-		prev.Rules.Project != next.Rules.Project ||
-		prev.Rules.ProjectAllow != next.Rules.ProjectAllow {
-		r.Immediate = append(r.Immediate, "rules")
 	}
 	if !reflect.DeepEqual(prev.MCP.Servers, next.MCP.Servers) {
 		r.Immediate = append(r.Immediate, "mcp_servers")
@@ -78,7 +64,19 @@ func classifyConfigChanges(prev, next *config.ResolvedConfig) ConfigApplyReport 
 	if prev.Prompt != next.Prompt {
 		r.Immediate = append(r.Immediate, "prompt")
 	}
-	// Read fresh at every turn construction.
+	// The default mode applies only to sessions without a local override.
+	// A tighter policy also revokes grants made under the previous mode.
+	if !reflect.DeepEqual(prev.Approval, next.Approval) {
+		r.NextTurn = append(r.NextTurn, "approval")
+	}
+	if prev.Sandbox.RequireIsolation != next.Sandbox.RequireIsolation {
+		r.Immediate = append(r.Immediate, "sandbox.require_isolation")
+	}
+	if prev.Sandbox.Network != next.Sandbox.Network ||
+		prev.Sandbox.ProxyUnmatchedAllow != next.Sandbox.ProxyUnmatchedAllow ||
+		prev.Sandbox.ProxyDenyPrivate != next.Sandbox.ProxyDenyPrivate {
+		r.Restart = append(r.Restart, "sandbox network")
+	}
 	if prev.Default != next.Default {
 		r.NextTurn = append(r.NextTurn, "default")
 	}
@@ -194,9 +192,9 @@ func classifyConfigChanges(prev, next *config.ResolvedConfig) ConfigApplyReport 
 
 // ApplyConfig hot-applies a freshly loaded configuration: the resolved
 // pointer is swapped (next-turn sections take effect by themselves), then
-// the immediate sections are actively re-applied — policy chains rebuilt,
-// MCP servers reconciled and re-registered per workspace, prompt builders
-// reassembled. The returned report classifies every changed section.
+// the immediate sections are actively re-applied — tighter permissions
+// revoke grants, MCP servers reconcile, and prompt builders are reassembled.
+// The returned report classifies every changed section.
 func (s *SessionService) ApplyConfig(ctx context.Context, next *config.ResolvedConfig) ConfigApplyReport {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
@@ -204,6 +202,17 @@ func (s *SessionService) ApplyConfig(ctx context.Context, next *config.ResolvedC
 	report := classifyConfigChanges(prev, next)
 
 	s.proc.SwapResolved(next)
+	if (next.Sandbox.RequireIsolation && (prev == nil || !prev.Sandbox.RequireIsolation)) ||
+		moreRestrictiveApprovalMode(defaultApprovalMode(prev), defaultApprovalMode(next)) {
+		s.mu.Lock()
+		handles := slices.Collect(maps.Values(s.sessions))
+		s.mu.Unlock()
+		var revoked sync.WaitGroup
+		for _, h := range handles {
+			revoked.Go(func() { h.Controller.tightenApprovalConfig(prev, next) })
+		}
+		revoked.Wait()
+	}
 	s.proc.SetConfiguredDefault(ctx, next.Default)
 
 	// MCP: reconcile the process-level manager, then re-sync every
@@ -235,15 +244,9 @@ func (s *SessionService) ApplyConfig(ctx context.Context, next *config.ResolvedC
 		}
 	}
 
-	policyChanged := report.hasImmediate("approval.mode") || report.hasImmediate("approval.trust_user_urls") || report.hasImmediate("rules")
 	promptChanged := report.hasImmediate("prompt")
 	skillsDisabledChanged := report.hasImmediate("skills.disabled")
 	for _, b := range s.registry.Bootstraps() {
-		if policyChanged {
-			if err := b.SetApprovalMode(ctx, next.Approval.Mode); err != nil && s.logger != nil {
-				s.logger.Warn("hot-apply: policy rebuild failed", "workspace", b.WorkspaceRoot, "error", err)
-			}
-		}
 		b.SyncMCPTools()
 		if promptChanged {
 			b.RebuildPrompt(ctx)

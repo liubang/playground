@@ -19,6 +19,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1000,7 +1001,9 @@ type toolCallAuditPayload struct {
 	// active mode does not auto-grant). It lets the approval card
 	// answer "why are you asking me", and the denial feedback say what
 	// made the call approval-worthy in the first place.
-	AskReason string `json:"ask_reason,omitempty"`
+	AskReason   string                      `json:"ask_reason,omitempty"`
+	Consequence string                      `json:"consequence,omitempty"`
+	Reviewer    domain.ApprovalReviewerKind `json:"reviewer,omitempty"`
 	// PrepareFailed marks the degraded payload emitted when a call fails
 	// during preparation; ArgsRawHash then carries the raw-arguments
 	// fingerprint in place of ArgsHash.
@@ -1140,10 +1143,13 @@ type permissionResolvedPayload struct {
 	// Downstream projections key pending approval cards by that requested
 	// event ID, so the resolution must carry it — the resolved event's own
 	// ID is a fresh, unrelated identifier.
-	ApprovalID domain.EventID    `json:"approval_id"`
-	CallID     domain.ToolCallID `json:"call_id"`
-	ArgsHash   string            `json:"args_hash"`
-	Decision   domain.Decision   `json:"decision"`
+	ApprovalID domain.EventID              `json:"approval_id"`
+	CallID     domain.ToolCallID           `json:"call_id"`
+	ArgsHash   string                      `json:"args_hash"`
+	Decision   domain.Decision             `json:"decision"`
+	Reviewer   domain.ApprovalReviewerKind `json:"reviewer"`
+	Reason     string                      `json:"reason"`
+	Actor      string                      `json:"actor,omitempty"`
 }
 
 type toolExecutionCompletedPayload struct {
@@ -1181,16 +1187,6 @@ type fileChangeResult struct {
 // grant alongside the decision.
 type Policy interface {
 	Evaluate(call domain.PreparedCall) domain.Verdict
-}
-
-// TranscriptAwarePolicy is an optional Policy extension: policies that
-// derive verdict context from the conversation transcript (today: hosts
-// the user mentioned, used to auto-allow matching URL calls) return a
-// transcript-bound view of themselves. The receiver stays unchanged, so
-// concurrent runs sharing one policy never observe each other's
-// transcripts.
-type TranscriptAwarePolicy interface {
-	WithTranscript(messages []domain.Message) Policy
 }
 
 // DefaultPolicy applies the baseline R0/R1 allow, R2/R3 ask, R4 deny policy.
@@ -1232,15 +1228,23 @@ type SectionedPromptBuilder interface {
 // goroutine: it owns l.Run exclusively (see Run's concurrency contract)
 // and all unexported bookkeeping fields; none of them carry locks.
 type Loop struct {
-	Run         *Run
-	Model       domain.Model
-	ModelName   string
-	Store       domain.SessionStore
-	Approver    domain.Approver
-	Policy      Policy
-	Registry    *ToolRegistry
-	Logger      *slog.Logger
-	StreamHooks StreamHooks
+	Run       *Run
+	Model     domain.Model
+	ModelName string
+	Store     domain.SessionStore
+	Approver  domain.Approver
+	// ApprovalActor optionally records the client that provided a human decision.
+	ApprovalActor func(domain.EventID) string
+	// Reviewer handles only eligible asks. A HumanOnly verdict always
+	// requires Approver and cannot be approved by the model.
+	Reviewer domain.ApprovalReviewer
+	// ReviewPrompt is the user's raw submission before reference expansion;
+	// Prompt is the fallback for callers that do not enrich their prompt.
+	ReviewPrompt string
+	Policy       Policy
+	Registry     *ToolRegistry
+	Logger       *slog.Logger
+	StreamHooks  StreamHooks
 	// OnToolActivity brackets actual Execute calls, not the preceding durable
 	// execution intent. It may be called concurrently by parallel workers.
 	OnToolActivity func(id domain.ToolCallID, name string, running bool)
@@ -1304,6 +1308,9 @@ type Loop struct {
 	ParentToolCallID domain.ToolCallID
 
 	prepared map[domain.ToolCallID]domain.PreparedCall
+	// approvals holds the exact verdict that produced each prepared grant.
+	// An approval never authorizes a later, re-evaluated operation.
+	approvals map[domain.ToolCallID]domain.Verdict
 	// repairedArgs marks calls whose transcript arguments carry the
 	// malformed-arguments placeholder while routing substituted a repaired
 	// payload: the freshness re-Prepare (executeTools) must baseline those
@@ -1666,6 +1673,7 @@ func (l *Loop) drainSteer(ctx context.Context) {
 		return
 	}
 	for _, prompt := range l.ClaimSteers(ctx) {
+		l.ReviewPrompt = prompt.Text
 		l.Run.AddUserMessage(domain.Message{
 			ID:        prompt.ID,
 			Role:      domain.RoleUser,
@@ -2303,10 +2311,7 @@ func (l *Loop) routeToolCalls(ctx context.Context) error {
 		l.terminate(ctx, wrapUpOutcome(l.Run.WrapUpPending))
 		return nil
 	}
-	needsApproval := false
-	// The policy is bound once per routing pass: l.policy() snapshots
-	// transcript-derived context, and per-call rebinding would only repeat
-	// the same extraction.
+	clear(l.approvals)
 	policy := l.policy()
 	for _, tc := range calls {
 		tool, ok := l.Registry.Lookup(tc.Name)
@@ -2397,11 +2402,12 @@ func (l *Loop) routeToolCalls(ctx context.Context) error {
 			l.prepared[tc.ID] = prepared
 		case domain.DecisionAsk:
 			l.prepared[tc.ID] = prepared
-			needsApproval = true
+			if l.approvals == nil {
+				l.approvals = make(map[domain.ToolCallID]domain.Verdict)
+			}
+			l.approvals[tc.ID] = verdict
 		case domain.DecisionDeny:
-			// The denial reason reaches the model verbatim: in unattended
-			// (never) runs it is the ONLY signal the model gets, so it must
-			// say why the call was refused and how to reroute.
+			// Unattended callers get this feedback rather than a card.
 			l.markExecutionStarted(prepared)
 			l.recordToolError(ctx, tc, "permission_denied", "tool call denied by policy: "+verdict.Reason)
 		default:
@@ -2410,7 +2416,7 @@ func (l *Loop) routeToolCalls(ctx context.Context) error {
 		}
 	}
 
-	if needsApproval {
+	if len(l.approvals) > 0 {
 		_, err := l.Run.TransitionTo(domain.PhaseAwaitingApproval)
 		return err
 	}
@@ -2602,78 +2608,93 @@ func (l *Loop) terminateRunaway(ctx context.Context, reason string) error {
 }
 
 func (l *Loop) policy() Policy {
-	p := l.Policy
-	if p == nil {
-		p = DefaultPolicy{}
+	if l.Policy == nil {
+		return DefaultPolicy{}
 	}
-	// Bind transcript-derived context (user-mentioned hosts) at each
-	// evaluation pass: the transcript grows between passes (new turns,
-	// steer messages), and rebinding is a cheap snapshot copy.
-	if tp, ok := p.(TranscriptAwarePolicy); ok && l.Run != nil {
-		return tp.WithTranscript(l.Run.Messages)
-	}
-	return p
+	return l.Policy
 }
 
 func (l *Loop) awaitApproval(ctx context.Context) error {
-	if l.Approver == nil {
-		return fmt.Errorf("approver required for risky tool calls")
-	}
-	// Approval waits are user thinking time, not agent activity: pause
-	// the stall watchdog by shifting its baseline forward on the way out
-	// (docs/CONTEXT_DESIGN.md §4.4.3).
+	// Waiting for approval is not agent activity. Pause the stall watchdog.
 	suspendStart := l.Run.Clock.Now()
 	defer func() { l.runaway.compensateSuspend(l.Run.Clock, suspendStart) }()
-	policy := l.policy()
 	for _, tc := range lastToolCalls(l.Run.Messages) {
-		prepared, ok := l.prepared[tc.ID]
+		verdict, ok := l.approvals[tc.ID]
 		if !ok {
 			continue
 		}
-		verdict := policy.Evaluate(prepared)
-		if verdict.Decision != domain.DecisionAsk {
+		if err := ctx.Err(); err != nil {
+			return l.cancelRun(ctx, err)
+		}
+		prepared := l.prepared[tc.ID]
+		reviewer := domain.ApprovalReviewerHuman
+		if l.Reviewer != nil && !verdict.HumanOnly {
+			reviewer = domain.ApprovalReviewerAuto
+		} else if l.Approver == nil {
+			l.rejectApproval(ctx, tc, prepared, "tool call denied: human approval is unavailable")
 			continue
 		}
-		// The durable permission event ID is the approval ID. Reusing it for
-		// the live request binds the UI decision to the persisted audit fact.
+		// Both paths share a durable request ID for audit. Only a human
+		// request is projected as a pending card by the publishing store.
 		payload := makeToolCallAuditPayload(prepared)
 		payload.AskReason = verdict.Reason
+		payload.Consequence = verdict.Consequence
+		payload.Reviewer = reviewer
 		approvalEvent := l.Run.appendEvent(domain.EventPermissionRequested, payload)
 		if l.traceRun != nil {
 			l.traceRun.RecordEvent(ctx, "approval.requested", map[string]string{
 				"tool": prepared.Call.Name, "risk": fmt.Sprintf("R%d", int(prepared.Risk)),
-				"call_id": tc.ID.String(), "description": prepared.ApprovalDesc,
+				"call_id": tc.ID.String(), "description": prepared.ApprovalDesc, "reviewer": string(reviewer),
 			})
 		}
 		if err := l.flushEvents(ctx); err != nil {
 			return l.abortToolBatch(ctx, err)
 		}
-		decision, err := l.Approver.RequestApproval(ctx, domain.ApprovalRequest{
-			ID:          approvalEvent.ID,
-			Call:        prepared,
-			Description: prepared.ApprovalDesc,
-		})
-		if err != nil {
-			return l.abortToolBatch(ctx, fmt.Errorf("request approval for %s: %w", tc.ID, err))
+
+		var decision domain.Decision
+		var reason, actor string
+		if reviewer == domain.ApprovalReviewerAuto {
+			decision, reason = l.Reviewer.ReviewApproval(ctx, domain.ApprovalReviewRequest{
+				UserPrompt: cmp.Or(l.ReviewPrompt, l.Prompt), ToolName: prepared.Call.Name,
+				Description: prepared.ApprovalDesc, Consequence: verdict.Consequence, PolicyReason: verdict.Reason,
+			})
+		} else {
+			var err error
+			decision, err = l.Approver.RequestApproval(ctx, domain.ApprovalRequest{
+				ID: approvalEvent.ID, Call: prepared, Description: prepared.ApprovalDesc,
+			})
+			if err != nil {
+				return l.abortToolBatch(ctx, fmt.Errorf("request approval for %s: %w", tc.ID, err))
+			}
+			reason = "denied by the user"
+			if decision == domain.DecisionAllow {
+				reason = "approved by the user"
+			}
+			if l.ApprovalActor != nil {
+				actor = l.ApprovalActor(approvalEvent.ID)
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return l.cancelRun(ctx, err)
 		}
+		if decision != domain.DecisionAllow && decision != domain.DecisionDeny {
+			decision, reason = domain.DecisionDeny, "invalid approval decision"
+		}
 		l.Run.appendEvent(domain.EventPermissionResolved, permissionResolvedPayload{
-			ApprovalID: approvalEvent.ID,
-			CallID:     prepared.Call.ID,
-			ArgsHash:   prepared.ArgsHash,
-			Decision:   decision,
+			ApprovalID: approvalEvent.ID, CallID: prepared.Call.ID, ArgsHash: prepared.ArgsHash,
+			Decision: decision, Reviewer: reviewer, Reason: reason, Actor: actor,
 		})
 		if l.traceRun != nil {
 			l.traceRun.RecordEvent(ctx, "approval.resolved", map[string]string{
-				"tool": prepared.Call.Name, "call_id": tc.ID.String(), "decision": string(decision),
+				"tool": prepared.Call.Name, "call_id": tc.ID.String(), "decision": string(decision), "reviewer": string(reviewer),
 			})
 		}
-		if decision != domain.DecisionAllow {
-			delete(l.prepared, tc.ID)
-			l.markExecutionStarted(prepared)
-			l.recordToolError(ctx, tc, "permission_denied", userDeniedMessage(verdict.Reason))
+		if decision == domain.DecisionDeny {
+			message := userDeniedMessage(verdict.Reason)
+			if reviewer == domain.ApprovalReviewerAuto {
+				message = "tool call denied: " + reason + "; use a confined alternative or ask the user how to proceed"
+			}
+			l.rejectApproval(ctx, tc, prepared, message)
 		}
 	}
 	if len(l.prepared) == 0 {
@@ -2682,6 +2703,12 @@ func (l *Loop) awaitApproval(ctx context.Context) error {
 	}
 	_, err := l.Run.TransitionTo(domain.PhaseExecutingTools)
 	return err
+}
+
+func (l *Loop) rejectApproval(ctx context.Context, tc domain.ToolCall, prepared domain.PreparedCall, reason string) {
+	delete(l.prepared, tc.ID)
+	l.markExecutionStarted(prepared)
+	l.recordToolError(ctx, tc, "permission_denied", reason)
 }
 
 // userDeniedMessage tells the model WHY the approval it just lost was

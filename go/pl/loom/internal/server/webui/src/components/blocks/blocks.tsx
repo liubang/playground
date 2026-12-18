@@ -1,5 +1,5 @@
 // blocks.tsx — base transcript block renderers (user/assistant/stream/reasoning/
-// thinking/notice/resolved/fatal/interrupted/compact).
+// thinking/notice/fatal/interrupted/compact).
 // Iron rule: all model/tool text goes through textContent only; MarkdownView
 // (marked → DOMPurify) is the sole markdown rendering entry.
 
@@ -296,7 +296,7 @@ export const ReasoningBlock = memo(function ReasoningBlock({
   )
 })
 
-// --- notice / resolved / fatal / interrupted / compact ---
+// --- notice / fatal / interrupted / compact ---
 
 export function NoticeBlock({
   text,
@@ -330,21 +330,6 @@ export function NoticeBlock({
           <Icon name="xmark" />
         </button>
       )}
-    </div>
-  )
-}
-
-// resolved supersedes notice (placeholder once an approval has been handled)
-export function ResolvedNotice({ ok, actor, what }: { ok: boolean; actor: string; what: string }) {
-  return (
-    <div className="resolved">
-      <span className={ok ? 'ok' : 'no'}>
-        <Icon name={ok ? 'check' : 'xmark'} />
-      </span>
-      <span>
-        <b>{(ok ? 'Allowed' : 'Denied') + ' '}</b>
-        {`${what} · ${actor}`}
-      </span>
     </div>
   )
 }

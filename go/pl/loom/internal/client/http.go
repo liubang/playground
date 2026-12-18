@@ -36,12 +36,11 @@ import (
 	"github.com/liubang/playground/go/pl/loom/internal/app"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 	"github.com/liubang/playground/go/pl/loom/internal/model/sse"
-	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
 )
 
 // ErrUnsupported reports a Client method the wire protocol does not cover
-// yet (checkpoint/rewind/subagent/skills/MCP/rules endpoints land with the
+// yet (checkpoint/rewind/subagent/skills/MCP endpoints land with the
 // web SPA milestone, docs/SERVE_DESIGN.md §16.3 D2).
 var ErrUnsupported = errors.New("operation is not supported by the http transport yet")
 
@@ -404,26 +403,26 @@ func (c *httpClient) WithdrawQueuedPrompt(ctx context.Context, promptID domain.M
 
 // --- approvals & questions ---
 
-func (c *httpClient) ResolveApproval(ctx context.Context, binding ApprovalBinding, decision domain.Decision, hint *ApprovalRuleHint) (string, error) {
+func (c *httpClient) ResolveApproval(ctx context.Context, binding ApprovalBinding, decision domain.Decision) error {
 	path, err := c.sessionPath()
 	if err != nil {
-		return "", err
+		return err
 	}
 	body := map[string]any{
 		"call_id":   binding.CallID.String(),
 		"args_hash": binding.ArgsHash,
 		"decision":  string(decision),
 	}
-	if hint != nil {
-		body["rule_hint"] = map[string]any{"trust": hint.Trust}
-	}
 	var out struct {
-		Note string `json:"note"`
+		Resolved bool `json:"resolved"`
 	}
 	if err := c.do(ctx, http.MethodPost, path+"/approvals/"+binding.ApprovalID.String(), body, &out); err != nil {
-		return "", err
+		return err
 	}
-	return out.Note, nil
+	if !out.Resolved {
+		return fmt.Errorf("approval %s was not resolved", binding.ApprovalID)
+	}
+	return nil
 }
 
 func (c *httpClient) AnswerQuestion(ctx context.Context, id domain.EventID, answer domain.QuestionAnswer) (AnswerQuestionResult, error) {
@@ -537,6 +536,34 @@ func (c *httpClient) pumpSSE(ctx context.Context, body io.ReadCloser, out chan<-
 }
 
 // --- session configuration ---
+
+func (c *httpClient) ApprovalMode(ctx context.Context) (ApprovalSettings, error) {
+	path, err := c.sessionPath()
+	if err != nil {
+		return ApprovalSettings{}, err
+	}
+	var out ApprovalSettings
+	if err := c.do(ctx, http.MethodGet, path+"/approval-mode", nil, &out); err != nil {
+		return ApprovalSettings{}, err
+	}
+	return out, nil
+}
+
+func (c *httpClient) SetApprovalMode(ctx context.Context, mode string, confirmFullAccess bool) (ApprovalSettings, error) {
+	path, err := c.sessionPath()
+	if err != nil {
+		return ApprovalSettings{}, err
+	}
+	body := map[string]any{"mode": mode}
+	if confirmFullAccess {
+		body["confirm_full_access"] = true
+	}
+	var out ApprovalSettings
+	if err := c.do(ctx, http.MethodPost, path+"/approval-mode", body, &out); err != nil {
+		return ApprovalSettings{}, err
+	}
+	return out, nil
+}
 
 func (c *httpClient) SetModel(ctx context.Context, ref string) (SetModelResult, error) {
 	path, err := c.sessionPath()
@@ -657,14 +684,6 @@ func (c *httpClient) ToolchainEnvironment(ctx context.Context) (*ToolchainReport
 		return nil, err
 	}
 	return &out, nil
-}
-
-func (c *httpClient) ListPackages(ctx context.Context) ([]permission.Package, error) {
-	return nil, ErrUnsupported
-}
-
-func (c *httpClient) ForgetPackage(ctx context.Context, bind permission.Binding) error {
-	return ErrUnsupported
 }
 
 // ReadArtifact fetches a committed artifact blob (raw bytes, not JSON).

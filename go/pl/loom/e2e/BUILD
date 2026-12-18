@@ -20,6 +20,7 @@ load("@rules_go//go:def.bzl", "go_test")
 go_test(
     name = "e2e_test",
     srcs = [
+        "approval_mode_e2e_test.go",
         "context_budget_e2e_test.go",
         "exsession_e2e_test.go",
         "image_e2e_test.go",
@@ -27,13 +28,11 @@ go_test(
         "mcp_http_e2e_test.go",
         "memory_pipeline_e2e_test.go",
         "permission_e2e_test.go",
-        "permission_real_model_e2e_test.go",
         "serve_real_model_e2e_test.go",
         "skills_e2e_test.go",
         "snapshot_e2e_test.go",
         "subagent_e2e_test.go",
         "subagent_v2_e2e_test.go",
-        "user_intent_e2e_test.go",
     ],
     data = glob(["testdata/**"]),
     deps = [
@@ -51,6 +50,7 @@ go_test(
         "//go/pl/loom/internal/process:process_lib",
         "//go/pl/loom/internal/prompt",
         "//go/pl/loom/internal/runtimeevent",
+        "//go/pl/loom/internal/server",
         "//go/pl/loom/internal/session:session_lib",
         "//go/pl/loom/internal/skill:skill_lib",
         "//go/pl/loom/internal/tool/builtin:builtin_lib",
@@ -74,9 +74,7 @@ go_test(
 go_test(
     name = "e2e_real_model_test",
     srcs = [
-        "permission_real_model_e2e_test.go",
         "serve_real_model_e2e_test.go",
-        "user_intent_e2e_test.go",
     ],
     tags = [
         "local",

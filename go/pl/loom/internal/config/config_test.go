@@ -27,6 +27,7 @@ import (
 
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 	"github.com/liubang/playground/go/pl/loom/internal/logging"
+	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"gopkg.in/yaml.v3"
 )
 
@@ -536,6 +537,7 @@ providers:
 }
 
 func TestLoadValidationErrors(t *testing.T) {
+	minimalProviderYAML := "providers:\n  - {name: x, base_url: 'https://a.com', api_key: k, models: [{name: m}]}\n"
 	cases := []struct {
 		name    string
 		yaml    string
@@ -577,6 +579,11 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"negative context window", "providers:\n  - {name: x, base_url: 'https://a.com', api_key: k, models: [{name: m, context_window: -1}]}", ">= 0"},
 		{"slash in provider name", "providers:\n  - {name: a/b, base_url: 'https://a.com', api_key: k, models: [{name: m}]}", "must not contain '/'"},
 		{"slash in model name", "providers:\n  - {name: x, base_url: 'https://a.com', api_key: k, models: [{name: a/b}]}", "must not contain '/'"},
+		{"removed rules section", minimalProviderYAML + "rules: {enabled: true}", "rules"},
+		{"removed trust_user_urls", minimalProviderYAML + "approval: {trust_user_urls: true}", "trust_user_urls"},
+		{"full access default", minimalProviderYAML + "approval: {mode: full-access}", "approval.mode"},
+		{"unattended default", minimalProviderYAML + "approval: {mode: unattended}", "approval.mode"},
+		{"bad review model", minimalProviderYAML + "approval: {review_model: nope/ghost}", "approval.review_model"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -707,27 +714,6 @@ runaway:
 	}
 }
 
-func TestResolveRulesDefaultsAndOverrides(t *testing.T) {
-	def := loadFile(t, twoProviderYAML, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
-	want := ResolvedRules{Enabled: true, Builtin: true, Project: true, ProjectAllow: false, PersistRemembered: true}
-	if def.Rules != want {
-		t.Fatalf("default rules = %+v, want %+v", def.Rules, want)
-	}
-
-	cfg := loadFile(t, twoProviderYAML+`
-rules:
-  project: false
-  project_allow: true
-  persist_remembered: false
-`, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
-	if cfg.Rules.Project || !cfg.Rules.ProjectAllow || cfg.Rules.PersistRemembered {
-		t.Fatalf("rules = %+v", cfg.Rules)
-	}
-	if !cfg.Rules.Enabled || !cfg.Rules.Builtin {
-		t.Fatalf("untouched rule defaults flipped: %+v", cfg.Rules)
-	}
-}
-
 func TestResolveLoggingDefaultsAndOverrides(t *testing.T) {
 	def := loadFile(t, twoProviderYAML, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
 	if def.Logging.MaxFileBytes != logging.DefaultMaxFileBytes ||
@@ -755,36 +741,77 @@ logging:
 }
 
 func TestResolveApprovalMode(t *testing.T) {
-	// Absent defaults to on-request (PERMISSION_DESIGN §4.3).
+	// Absent defaults to request-approval; no review model pin follows
+	// the runtime's selected model.
 	def := loadFile(t, twoProviderYAML, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
-	if def.Approval.Mode != "on-request" {
-		t.Fatalf("default approval mode = %q, want on-request", def.Approval.Mode)
+	if def.Approval.Mode != permission.ModeRequestApproval {
+		t.Fatalf("default approval mode = %q, want request-approval", def.Approval.Mode)
+	}
+	if def.Approval.ReviewModel != nil {
+		t.Fatalf("default review model = %v, want nil", def.Approval.ReviewModel)
 	}
 
 	cfg := loadFile(t, twoProviderYAML+`
 approval:
-  mode: danger-only
+  mode: auto-review
+  review_model: gpt-5
 `, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
-	if cfg.Approval.Mode != "danger-only" {
+	if cfg.Approval.Mode != permission.ModeAutoReview {
 		t.Fatalf("approval mode = %q", cfg.Approval.Mode)
 	}
+	if cfg.Approval.ReviewModel == nil || cfg.Approval.ReviewModel.String() != "openai/gpt-5" {
+		t.Fatalf("review model = %v, want openai/gpt-5", cfg.Approval.ReviewModel)
+	}
 
+	// Bare provider name resolves to its first model too.
 	cfg = loadFile(t, twoProviderYAML+`
 approval:
-  mode: never
+  mode: auto-review
+  review_model: openai
 `, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
-	if cfg.Approval.Mode != "never" {
-		t.Fatalf("approval mode = %q", cfg.Approval.Mode)
+	if cfg.Approval.ReviewModel == nil || cfg.Approval.ReviewModel.String() != "openai/gpt-5" {
+		t.Fatalf("review model = %v, want openai/gpt-5", cfg.Approval.ReviewModel)
 	}
 }
 
-func TestResolveApprovalModeRejectsUnknown(t *testing.T) {
-	_, err := Load(writeConfig(t, twoProviderYAML+`
+func TestResolveApprovalModeRejectsInvalidDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode string
+	}{
+		{"unknown", "yolo"},
+		{"legacy on-request", "on-request"},
+		{"full access", "full-access"},
+		{"unattended", "unattended"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, twoProviderYAML+`
 approval:
-  mode: yolo
+  mode: `+tc.mode+`
 `), LoadOptions{RequireProviders: true}, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
-	if err == nil || !strings.Contains(err.Error(), "approval.mode") {
-		t.Fatalf("err = %v, want approval.mode validation error", err)
+			if err == nil || !strings.Contains(err.Error(), "approval.mode") {
+				t.Fatalf("err = %v, want approval.mode validation error", err)
+			}
+		})
+	}
+}
+
+func TestResolveSandboxRequireIsolation(t *testing.T) {
+	cfg := loadFile(t, twoProviderYAML, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
+	if cfg.Sandbox.RequireIsolation {
+		t.Fatalf("sandbox.require_isolation default = true, want false: %+v", cfg.Sandbox)
+	}
+	cfg = loadFile(t, twoProviderYAML+`
+sandbox:
+  require_isolation: true
+  network: proxy
+  proxy:
+    unmatched: deny
+    deny_private: true
+`, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
+	if !cfg.Sandbox.RequireIsolation || cfg.Sandbox.Network != SandboxNetworkProxy ||
+		cfg.Sandbox.ProxyUnmatchedAllow || !cfg.Sandbox.ProxyDenyPrivate {
+		t.Fatalf("sandbox = %+v, want isolation + proxy deny posture", cfg.Sandbox)
 	}
 }
 
@@ -1182,11 +1209,8 @@ func TestTemplateCoversSchemaSections(t *testing.T) {
 	if cfg.Runaway != domain.DefaultRunawayConfig() {
 		t.Fatalf("runaway = %+v, want %+v", cfg.Runaway, domain.DefaultRunawayConfig())
 	}
-	if want := (ResolvedRules{Enabled: true, Builtin: true, Project: true, PersistRemembered: true}); cfg.Rules != want {
-		t.Fatalf("rules = %+v, want %+v", cfg.Rules, want)
-	}
-	if cfg.Approval.Mode != "on-request" || !cfg.Approval.TrustUserURLs {
-		t.Fatalf("approval = %+v, want on-request with trust_user_urls", cfg.Approval)
+	if cfg.Approval.Mode != permission.ModeRequestApproval || cfg.Approval.ReviewModel != nil {
+		t.Fatalf("approval = %+v, want request-approval with no review model", cfg.Approval)
 	}
 	if want := (ResolvedSandbox{Network: SandboxNetworkOff, ProxyUnmatchedAllow: true}); cfg.Sandbox != want {
 		t.Fatalf("sandbox defaults = %+v, want %+v", cfg.Sandbox, want)

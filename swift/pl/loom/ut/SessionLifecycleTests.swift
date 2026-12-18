@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import AppKit
 @testable import Loom
 import Observation
+import SwiftUI
 import XCTest
 
 /// Real REST decoding with controllable snapshot failures and delayed replies.
@@ -27,6 +29,8 @@ private final class LifecycleURLProtocol: URLProtocol {
         var pending: [Int: LifecycleURLProtocol] = [:]
         var commands: [String] = []
         var commandReplies: [String: (Int, Data)] = [:]
+        var heldPosts: Set<String> = []
+        var pendingPosts: [String: LifecycleURLProtocol] = [:]
     }
 
     private static let state = State()
@@ -48,6 +52,18 @@ private final class LifecycleURLProtocol: URLProtocol {
 
     static func respond(to path: String, status: Int, json: String = "") {
         state.lock.withLock { state.commandReplies[path] = (status, Data(json.utf8)) }
+    }
+
+    static func holdPost(to path: String) {
+        state.lock.withLock { _ = state.heldPosts.insert(path) }
+    }
+
+    static func replyToPost(to path: String, status: Int = 200, json: String) {
+        let pending = state.lock.withLock {
+            _ = state.heldPosts.remove(path)
+            return state.pendingPosts.removeValue(forKey: path)
+        }
+        pending?.finish(status, Data(json.utf8))
     }
 
     static func hold(_ hits: Set<Int>) {
@@ -73,6 +89,8 @@ private final class LifecycleURLProtocol: URLProtocol {
             state.pending = [:]
             state.commands = []
             state.commandReplies = [:]
+            state.heldPosts = []
+            state.pendingPosts = [:]
         }
     }
 
@@ -100,12 +118,19 @@ private final class LifecycleURLProtocol: URLProtocol {
                 finish(reply.0, reply.1)
             }
         } else {
-            let reply = Self.state.lock.withLock {
-                Self.state.commands.append("\(request.httpMethod ?? "GET") \(path)")
-                return Self.state.commandReplies[path]
+            let method = request.httpMethod ?? "GET"
+            let missing = (404, Data(#"{"error":{"code":"not_found","message":"n/a"}}"#.utf8))
+            let reply: (Int, Data)? = Self.state.lock.withLock {
+                Self.state.commands.append("\(method) \(path)")
+                if method == "POST", Self.state.heldPosts.contains(path) {
+                    Self.state.pendingPosts[path] = self
+                    return nil
+                }
+                return Self.state.commandReplies[path] ?? missing
             }
-            let missing = Data(#"{"error":{"code":"not_found","message":"n/a"}}"#.utf8)
-            finish(reply?.0 ?? 404, reply?.1 ?? missing)
+            if let reply {
+                finish(reply.0, reply.1)
+            }
         }
     }
 
@@ -171,6 +196,7 @@ final class SessionLifecycleTests: XCTestCase {
 
     private func waitFor(
         _ timeout: TimeInterval = 5,
+        file: StaticString = #filePath, line: UInt = #line,
         _ condition: @MainActor () -> Bool,
     ) async throws {
         let deadline = Date().addingTimeInterval(timeout)
@@ -180,7 +206,7 @@ final class SessionLifecycleTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTFail("condition not met within \(timeout)s")
+        XCTFail("condition not met within \(timeout)s", file: file, line: line)
         throw NSError(domain: "SessionLifecycleTests.timeout", code: 1)
     }
 
@@ -248,51 +274,73 @@ final class SessionLifecycleTests: XCTestCase {
         """.utf8)
     }
 
-    func testResolvedReceiptsFoldOnlyAfterTrustedCompletionAndRestoreUnchanged() async throws {
+    func testApprovalReceiptsStayOnToolThroughLiveReplayAndSnapshot() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
         let frames = LifecycleFrames()
         let store = makeStore(api, frames: frames)
         defer { store.stop() }
-        LifecycleURLProtocol.respond(body: processSnapshot(state: "running", sequence: 1, closure: false))
+        func snapshot(state: String, sequence: Int, projection: String) -> Data {
+            Data("""
+            {"state":"\(state)","session_id":"s","model_name":"test","turn_count":1,"event_seq":\(sequence),
+            "messages":[
+            {"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[
+            {"kind":"tool_call","tool_call":{"id":"c","name":"run_cmd"}},
+            {"kind":"tool_result","tool_result":{"call_id":"c","status":"error"}}]},
+            {"id":"final","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"answer"}]}]
+            \(projection)}
+            """.utf8)
+        }
+        func receipts(in rows: [TranscriptModel.Row]) -> [ApprovalResolvedPayload] {
+            for case let .message(row) in rows where row.message.id == "tools" {
+                for case let .tool(tool) in row.items where tool.callId == "c" {
+                    return tool.approvals.results
+                }
+            }
+            return []
+        }
+        let verdict = #"{"approval_id":"review","call_id":"c","run_id":"r","decision":"deny","reviewer":"human","actor":"reviewer","reason":"Outside scope."}"#
+        let finishedProjection = """
+        , "approval_results":[\(verdict)],
+        "turn_closures":[{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"]}]
+        """
+        LifecycleURLProtocol.respond(body: snapshot(state: "running", sequence: 1, projection: #", "run_id":"r""#))
         store.start()
         try await waitFor { frames.attachments.count == 1 }
         store.setTranscriptFollowingBottom(true)
-        frames.yield(event(2, "approval.resolved", #"{"approval_id":"allowed","decision":"allow","actor":"reviewer"}"#, runId: "r"))
+        frames.yield(event(2, "approval.resolved", verdict, runId: "r"))
         frames.yield(event(3, "question.answered", #"{"question_id":"answered","skipped":false}"#, runId: "r"))
-        frames.yield(event(4, "runtime.warning", #"{"message":"keep this warning"}"#, runId: "r"))
-        try await waitFor { store.resolvedReceipts.count == 2 && store.notices.count == 1 }
-        let originals = store.resolvedReceipts
+        // A divergent echo must not replace the original verdict or steal its ownership.
+        frames.yield(event(4, "approval.resolved", #"{"approval_id":"review","call_id":"c","decision":"allow"}"#, runId: "r2"))
+        frames.yield(event(5, "runtime.warning", #"{"message":"keep this warning"}"#, runId: "r"))
+        try await waitFor { store.notices.count == 1 }
+        let expected = try [LoomJSON.decoder.decode(ApprovalResolvedPayload.self, from: Data(verdict.utf8))]
         XCTAssertTrue(store.isBusy)
         XCTAssertTrue(store.transcript.processes.isEmpty)
-        XCTAssertEqual(originals.map(\.id), ["allowed", "answered"])
-        XCTAssertEqual(originals.map(\.runId), ["r", "r"])
-        XCTAssertEqual(originals.map(\.kind), [
-            .approval(allowed: true, actor: "reviewer"), .question(skipped: false, summary: nil),
-        ])
-        XCTAssertEqual(store.visibleResolvedReceipts, originals)
+        XCTAssertEqual(receipts(in: store.transcript.rows), expected)
+        let questions = store.questionReceipts
+        XCTAssertEqual(questions.map(\.id), ["answered"])
+        XCTAssertEqual(store.visibleQuestionReceipts, questions)
 
-        // A later echo must not rewrite the original id, outcome, or run ownership.
-        frames.yield(event(5, "approval.resolved", #"{"approval_id":"allowed","decision":"deny"}"#, runId: "r2"))
-        LifecycleURLProtocol.respond(body: processSnapshot(state: "idle", sequence: 6, closure: true))
+        LifecycleURLProtocol.respond(body: snapshot(state: "idle", sequence: 6, projection: finishedProjection))
         frames.yield(event(6, "turn.finished", runId: "r"))
         try await waitFor { store.transcript.processes["r"] != nil }
         XCTAssertFalse(store.processState.expandedRuns.contains("r"))
-        XCTAssertTrue(store.visibleResolvedReceipts.isEmpty)
-        XCTAssertEqual(store.resolvedReceipts, originals)
+        XCTAssertTrue(receipts(in: store.projectedRows).isEmpty)
+        XCTAssertTrue(store.visibleQuestionReceipts.isEmpty)
         XCTAssertEqual(store.notices, ["keep this warning"])
 
         store.setProcessExpanded(runId: "r", expanded: true)
-        XCTAssertEqual(store.visibleResolvedReceipts, originals)
         await store.refresh()
-        XCTAssertEqual(store.resolvedReceipts, originals)
-        XCTAssertEqual(store.visibleResolvedReceipts, originals)
+        XCTAssertEqual(receipts(in: store.projectedRows), expected)
+        XCTAssertEqual(store.visibleQuestionReceipts, questions)
         store.setProcessExpanded(runId: "r", expanded: false)
-        XCTAssertTrue(store.visibleResolvedReceipts.isEmpty)
-        XCTAssertEqual(store.resolvedReceipts, originals)
+        XCTAssertTrue(receipts(in: store.projectedRows).isEmpty)
+        XCTAssertEqual(receipts(in: store.transcript.rows), expected)
+        XCTAssertEqual(store.questionReceipts, questions)
     }
 
-    func testDeniedSkippedUnownedAndOtherRunReceiptsStayConservative() async throws {
+    func testSkippedUnownedAndOtherRunQuestionReceiptsStayConservative() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
         let frames = LifecycleFrames()
@@ -302,42 +350,39 @@ final class SessionLifecycleTests: XCTestCase {
         store.start()
         try await waitFor { frames.attachments.count == 1 }
         store.setTranscriptFollowingBottom(true)
-        frames.yield(event(2, "approval.resolved", #"{"approval_id":"denied","decision":"deny"}"#, runId: "r"))
-        frames.yield(event(3, "question.answered", #"{"question_id":"skipped","skipped":true}"#, runId: "r"))
-        frames.yield(event(4, "approval.resolved", #"{"approval_id":"unowned","decision":"allow"}"#))
-        frames.yield(event(5, "question.answered", #"{"question_id":"unowned-answer","skipped":false}"#))
-        frames.yield(event(6, "approval.resolved", #"{"approval_id":"other-run","decision":"allow"}"#, runId: "r2"))
-        frames.yield(event(7, "question.answered", #"{"question_id":"this-run","skipped":false}"#, runId: "r"))
-        try await waitFor { store.resolvedReceipts.count == 6 }
-        let originals = store.resolvedReceipts
-        XCTAssertNil(originals[2].runId)
-        XCTAssertNil(originals[3].runId)
-        XCTAssertEqual(store.visibleResolvedReceipts, originals)
+        frames.yield(event(2, "question.answered", #"{"question_id":"skipped","skipped":true}"#, runId: "r"))
+        frames.yield(event(3, "question.answered", #"{"question_id":"unowned-answer","skipped":false}"#))
+        frames.yield(event(4, "question.answered", #"{"question_id":"other-run","skipped":false}"#, runId: "r2"))
+        frames.yield(event(5, "question.answered", #"{"question_id":"this-run","skipped":false}"#, runId: "r"))
+        try await waitFor { store.questionReceipts.count == 4 }
+        let originals = store.questionReceipts
+        XCTAssertNil(originals[1].runId)
+        XCTAssertEqual(store.visibleQuestionReceipts, originals)
 
         let firstClosure = #"{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"]}"#
-        LifecycleURLProtocol.respond(body: receiptSnapshot(sequence: 8, closures: firstClosure))
-        frames.yield(event(8, "turn.finished", runId: "r"))
+        LifecycleURLProtocol.respond(body: receiptSnapshot(sequence: 6, closures: firstClosure))
+        frames.yield(event(6, "turn.finished", runId: "r"))
         try await waitFor { store.transcript.processes["r"] != nil }
         XCTAssertNil(store.transcript.processes["r2"])
-        XCTAssertEqual(store.visibleResolvedReceipts, Array(originals.prefix(5)))
+        XCTAssertEqual(store.visibleQuestionReceipts, Array(originals.prefix(3)))
         store.setProcessExpanded(runId: "r", expanded: true)
-        XCTAssertEqual(store.visibleResolvedReceipts, originals)
+        XCTAssertEqual(store.visibleQuestionReceipts, originals)
         store.setProcessExpanded(runId: "r", expanded: false)
 
         let secondClosure = #"{"run_id":"r2","outcome":"succeeded","final_answer_message_ids":["final2"]}"#
-        LifecycleURLProtocol.respond(body: receiptSnapshot(sequence: 8, closures: firstClosure + "," + secondClosure))
+        LifecycleURLProtocol.respond(body: receiptSnapshot(sequence: 6, closures: firstClosure + "," + secondClosure))
         await store.refresh()
         XCTAssertNotNil(store.transcript.processes["r2"])
-        XCTAssertEqual(store.visibleResolvedReceipts, Array(originals.prefix(4)))
+        XCTAssertEqual(store.visibleQuestionReceipts, Array(originals.prefix(2)))
         store.setProcessExpanded(runId: "r2", expanded: true)
-        XCTAssertEqual(store.visibleResolvedReceipts, Array(originals.prefix(5)))
+        XCTAssertEqual(store.visibleQuestionReceipts, Array(originals.prefix(3)))
         XCTAssertFalse(store.processState.expandedRuns.contains("r"))
         store.setProcessExpanded(runId: "r", expanded: true)
-        XCTAssertEqual(store.visibleResolvedReceipts, originals)
-        XCTAssertEqual(store.resolvedReceipts, originals)
+        XCTAssertEqual(store.visibleQuestionReceipts, originals)
+        XCTAssertEqual(store.questionReceipts, originals)
     }
 
-    func testInvalidOrFailedClosureCannotHideLocalReceiptsOnSnapshotRefresh() async throws {
+    func testInvalidOrFailedClosureCannotHideLocalQuestionReceiptsOnSnapshotRefresh() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
         let frames = LifecycleFrames()
@@ -345,15 +390,14 @@ final class SessionLifecycleTests: XCTestCase {
         defer { store.stop() }
         store.start()
         try await waitFor { frames.attachments.count == 1 }
-        frames.yield(event(2, "approval.resolved", #"{"approval_id":"allowed","decision":"allow"}"#, runId: "r"))
-        frames.yield(event(3, "question.answered", #"{"question_id":"answered","skipped":false}"#, runId: "r"))
-        try await waitFor { store.resolvedReceipts.count == 2 }
-        let originals = store.resolvedReceipts
+        frames.yield(event(2, "question.answered", #"{"question_id":"answered","skipped":false}"#, runId: "r"))
+        try await waitFor { store.questionReceipts.count == 1 }
+        let originals = store.questionReceipts
         let valid = #"{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"]}"#
-        LifecycleURLProtocol.respond(body: receiptSnapshot(sequence: 3, closures: valid))
+        LifecycleURLProtocol.respond(body: receiptSnapshot(sequence: 2, closures: valid))
         await store.refresh()
         XCTAssertNotNil(store.transcript.processes["r"])
-        XCTAssertTrue(store.visibleResolvedReceipts.isEmpty)
+        XCTAssertTrue(store.visibleQuestionReceipts.isEmpty)
 
         let invalidClosures = [
             "",
@@ -365,11 +409,11 @@ final class SessionLifecycleTests: XCTestCase {
             valid + "," + valid,
         ]
         for closures in invalidClosures {
-            LifecycleURLProtocol.respond(body: receiptSnapshot(sequence: 3, closures: closures))
+            LifecycleURLProtocol.respond(body: receiptSnapshot(sequence: 2, closures: closures))
             await store.refresh()
             XCTAssertNil(store.transcript.processes["r"], closures)
-            XCTAssertEqual(store.visibleResolvedReceipts, originals, closures)
-            XCTAssertEqual(store.resolvedReceipts, originals, closures)
+            XCTAssertEqual(store.visibleQuestionReceipts, originals, closures)
+            XCTAssertEqual(store.questionReceipts, originals, closures)
         }
     }
 
@@ -741,9 +785,9 @@ final class SessionLifecycleTests: XCTestCase {
         LifecycleURLProtocol.respond(body: receiptSnapshot(sequence: 1, closures: oldClosure))
         store.start()
         try await waitFor { frames.attachments.count == 1 }
-        frames.yield(event(2, "approval.resolved", #"{"approval_id":"old","decision":"allow"}"#, runId: "r"))
-        try await waitFor { store.resolvedReceipts.count == 1 }
-        XCTAssertTrue(store.visibleResolvedReceipts.isEmpty)
+        frames.yield(event(2, "question.answered", #"{"question_id":"old","skipped":false}"#, runId: "r"))
+        try await waitFor { store.questionReceipts.count == 1 }
+        XCTAssertTrue(store.visibleQuestionReceipts.isEmpty)
         frames.yield(event(3, "turn.started", #"{"prompt":"new"}"#, runId: "r"))
         frames.yield(event(4, "model.text_delta", #"{"request_id":"new","delta":"live"}"#, runId: "r2"))
         try await waitFor { store.streamRevision == 1 }
@@ -1478,6 +1522,357 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertEqual(storeB2.composerDraft, "b's draft")
     }
 
+    func testApprovalModeWriteCannotCrossSessionsOrOverwriteReattachedState() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let framesA = LifecycleFrames()
+        let storeA = makeStore(api, frames: framesA)
+        let framesB = LifecycleFrames()
+        let storeB = SessionStore(
+            sessionId: "other", api: api, eventFrames: { id, after in framesB.frames(id, after: after) },
+        )
+        defer {
+            storeA.stop()
+            storeB.stop()
+        }
+        let pathA = "/v1/sessions/s/approval-mode"
+        let pathB = "/v1/sessions/other/approval-mode"
+        LifecycleURLProtocol.respond(to: pathA, status: 200, json: #"{"mode":"request-approval","full_access_allowed":true}"#)
+        LifecycleURLProtocol.respond(to: pathB, status: 200, json: #"{"mode":"auto-review","full_access_allowed":false}"#)
+        LifecycleURLProtocol.holdPost(to: pathA)
+
+        storeA.start()
+        try await waitFor { storeA.canPickApprovalMode(.fullAccess) }
+        let generation = storeA.approvalModeGeneration
+        await storeA.pickApprovalMode(.fullAccess, expectedGeneration: generation)
+        XCTAssertEqual(LifecycleURLProtocol.commands, ["GET \(pathA)"])
+        storeA.composerDraft = "keep this draft"
+        let write = Task {
+            await storeA.pickApprovalMode(.fullAccess, expectedGeneration: generation, confirmFullAccess: true)
+        }
+        try await waitFor { LifecycleURLProtocol.commands.contains("POST \(pathA)") }
+        XCTAssertTrue(storeA.changingApprovalMode)
+        XCTAssertNil(storeA.sendComposerDraft())
+        await storeA.pickApprovalMode(.autoReview, expectedGeneration: storeA.approvalModeGeneration)
+
+        storeA.pause()
+        storeB.start()
+        try await waitFor { storeB.approvalModeStatus?.mode == .autoReview }
+        XCTAssertNil(storeA.approvalModeStatus)
+        XCTAssertFalse(storeB.canPickApprovalMode(.fullAccess))
+        await storeB.pickApprovalMode(.fullAccess, expectedGeneration: storeB.approvalModeGeneration, confirmFullAccess: true)
+
+        storeB.pause()
+        storeA.start()
+        try await waitFor { framesA.attachments.count == 2 }
+        XCTAssertNil(storeA.approvalModeStatus)
+        XCTAssertEqual(LifecycleURLProtocol.commands, ["GET \(pathA)", "POST \(pathA)", "GET \(pathB)"])
+        let reloaded = #"{"mode":"auto-review","full_access_allowed":true}"#
+        LifecycleURLProtocol.respond(to: pathA, status: 200, json: reloaded)
+        LifecycleURLProtocol.replyToPost(to: pathA, json: #"{"mode":"full-access","full_access_allowed":true}"#)
+        await write.value
+        try await waitFor { storeA.approvalModeStatus?.mode == .autoReview }
+        XCTAssertNil(storeB.approvalModeStatus)
+        XCTAssertEqual(storeA.composerDraft, "keep this draft")
+        XCTAssertNil(storeA.lastError)
+        await storeA.pickApprovalMode(.fullAccess, expectedGeneration: generation, confirmFullAccess: true)
+        XCTAssertEqual(LifecycleURLProtocol.commands, ["GET \(pathA)", "POST \(pathA)", "GET \(pathB)", "GET \(pathA)"])
+    }
+
+    func testApprovalModeRejectionReloadsPolicyAndBusyStatePreventsAnotherWrite() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        let path = "/v1/sessions/s/approval-mode"
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"mode":"request-approval","full_access_allowed":true}"#)
+        store.start()
+        try await waitFor { store.canPickApprovalMode(.fullAccess) && frames.attachments.count == 1 }
+
+        let generation = store.approvalModeGeneration
+        LifecycleURLProtocol.holdPost(to: path)
+        let write = Task {
+            await store.pickApprovalMode(.fullAccess, expectedGeneration: generation, confirmFullAccess: true)
+        }
+        try await waitFor { LifecycleURLProtocol.commands.contains("POST \(path)") }
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"mode":"request-approval","full_access_allowed":false}"#)
+        LifecycleURLProtocol.replyToPost(
+            to: path, status: 409, json: #"{"error":{"code":"busy","message":"Session is busy"}}"#,
+        )
+        await write.value
+        try await waitFor { store.approvalModeStatus?.fullAccessAllowed == false }
+        XCTAssertEqual(store.approvalModeStatus?.mode, .requestApproval)
+        XCTAssertTrue(store.lastError?.contains("Session is busy") == true)
+        XCTAssertFalse(store.canPickApprovalMode(.fullAccess))
+        frames.yield(event(2, "turn.started", #"{"prompt":"working"}"#))
+        try await waitFor { store.isBusy }
+        await store.pickApprovalMode(.autoReview, expectedGeneration: store.approvalModeGeneration)
+        XCTAssertEqual(LifecycleURLProtocol.commands, ["GET \(path)", "POST \(path)", "GET \(path)"])
+    }
+
+    func testAutoReviewResolutionWithoutPendingCardIsInformational() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: processSnapshot(state: "running", sequence: 1, closure: false, runId: "r"))
+        LifecycleURLProtocol.respond(
+            to: "/v1/sessions/s/approval-mode", status: 200, json: #"{"mode":"auto-review","full_access_allowed":true}"#,
+        )
+        store.start()
+        try await waitFor { frames.attachments.count == 1 && store.approvalModeStatus?.mode == .autoReview }
+        frames.yield(connected)
+        frames.yield(event(2, "run.phase_changed", #"{"phase":"awaiting_approval"}"#, runId: "r"))
+        try await waitFor { store.state == .awaitingApproval }
+        XCTAssertEqual(store.liveActivity, .working)
+        XCTAssertEqual(store.pendingRequestCount, 0)
+
+        let automatic = #"{"approval_id":"auto","call_id":"c","decision":"allow","reviewer":"auto_review","reason":"Within the workspace."}"#
+        frames.yield(event(3, "tool.prepared", #"{"call_id":"c","tool_name":"run_cmd"}"#, runId: "r"))
+        frames.yield(event(4, "approval.resolved", automatic, runId: "r"))
+        try await waitFor { store.draft?.toolModels["c"]?.approvals.results.count == 1 }
+        XCTAssertEqual(store.state, .running)
+        XCTAssertEqual(store.pendingRequestCount, 0)
+        let automated = try XCTUnwrap(store.draft?.toolModels["c"]?.approvals.results.first)
+        XCTAssertEqual(automated.decision, "allow")
+        XCTAssertEqual(automated.reviewer, .autoReview)
+        XCTAssertEqual(automated.reason, "Within the workspace.")
+
+        frames.yield(event(5, "approval.requested", #"{"approval_id":"human","call_id":"h","tool_name":"run_cmd","risk":2,"description":"review","args_hash":"hash"}"#, runId: "r"))
+        try await waitFor { !store.unmatchedApprovalTools.isEmpty }
+        XCTAssertEqual(store.unmatchedApprovalTools.first?.approvals.pending.first?.approvalId, "human")
+        frames.yield(event(6, "tool.prepared", #"{"call_id":"h","tool_name":"run_cmd"}"#, runId: "r"))
+        frames.yield(event(7, "approval.resolved", automatic, runId: "r"))
+        // An automatic result must not consume the card even if the IDs overlap.
+        frames.yield(event(8, "approval.resolved", #"{"approval_id":"human","call_id":"h","decision":"deny","reviewer":"auto_review"}"#, runId: "r"))
+        try await waitFor { store.draft?.toolModels["h"]?.approvals.results.first?.id == "auto-review:human" }
+        XCTAssertTrue(store.unmatchedApprovalTools.isEmpty)
+        XCTAssertEqual(store.draft?.toolModels["c"]?.approvals.results, [automated])
+        XCTAssertEqual(store.draft?.toolModels["h"]?.approvals.pending.map(\.approvalId), ["human"])
+        XCTAssertEqual(store.draft?.visibleSegments(showingProcess: false).count, 1)
+        XCTAssertEqual(store.liveActivity, .awaitingApproval(approvalId: "human", target: "run_cmd"))
+        XCTAssertEqual(store.state, .awaitingApproval)
+
+        // An older echo without call_id can settle only its matching waiter.
+        frames.yield(event(9, "approval.resolved", #"{"approval_id":"human","decision":"deny","actor":"other-client","reviewer":"human"}"#, runId: "r"))
+        try await waitFor { store.pendingRequestCount == 0 }
+        XCTAssertEqual(store.state, .running)
+        let human = try XCTUnwrap(store.draft?.toolModels["h"]?.approvals.results.last)
+        XCTAssertEqual(human.decision, "deny")
+        XCTAssertEqual(human.actor, "other-client")
+        XCTAssertEqual(human.callId, "h")
+        XCTAssertTrue(try XCTUnwrap(store.draft?.toolModels["h"]?.approvals.pending).isEmpty)
+    }
+
+    /// Host the production chat without launching the Loom application.
+    private func hostChat(_ store: SessionStore) -> NSWindow {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 720, height: 600),
+            styleMask: [.borderless], backing: .buffered, defer: true,
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ChatView(
+            store: store, viewMode: .constant(.chat), onReviewRequests: {},
+        ))
+        // Order the window for native layout without showing it or taking focus.
+        window.alphaValue = 0
+        window.orderBack(nil)
+        return window
+    }
+
+    private func transcriptScrollView(in window: NSWindow) -> NSScrollView? {
+        func descendants(of view: NSView) -> [NSScrollView] {
+            if let scroll = view as? NSScrollView {
+                return [scroll]
+            }
+            return view.subviews.flatMap(descendants)
+        }
+        guard let content = window.contentView else { return nil }
+        content.layoutSubtreeIfNeeded()
+        // The composer also contains a scroll view, but is much shorter.
+        return descendants(of: content).max { $0.bounds.height < $1.bounds.height }
+    }
+
+    private func isApprovalVisible(_ id: String, in scroll: NSScrollView) -> Bool {
+        let identifier = NSUserInterfaceItemIdentifier("approval-\(id)")
+        func marker(in view: NSView) -> NSView? {
+            if view.identifier == identifier {
+                return view
+            }
+            for subview in view.subviews {
+                if let found = marker(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+        guard let document = scroll.documentView, let target = marker(in: document), !target.bounds.isEmpty
+        else { return false }
+        let card = document.convert(target.bounds, from: target)
+        return scroll.documentVisibleRect.insetBy(dx: -1, dy: -1).contains(card)
+    }
+
+    private func transcriptBottomGap(_ scroll: NSScrollView) -> CGFloat {
+        guard let document = scroll.documentView else { return .infinity }
+        let visible = scroll.documentVisibleRect
+        return document.isFlipped ? document.bounds.maxY - visible.maxY : visible.minY - document.bounds.minY
+    }
+
+    private func scrollTranscript(_ scroll: NSScrollView, toBottomGap gap: CGFloat) {
+        guard let document = scroll.documentView else { return }
+        let origin = document.isFlipped
+            ? document.bounds.maxY - scroll.contentView.bounds.height - gap : document.bounds.minY + gap
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: origin))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    private func chatSnapshotForApprovalScroll() -> Data {
+        let tail = (0 ..< 60).map { index in
+            #"{"id":"later-\#(index)","role":"system","status":"final","parts":[{"kind":"text","text":"Later transcript row"}]}"#
+        }.joined(separator: ",")
+        return Data(#"""
+        {"state":"running","session_id":"s","run_id":"r","model_name":"test","turn_count":1,"event_seq":1,
+        "messages":[{"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[
+        {"kind":"tool_call","tool_call":{"id":"c","name":"run_cmd"}}]},\#(tail)]}
+        """#.utf8)
+    }
+
+    private func chatApprovalEvent(_ sequence: UInt64, id: String, callId: String) -> SSEFrame {
+        event(sequence, "approval.requested", #"""
+        {"approval_id":"\#(id)","call_id":"\#(callId)","tool_name":"run_cmd","risk":2,"description":"review","args_hash":"hash"}
+        """#, runId: "r")
+    }
+
+    private func chatApprovalVerdict(_ sequence: UInt64, id: String, callId: String) -> SSEFrame {
+        event(sequence, "approval.resolved", #"""
+        {"approval_id":"\#(id)","call_id":"\#(callId)","decision":"deny","reviewer":"human"}
+        """#, runId: "r")
+    }
+
+    func testChatAutomaticallyRevealsEarlierApprovalThenReturnsToLatest() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: chatSnapshotForApprovalScroll())
+        let window = hostChat(store)
+        defer { window.close() }
+        store.start()
+        try await waitFor {
+            guard let scroll = self.transcriptScrollView(in: window),
+                  let document = scroll.documentView, document.bounds.height > scroll.bounds.height + 500
+            else { return false }
+            // Start at the tail, regardless of initial AppKit layout in XCTest.
+            if self.transcriptBottomGap(scroll) > 8 {
+                self.scrollTranscript(scroll, toBottomGap: 0)
+                return false
+            }
+            if #available(macOS 15.0, *), !store.processState.followingBottom {
+                return false
+            }
+            return frames.attachments.count == 1
+        }
+
+        frames.yield(chatApprovalEvent(2, id: "review", callId: "c"))
+        try await waitFor { store.transcript.pendingApprovalRows["review"] == "tools" }
+        // The card belongs to the first row, above 60 follow-on rows. A
+        // plain snap to the transcript's bottom leaves it entirely offscreen.
+        try await waitFor {
+            guard let scroll = self.transcriptScrollView(in: window) else { return false }
+            return self.isApprovalVisible("review", in: scroll)
+        }
+
+        frames.yield(chatApprovalVerdict(3, id: "review", callId: "c"))
+        try await waitFor {
+            guard let scroll = self.transcriptScrollView(in: window) else { return false }
+            return store.pendingApprovals.isEmpty && self.transcriptBottomGap(scroll) <= 1
+        }
+    }
+
+    func testChatKeepsHistoryPositionWhenAnApprovalArrives() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: chatSnapshotForApprovalScroll())
+        let window = hostChat(store)
+        defer { window.close() }
+        store.start()
+        try await waitFor {
+            guard let scroll = self.transcriptScrollView(in: window),
+                  let document = scroll.documentView, document.bounds.height > scroll.bounds.height + 500
+            else { return false }
+            return frames.attachments.count == 1
+        }
+        let scroll = try XCTUnwrap(transcriptScrollView(in: window))
+        scrollTranscript(scroll, toBottomGap: 400)
+        // Give the transcript's geometry observer the same offset it would see
+        // after the user scrolls, before delivering the approval event.
+        try await waitFor { !store.processState.followingBottom && abs(self.transcriptBottomGap(scroll) - 400) < 2 }
+        frames.yield(chatApprovalEvent(2, id: "review", callId: "c"))
+        try await waitFor { store.transcript.pendingApprovalRows["review"] == "tools" }
+        // Allow the new layout and any programmatic scroll to settle.
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(transcriptBottomGap(scroll), 400, accuracy: 2)
+    }
+
+    func testSubmittingApprovalKeepsItsToolVisibleUntilTheVerdict() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        let snapshot = Data(#"""
+        {"state":"awaiting_approval","session_id":"s","run_id":"r","model_name":"test","turn_count":1,"event_seq":1,
+        "messages":[{"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[
+        {"kind":"tool_call","tool_call":{"id":"c","name":"run_cmd"}}]}],
+        "pending_requests":[{"kind":"approval","id":"review","approval":
+        {"approval_id":"review","call_id":"c","tool_name":"run_cmd","risk":2,"description":"review","args_hash":"hash"}}]}
+        """#.utf8)
+        LifecycleURLProtocol.respond(body: snapshot)
+        let path = "/v1/sessions/s/approvals/review"
+        LifecycleURLProtocol.holdPost(to: path)
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        let request = try XCTUnwrap(store.pendingApprovals.first)
+        XCTAssertEqual(store.projectedRows.map(\.id), ["tools"])
+        XCTAssertTrue(store.unmatchedApprovalTools.isEmpty)
+
+        let submission = Task { await store.resolveApproval(request, decision: .deny) }
+        try await waitFor { LifecycleURLProtocol.commands.contains("POST \(path)") }
+        await store.resolveApproval(request, decision: .allow)
+        XCTAssertEqual(LifecycleURLProtocol.commands.filter { $0 == "POST \(path)" }.count, 1)
+        await store.refresh()
+        XCTAssertEqual(store.resolvingApprovalIds, ["review"])
+        XCTAssertEqual(store.pendingApprovals, [request])
+        XCTAssertEqual(store.projectedRows.map(\.id), ["tools"])
+
+        LifecycleURLProtocol.replyToPost(to: path, status: 409, json: #"{"error":{"code":"binding_mismatch","message":"Retry approval"}}"#)
+        await submission.value
+        XCTAssertTrue(store.resolvingApprovalIds.isEmpty)
+        XCTAssertEqual(store.pendingApprovals, [request])
+        XCTAssertTrue(store.lastError?.contains("Retry approval") == true)
+
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"resolved":true}"#)
+        await store.resolveApproval(request, decision: .deny)
+        XCTAssertEqual(store.resolvingApprovalIds, ["review"])
+        XCTAssertEqual(store.projectedRows.map(\.id), ["tools"])
+        frames.yield(event(2, "approval.resolved", #"{"approval_id":"review","call_id":"c","decision":"deny","reviewer":"human","actor":"loom-native"}"#, runId: "r"))
+        try await waitFor { store.pendingApprovals.isEmpty }
+        XCTAssertTrue(store.resolvingApprovalIds.isEmpty)
+        XCTAssertEqual(store.state, .running)
+        guard case let .message(row) = store.transcript.rows.first,
+              case let .tool(tool) = row.items.first
+        else { return XCTFail("missing tool row") }
+        XCTAssertEqual(tool.approvals.results.first?.decision, "deny")
+        XCTAssertEqual(tool.approvals.results.first?.actor, "loom-native")
+    }
+
     func testVersionedQueueWithdrawsOnlyMatchingID() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
@@ -1498,7 +1893,7 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertEqual(store.pendingPrompts.map(\.id), ["msg_one", "msg_two"])
 
         try await store.withdrawQueuedPrompt(XCTUnwrap(store.pendingPrompts.last))
-        XCTAssertEqual(LifecycleURLProtocol.commands, ["DELETE /v1/sessions/s/prompts/msg_two"])
+        XCTAssertEqual(LifecycleURLProtocol.commands.filter { $0.hasPrefix("DELETE ") }, ["DELETE /v1/sessions/s/prompts/msg_two"])
         XCTAssertEqual(store.pendingPrompts.map(\.id), ["msg_one"])
         frames.yield(event(13, "steer.dequeued", #"{"ids":["msg_two"],"revision":3,"reason":"withdrawn"}"#))
         frames.yield(event(14, "steer.queued", #"{"id":"msg_three","text":"same","queue_len":2,"revision":4,"queue":"followup"}"#))
@@ -1539,12 +1934,12 @@ final class SessionLifecycleTests: XCTestCase {
         try await waitFor { !store.pendingPrompts.isEmpty }
         XCTAssertEqual(store.state, .running)
         await store.stopTurn(expectedTurnId: "turn_old", clearQueue: true)
-        XCTAssertEqual(LifecycleURLProtocol.commands, ["POST /v1/sessions/s/prompts"])
+        XCTAssertEqual(LifecycleURLProtocol.commands.filter { $0.hasPrefix("POST ") }, ["POST /v1/sessions/s/prompts"])
         XCTAssertEqual(store.pendingPrompts.map(\.id), ["msg_next"])
 
         LifecycleURLProtocol.respond(to: "/v1/sessions/s/stop", status: 202, json: #"{"status":"cancelling","cleared_ids":["msg_next"]}"#)
         await store.stopTurn(expectedTurnId: "turn_new", clearQueue: true)
-        XCTAssertEqual(LifecycleURLProtocol.commands.last, "POST /v1/sessions/s/stop")
+        XCTAssertEqual(LifecycleURLProtocol.commands.last { $0.hasPrefix("POST ") }, "POST /v1/sessions/s/stop")
         XCTAssertEqual(store.state, .cancelling)
         XCTAssertTrue(store.pendingPrompts.isEmpty)
         XCTAssertEqual(store.notices.last, "Cleared 1 queued message.")

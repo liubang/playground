@@ -660,50 +660,6 @@ func TestPlanPanelCollapsesLongPlans(t *testing.T) {
 	}
 }
 
-func TestApprovalOverlayShowsAlwaysAllowWithRulePreview(t *testing.T) {
-	m := Model{theme: NoColorTheme(), width: 100}
-	m.pendingApproval = &runtimeevent.ApprovalRequestedPayload{
-		ApprovalID:  domain.NewEventID(),
-		CallID:      domain.NewToolCallID(),
-		ToolName:    "run_cmd",
-		Risk:        domain.R2,
-		Description: "Run 'go' 'test' './...'",
-		ArgsHash:    "abc",
-		Arguments:   json.RawMessage(`{"command":"go test ./..."}`),
-		RulePreview: "go test",
-	}
-	m.approvalCursor = 0
-
-	overlay := m.renderApprovalOverlay()
-	for _, want := range []string{"Allow once", "Always allow `go test`", "Deny", "y/a/n"} {
-		if !strings.Contains(overlay, want) {
-			t.Fatalf("overlay missing %q:\n%s", want, overlay)
-		}
-	}
-
-	// Left/right cycles through the three options; Enter on cursor 1 remembers.
-	for i, key := range []tea.KeyMsg{{Type: tea.KeyRight}, {Type: tea.KeyRight}, {Type: tea.KeyLeft}} {
-		updated, _ := m.handleApprovalKey(key)
-		m = updated.(Model)
-		want := []int{1, 2, 1}[i]
-		if m.approvalCursor != want {
-			t.Fatalf("cursor = %d, want %d after key %v", m.approvalCursor, want, key.Type)
-		}
-	}
-	// j/k navigate the same options vim-style.
-	for i, key := range []tea.KeyMsg{{Type: tea.KeyRunes, Runes: []rune{'j'}}, {Type: tea.KeyRunes, Runes: []rune{'k'}}} {
-		updated, _ := m.handleApprovalKey(key)
-		m = updated.(Model)
-		want := []int{2, 1}[i]
-		if m.approvalCursor != want {
-			t.Fatalf("cursor = %d, want %d after key %q", m.approvalCursor, want, key.String())
-		}
-	}
-	if m.pendingApproval == nil {
-		t.Fatal("approval must still be pending after navigation keys")
-	}
-}
-
 func TestApprovalDecisionGuardIgnoresEarlyKeys(t *testing.T) {
 	m := Model{theme: NoColorTheme(), width: 100, mode: ModeApproval}
 	m.pendingApproval = &runtimeevent.ApprovalRequestedPayload{
@@ -739,40 +695,8 @@ func TestApprovalDecisionGuardIgnoresEarlyKeys(t *testing.T) {
 	m.approvalShownAt = time.Now().Add(-2 * approvalDecisionGuard)
 	updated, cmd := m.handleApprovalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	m = updated.(Model)
-	if cmd == nil || m.pendingApproval != nil {
-		t.Fatal("decision key after the guard window must resolve the approval")
-	}
-}
-
-func TestApprovalOverlayHidesRulePreviewForDynamicShell(t *testing.T) {
-	m := Model{theme: NoColorTheme(), width: 100}
-	m.pendingApproval = &runtimeevent.ApprovalRequestedPayload{
-		ApprovalID: domain.NewEventID(),
-		ToolName:   "run_cmd",
-		Risk:       domain.R3,
-		Arguments:  json.RawMessage(`{"command":"echo hi > $out"}`),
-	}
-	overlay := m.renderApprovalOverlay()
-	if !strings.Contains(overlay, "Always allow") {
-		t.Fatalf("overlay should still offer the always option: %s", overlay)
-	}
-	if strings.Contains(overlay, "Always allow `") {
-		t.Fatalf("dynamic shell calls must not show a rule preview: %s", overlay)
-	}
-}
-
-func TestApprovalOverlayShowsRulePreviewForStaticCompoundShell(t *testing.T) {
-	m := Model{theme: NoColorTheme(), width: 100}
-	m.pendingApproval = &runtimeevent.ApprovalRequestedPayload{
-		ApprovalID:  domain.NewEventID(),
-		ToolName:    "run_cmd",
-		Risk:        domain.R2,
-		Arguments:   json.RawMessage(`{"command":"go test ./... && git status"}`),
-		RulePreview: "go test && git status",
-	}
-	overlay := m.renderApprovalOverlay()
-	if !strings.Contains(overlay, "Always allow `go test && git status`") {
-		t.Fatalf("static compound shells must show the per-subcommand rule preview: %s", overlay)
+	if cmd == nil || m.mode != ModeChat {
+		t.Fatal("decision key after the guard window must submit the approval and hide the card")
 	}
 }
 
@@ -2588,26 +2512,35 @@ func TestSlashCommandModelFailureRestoresDraft(t *testing.T) {
 	}
 }
 
-func TestApprovalResolvedEventClearsOverlay(t *testing.T) {
-	ctrl := newTestController(t)
-	m := NewModel(ctrl, "model", "/ws")
-	approvalID := domain.NewEventID()
-	callID := domain.NewToolCallID()
-	m.pendingApproval = &runtimeevent.ApprovalRequestedPayload{
-		ApprovalID: approvalID,
-		CallID:     callID,
+func TestApprovalResolvedEventClearsOnlyMatchingOverlay(t *testing.T) {
+	m := NewModel(newTestController(t), "model", "/ws")
+	pending := runtimeevent.ApprovalRequestedPayload{ApprovalID: domain.NewEventID(), CallID: domain.NewToolCallID()}
+	m.showApprovalOverlay(pending)
+	m.controllerState = app.ControllerStateAwaitingApproval
+	m.turnEventSeq = 10
+	resolve := func(sequence uint64, approvalID domain.EventID, callID domain.ToolCallID, reviewer string) {
+		evt := toolEvent(t, runtimeevent.KindApprovalResolved, map[string]any{
+			"approval_id": approvalID, "call_id": callID, "decision": domain.DecisionAllow,
+			"reviewer": reviewer, "reason": "approval decision",
+		})
+		evt.Sequence = sequence
+		updateUI(&m, runtimeEventMsg{event: evt})
 	}
-	m.mode = ModeApproval
 
-	payload := mustPayload(t, runtimeevent.ApprovalResolvedPayload{
-		ApprovalID: approvalID,
-		CallID:     callID,
-		Decision:   domain.DecisionAllow,
-	})
-	updated, _ := m.Update(runtimeEventMsg{event: runtimeevent.RuntimeEvent{Kind: runtimeevent.KindApprovalResolved, Payload: payload}})
-	m = updated.(Model)
-	if m.pendingApproval != nil || m.mode != ModeChat {
-		t.Fatalf("resolved approval left overlay stuck: pending=%v mode=%s", m.pendingApproval, m.mode)
+	resolve(11, domain.NewEventID(), pending.CallID, "auto_review")
+	resolve(12, pending.ApprovalID, domain.NewToolCallID(), "human")
+	resolve(9, pending.ApprovalID, pending.CallID, "human")
+	if m.pendingApproval == nil || m.mode != ModeApproval || m.controllerState != app.ControllerStateAwaitingApproval || m.turnEventSeq != 10 {
+		t.Fatalf("unrelated or stale resolution changed the pending approval: mode=%s state=%s seq=%d", m.mode, m.controllerState, m.turnEventSeq)
+	}
+
+	resolve(13, pending.ApprovalID, pending.CallID, "human")
+	if m.pendingApproval != nil || m.mode != ModeChat || m.controllerState != app.ControllerStateRunning {
+		t.Fatalf("matching resolution did not clear the pending approval: mode=%s state=%s", m.mode, m.controllerState)
+	}
+	resolve(14, domain.NewEventID(), domain.NewToolCallID(), "auto_review")
+	if m.mode != ModeChat || m.pendingApproval != nil || m.turnEventSeq != 13 {
+		t.Fatal("an auto-review without a pending request must not open an approval overlay or advance its watermark")
 	}
 }
 
@@ -2689,49 +2622,22 @@ func TestQuestionAskedPinsViewportToTail(t *testing.T) {
 }
 
 func TestApprovalOverlayNavigation(t *testing.T) {
-	ctrl := newTestController(t)
-	m := NewModel(ctrl, "model", "/ws")
-	m.pendingApproval = &runtimeevent.ApprovalRequestedPayload{
-		ApprovalID: domain.NewEventID(),
-		CallID:     domain.NewToolCallID(),
-		ToolName:   "run_cmd",
-		Risk:       domain.R2,
-		// Rule-eligible arguments: Enter on the always-allow option must
-		// resolve (calls without a derivable rule keep the overlay up).
-		Arguments:   json.RawMessage(`{"command":"go test ./..."}`),
-		RulePreview: "go test",
-	}
-	m.mode = ModeApproval
-	if m.approvalCursor != 0 {
-		t.Fatalf("initial cursor = %d, want 0 (allow)", m.approvalCursor)
-	}
-
-	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRight})
-	m = updated.(Model)
-	if m.approvalCursor != 1 || cmd != nil {
-		t.Fatalf("Right: cursor = %d, cmd = %v", m.approvalCursor, cmd)
-	}
-	// Three options: allow once (0) / allow + remember rule (1) / deny (2).
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
-	m = updated.(Model)
-	if m.approvalCursor != 2 {
-		t.Fatalf("Tab: cursor = %d, want 2 (deny)", m.approvalCursor)
-	}
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
-	m = updated.(Model)
-	if m.approvalCursor != 1 {
-		t.Fatalf("Shift+Tab: cursor = %d, want 1", m.approvalCursor)
-	}
-
-	// Enter on the allow option resolves the approval asynchronously and
-	// returns to chat immediately.
-	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = updated.(Model)
-	if cmd == nil {
-		t.Fatal("Enter did not issue a resolve command")
-	}
-	if m.pendingApproval != nil || m.mode != ModeChat {
-		t.Fatalf("overlay stuck after Enter: pending=%v mode=%s", m.pendingApproval, m.mode)
+	m := Model{theme: NoColorTheme(), blocks: NewBlockIndex()}
+	m.showApprovalOverlay(runtimeevent.ApprovalRequestedPayload{ApprovalID: domain.NewEventID()})
+	for _, step := range []struct {
+		key  tea.KeyMsg
+		want int
+	}{
+		{tea.KeyMsg{Type: tea.KeyRight}, 1},
+		{tea.KeyMsg{Type: tea.KeyTab}, 1},
+		{tea.KeyMsg{Type: tea.KeyShiftTab}, 0},
+		{tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}}, 1},
+		{tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}}, 0},
+		{tea.KeyMsg{Type: tea.KeyUp}, 0},
+	} {
+		if cmd := updateUI(&m, step.key); cmd != nil || m.approvalCursor != step.want || m.mode != ModeApproval {
+			t.Fatalf("%s: cursor=%d, want %d; mode=%s, want approval", step.key, m.approvalCursor, step.want, m.mode)
+		}
 	}
 }
 
@@ -2743,6 +2649,8 @@ func TestApprovalOverlayRendersFieldsAndOptions(t *testing.T) {
 		ToolName:    "run_cmd",
 		Risk:        domain.R2,
 		Description: "Run `make test`",
+		AskReason:   "Writes outside the workspace",
+		Consequence: "Can modify local files",
 		ArgsHash:    "0123456789abcdef",
 		ReadPaths:   []string{"./src"},
 		WritePaths:  []string{"./out"},
@@ -2750,17 +2658,17 @@ func TestApprovalOverlayRendersFieldsAndOptions(t *testing.T) {
 	view := m.renderApprovalOverlay()
 	for _, want := range []string{
 		"Approval Required", "R2 (write)", "run_cmd", "make test",
-		"./src", "./out", "Allow once", "Deny", "Ctrl+C",
-		"1.", "2.", "3.", "▍",
+		"./src", "./out", "1. Allow once", "2. Deny", "Ctrl+C", "y/n",
+		"Reason: Writes outside the workspace", "Can modify local files", "▍",
 	} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("approval overlay missing %q:\n%s", want, view)
 		}
 	}
-	// The args hash is audit plumbing and no longer shown; the audit trail
-	// keeps it in the session events.
-	if strings.Contains(view, "0123456789ab") {
-		t.Fatalf("overlay must not display the args hash:\n%s", view)
+	for _, unexpected := range []string{"3.", "Always", "0123456789ab"} {
+		if strings.Contains(view, unexpected) {
+			t.Fatalf("overlay must not display %q:\n%s", unexpected, view)
+		}
 	}
 }
 
@@ -2794,50 +2702,269 @@ func TestApprovalOverlayStructuresRunCmdDescription(t *testing.T) {
 	}
 }
 
-func TestApprovalNumberKeysAndDisabledAlways(t *testing.T) {
-	newApprovalModel := func(toolName string, args json.RawMessage, rulePreview string) Model {
-		m := Model{theme: NoColorTheme(), width: 100, mode: ModeApproval}
-		m.pendingApproval = &runtimeevent.ApprovalRequestedPayload{
-			ApprovalID:  domain.NewEventID(),
-			CallID:      domain.NewToolCallID(),
-			ToolName:    toolName,
-			Risk:        domain.R2,
-			Arguments:   args,
-			RulePreview: rulePreview,
+type approvalTestClient struct {
+	client.Client
+	id         domain.SessionID
+	settings   client.ApprovalSettings
+	setErr     error
+	resolveErr error
+	changes    []testPermissionChange
+	binding    client.ApprovalBinding
+	decision   domain.Decision
+}
+
+type testPermissionChange struct {
+	sessionID domain.SessionID
+	mode      string
+	confirmed bool
+}
+
+func (c *approvalTestClient) SessionID() domain.SessionID { return c.id }
+func (c *approvalTestClient) State() app.ControllerState  { return app.ControllerStateIdle }
+
+func (c *approvalTestClient) ApprovalMode(context.Context) (client.ApprovalSettings, error) {
+	return c.settings, nil
+}
+
+func (c *approvalTestClient) SetApprovalMode(_ context.Context, mode string, confirmed bool) (client.ApprovalSettings, error) {
+	c.changes = append(c.changes, testPermissionChange{sessionID: c.id, mode: mode, confirmed: confirmed})
+	if c.setErr != nil {
+		return client.ApprovalSettings{}, c.setErr
+	}
+	c.settings.Mode = mode
+	return c.settings, nil
+}
+
+func (c *approvalTestClient) ResolveApproval(_ context.Context, binding client.ApprovalBinding, decision domain.Decision) error {
+	c.binding, c.decision = binding, decision
+	return c.resolveErr
+}
+
+func updateUI(m *Model, msg tea.Msg) tea.Cmd {
+	updated, cmd := m.Update(msg)
+	*m = updated.(Model)
+	return cmd
+}
+
+func submitUISlash(m *Model, draft string) tea.Cmd {
+	m.textArea.SetValue(draft)
+	return updateUI(m, tea.KeyMsg{Type: tea.KeyEnter})
+}
+
+func applyUICommand(t *testing.T, m *Model, cmd tea.Cmd) {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("expected a UI command")
+	}
+	updateUI(m, cmd())
+}
+
+func TestPermissionsCommandSwitchesSessionPresets(t *testing.T) {
+	c := &approvalTestClient{
+		id:       domain.NewSessionID(),
+		settings: client.ApprovalSettings{Mode: "request-approval", FullAccessAllowed: true},
+	}
+	m := NewModel(c, "model", "/ws")
+	m.width, m.height = 100, 24
+	m.SetTheme(NoColorTheme())
+
+	applyUICommand(t, &m, submitUISlash(&m, "/permissions"))
+	for _, want := range []string{"Session permissions: request-approval", "auto-review", "full-access"} {
+		if !strings.Contains(m.View(), want) {
+			t.Fatalf("missing %q in permissions menu:\n%s", want, m.View())
 		}
-		return m
 	}
-
-	// "1" resolves allow-once directly.
-	m := newApprovalModel("run_cmd", json.RawMessage(`{"command":"go test ./..."}`), "go test")
-	updated, cmd := m.handleApprovalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
-	m = updated.(Model)
-	if cmd == nil || m.pendingApproval != nil {
-		t.Fatal("number key 1 must resolve allow-once")
+	if got := frameLines(m.View()); got != m.height {
+		t.Fatalf("permissions menu frame = %d lines, want %d", got, m.height)
 	}
-
-	// "2" remembers a rule when one is derivable.
-	m = newApprovalModel("run_cmd", json.RawMessage(`{"command":"go test ./..."}`), "go test")
-	updated, cmd = m.handleApprovalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
-	m = updated.(Model)
-	if cmd == nil || m.pendingApproval != nil {
-		t.Fatal("number key 2 must resolve always-allow for a rule-eligible call")
+	updateUI(&m, tea.KeyMsg{Type: tea.KeyDown})
+	applyUICommand(t, &m, updateUI(&m, tea.KeyMsg{Type: tea.KeyEnter}))
+	if m.statusIsError || !strings.Contains(m.statusMessage, "auto-review") {
+		t.Fatalf("menu change feedback = %q (error=%t)", m.statusMessage, m.statusIsError)
 	}
+	applyUICommand(t, &m, submitUISlash(&m, "/permissions request-approval"))
+	want := []testPermissionChange{
+		{sessionID: c.id, mode: "auto-review"},
+		{sessionID: c.id, mode: "request-approval"},
+	}
+	if !slices.Equal(c.changes, want) {
+		t.Fatalf("SetApprovalMode calls = %+v, want %+v", c.changes, want)
+	}
+}
 
-	// For a DYNAMIC shell call the rule is not derivable: "2", "a" and
-	// Enter on the always option are all inert, and the overlay stays up.
-	m = newApprovalModel("run_cmd", json.RawMessage(`{"command":"echo hi > $out"}`), "")
-	m.approvalCursor = 1
-	for _, key := range []tea.KeyMsg{
-		{Type: tea.KeyRunes, Runes: []rune{'2'}},
-		{Type: tea.KeyRunes, Runes: []rune{'a'}},
-		{Type: tea.KeyEnter},
+func TestPermissionsFullAccessRequiresSeparateConfirmation(t *testing.T) {
+	for _, arg := range []string{"", " full-access"} {
+		t.Run("/permissions"+arg, func(t *testing.T) {
+			c := &approvalTestClient{
+				id:       domain.NewSessionID(),
+				settings: client.ApprovalSettings{Mode: "auto-review", FullAccessAllowed: true},
+			}
+			m := NewModel(c, "model", "/ws")
+			m.width, m.height = 90, 24
+			m.altScreen = arg == ""
+			applyUICommand(t, &m, submitUISlash(&m, "/permissions"+arg))
+			if arg == "" {
+				updateUI(&m, tea.KeyMsg{Type: tea.KeyDown})
+				if cmd := updateUI(&m, tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil {
+					t.Fatal("selecting full-access must only open the warning")
+				}
+			}
+			for _, want := range []string{"Enable full-access", "without sandboxing or approval", "Y = confirm"} {
+				if !strings.Contains(m.View(), want) {
+					t.Fatalf("missing %q in confirmation:\n%s", want, m.View())
+				}
+			}
+			for _, key := range []tea.KeyMsg{
+				{Type: tea.KeyEnter},
+				{Type: tea.KeyRunes, Runes: []rune{'y'}, Paste: true},
+			} {
+				if cmd := updateUI(&m, key); cmd != nil || len(c.changes) != 0 {
+					t.Fatalf("%s must not confirm full-access", key)
+				}
+			}
+			key := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}}
+			applyUICommand(t, &m, updateUI(&m, key))
+			want := []testPermissionChange{{sessionID: c.id, mode: "full-access", confirmed: true}}
+			if !slices.Equal(c.changes, want) || m.mode != ModeChat || m.statusIsError {
+				t.Fatalf("confirmed full-access: calls=%+v mode=%s status=%q", c.changes, m.mode, m.statusMessage)
+			}
+		})
+	}
+}
+
+func TestPermissionsSessionBinding(t *testing.T) {
+	for _, rebindAfterConfirm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after-confirm=%t", rebindAfterConfirm), func(t *testing.T) {
+			c := &approvalTestClient{
+				id:       domain.NewSessionID(),
+				settings: client.ApprovalSettings{Mode: "request-approval", FullAccessAllowed: true},
+			}
+			m := NewModel(c, "model", "/ws")
+			m.sessionID = c.id
+			applyUICommand(t, &m, submitUISlash(&m, "/permissions full-access"))
+			confirm := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}}
+			if rebindAfterConfirm {
+				write := updateUI(&m, confirm)
+				if cmd := submitUISlash(&m, "/new"); cmd != nil {
+					t.Fatal("TUI would rebind its client while a permissions write was pending")
+				}
+				m.textArea.SetValue("next prompt")
+				if cmd := updateUI(&m, tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil || m.textArea.Value() != "next prompt" {
+					t.Fatal("a prompt raced with the permissions write or the draft was lost")
+				}
+				c.id = domain.NewSessionID()
+				applyUICommand(t, &m, write)
+			} else {
+				c.id = domain.NewSessionID()
+				if cmd := updateUI(&m, confirm); cmd != nil || m.mode != ModeChat {
+					t.Fatal("confirmation survived a client rebind")
+				}
+			}
+			if len(c.changes) != 0 {
+				t.Fatalf("stale confirmation reached SetApprovalMode: %+v", c.changes)
+			}
+		})
+	}
+}
+
+func TestPermissionsOpenDuringSessionSwitchDoesNotLoad(t *testing.T) {
+	c := &approvalTestClient{id: domain.NewSessionID()}
+	m := NewModel(c, "model", "/ws")
+	if cmd := submitUISlash(&m, "/new"); cmd == nil {
+		t.Fatal("/new did not schedule a session switch")
+	}
+	if cmd := submitUISlash(&m, "/permissions full-access"); cmd != nil || m.mode != ModeChat || !m.statusIsError {
+		t.Fatal("permissions opened while /new could still rebind the client")
+	}
+}
+
+func TestPermissionsRejectUnavailableOrBusy(t *testing.T) {
+	c := &approvalTestClient{id: domain.NewSessionID(), settings: client.ApprovalSettings{Mode: "request-approval"}}
+	m := NewModel(c, "model", "/ws")
+	applyUICommand(t, &m, submitUISlash(&m, "/permissions full-access"))
+	if !m.statusIsError || m.mode != ModeChat || len(c.changes) != 0 {
+		t.Fatalf("unavailable full-access opened or wrote: mode=%s calls=%+v", m.mode, c.changes)
+	}
+	if cmd := submitUISlash(&m, "/permissions full-access --yes"); cmd != nil || !m.statusIsError {
+		t.Fatal("the command accepted a confirmation override")
+	}
+	c.setErr = errors.New("session is busy")
+	applyUICommand(t, &m, submitUISlash(&m, "/permissions auto-review"))
+	if !m.statusIsError || !strings.Contains(m.statusMessage, "session is busy") || c.settings.Mode != "request-approval" {
+		t.Fatalf("busy rejection not surfaced: status=%q mode=%s", m.statusMessage, c.settings.Mode)
+	}
+}
+
+func TestPermissionsLateLoadDoesNotReopenConfirmation(t *testing.T) {
+	c := &approvalTestClient{
+		id:       domain.NewSessionID(),
+		settings: client.ApprovalSettings{Mode: "request-approval", FullAccessAllowed: true},
+	}
+	m := NewModel(c, "model", "/ws")
+	stale := submitUISlash(&m, "/permissions full-access")
+	updateUI(&m, tea.KeyMsg{Type: tea.KeyEsc})
+	menu := submitUISlash(&m, "/permissions")
+	applyUICommand(t, &m, stale)
+	if cmd := updateUI(&m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}}); cmd != nil {
+		t.Fatal("a cancelled full-access load armed the new dialog")
+	}
+	applyUICommand(t, &m, menu)
+	if m.mode != ModePermissions || m.permissionsDialog.menu == nil || len(c.changes) != 0 {
+		t.Fatal("the latest permissions menu was not shown")
+	}
+}
+
+func TestApprovalKeyboardSendsBoundDecision(t *testing.T) {
+	for _, tt := range []struct {
+		key    tea.KeyMsg
+		cursor int
+		want   domain.Decision
+	}{
+		{key: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}}, want: domain.DecisionAllow},
+		{key: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}}, want: domain.DecisionDeny},
+		{key: tea.KeyMsg{Type: tea.KeyEsc}, want: domain.DecisionDeny},
+		{key: tea.KeyMsg{Type: tea.KeyEnter}, cursor: 1, want: domain.DecisionDeny},
 	} {
-		updated, cmd := m.handleApprovalKey(key)
-		m = updated.(Model)
-		if cmd != nil || m.pendingApproval == nil {
-			t.Fatalf("key %v must be inert when always-allow is unavailable", key.Type)
-		}
+		t.Run(tt.key.String(), func(t *testing.T) {
+			c := &approvalTestClient{id: domain.NewSessionID()}
+			m := NewModel(c, "model", "/ws")
+			m.sessionID = c.id
+			binding := client.ApprovalBinding{ApprovalID: domain.NewEventID(), CallID: domain.NewToolCallID(), ArgsHash: "call-hash"}
+			m.pendingApproval = &runtimeevent.ApprovalRequestedPayload{ApprovalID: binding.ApprovalID, CallID: binding.CallID, ArgsHash: binding.ArgsHash}
+			m.mode = ModeApproval
+			m.approvalCursor = tt.cursor
+
+			for _, retired := range []rune{'a', 't', '3', '4'} {
+				if cmd := updateUI(&m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{retired}}); cmd != nil || m.mode != ModeApproval {
+					t.Fatalf("retired key %q acted on the pending request", retired)
+				}
+			}
+			cmd := updateUI(&m, tt.key)
+			if cmd == nil || m.mode != ModeChat {
+				t.Fatalf("decision did not issue the RPC and hide the card: mode=%s", m.mode)
+			}
+			updateUI(&m, cmd())
+			if c.binding != binding || c.decision != tt.want {
+				t.Fatalf("ResolveApproval = (%+v, %q), want (%+v, %q)", c.binding, c.decision, binding, tt.want)
+			}
+		})
+	}
+}
+
+func TestApprovalResolutionErrorRestoresPendingCard(t *testing.T) {
+	c := &approvalTestClient{id: domain.NewSessionID(), resolveErr: errors.New("approval rejected")}
+	m := NewModel(c, "model", "/ws")
+	m.sessionID = c.id
+	pending := runtimeevent.ApprovalRequestedPayload{ApprovalID: domain.NewEventID(), CallID: domain.NewToolCallID(), ArgsHash: "hash"}
+	m.showApprovalOverlay(pending)
+	m.approvalShownAt = time.Now().Add(-2 * approvalDecisionGuard)
+	decision := updateUI(&m, tea.KeyMsg{Type: tea.KeyEsc})
+	if decision == nil {
+		t.Fatal("deny did not issue the RPC")
+	}
+	if refresh := updateUI(&m, decision()); refresh == nil || !m.statusIsError || m.mode != ModeApproval ||
+		m.pendingApproval == nil || m.pendingApproval.ApprovalID != pending.ApprovalID {
+		t.Fatalf("failed approval resolution did not restore the decision and refresh the snapshot: mode=%s status=%q", m.mode, m.statusMessage)
 	}
 }
 
@@ -2952,6 +3079,11 @@ func TestCompletionCandidatesFiltering(t *testing.T) {
 	m.textArea.SetValue("/x")
 	if got := m.completionCandidates(); got != nil {
 		t.Fatalf("\"/x\" candidates = %v, want nil", got)
+	}
+
+	m.textArea.SetValue("/per")
+	if cmd, ok := m.currentCompletion(); !ok || cmd.name != "/permissions" || m.isExecutableCommand("/rules") {
+		t.Fatalf("completion = %q, want /permissions and no /rules command", cmd.name)
 	}
 
 	// Completion ends once the command name is finished typing.

@@ -73,16 +73,14 @@ func (a *consoleApprover) awaitAnswer(ctx context.Context) (domain.Decision, err
 	}
 }
 
+// hasApprovalTerminal checks the streams used for the prompt and reply.
+// Stdout carries the final answer and may be redirected independently.
+func hasApprovalTerminal(stdin, stderr *os.File) bool {
+	return isTTY(stdin) && isTTY(stderr)
+}
+
 func (a *consoleApprover) RequestApproval(ctx context.Context, req domain.ApprovalRequest) (domain.Decision, error) {
-	info, err := os.Stdin.Stat()
-	if err != nil {
-		return domain.DecisionDeny, fmt.Errorf("inspect stdin: %w", err)
-	}
-	if info.Mode()&os.ModeCharDevice == 0 {
-		// Unattended (piped stdin): the request can never be answered, so
-		// it is denied — but the desktop notification still goes out: the
-		// whole point of a headless long run is that the user is elsewhere.
-		app.NotifyApproval(req.Call.Call.Name, req.Description+" (无人值守，已自动拒绝)")
+	if !hasApprovalTerminal(os.Stdin, os.Stderr) {
 		return domain.DecisionDeny, nil
 	}
 	a.start(os.Stdin)

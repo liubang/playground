@@ -65,7 +65,7 @@ func (m Model) baseMode() Mode {
 		return m.mode
 	}
 	switch m.mode {
-	case ModeHelp, ModeQuestion, ModeSessionPicker, ModeModelPicker, ModeReasoningPicker, ModeListing, ModeRules:
+	case ModeHelp, ModeQuestion, ModeSessionPicker, ModeModelPicker, ModeReasoningPicker, ModeListing, ModePermissions:
 		return ModeChat
 	}
 	return m.mode
@@ -93,8 +93,8 @@ func (m Model) activeFloats() []Float {
 		return pickerFloat(m, m.modelFinder)
 	case ModeReasoningPicker:
 		return pickerFloat(m, m.reasoningFinder)
-	case ModeRules:
-		return m.rulesPickerFloat()
+	case ModePermissions:
+		return []Float{centeredFloat(m.renderPermissionsDialog(), m.width, m.height)}
 	}
 	return nil
 }
@@ -113,29 +113,6 @@ func pickerFloat[T any](m Model, f *Finder[T]) []Float {
 	height := min(max(m.height*3/5, 10), 26)
 	content := m.theme.DialogBorder.Width(width).Render(f.Render(width-4, height-2))
 	return []Float{centeredFloat(content, m.width, m.height)}
-}
-
-// rulesPickerFloat renders the /rules picker, overlaying a delete
-// confirmation prompt when active.
-func (m Model) rulesPickerFloat() []Float {
-	if m.rulesFinder == nil {
-		return nil
-	}
-	innerW, innerH := m.rulesFinderDimensions()
-	content := m.rulesFinder.Render(innerW, innerH)
-	// Overlay the delete confirmation on the input line when pending.
-	if m.rulesDeletePending != nil {
-		prompt := rulesDeletePrompt(*m.rulesDeletePending)
-		lines := strings.Split(content, "\n")
-		if len(lines) > 0 {
-			lines[0] = m.theme.DialogLabel.Render("❯ ") + prompt
-			content = strings.Join(lines, "\n")
-		}
-	}
-	// DialogBorder adds 4 cells horizontally (border + padding×2), so the
-	// frame width is innerW+4 — same inset pickerFloat uses.
-	bordered := m.theme.DialogBorder.Width(innerW + 4).Render(content)
-	return []Float{centeredFloat(bordered, m.width, m.height)}
 }
 
 func (m Model) renderBase() string {
@@ -185,6 +162,9 @@ func (m Model) renderBase() string {
 		b.WriteString("\n")
 	case ModeListing:
 		b.WriteString(m.renderListingOverlay())
+		b.WriteString("\n")
+	case ModePermissions:
+		b.WriteString(m.renderPermissionsDialog())
 		b.WriteString("\n")
 	case ModeSearch:
 		b.WriteString(m.renderSearchBar())
@@ -493,6 +473,31 @@ func (m Model) questionOverlayHeight() int {
 		return 0
 	}
 	return m.choiceList.Height() + 2
+}
+
+func (m Model) renderPermissionsDialog() string {
+	dialog := m.permissionsDialog
+	if dialog == nil {
+		return ""
+	}
+	width := m.dialogWidth()
+	var content string
+	switch {
+	case dialog.confirmFullAccess:
+		content = "Enable full-access for this session?\n" +
+			"Tools can run without sandboxing or approval.\n" +
+			"Your config will not change.\n\n" +
+			"Y = confirm · Esc = cancel"
+	case dialog.menu != nil:
+		content = dialog.menu.Render(max(1, width-4), 0)
+	default:
+		content = "Loading session permissions..."
+	}
+	return m.theme.DialogBorder.Width(width).Render(content)
+}
+
+func (m Model) permissionsDialogHeight() int {
+	return lipgloss.Height(m.renderPermissionsDialog())
 }
 
 // renderTranscript renders the transcript viewport. The content itself is
@@ -1073,40 +1078,28 @@ func (m Model) approvalOverlayLines() []string {
 	}
 	lines = append(lines, m.approvalPathLines(p, prefix, contentWidth)...)
 
-	// The consequence line renders what the operation DOES (the derived
-	// effect), not just its text — the user's decision basis.
-	if p.Consequence != "" {
-		lines = append(lines, prefix+m.theme.Dim.Render(truncateDisplayWidth(p.Consequence, contentWidth)))
+	if reason := firstLine(render.SanitizeText(p.AskReason)); reason != "" {
+		lines = append(lines, prefix+m.theme.Dim.Render(truncateDisplayWidth("Reason: "+reason, contentWidth)))
+	}
+	// Show the derived effect, not just the command text.
+	if consequence := firstLine(render.SanitizeText(p.Consequence)); consequence != "" {
+		lines = append(lines, prefix+m.theme.Dim.Render(truncateDisplayWidth(consequence, contentWidth)))
 	}
 
 	// The argument diff is rendered on the tool block (from tool.prepared),
 	// not repeated here: the overlay stays compact enough to keep the
 	// options on screen.
-	lines = append(lines, bar)
-	alwaysOK := p.RulePreview != ""
-	alwaysLabel := "Always allow (not available for this call)"
-	if alwaysOK {
-		alwaysLabel = fmt.Sprintf("Always allow `%s`", p.RulePreview)
-	}
-	labels := []string{"Allow once", alwaysLabel}
-	if p.TrustPreview != "" {
-		labels = append(labels, fmt.Sprintf("Always TRUST `%s` — runs WITHOUT sandbox", p.TrustPreview))
-	}
-	labels = append(labels, "Deny")
-	for i, label := range labels {
-		lines = append(lines, prefix+m.approvalOptionLine(i, label, i == 1 && !alwaysOK))
-	}
-
-	lines = append(lines, bar)
+	lines = append(
+		lines, bar,
+		prefix+m.approvalOptionLine(0, "Allow once"),
+		prefix+m.approvalOptionLine(1, "Deny"),
+		bar,
+	)
 	key := m.theme.ApprovalKey
-	quick := "y/a/n"
-	if len(labels) == 4 {
-		quick = "y/a/t/n"
-	}
 	hint := strings.Join([]string{
 		key.Render("↑/↓") + " select",
-		key.Render(fmt.Sprintf("1-%d/Enter", len(labels))) + " confirm",
-		key.Render(quick) + " quick",
+		key.Render("1-2/Enter") + " confirm",
+		key.Render("y/n") + " quick",
 		key.Render("Esc") + " deny",
 		key.Render("Ctrl+C") + " stop turn",
 	}, m.theme.Dim.Render(" · "))
@@ -1140,18 +1133,13 @@ func (m Model) approvalBarStyle(risk domain.RiskLevel) lipgloss.Style {
 	}
 }
 
-// approvalOptionLine renders one row of the vertical option list: a ❯
-// cursor and reverse video on the selected row, dim on disabled rows.
-func (m Model) approvalOptionLine(index int, label string, disabled bool) string {
+// approvalOptionLine highlights the selected row in the decision list.
+func (m Model) approvalOptionLine(index int, label string) string {
 	text := fmt.Sprintf("%d. %s", index+1, label)
-	switch {
-	case m.approvalCursor == index:
+	if m.approvalCursor == index {
 		return "❯ " + m.theme.ApprovalSelected.Render(text)
-	case disabled:
-		return m.theme.Dim.Render("  " + text)
-	default:
-		return "  " + m.theme.ApprovalOption.Render(text)
 	}
+	return "  " + m.theme.ApprovalOption.Render(text)
 }
 
 // approvalPathLines renders the Reads/Writes rows, collapsing identical

@@ -49,8 +49,7 @@ type earlyDecision struct {
 }
 
 // maxEarlyDecisions bounds the early-decision cache. Entries whose request
-// never arrives (for example answers to approvals a rule auto-resolved, or
-// duplicate clicks) are evicted oldest-first.
+// never arrives (for example after cancellation) are evicted oldest-first.
 const maxEarlyDecisions = 16
 
 // ChannelApprover bridges approval requests between the agent loop and a
@@ -143,9 +142,8 @@ func (a *ChannelApprover) RequestApproval(ctx context.Context, req domain.Approv
 }
 
 // PendingBinding returns the binding registered for the given approval ID,
-// or ok=false when no request with that ID is currently waiting. Callers use
-// it to validate a frontend decision BEFORE acting on it (e.g. persisting an
-// "allow always" memory) without consuming the pending slot.
+// or ok=false when no request with that ID is currently waiting. Looking up
+// a binding does not consume the pending slot.
 func (a *ChannelApprover) PendingBinding(id domain.EventID) (ApprovalBinding, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -15,13 +15,19 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { AppController } from '../../app/controller'
 import { useRafScroll } from '../../lib/rafScroll'
-import type { BlockModel, ToolCompletion } from '../../app/transcript'
+import {
+  approvalSearchText,
+  type BlockModel,
+  type ToolApproval,
+  type ToolCompletion,
+} from '../../app/transcript'
 import { useStore } from '../../store/store'
 import type { MazeData } from '../../protocol/types'
 import { useMazeData } from '../maze/useMazeData'
 import { formatDur } from '../maze/axis'
 import { seekToAnchor } from '../../lib/jump'
-import { toolOutcome } from '../../lib/toolGroups'
+import { hasPendingToolApproval, toolOutcome } from '../../lib/toolGroups'
+import { ApprovalReceipt } from '../blocks/cards'
 import { MarkdownView } from '../blocks/MarkdownView'
 import { Icon } from '../../lib/icons'
 import { toast } from '../ui/Toast'
@@ -41,6 +47,7 @@ type TraceRow =
       target: string
       diff?: string
       completion?: ToolCompletion
+      approvals?: readonly ToolApproval[]
     }
   | { id: string; kind: 'notice'; turn: number; text: string; warn: boolean }
   | { id: string; kind: 'error'; turn: number; text: string }
@@ -105,19 +112,11 @@ function buildGroups(blocks: BlockModel[]): TurnGroup[] {
           target: b.target || '',
           ...(b.diff ? { diff: b.diff } : {}),
           ...(b.completion ? { completion: b.completion } : {}),
+          approvals: b.approvals,
         })
         break
       case 'notice':
         push({ id: b.id, kind: 'notice', turn, text: b.text, warn: !!b.warn })
-        break
-      case 'resolved':
-        push({
-          id: b.id,
-          kind: 'notice',
-          turn,
-          text: `${b.what} ${b.ok ? 'allowed' : 'denied'} · ${b.actor}`,
-          warn: !b.ok,
-        })
         break
       case 'fatal':
       case 'interrupted':
@@ -151,7 +150,13 @@ function buildGroups(blocks: BlockModel[]): TurnGroup[] {
 function rowHaystack(r: TraceRow): string {
   switch (r.kind) {
     case 'tool':
-      return [r.toolName, r.target, r.completion?.preview ?? '', r.completion?.full_text ?? '']
+      return [
+        r.toolName,
+        r.target,
+        r.completion?.preview,
+        r.completion?.full_text,
+        ...(r.approvals || []).map(approvalSearchText),
+      ]
         .join('\n')
         .toLowerCase()
     default:
@@ -218,9 +223,7 @@ export function TraceView({
       s +=
         b.kind +
         ':' +
-        ('callId' in b && b.callId ? b.callId : '') +
-        ':' +
-        ('completion' in b ? (b.completion ? '1' : '0') : '') +
+        (b.kind === 'tool' ? `${b.id}.${b.v}` : '') +
         ':' +
         ('live' in b ? (b.live ? '1' : '0') : '') +
         ':' +
@@ -239,7 +242,7 @@ export function TraceView({
           b.kind === 'stream' ||
           b.kind === 'approval' ||
           b.kind === 'question' ||
-          (b.kind === 'tool' && !b.completion),
+          (b.kind === 'tool' && (!b.completion || hasPendingToolApproval(b))),
       ),
     [structureSig],
   )
@@ -572,11 +575,13 @@ const TraceRowView = memo(function TraceRowView({
         <RowText row={row} />
         {row.kind === 'tool' && (
           <span className="trace-dur">
-            {row.completion
-              ? row.completion.duration_ms != null
-                ? fmtMs(row.completion.duration_ms)
-                : ''
-              : 'Running…'}
+            {hasPendingToolApproval(row)
+              ? 'Awaiting approval…'
+              : row.completion
+                ? row.completion.duration_ms != null
+                  ? fmtMs(row.completion.duration_ms)
+                  : ''
+                : 'Running…'}
           </span>
         )}
         {row.kind === 'reasoning' && row.ms != null && row.ms > 0 && (
@@ -630,6 +635,23 @@ const RowDetail = memo(function RowDetail({
             <div className="trace-expand-block">
               <div className="trace-expand-head">Changes</div>
               <pre className="mono">{row.diff}</pre>
+            </div>
+          )}
+          {!!row.approvals?.length && (
+            <div className="trace-expand-block">
+              <div className="trace-expand-head">Approval</div>
+              {row.approvals.map((approval) =>
+                approval.kind === 'pending' ? (
+                  <div key={`human:${approval.payload.approval_id}`}>
+                    Awaiting approval in conversation
+                  </div>
+                ) : (
+                  <ApprovalReceipt
+                    key={`${approval.reviewer || 'human'}:${approval.approvalId}`}
+                    approval={approval}
+                  />
+                ),
+              )}
             </div>
           )}
           {row.completion && (

@@ -3,6 +3,7 @@
 // idempotency keys.
 // Logic is one-to-one with the old static/js/api.js; only types were added.
 
+import type { ApprovalDecision } from './events'
 import type {
   ApprovalMode,
   ConfigEnvelope,
@@ -13,9 +14,9 @@ import type {
   ModelCatalog,
   PutConfigResult,
   RevertOutcome,
-  RulePack,
   RunChangeStatsResponse,
   SecretRef,
+  SessionApprovalMode,
   SessionSummary,
   SetModelResult,
   SetReasoningResult,
@@ -111,6 +112,27 @@ export function createApi({ getToken, onUnauthorized }: ApiOptions) {
     return res.json() as Promise<T>
   }
 
+  async function sessionApprovalMode(
+    id: string,
+    method: 'GET' | 'POST',
+    body?: { mode: ApprovalMode; confirm_full_access?: true },
+  ): Promise<SessionApprovalMode> {
+    const result = await req<SessionApprovalMode>(
+      method,
+      `/v1/sessions/${encodeURIComponent(id)}/approval-mode`,
+      body,
+      method === 'GET' ? { 'Cache-Control': 'no-cache' } : undefined,
+    )
+    const mode = result?.mode
+    if (
+      (mode !== 'request-approval' && mode !== 'auto-review' && mode !== 'full-access') ||
+      typeof result.full_access_allowed !== 'boolean'
+    ) {
+      throw new Error('Invalid session permissions response')
+    }
+    return result
+  }
+
   // getConditional performs a GET with an If-None-Match validator and reports
   // 304 explicitly (plus the fresh ETag) so callers can keep their cached copy.
   async function getConditional<T>(path: string, etag: string): Promise<ConditionalResult<T>> {
@@ -156,12 +178,6 @@ export function createApi({ getToken, onUnauthorized }: ApiOptions) {
     listMcpServers: () => req<{ servers?: McpServerStatus[] }>('GET', '/v1/mcp/servers'),
     reconnectMcpServer: (name: string) =>
       req<McpServerStatus>('POST', `/v1/mcp/servers/${encodeURIComponent(name)}/reconnect`, {}),
-    // Rule packs (settings panel): list built-in packs and install status;
-    // install/uninstall write to the user rules directory and hot-reload
-    listRulePacks: () => req<{ packs?: RulePack[] }>('GET', '/v1/rules/packs'),
-    installRulePack: (id: string) =>
-      req('PUT', `/v1/rules/packs/${encodeURIComponent(id)}/install`, {}),
-    uninstallRulePack: (id: string) => req('DELETE', `/v1/rules/packs/${encodeURIComponent(id)}`),
     listSessions: (limit = 50, cursor = '', archived = false, workspaceId = '') => {
       const params = new URLSearchParams({ limit: String(limit) })
       if (cursor) params.set('cursor', cursor)
@@ -214,14 +230,12 @@ export function createApi({ getToken, onUnauthorized }: ApiOptions) {
         'GET',
         `/v1/workspaces/${id}/files/search?q=${encodeURIComponent(q)}`,
       ),
-    // Approval-mode quick toggle: workspace-level override, effective next turn,
-    // not persisted
-    setWorkspaceApprovalMode: (id: string, mode: ApprovalMode) =>
-      req<{ mode?: string }>('POST', `/v1/workspaces/${id}/approval-mode`, { mode }),
-    // Effective approval mode (live override or config default); pages re-read
-    // this after session opens so a reload never misreports an earlier switch
-    getWorkspaceApprovalMode: (id: string) =>
-      req<{ mode?: string }>('GET', `/v1/workspaces/${id}/approval-mode`),
+    getSessionApprovalMode: (id: string) => sessionApprovalMode(id, 'GET'),
+    setSessionApprovalMode: (id: string, mode: ApprovalMode, confirmFullAccess = false) =>
+      sessionApprovalMode(id, 'POST', {
+        mode,
+        ...(mode === 'full-access' && confirmFullAccess ? { confirm_full_access: true } : {}),
+      }),
     archiveSession: (id: string, archived: boolean) =>
       req('POST', `/v1/sessions/${id}/archive`, { archived }),
     deleteSession: (id: string) => req('DELETE', `/v1/sessions/${id}`),
@@ -307,21 +321,13 @@ export function createApi({ getToken, onUnauthorized }: ApiOptions) {
         callId,
         argsHash,
         decision,
-        ruleHint,
-      }: {
-        callId?: string
-        argsHash?: string
-        decision: 'allow' | 'deny'
-        ruleHint?: { trust?: string }
-      },
+      }: { callId: string; argsHash: string; decision: ApprovalDecision },
     ) =>
-      req('POST', `/v1/sessions/${id}/approvals/${approvalId}`, {
-        call_id: callId,
-        args_hash: argsHash,
-        decision,
-        client: 'web',
-        ...(ruleHint ? { rule_hint: ruleHint } : {}),
-      }),
+      req<{ resolved: true }>(
+        'POST',
+        `/v1/sessions/${encodeURIComponent(id)}/approvals/${encodeURIComponent(approvalId)}`,
+        { call_id: callId, args_hash: argsHash, decision, client: 'web' },
+      ),
     answerQuestion: (id: string, questionId: string, answer: unknown) =>
       req('POST', `/v1/sessions/${id}/questions/${questionId}`, answer),
   }

@@ -15,19 +15,11 @@
 // Authors: liubang (it.liubang@gmail.com)
 // Created: 2026/08/23
 
-// The derivation pipeline: PreparedCall → Derivation. It is the ONLY
-// place that turns a call into an Effect, and it is a pure function of
-// the signed Prepare contract (ExecRequest / URLRequest / WriteRequest),
-// so the derived effect inherits the signature's integrity — the model
-// cannot shape its own classification. Evidence sources in reliability
-// order: tool self-declaration (the typed contracts) → semantic command
-// tables → shell normalization → heuristic indicators → the explicit
-// unprovable state.
+// Effects come from the signed Prepare contracts. Command analysis can
+// raise the review requirement, never grant privileges by itself.
 package permission
 
 import (
-	"encoding/json"
-	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -77,74 +69,30 @@ type Derivation struct {
 	ForcedAsk string
 }
 
-// DeriveEffect is the single entry point: prepared call → derivation.
-// The typed Prepare contract is authoritative; a call constructed
-// outside Prepare (tests, the approval-UI boundary) has its raw
-// arguments parsed as the fallback — the same single entry, so no
-// consumer ever picks the wrong derivation path.
+// DeriveEffect accounts for every contract on the call. A download, for
+// example, can both contact a host and write outside the workspace.
 func DeriveEffect(call domain.PreparedCall, env DeriveEnv) Derivation {
-	if call.ExecRequest == nil && call.URLRequest == nil && call.WriteRequest == nil &&
-		call.Definition.Source != domain.ToolSourceMCP {
-		fillRawContracts(&call)
-	}
-	d := Derivation{
-		ToolName: call.Call.Name,
-	}
-	switch {
-	case call.ExecRequest != nil:
+	d := Derivation{ToolName: call.Call.Name}
+	var effects []Effect
+	if call.ExecRequest != nil {
 		d.deriveExec(call.ExecRequest, env)
-	case call.URLRequest != nil:
+		effects = append(effects, d.Effect)
+	}
+	if call.URLRequest != nil {
 		d.deriveURL(call.URLRequest)
-	case call.WriteRequest != nil:
-		d.deriveWrite(call.WriteRequest, env)
-	case call.Definition.Source == domain.ToolSourceMCP:
-		d.deriveMCP(call)
-	default:
-		d.derivePlainBuiltin(call)
+		effects = append(effects, d.Effect)
 	}
+	if call.WriteRequest != nil {
+		d.deriveWrite(call.WriteRequest)
+		effects = append(effects, d.Effect)
+	}
+	if call.Definition.Source == domain.ToolSourceMCP {
+		d.ForcedAsk = "third-party (MCP) tools run outside the Loom sandbox"
+	} else if len(effects) == 0 && call.Risk > domain.R2 {
+		d.ForcedAsk = "R3+ builtin operation requires approval"
+	}
+	d.Effect = joinEffects(effects)
 	return d
-}
-
-// fillRawContracts synthesizes the typed contracts from raw arguments
-// for calls constructed outside Prepare. The exec shape is recognized
-// structurally (a program field), the URL shape by a url field, the
-// write shape by an absolute path field — never by tool name, except
-// for the real-identity marker, which only the producing tool can
-// honestly declare ("browser" drives the user's real browser).
-func fillRawContracts(call *domain.PreparedCall) {
-	raw := call.Call.Arguments
-	if len(raw) == 0 {
-		return
-	}
-	if argv, escalated, needsNetwork, needsGUI, writable, ok := ParseRunCmdCall(raw); ok {
-		call.ExecRequest = &domain.ExecRequest{
-			Argv:          argv,
-			Escalated:     escalated,
-			NeedsNetwork:  needsNetwork,
-			NeedsGUIOpen:  needsGUI,
-			WritablePaths: writable,
-		}
-		return
-	}
-	var urlArgs struct {
-		URL string `json:"url"`
-	}
-	if err := json.Unmarshal(raw, &urlArgs); err == nil && urlArgs.URL != "" {
-		if u, err := url.Parse(urlArgs.URL); err == nil && u.Hostname() != "" &&
-			(u.Scheme == "http" || u.Scheme == "https") {
-			call.URLRequest = &domain.URLRequest{
-				Host:         strings.ToLower(u.Hostname()),
-				RealIdentity: call.Call.Name == "browser",
-			}
-			return
-		}
-	}
-	var pathArgs struct {
-		Path string `json:"path"`
-	}
-	if err := json.Unmarshal(raw, &pathArgs); err == nil && filepath.IsAbs(pathArgs.Path) {
-		call.WriteRequest = &domain.WriteRequest{Path: pathArgs.Path, OutsideRoots: true}
-	}
 }
 
 // deriveExec lowers an exec-shape call: model-declared needs are merged
@@ -181,11 +129,10 @@ func (d *Derivation) deriveExec(req *domain.ExecRequest, env DeriveEnv) {
 	if req.Escalated {
 		e.Unsandboxed = true
 	}
-	if req.NeedsNetwork && e.Network.IsZero() {
-		e.Network = HostSet{Any: true}
-	} else if req.NeedsNetwork && !e.Network.Any {
+	if req.NeedsNetwork {
 		// A declared network need the semantics could not enumerate
 		// widens the requirement to Any.
+		e.NamedHosts = unionStrings(e.NamedHosts, e.Network.Hosts)
 		e.Network = HostSet{Any: true}
 	}
 	if req.NeedsGUIOpen {
@@ -194,7 +141,7 @@ func (d *Derivation) deriveExec(req *domain.ExecRequest, env DeriveEnv) {
 	for _, w := range req.WritablePaths {
 		e.Writes.Paths = unionStrings(e.Writes.Paths, []string{w})
 	}
-	if e.Reason == "" && e.Proven {
+	if e.Reason == "" && e.Proven && len(argv) != 0 {
 		e.Reason = programBase(argv[0])
 	}
 	d.Effect = e
@@ -255,10 +202,7 @@ func (d *Derivation) redirectEffect(env DeriveEnv) Effect {
 	return e
 }
 
-// deriveURL lowers a URL-shape call: enumerated egress to the contract's
-// host. A real-identity fetch (browser) carries a standing indicator —
-// it speaks with the user's cookies, so it keeps per-call approval and
-// may only be remembered exactly.
+// A native URL tool is outside the command sandbox, even for loopback.
 func (d *Derivation) deriveURL(req *domain.URLRequest) {
 	d.Host = req.Host
 	e := Effect{
@@ -266,11 +210,9 @@ func (d *Derivation) deriveURL(req *domain.URLRequest) {
 		Consequence: ConsequenceConfined,
 		Reason:      "fetch " + req.Host,
 	}
-	// Loopback egress is permitted by the default sandbox — it is not a
-	// capability requirement. The host still lands in d.Host for deny
-	// bindings and user-intent matching.
-	if !isLoopbackHost(req.Host) {
-		e.Network = HostSet{Hosts: []string{req.Host}}
+	e.Network = HostSet{Hosts: []string{req.Host}}
+	if isLoopbackHost(req.Host) || req.AllowPrivate {
+		e.Indicators = append(e.Indicators, "URL access to private or local services")
 	}
 	if req.RealIdentity {
 		e.Indicators = append(e.Indicators, realIdentityIndicator)
@@ -278,14 +220,12 @@ func (d *Derivation) deriveURL(req *domain.URLRequest) {
 	d.Effect = e
 }
 
-// deriveWrite lowers a write-shape call: workspace-confined writes are
-// the zero effect; outside the roots the target is the requirement.
-// The target is canonicalized so binding and memory speak the same
-// path form as the sandbox layers (workspace.Canonicalize).
-func (d *Derivation) deriveWrite(req *domain.WriteRequest, env DeriveEnv) {
-	clean := workspacepkg.Canonicalize(req.Path)
+// The file tool's signed boundary classification is authoritative. Its
+// writable roots need not be the same as those of a process sandbox.
+func (d *Derivation) deriveWrite(req *domain.WriteRequest) {
+	clean := req.Path
 	d.WritePath = clean
-	if pathUnderRoots(env.Roots, clean) {
+	if !req.OutsideRoots {
 		d.Effect = ZeroEffect
 		return
 	}
@@ -301,32 +241,6 @@ func (d *Derivation) deriveWrite(req *domain.WriteRequest, env DeriveEnv) {
 		e.Indicators = append(e.Indicators, reason)
 	}
 	d.Effect = e
-}
-
-// deriveMCP lowers a third-party MCP call: its behavior is not
-// auditable, so it is unprovable by construction. Read-only-hinted tools
-// (Risk ≤ R1) keep no ForcedAsk: with a zero capability requirement they
-// resolve through the default sandbox package in the decision layer and
-// auto-allow.
-func (d *Derivation) deriveMCP(call domain.PreparedCall) {
-	d.Effect = Effect{
-		Proven: false,
-		Reason: "third-party MCP tool " + call.Call.Name + " — behavior not auditable",
-	}
-	if call.Risk > domain.R1 {
-		d.ForcedAsk = "third-party (MCP) tools require approval"
-	}
-}
-
-// derivePlainBuiltin lowers a builtin tool with no typed contract. R0–R2
-// tools are workspace-confined by the path validator (the zero effect);
-// R3+ tools whose cost is not a capability (provider quota spenders like
-// generate_image) keep a forced ask.
-func (d *Derivation) derivePlainBuiltin(call domain.PreparedCall) {
-	d.Effect = ZeroEffect
-	if call.Risk > domain.R2 {
-		d.ForcedAsk = "R3+ builtin operation requires approval"
-	}
 }
 
 // derivePlan computes a nested plan's effect (recursive sh -c analysis).
@@ -371,42 +285,4 @@ func expandTilde(p string) string {
 		}
 	}
 	return p
-}
-
-// DeriveRawArgs derives the call shape from raw arguments — the
-// approval-UI boundary, where only the event payload survives. It is
-// DeriveEffect with a minimal call wrapper: the raw fallback lives in
-// the single entry point, so both paths classify identically. The tool
-// source must be carried through from the producing tool: without it an
-// MCP call would be re-derived from its argument shape (a "program"
-// field becomes an exec effect, a "url" field a host binding) instead
-// of keeping its third-party identity. Risk is the producing PreparedCall's
-// actual risk, not a classification inferred again from raw arguments.
-func DeriveRawArgs(toolName string, source domain.ToolSource, risk domain.RiskLevel, raw json.RawMessage, env DeriveEnv) Derivation {
-	return DeriveEffect(domain.PreparedCall{
-		Call:       domain.ToolCall{Name: toolName, Arguments: raw},
-		Definition: domain.ToolDefinition{Name: toolName, Source: source},
-		Risk:       risk,
-	}, env)
-}
-
-// ParseRunCmdCall extracts the exec shape from raw run_cmd arguments —
-// the fallback for calls constructed outside Prepare (tests, the
-// approval UI boundary where only the event payload's raw arguments
-// survive). The typed ExecRequest is authoritative when present.
-func ParseRunCmdCall(raw json.RawMessage) (argv []string, escalated, needsNetwork, needsGUI bool, writable []string, ok bool) {
-	var args struct {
-		Command            string   `json:"command"`
-		SandboxPermissions string   `json:"sandbox_permissions"`
-		NeedsNetwork       bool     `json:"needs_network"`
-		NeedsGUIOpen       bool     `json:"needs_gui_open"`
-		WritablePaths      []string `json:"writable_paths"`
-	}
-	if err := json.Unmarshal(raw, &args); err != nil || args.Command == "" {
-		return nil, false, false, false, nil, false
-	}
-	return []string{"sh", "-c", args.Command},
-		args.SandboxPermissions == "require_escalated",
-		args.NeedsNetwork, args.NeedsGUIOpen,
-		args.WritablePaths, true
 }

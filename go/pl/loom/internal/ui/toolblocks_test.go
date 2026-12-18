@@ -106,6 +106,31 @@ func TestApprovalRequestedPreservesPreparedDiff(t *testing.T) {
 	}
 }
 
+func TestApprovalResolutionUpdatesOnlyUnfinishedTool(t *testing.T) {
+	idx := NewBlockIndex()
+	callID := domain.NewToolCallID()
+	blockID := ApplyRuntimeEvent(idx, toolEvent(t, runtimeevent.KindToolPrepared, runtimeevent.ToolPreparedPayload{
+		CallID: callID, ToolName: "run_cmd", Target: "go test ./...",
+	}))
+	review := toolEvent(t, runtimeevent.KindApprovalResolved, map[string]any{
+		"approval_id": domain.NewEventID(), "call_id": callID, "decision": domain.DecisionDeny,
+		"reviewer": "auto_review", "reason": "not authorized",
+	})
+	if got := ApplyRuntimeEvent(idx, review); got != blockID {
+		t.Fatalf("auto-review with no requested event: updated %q, want %q", got, blockID)
+	}
+	block, _ := idx.Get(blockID)
+	if block.Status != "cancelled" || block.Detail != "denied" {
+		t.Fatalf("denied tool status = %q / %q", block.Status, block.Detail)
+	}
+	ApplyRuntimeEvent(idx, toolEvent(t, runtimeevent.KindToolCompleted, runtimeevent.ToolCompletedPayload{
+		CallID: callID, ToolName: "run_cmd", Status: domain.ToolStatusError,
+	}))
+	if got := ApplyRuntimeEvent(idx, review); got != "" || block.Status != "error" {
+		t.Fatalf("late review overwrote the completed tool: updated %q with status %q", got, block.Status)
+	}
+}
+
 func TestToolCompletedSetsPreviewAndDetail(t *testing.T) {
 	idx := NewBlockIndex()
 	callID := domain.NewToolCallID()

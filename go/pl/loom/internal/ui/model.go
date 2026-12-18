@@ -35,7 +35,6 @@ import (
 	"github.com/liubang/playground/go/pl/loom/internal/app"
 	"github.com/liubang/playground/go/pl/loom/internal/client"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
-	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
 	"github.com/liubang/playground/go/pl/loom/internal/ui/termimage"
 	"golang.org/x/term"
@@ -78,6 +77,7 @@ const (
 	ModeSessionPicker   Mode = "session_picker"
 	ModeModelPicker     Mode = "model_picker"
 	ModeReasoningPicker Mode = "reasoning_picker"
+	ModePermissions     Mode = "permissions"
 	ModeQuestion        Mode = "question"
 	ModeHelp            Mode = "help"
 	// ModeListing is the read-only scrollable dialog used by informational
@@ -86,7 +86,6 @@ const (
 	ModeListing  Mode = "listing"
 	ModeSearch   Mode = "search"
 	ModeSubagent Mode = "subagent"
-	ModeRules    Mode = "rules"
 )
 
 // Model is the root Bubble Tea model for the Loom TUI.
@@ -109,6 +108,10 @@ type Model struct {
 	// is the model's control handle for the bound session.
 	controller client.Client
 	eventsCh   <-chan runtimeevent.RuntimeEvent
+	// Permissions mutations and session switches must not overlap: both
+	// operate on the same rebindable client.
+	permissionsWritePending bool
+	sessionSwitchPending    bool
 	// lastEventSeq is the highest applied event sequence; re-subscriptions
 	// resume from it so a reconnect never replays already-applied deltas.
 	lastEventSeq uint64
@@ -253,6 +256,8 @@ type Model struct {
 	// cannot spill into a fresh approval the user has not read yet.
 	approvalShownAt time.Time
 
+	permissionsDialog *permissionsDialog
+
 	// Finders (snacks.picker-style selectors, docs/VIM_UI_DESIGN.md §6)
 	// for the three picker modes; nil unless the corresponding mode is
 	// active. The session finder is created on /sessions and filled
@@ -260,12 +265,6 @@ type Model struct {
 	sessionFinder   *Finder[app.SessionSummary]
 	modelFinder     *Finder[ModelOption]
 	reasoningFinder *Finder[ReasoningLevel]
-	rulesFinder     *Finder[RuleEntry]
-
-	// Rules picker delete confirmation: when non-nil, the input line
-	// shows a y/n prompt and all other keys are ignored.
-	rulesDeletePending *RuleEntry
-
 	// Model picker (/model): the static catalog resolved at startup.
 	models []ModelOption
 
@@ -531,20 +530,6 @@ func (m Model) requestSessions() tea.Cmd {
 	}
 }
 
-func (m Model) requestRules() tea.Cmd {
-	return func() tea.Msg {
-		packages, err := m.controller.ListPackages(context.Background())
-		return rulesLoadedMsg{packages: packages, err: err}
-	}
-}
-
-func (m Model) forgetRuleCmd(entry RuleEntry) tea.Cmd {
-	return func() tea.Msg {
-		err := m.controller.ForgetPackage(context.Background(), entry.Bind)
-		return ruleForgottenMsg{entry: entry, err: err}
-	}
-}
-
 type runtimeEventMsg struct {
 	gen   uint64
 	event runtimeevent.RuntimeEvent
@@ -573,16 +558,6 @@ type snapshotMsg struct {
 type sessionsLoadedMsg struct {
 	sessions []app.SessionSummary
 	err      error
-}
-
-type rulesLoadedMsg struct {
-	packages []permission.Package
-	err      error
-}
-
-type ruleForgottenMsg struct {
-	entry RuleEntry
-	err   error
 }
 
 // InitOptions configures the TUI at startup.

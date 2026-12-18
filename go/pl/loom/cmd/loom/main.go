@@ -18,8 +18,8 @@
 // Command loom is the single binary for every entry point: the interactive
 // TUI (chat), headless single-prompt runs (run/resume), the REST+SSE
 // daemon (serve), and the offline maintenance commands (sessions/inspect/
-// gc/rules/workspace/config). The entry points live in their own files:
-// chat.go, agent.go, serve.go, offline.go, rules.go, approver.go.
+// gc/workspace/config). The entry points live in their own files:
+// chat.go, agent.go, serve.go, offline.go, approver.go.
 package main
 
 import (
@@ -38,6 +38,7 @@ import (
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 	"github.com/liubang/playground/go/pl/loom/internal/logging"
 	"github.com/liubang/playground/go/pl/loom/internal/version"
+	"golang.org/x/term"
 )
 
 // artifactDirectoryName is the sessions subdirectory holding the
@@ -59,7 +60,7 @@ func run(ctx context.Context, args []string) error {
 		if isTTY(os.Stdout) && isTTY(os.Stdin) {
 			return runChat(ctx, "", nil)
 		}
-		return errors.New("usage: loom <run|resume|chat|serve|sessions|inspect|gc|rules|config|version> [args]")
+		return errors.New("usage: loom <run|resume|chat|serve|sessions|inspect|gc|config|version> [args]")
 	}
 	switch args[0] {
 	case "version":
@@ -123,20 +124,6 @@ func run(ctx context.Context, args []string) error {
 			return errors.New("usage: loom gc")
 		}
 		return collectGarbage(ctx)
-	case "rules":
-		if len(args) == 2 && args[1] == "list" {
-			return listRules()
-		}
-		if len(args) >= 2 && args[1] == "check" {
-			return checkRules(args[2:])
-		}
-		if len(args) >= 2 && args[1] == "forget" {
-			return forgetRules(args[2:])
-		}
-		if len(args) == 2 && args[1] == "migrate" {
-			return migrateRules()
-		}
-		return errors.New("usage: loom rules <list|check <program> [args...]|forget [--host h|--tool t|--path p|--exact] <program> [args...]|migrate>")
 	case "serve":
 		return runServe(ctx, args[1:])
 	case "config":
@@ -153,8 +140,8 @@ func run(ctx context.Context, args []string) error {
 
 // loadConfig is the single configuration entry point for every command.
 // requireProviders distinguishes agent entries (chat/run/resume: at least
-// one provider is mandatory) from offline commands (sessions/inspect/gc/
-// rules: they only need storage/rules and work without providers).
+// one provider is mandatory) from offline commands (sessions/inspect/gc:
+// they only need storage and work without providers).
 func loadConfig(requireProviders bool, logger *slog.Logger) (*config.ResolvedConfig, error) {
 	home, err := config.HomeDir(os.LookupEnv)
 	if err != nil {
@@ -314,9 +301,5 @@ func preparePrivateDataDirectory(directory string) error {
 
 // isTTY checks whether the given file descriptor is a terminal.
 func isTTY(f *os.File) bool {
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeCharDevice != 0
+	return f != nil && term.IsTerminal(int(f.Fd()))
 }

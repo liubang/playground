@@ -508,6 +508,7 @@ struct MiniSearchField: View {
 /// the topmost mounted ConfirmDialogHost renders it (ToastCenter
 /// precedent), so a sheet's dialog covers the window-level one.
 struct ConfirmRequest {
+    let id = UUID()
     let title: String
     let message: String
     let confirmTitle: String

@@ -19,8 +19,12 @@
   font-size: 12px;
   cursor: pointer;
 }
-.process-toggle:hover {
+.process-toggle:hover:not(:disabled) {
   color: var(--fg);
+}
+.process-toggle:disabled {
+  color: var(--warning);
+  cursor: default;
 }
 .process-toggle:focus-visible {
   outline: 2px solid var(--primary);

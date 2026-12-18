@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -88,6 +89,8 @@ type Snapshot struct {
 	// with their full card payloads, so a (re)connecting client can rebuild
 	// its UI from the snapshot alone (docs/SERVE_DESIGN.md §4.4).
 	PendingRequests []PendingRequest `json:"pending_requests,omitempty"`
+	// ApprovalResults attaches resolved reviews to the corresponding tool step.
+	ApprovalResults []ApprovalResult `json:"approval_results,omitempty"`
 	PendingSteers   []string         `json:"pending_steers,omitempty"`
 	// PendingFollowups projects the cell's next-turn queue: messages held
 	// until the busy turn ends, relayed one per turn boundary.
@@ -206,30 +209,25 @@ type Controller struct {
 	bootstrap *Bootstrap
 	broker    *runtimeevent.Broker
 	approver  *ChannelApprover
-	// rulesApprover auto-allows calls matching session-persisted rules
-	// ("allow always") before delegating to approver. The agent loop sees
-	// only this wrapper.
-	rulesApprover *RuleApprover
-	// packages is the shared capability set (process-level via the
-	// embedded runtime); ForgetPackage must evict the session-scope twin
-	// too, or a forgotten package would keep auto-approving until
-	// process restart.
-	packages *permission.PackageSet
-	clock    domain.Clock
-	logger   *slog.Logger
+	clock     domain.Clock
+	logger    *slog.Logger
 
-	mu          sync.Mutex
-	state       ControllerState
-	sessionID   domain.SessionID
+	mu        sync.Mutex
+	state     ControllerState
+	sessionID domain.SessionID
+	// Only the registered controller may tear down resources keyed by the
+	// session ID. Transcript counters can reset without changing ownership.
+	ownsSession bool
 	runID       domain.RunID
 	turnCounter int
 	// turnChanges accumulates the in-flight turn's file mutations (fed by
 	// file.changed events through publishingStore); finishTurnChanges
 	// consumes it at the turn boundary into the turnSummaries projection.
-	turnChanges   []runtimeevent.TurnFileChange
-	turnSummaries []TurnSummary
-	turnClosures  []runtimeevent.TurnClosure
-	questioner    *ChannelQuestioner
+	turnChanges     []runtimeevent.TurnFileChange
+	turnSummaries   []TurnSummary
+	turnClosures    []runtimeevent.TurnClosure
+	approvalResults []ApprovalResult
+	questioner      *ChannelQuestioner
 	// runtime holds the per-session mutable state (cells, questioner,
 	// registry overlay). It is the controller's ONLY source of session
 	// state (docs/SERVE_DESIGN.md §4.2, single-construction-path rule).
@@ -277,6 +275,8 @@ type Controller struct {
 	// instances are prebuilt, so a switch is just a reference swap applied
 	// from the next turn on.
 	current config.ProviderModelRef
+	// Empty follows the configured default; this override is never persisted.
+	approvalMode permission.ApprovalMode
 	// reasoningOverride holds the session-scoped reasoning dial set via
 	// /reasoning; nil means the selected model's configured reasoning
 	// applies. Independent of model switches by design — it is the user's
@@ -344,18 +344,6 @@ func NewController(cfg ControllerConfig) *Controller {
 		logger = slog.Default()
 	}
 	sessionCtx, cancelSession := context.WithCancel(context.Background())
-	// Bootstrap is nil in some UI tests; the capability set then
-	// degrades to a process-local one so "allow always" still works.
-	packages := permission.NewPackageSet()
-	policyFn := func() permission.Policy {
-		return permission.Policy{Packages: packages, Mode: permission.ModeOnRequest}
-	}
-	var rememberedStore *permission.RememberedStore
-	if cfg.Bootstrap != nil && cfg.Bootstrap.Packages != nil {
-		packages = cfg.Bootstrap.Packages
-		policyFn = cfg.Bootstrap.CurrentPermissionPolicy
-		rememberedStore = cfg.Bootstrap.RememberedStore
-	}
 	runtime := cfg.Runtime
 	if runtime == nil {
 		var err error
@@ -370,12 +358,11 @@ func NewController(cfg ControllerConfig) *Controller {
 		bootstrap:        cfg.Bootstrap,
 		broker:           cfg.Broker,
 		approver:         cfg.Approver,
-		rulesApprover:    NewRuleApprover(cfg.Approver, policyFn, rememberedStore),
-		packages:         packages,
 		questioner:       runtime.Questioner,
 		clock:            clock,
 		logger:           logger,
 		state:            ControllerStateBooting,
+		ownsSession:      true,
 		sessionCtx:       sessionCtx,
 		cancelSession:    cancelSession,
 		cmdCh:            make(chan controllerCommand, 64),
@@ -408,6 +395,14 @@ func NewController(cfg ControllerConfig) *Controller {
 		})
 	}
 	return c
+}
+
+// claimSession transfers ownership to a service controller once it wins
+// registration. A discarded resume candidate must never revoke the winner.
+func (c *Controller) claimSession() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ownsSession = true
 }
 
 // seedPrefsLocked applies the process-level model/reasoning preference as
@@ -447,6 +442,7 @@ func (c *Controller) Run(ctx context.Context) {
 	c.logger.Info("controller started", "session_id", c.sessionID)
 
 	defer func() {
+		c.handleShutdown()
 		c.mu.Lock()
 		turnDone := c.turnDone
 		c.mu.Unlock()
@@ -465,12 +461,13 @@ func (c *Controller) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			c.handleShutdown()
 			return
 		case <-c.sessionCtx.Done():
-			c.handleShutdown()
 			return
 		case cmd := <-c.cmdCh:
+			if ctx.Err() != nil || c.sessionCtx.Err() != nil {
+				return
+			}
 			c.dispatch(cmd)
 			// Let commands already waiting at the boundary run first, but
 			// don't let a steady stream of new requests starve the relay.
@@ -570,6 +567,8 @@ var (
 	ErrPromptQueueFull  = agent.ErrSteerCellFull
 	// ErrStopTurnChanged protects a newer turn from a delayed stop request.
 	ErrStopTurnChanged = errors.New("the active turn has changed")
+	// ErrApprovalBindingMismatch means the decision does not target a pending call.
+	ErrApprovalBindingMismatch = errors.New("approval binding does not match a pending request")
 )
 
 // StopResult describes what the controller actually stopped and withdrew.
@@ -615,40 +614,42 @@ func (c *Controller) queueCommand(ctx context.Context, cmd controllerCommand) (a
 	}
 }
 
-// ResolveApproval resolves a pending approval only when the frontend binding
-// matches the canonical PreparedCall currently awaiting a decision. When
-// ruleHint is non-nil and the decision is Allow, the controller derives a
-// categorical rule ("allow always") and returns a short note describing it;
-// the note is empty when nothing was remembered.
-func (c *Controller) ResolveApproval(ctx context.Context, binding ApprovalBinding, decision domain.Decision, ruleHint *ApprovalRuleHint) (string, error) {
-	return c.ResolveApprovalWithActor(ctx, binding, decision, ruleHint, "")
+func (c *Controller) approvalSettings() ApprovalSettings {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.approvalSettingsLocked()
 }
 
-// ResolveApprovalWithActor is ResolveApproval plus the identity of who
-// resolved (docs/SERVE_DESIGN.md §4.6): the actor lands in the audit log
-// and the approval.resolved event payload. An empty actor means the local
-// interactive frontend (TUI).
-func (c *Controller) ResolveApprovalWithActor(ctx context.Context, binding ApprovalBinding, decision domain.Decision, ruleHint *ApprovalRuleHint, actor string) (string, error) {
-	resultCh := make(chan controllerResult, 1)
-	select {
-	case c.cmdCh <- controllerCommand{Kind: cmdResolveApproval, Approval: binding, Decision: decision, RuleHint: ruleHint, Actor: actor, ResultCh: resultCh}:
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-c.doneCh:
-		return "", fmt.Errorf("controller is closed")
+func (c *Controller) approvalSettingsLocked() ApprovalSettings {
+	return c.approvalSettingsForConfigLocked(c.bootstrap.Resolved())
+}
+
+func (c *Controller) approvalSettingsForConfigLocked(resolved *config.ResolvedConfig) ApprovalSettings {
+	mode := c.approvalMode
+	allowed := c.bootstrap.fullAccessAllowed(resolved)
+	if mode == "" || (mode == permission.ModeFullAccess && !allowed) {
+		mode = defaultApprovalMode(resolved)
 	}
-	select {
-	case result := <-resultCh:
-		if result.Err != nil {
-			return "", result.Err
-		}
-		note, _ := result.Value.(string)
-		return note, nil
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-c.doneCh:
-		return "", fmt.Errorf("controller is closed")
+	return ApprovalSettings{Mode: string(mode), FullAccessAllowed: allowed}
+}
+
+func (c *Controller) setApprovalMode(ctx context.Context, id domain.SessionID, mode permission.ApprovalMode, confirm bool) (ApprovalSettings, error) {
+	value, err := c.queueCommand(ctx, controllerCommand{
+		Kind: cmdSetApprovalMode, SessionID: id, ApprovalMode: mode, ConfirmFullAccess: confirm, RequestContext: ctx,
+	})
+	if err != nil {
+		return ApprovalSettings{}, err
 	}
+	return value.(ApprovalSettings), nil
+}
+
+// ResolveApproval resolves one human approval bound to the prepared call.
+func (c *Controller) ResolveApproval(ctx context.Context, binding ApprovalBinding, decision domain.Decision, actor string) error {
+	if decision != domain.DecisionAllow && decision != domain.DecisionDeny {
+		return domain.NewError(domain.ErrInvalidInput, "approval decision must be allow or deny")
+	}
+	_, err := c.queueCommand(ctx, controllerCommand{Kind: cmdResolveApproval, Approval: binding, Decision: decision, Actor: actor})
+	return err
 }
 
 // NewSession creates a new session.
@@ -895,37 +896,15 @@ func (c *Controller) RequestSnapshot(ctx context.Context) (Snapshot, error) {
 	}
 }
 
-// Shutdown initiates a graceful shutdown.
+// Shutdown stops the session. ctx bounds the wait, not the revocation itself:
+// a disconnected caller must not leave a dropped session running.
 func (c *Controller) Shutdown(ctx context.Context) error {
-	resultCh := make(chan controllerResult, 1)
+	c.cancelSession()
 	select {
-	case c.cmdCh <- controllerCommand{Kind: cmdShutdown, ResultCh: resultCh}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.doneCh:
-		// Already stopped — e.g. the Run context was cancelled while the
-		// shutdown command was in flight (SessionService.Shutdown cancels
-		// the shared service context before shutting controllers down, and
-		// Run's select may take the ctx.Done branch first). Shutdown's
-		// contract is "ensure the controller is stopped"; that end state
-		// already holds, so this is success, not an error.
-		return nil
-	}
-	select {
-	case result := <-resultCh:
-		if result.Err != nil {
-			return result.Err
-		}
-		select {
-		case <-c.doneCh:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	case <-ctx.Done():
-		return ctx.Err()
 	case <-c.doneCh:
 		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -1109,57 +1088,6 @@ func (c *Controller) recordPlan(p domain.Plan) {
 	c.mu.Unlock()
 }
 
-// rememberedStore returns the persistent "allow always" store, or nil when
-// persistence is disabled or unavailable.
-func (c *Controller) rememberedStore() *permission.RememberedStore {
-	if c.bootstrap == nil {
-		return nil
-	}
-	return c.bootstrap.RememberedStore
-}
-
-// deriveEnv returns the derivation environment (sandbox roots) of the
-// workspace's active policy.
-func (c *Controller) deriveEnv() permission.DeriveEnv {
-	if c.bootstrap == nil {
-		return permission.DeriveEnv{}
-	}
-	return c.bootstrap.CurrentPermissionPolicy().Env
-}
-
-// ListPackages returns the combined capability set (builtin + user +
-// project + remembered + session) for the /rules picker.
-func (c *Controller) ListPackages(ctx context.Context) ([]permission.Package, error) {
-	if c.bootstrap == nil {
-		return nil, fmt.Errorf("policy not available")
-	}
-	return c.bootstrap.CurrentPackages(), nil
-}
-
-// ForgetPackage removes a remembered package from the persistent store,
-// evicts its session-scope twin, and reloads the declarative layers so
-// the change takes effect immediately.
-func (c *Controller) ForgetPackage(ctx context.Context, bind permission.Binding) error {
-	store := c.rememberedStore()
-	if store == nil {
-		return fmt.Errorf("remembered store not available")
-	}
-	ok, err := store.Forget(ctx, bind)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("package %v not found in remembered store", bind)
-	}
-	if c.packages != nil {
-		c.packages.ForgetSession(bind, c.bootstrap.CurrentPermissionPolicy().Workspace)
-	}
-	if err := c.bootstrap.ReloadPolicy(ctx); err != nil {
-		return fmt.Errorf("reload policy: %w", err)
-	}
-	return nil
-}
-
 func (c *Controller) dispatch(cmd controllerCommand) {
 	switch cmd.Kind {
 	case cmdSubmitPrompt:
@@ -1172,6 +1100,8 @@ func (c *Controller) dispatch(cmd controllerCommand) {
 		c.onTurnFinished(cmd.TurnID, cmd.Turn, cmd.TurnError)
 	case cmdResolveApproval:
 		c.handleResolveApproval(cmd)
+	case cmdSetApprovalMode:
+		c.handleSetApprovalMode(cmd)
 	case cmdNewSession:
 		c.handleNewSession(cmd)
 	case cmdResumeSession:
@@ -1194,11 +1124,6 @@ func (c *Controller) dispatch(cmd controllerCommand) {
 		c.handleRewind(cmd)
 	case cmdRevertRunChanges:
 		c.handleRevertRunChanges(cmd)
-	case cmdShutdown:
-		c.handleShutdown()
-		if cmd.ResultCh != nil {
-			cmd.ResultCh <- controllerResult{}
-		}
 	default:
 		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("unknown command kind %q", cmd.Kind)}
 	}
@@ -1251,6 +1176,9 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("no active session; call NewSession or ResumeSession first")}
 		return
 	}
+	turnCtx, cancelTurn := context.WithCancel(c.sessionCtx)
+	turnDone := make(chan struct{})
+	c.cancelTurn, c.turnDone = cancelTurn, turnDone
 	c.state = ControllerStateRunning
 	// A new turn supersedes the previous turn's failure projection. This
 	// is the authoritative turn-start point: run.created events are
@@ -1307,14 +1235,6 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 		Prompt:    cmd.Prompt,
 		Images:    cmd.ImageRefs,
 	})
-
-	// Create turn context
-	turnCtx, cancelTurn := context.WithCancel(c.sessionCtx)
-	turnDone := make(chan struct{})
-	c.mu.Lock()
-	c.cancelTurn = cancelTurn
-	c.turnDone = turnDone
-	c.mu.Unlock()
 
 	// Run the loop in a goroutine. Its immutable identity prevents a stale
 	// completion from overwriting a newer lifecycle state.
@@ -1502,6 +1422,8 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 	c.resumed = false
 	current := c.currentLocked()
 	reasoning, _ := c.reasoningLocked(current)
+	resolved := c.bootstrap.Resolved()
+	mode := permission.ApprovalMode(c.approvalSettingsForConfigLocked(resolved).Mode)
 	// A manual /compact request is one-shot: the flag moves onto this turn's
 	// loop and is cleared here so later turns compact on pressure only.
 	forceCompact := c.forceCompact
@@ -1512,7 +1434,7 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 	// (docs/SERVE_DESIGN.md §4.3): concurrent sessions never share the
 	// process-level AtomicSessionEnv.
 	ctx = process.ContextWithSessionEnv(ctx, process.LoomSessionEnv(c.bootstrap.Version, sessionID.String()))
-	provider := c.bootstrap.Resolved().ProviderByName(current.Provider)
+	provider := resolved.ProviderByName(current.Provider)
 	if provider == nil {
 		// Cannot happen through Load/SetModel (both validate the ref), but a
 		// hand-assembled bootstrap in tests can mismatch — fail the turn
@@ -1612,14 +1534,25 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 	// loops (subagent.ModelSource mailbox; docs/SUBAGENT_DESIGN.md D7).
 	PublishSubagentSnapshot(c.subagentModelSource(), c.bootstrap.Resolved(), current, reasoning, c.sessionID)
 
-	// Build the loop
+	var approver domain.Approver
+	if c.approver != nil {
+		approver = c.approver
+	}
+	var reviewer domain.ApprovalReviewer
+	if mode == permission.ModeAutoReview {
+		reviewer = NewApprovalReviewer(resolved, current)
+	}
+	// Build the loop.
 	loop := &agent.Loop{
 		Run:            run,
 		Model:          provider.ModelFor(current.Model),
 		ModelName:      current.Model,
 		Store:          &publishingStore{inner: store, broker: c.broker, sessionID: c.sessionID, runID: run.ID, clock: clock, controller: c, previews: make(map[domain.ToolCallID]string), artifacts: make(map[domain.ToolCallID][]domain.ArtifactRef), pendingArgs: make(map[domain.ToolCallID]json.RawMessage)},
-		Approver:       c.rulesApprover,
-		Policy:         c.bootstrap.CurrentPolicy(),
+		Approver:       approver,
+		ApprovalActor:  c.approvalActor,
+		Reviewer:       reviewer,
+		ReviewPrompt:   titlePrompt,
+		Policy:         c.bootstrap.PolicyFor(mode, resolved),
 		Registry:       c.runtime.Registry,
 		Logger:         c.logger,
 		SystemPrompt:   c.bootstrap.CurrentPrompt(),
@@ -1853,94 +1786,130 @@ func (c *Controller) handleCancelTurn(cmd controllerCommand) {
 		c.publishDequeuedLocked(cleared, runtimeevent.SteerCleared)
 	}
 	if active {
-		c.state = ControllerStateCancelling
-		c.publishDurable(c.sessionID, c.runID, c.turnCounter, runtimeevent.KindRunCancelRequested, runtimeevent.RunCancelRequestedPayload{
-			TurnID: c.activeTurn,
-		})
-		if c.cancelTurn != nil {
-			c.cancelTurn()
-		}
+		c.cancelActiveTurnLocked()
 	}
 	cmd.ResultCh <- controllerResult{Value: StopResult{Status: c.state, ClearedIDs: cleared}}
+}
+
+func (c *Controller) cancelActiveTurnLocked() {
+	c.state = ControllerStateCancelling
+	c.publishDurable(c.sessionID, c.runID, c.turnCounter, runtimeevent.KindRunCancelRequested, runtimeevent.RunCancelRequestedPayload{
+		TurnID: c.activeTurn,
+	})
+	if c.cancelTurn != nil {
+		c.cancelTurn()
+	}
 }
 
 func (c *Controller) handleResolveApproval(cmd controllerCommand) {
 	c.mu.Lock()
 	state := c.state
-	c.mu.Unlock()
-
-	if state != ControllerStateAwaitingApproval {
+	if state != ControllerStateAwaitingApproval || c.approver == nil {
+		c.mu.Unlock()
 		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("not awaiting approval in state %q", state)}
 		return
 	}
 
-	// "Allow always" memory must land BEFORE the decision wakes the agent
-	// loop: the woken loop immediately re-evaluates the batch's remaining
-	// calls against session memory, and a late memory re-prompts calls the
-	// user just approved categorically (the duplicate request then
-	// auto-resolves underneath its still-visible card). The memory is
-	// derived from the projected card — the exact call the user was
-	// shown — never from client-supplied arguments, and only when the
-	// card's identity matches the binding being resolved.
-	var note string
-	if cmd.Decision == domain.DecisionAllow && cmd.RuleHint != nil {
-		note = c.rememberApprovalRule(cmd.Approval, cmd.RuleHint.Trust)
-	}
-
-	// Record the actor BEFORE resolving: the resolution wakes the turn
-	// goroutine, which may persist and publish the resolved event
-	// immediately — the actor must already be projected by then (review
-	// M1). Rolled back when the binding does not match.
-	if cmd.Actor != "" {
-		c.mu.Lock()
-		c.approvalActors[cmd.Approval.ApprovalID] = cmd.Actor
+	id := cmd.Approval.ApprovalID
+	card, ok := c.pendingCards[id]
+	_, resolved := c.approvalActors[id]
+	if !ok || resolved || card.CallID != cmd.Approval.CallID || card.ArgsHash != cmd.Approval.ArgsHash {
 		c.mu.Unlock()
-	}
-	if !c.approver.ResolveApproval(cmd.Approval, cmd.Decision) {
-		if cmd.Actor != "" {
-			c.mu.Lock()
-			delete(c.approvalActors, cmd.Approval.ApprovalID)
-			c.mu.Unlock()
-		}
-		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("approval binding does not match a pending request")}
+		cmd.ResultCh <- controllerResult{Err: ErrApprovalBindingMismatch}
 		return
 	}
+	// A frontend can answer before the channel waiter registers, but only
+	// for a projected human request. Record the actor before waking it.
+	c.approvalActors[id] = cmd.Actor
+	if !c.approver.ResolveApproval(cmd.Approval, cmd.Decision) {
+		delete(c.approvalActors, id)
+		c.mu.Unlock()
+		cmd.ResultCh <- controllerResult{Err: ErrApprovalBindingMismatch}
+		return
+	}
+	c.mu.Unlock()
 
 	actor := cmd.Actor
 	if actor == "" {
 		actor = "local"
 	}
 	c.logger.Info("approval resolved", "approval_id", cmd.Approval.ApprovalID, "decision", cmd.Decision, "actor", actor)
-	cmd.ResultCh <- controllerResult{Value: note}
+	cmd.ResultCh <- controllerResult{}
 }
 
-// rememberApprovalRule derives and stores the capability packages for
-// an approved call (session scope in the shared set, persisted when a
-// remembered store is configured; rules.persist_remembered=false opts
-// out by not opening one). Returns the display note, empty when the
-// call is not rememberable. The derivation input is the projected
-// approval card whose identity matches the binding — never the client's
-// rule hint, which carries only the trust flavor.
-func (c *Controller) rememberApprovalRule(binding ApprovalBinding, trust string) string {
+func (c *Controller) approvalActor(id domain.EventID) string {
 	c.mu.Lock()
-	card, ok := c.pendingCards[binding.ApprovalID]
-	c.mu.Unlock()
-	if !ok || card.CallID != binding.CallID || card.ArgsHash != binding.ArgsHash {
-		// No card (stale/early resolution) or a card for a DIFFERENT
-		// call: there is nothing trustworthy to derive memory from.
-		return ""
+	defer c.mu.Unlock()
+	return c.approvalActors[id]
+}
+
+func (c *Controller) handleSetApprovalMode(cmd controllerCommand) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := cmd.RequestContext.Err(); err != nil {
+		cmd.ResultCh <- controllerResult{Err: err}
+		return
 	}
-	rule, ok := c.rulesApprover.RememberCall(card.ToolName, card.Source, card.Risk, card.Arguments, trust)
-	if !ok {
-		return ""
+	if c.sessionID != cmd.SessionID || c.sessionID.IsZero() {
+		cmd.ResultCh <- controllerResult{Err: ErrSessionNotFound}
+		return
 	}
-	if rule.PersistFailed {
-		return rule.Label + "（仅本次会话生效：持久化失败）"
+	if c.state != ControllerStateIdle || c.delegated {
+		cmd.ResultCh <- controllerResult{Err: domain.NewError(domain.ErrConflict, "approval mode can only change for an idle, interactive session")}
+		return
 	}
-	if store := c.rememberedStore(); store != nil {
-		return rule.Label + " (saved to " + store.Path() + ")"
+	resolved := c.bootstrap.Resolved()
+	if cmd.ApprovalMode == permission.ModeFullAccess {
+		if !cmd.ConfirmFullAccess {
+			cmd.ResultCh <- controllerResult{Err: domain.NewError(domain.ErrPermission, "full access requires explicit confirmation")}
+			return
+		}
+		if !c.bootstrap.fullAccessAllowed(resolved) {
+			cmd.ResultCh <- controllerResult{Err: domain.NewError(domain.ErrPermission, "configuration requires sandbox isolation")}
+			return
+		}
 	}
-	return rule.Label
+	previous := permission.ApprovalMode(c.approvalSettingsForConfigLocked(resolved).Mode)
+	if moreRestrictiveApprovalMode(previous, cmd.ApprovalMode) {
+		c.revokeSessionProcessesLocked()
+	}
+	c.approvalMode = cmd.ApprovalMode
+	cmd.ResultCh <- controllerResult{Value: c.approvalSettingsForConfigLocked(resolved)}
+}
+
+func moreRestrictiveApprovalMode(previous, next permission.ApprovalMode) bool {
+	return (previous == permission.ModeFullAccess && next != permission.ModeFullAccess) ||
+		(previous == permission.ModeAutoReview && next == permission.ModeRequestApproval)
+}
+
+// tightenApprovalConfig retires grants made under the old authority. Cancel
+// in-flight turns first because each turn captured its policy at construction.
+func (c *Controller) tightenApprovalConfig(prev, next *config.ResolvedConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state == ControllerStateClosed || c.sessionID.IsZero() {
+		return
+	}
+	forceIsolation := next.Sandbox.RequireIsolation && (prev == nil || !prev.Sandbox.RequireIsolation)
+	previous := permission.ApprovalMode(c.approvalSettingsForConfigLocked(prev).Mode)
+	current := permission.ApprovalMode(c.approvalSettingsForConfigLocked(next).Mode)
+	if !forceIsolation && !moreRestrictiveApprovalMode(previous, current) {
+		return
+	}
+	if forceIsolation && c.approvalMode == permission.ModeFullAccess {
+		// Disabling the restriction later must not silently restore full access.
+		c.approvalMode = ""
+	}
+	if c.state == ControllerStateRunning || c.state == ControllerStateAwaitingApproval {
+		c.cancelActiveTurnLocked()
+	}
+	c.revokeSessionProcessesLocked()
+}
+
+func (c *Controller) revokeSessionProcessesLocked() {
+	if c.ownsSession && !c.sessionID.IsZero() && c.bootstrap.SessionManager != nil {
+		c.bootstrap.SessionManager.RevokeSession(c.sessionID.String())
+	}
 }
 
 func (c *Controller) handleNewSession(cmd controllerCommand) {
@@ -1953,12 +1922,15 @@ func (c *Controller) handleNewSession(cmd controllerCommand) {
 	if cell := c.steerCell(); cell != nil {
 		c.publishDequeuedLocked(queuedPromptIDs(cell.Clear()), runtimeevent.SteerCleared)
 	}
+	c.revokeSessionProcessesLocked()
 	c.sessionID = domain.NewSessionID()
+	c.approvalMode = ""
 	c.runID = domain.RunID{}
 	c.activeTurn = domain.TurnID{}
 	c.turnCounter = 0
 	c.messages = nil
 	c.turnClosures = nil
+	c.approvalResults = nil
 	c.turnSummaries = nil
 	c.turnChanges = nil
 	c.lastError = nil
@@ -2132,6 +2104,10 @@ func (c *Controller) handleResumeSession(cmd controllerCommand) {
 	if cell := c.steerCell(); cell != nil {
 		c.publishDequeuedLocked(queuedPromptIDs(cell.Clear()), runtimeevent.SteerCleared)
 	}
+	if c.sessionID != cmd.SessionID {
+		c.revokeSessionProcessesLocked()
+		c.approvalMode = ""
+	}
 	c.sessionID = cmd.SessionID
 	c.runID = domain.RunID{}
 	c.activeTurn = domain.TurnID{}
@@ -2148,6 +2124,7 @@ func (c *Controller) handleResumeSession(cmd controllerCommand) {
 	c.turnChanges = nil
 	c.turnSummaries = turnSummariesFromEvents(inspection.Events)
 	c.turnClosures = turnClosuresFromEvents(inspection.Events)
+	c.approvalResults = approvalResultsFromEvents(inspection.Events)
 	c.lastUsage = run.Usage
 	// Seed the plan projection from the checkpoint: the plan survives prompt
 	// boundaries like the goal does, and no EventPlanRevised is re-emitted
@@ -2269,6 +2246,7 @@ func (c *Controller) handleRequestSnapshot(cmd controllerCommand) {
 		Messages:            append([]domain.Message(nil), c.messages...),
 		PendingApprovals:    c.approver.PendingApprovals(),
 		PendingRequests:     pending,
+		ApprovalResults:     slices.Clone(c.approvalResults),
 		PendingSteers:       steers,
 		PendingFollowups:    followups,
 		PendingPrompts:      prompts,
@@ -2324,26 +2302,26 @@ func (c *Controller) handleSubmitFeedback(cmd controllerCommand) {
 }
 
 func (c *Controller) handleShutdown() {
+	c.cancelSession()
 	c.mu.Lock()
 	if c.state == ControllerStateClosed {
 		c.mu.Unlock()
 		return
 	}
+	c.revokeSessionProcessesLocked()
 	c.state = ControllerStateClosed
-	cancelSession := c.cancelSession
-	cancelTurn := c.cancelTurn
-	delegated := c.delegated
+	sessionID, delegated, ownsSession := c.sessionID, c.delegated, c.ownsSession
 	c.mu.Unlock()
 
-	// Cancel current turn
-	if cancelTurn != nil {
-		cancelTurn()
-	}
-
 	// Deny all pending approvals and skip all pending questions.
-	c.approver.DenyAll()
+	if c.approver != nil {
+		c.approver.DenyAll()
+	}
 	if c.questioner != nil {
 		c.questioner.SkipAll()
+	}
+	if !ownsSession {
+		return
 	}
 
 	// Drain only THIS session's in-flight async sub-agents. The manager is a
@@ -2353,13 +2331,13 @@ func (c *Controller) handleShutdown() {
 	// workspace (regression: deleting one session killed delegation in all
 	// sibling sessions). Workspace teardown shuts the manager down via
 	// Bootstrap.Close.
-	if c.bootstrap.SubagentManager != nil && !c.sessionID.IsZero() {
+	if c.bootstrap.SubagentManager != nil && !sessionID.IsZero() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		c.bootstrap.SubagentManager.CancelChildren(ctx, c.sessionID)
+		c.bootstrap.SubagentManager.CancelChildren(ctx, sessionID)
 		if delegated {
 			// This session is itself a delegated child; stop its own loop
 			// too, preserving "delete the session stops its run".
-			_, _ = c.bootstrap.SubagentManager.Cancel(ctx, c.sessionID)
+			_, _ = c.bootstrap.SubagentManager.Cancel(ctx, sessionID)
 		}
 		cancel()
 	}
@@ -2368,12 +2346,7 @@ func (c *Controller) handleShutdown() {
 	// upsert is all the shutdown path pays for; the startup/interval
 	// pipeline drains the queue. Sub-agent sessions are skipped — their
 	// content rolls up into the parent's transcript.
-	c.enqueueMemoryJob(c.sessionID, delegated)
-
-	// Cancel session context
-	if cancelSession != nil {
-		cancelSession()
-	}
+	c.enqueueMemoryJob(sessionID, delegated)
 
 	c.logger.Info("controller shutting down")
 }
@@ -2428,6 +2401,10 @@ func (c *Controller) SetAwaitingApproval() {
 func (c *Controller) SetRunning() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.setRunningLocked()
+}
+
+func (c *Controller) setRunningLocked() {
 	if c.state == ControllerStateAwaitingApproval && len(c.pendingCards) == 0 {
 		c.state = ControllerStateRunning
 	}
@@ -2448,6 +2425,7 @@ const (
 	cmdWithdrawPrompt    = "withdraw_prompt"
 	cmdTurnFinished      = "turn_finished"
 	cmdResolveApproval   = "resolve_approval"
+	cmdSetApprovalMode   = "set_approval_mode"
 	cmdNewSession        = "new_session"
 	cmdResumeSession     = "resume_session"
 	cmdSetModel          = "set_model"
@@ -2459,7 +2437,6 @@ const (
 	cmdRewind            = "rewind"
 	cmdRevertRunChanges  = "revert_run_changes"
 	cmdSubmitFeedback    = "submit_feedback"
-	cmdShutdown          = "shutdown"
 )
 
 type controllerCommand struct {
@@ -2480,15 +2457,17 @@ type controllerCommand struct {
 	// ImageRefs carries the artifact-persisted form of Images, filled by
 	// handleSubmitPrompt before the turn starts (never populated on the
 	// steer path, which is text-only).
-	ImageRefs  []domain.ArtifactRef
-	SessionID  domain.SessionID
-	ModelName  string
-	Reasoning  string
-	Approval   ApprovalBinding
-	Decision   domain.Decision
-	RuleHint   *ApprovalRuleHint
-	QuestionID domain.EventID
-	Answer     domain.QuestionAnswer
+	ImageRefs         []domain.ArtifactRef
+	SessionID         domain.SessionID
+	ModelName         string
+	Reasoning         string
+	Approval          ApprovalBinding
+	Decision          domain.Decision
+	ApprovalMode      permission.ApprovalMode
+	ConfirmFullAccess bool
+	RequestContext    context.Context
+	QuestionID        domain.EventID
+	Answer            domain.QuestionAnswer
 	// CheckpointSequence is the rewind target (cmdRewind); Limit bounds
 	// list-style queries (cmdListCheckpoints).
 	CheckpointSequence int64
@@ -2704,7 +2683,7 @@ func (s *publishingStore) publishForEvent(sessionID domain.SessionID, ev domain.
 		}
 	case domain.EventPermissionRequested:
 		var payload toolCallAuditDTO
-		if err := json.Unmarshal(ev.Payload, &payload); err == nil {
+		if err := json.Unmarshal(ev.Payload, &payload); err == nil && payload.Reviewer != domain.ApprovalReviewerAuto {
 			card := runtimeevent.ApprovalRequestedPayload{
 				ApprovalID:  ev.ID,
 				CallID:      payload.CallID,
@@ -2713,6 +2692,7 @@ func (s *publishingStore) publishForEvent(sessionID domain.SessionID, ev domain.
 				Risk:        payload.Risk,
 				Description: payload.ApprovalDesc,
 				AskReason:   payload.AskReason,
+				Consequence: payload.Consequence,
 				ArgsHash:    payload.ArgsHash,
 				ReadPaths:   payload.ReadPaths,
 				WritePaths:  payload.WritePaths,
@@ -2723,22 +2703,6 @@ func (s *publishingStore) publishForEvent(sessionID domain.SessionID, ev domain.
 				// inside the prose approval description.
 				Target: toolCallTarget(payload, s.pendingArgs[payload.CallID]),
 			}
-			// Surface what "allow always" would remember so frontends can label
-			// (or hide) the option honestly instead of offering a no-op, the
-			// L2 trust option for escalated calls, and the derived consequence
-			// description — what the operation DOES, not its text. One
-			// derivation feeds all three projections.
-			d := permission.DeriveRawArgs(payload.Tool, payload.Source, payload.Risk, card.Arguments, s.controller.deriveEnv())
-			if preview, ok := ApprovalRulePreview(d); ok {
-				card.RulePreview = preview
-			}
-			if RunCmdTrustPreview(d) {
-				if label, _, ok := permission.MemoryPreviewLabel(d, TrustUnsandboxed); ok {
-					card.TrustPreview = label
-				}
-			}
-			card.Consequence = approvalConsequence(d)
-			s.controller.publishDurable(sessionID, s.runID, 0, runtimeevent.KindApprovalRequested, card)
 			// Project the card so reconnecting clients can rebuild it from
 			// the snapshot (the requested event itself is not replayed into
 			// the projection path). No watermark sampling here: mid-batch
@@ -2747,34 +2711,29 @@ func (s *publishingStore) publishForEvent(sessionID domain.SessionID, ev domain.
 			// always safe (at worst a redundant replay).
 			s.controller.mu.Lock()
 			s.controller.pendingCards[ev.ID] = card
+			if s.controller.state == ControllerStateRunning {
+				s.controller.state = ControllerStateAwaitingApproval
+			}
 			s.controller.mu.Unlock()
-			s.controller.SetAwaitingApproval()
+			s.controller.publishDurable(sessionID, s.runID, 0, runtimeevent.KindApprovalRequested, card)
 		}
 	case domain.EventPermissionResolved:
-		var payload permissionResolvedDTO
-		if err := json.Unmarshal(ev.Payload, &payload); err == nil {
-			// The approval ID is the REQUESTED event's ID recorded in the
-			// payload — pendingCards, approvalActors, and every frontend's
-			// approval map are all keyed by it. The resolved event's own ID
-			// (ev.ID) is a fresh identifier that matches nothing; using it
-			// here leaked zombie cards into snapshots and pinned the session
-			// in awaiting_approval for the rest of the turn.
-			approvalID := payload.ApprovalID
-			if approvalID.IsZero() {
-				approvalID = ev.ID // legacy events without the field
+		if payload, ok := decodeApprovalResult(ev); ok {
+			// Publish only after both halves of the snapshot reflect the same
+			// decision. The binding is the requested event ID, not ev.ID.
+			c := s.controller
+			c.mu.Lock()
+			if payload.Reviewer != domain.ApprovalReviewerAuto {
+				if payload.Actor == "" {
+					payload.Actor = c.approvalActors[payload.ApprovalID]
+				}
+				delete(c.approvalActors, payload.ApprovalID)
+				delete(c.pendingCards, payload.ApprovalID)
+				c.setRunningLocked()
 			}
-			s.controller.mu.Lock()
-			actor := s.controller.approvalActors[approvalID]
-			delete(s.controller.approvalActors, approvalID)
-			delete(s.controller.pendingCards, approvalID)
-			s.controller.mu.Unlock()
-			s.controller.publishDurable(sessionID, s.runID, 0, runtimeevent.KindApprovalResolved, runtimeevent.ApprovalResolvedPayload{
-				ApprovalID: approvalID,
-				CallID:     payload.CallID,
-				Decision:   payload.Decision,
-				Actor:      actor,
-			})
-			s.controller.SetRunning()
+			c.approvalResults = appendApprovalResult(c.approvalResults, ApprovalResult{ApprovalResolvedPayload: payload, RunID: s.runID})
+			c.mu.Unlock()
+			c.publishDurable(sessionID, s.runID, 0, runtimeevent.KindApprovalResolved, payload)
 		}
 	case domain.EventUserMessageAdded:
 		// Goal, plan and budget nudges are also user-role messages, but
@@ -2998,24 +2957,88 @@ type contextCompactedDTO struct {
 }
 
 type toolCallAuditDTO struct {
-	CallID       domain.ToolCallID `json:"call_id"`
-	Tool         string            `json:"tool"`
-	Source       domain.ToolSource `json:"source,omitempty"`
-	Risk         domain.RiskLevel  `json:"risk"`
-	ArgsHash     string            `json:"args_hash,omitempty"`
-	ReadPaths    []string          `json:"read_paths,omitempty"`
-	WritePaths   []string          `json:"write_paths,omitempty"`
-	ApprovalDesc string            `json:"approval_desc,omitempty"`
-	AskReason    string            `json:"ask_reason,omitempty"`
+	CallID       domain.ToolCallID           `json:"call_id"`
+	Tool         string                      `json:"tool"`
+	Source       domain.ToolSource           `json:"source,omitempty"`
+	Risk         domain.RiskLevel            `json:"risk"`
+	ArgsHash     string                      `json:"args_hash,omitempty"`
+	ReadPaths    []string                    `json:"read_paths,omitempty"`
+	WritePaths   []string                    `json:"write_paths,omitempty"`
+	ApprovalDesc string                      `json:"approval_desc,omitempty"`
+	AskReason    string                      `json:"ask_reason,omitempty"`
+	Consequence  string                      `json:"consequence,omitempty"`
+	Reviewer     domain.ApprovalReviewerKind `json:"reviewer,omitempty"`
 }
 
 type permissionResolvedDTO struct {
-	// ApprovalID echoes the permission.requested event ID (the approval ID)
-	// recorded by the agent loop. Events persisted before this field existed
-	// leave it zero; the handler falls back to the resolved event's own ID.
-	ApprovalID domain.EventID    `json:"approval_id,omitempty"`
-	CallID     domain.ToolCallID `json:"call_id"`
-	Decision   domain.Decision   `json:"decision"`
+	ApprovalID domain.EventID              `json:"approval_id"`
+	CallID     domain.ToolCallID           `json:"call_id"`
+	Decision   domain.Decision             `json:"decision"`
+	Reviewer   domain.ApprovalReviewerKind `json:"reviewer"`
+	Reason     string                      `json:"reason"`
+	Actor      string                      `json:"actor,omitempty"`
+}
+
+func decodeApprovalResult(ev domain.Event) (runtimeevent.ApprovalResolvedPayload, bool) {
+	var payload permissionResolvedDTO
+	if err := json.Unmarshal(ev.Payload, &payload); err != nil || payload.ApprovalID.IsZero() || payload.CallID.IsZero() ||
+		(payload.Decision != domain.DecisionAllow && payload.Decision != domain.DecisionDeny) {
+		return runtimeevent.ApprovalResolvedPayload{}, false
+	}
+	return runtimeevent.ApprovalResolvedPayload{
+		ApprovalID: payload.ApprovalID, CallID: payload.CallID, Decision: payload.Decision,
+		Reviewer: payload.Reviewer, Reason: payload.Reason, Actor: payload.Actor,
+	}, true
+}
+
+// ApprovalResult is a completed review scoped to its tool's run. Pending
+// requests are still sourced solely from the active controller handshake.
+type ApprovalResult struct {
+	runtimeevent.ApprovalResolvedPayload
+	RunID domain.RunID `json:"run_id,omitzero"`
+}
+
+const approvalResultsCap = 1024
+
+func appendApprovalResult(results []ApprovalResult, result ApprovalResult) []ApprovalResult {
+	results = append(results, result)
+	if len(results) > approvalResultsCap {
+		results = results[len(results)-approvalResultsCap:]
+	}
+	return results
+}
+
+// The tool batch's persisted response precedes both approval paths. Use its
+// run identity rather than matching a reused provider call ID in old turns.
+func approvalResultsFromEvents(events []domain.Event) []ApprovalResult {
+	var results []ApprovalResult
+	var calls map[domain.ToolCallID]domain.RunID
+	for _, ev := range events {
+		switch ev.Type {
+		case domain.EventRunCreated:
+			clear(calls)
+		case domain.EventModelResponseCompleted:
+			clear(calls)
+			var response domain.ResponseCompletedPayload
+			if json.Unmarshal(ev.Payload, &response) != nil {
+				continue
+			}
+			runID, _ := domain.ParseRunID(response.Message.Metadata["run_id"])
+			for _, call := range response.Message.ToolCalls() {
+				if calls == nil {
+					calls = make(map[domain.ToolCallID]domain.RunID)
+				}
+				calls[call.ID] = runID
+			}
+		case domain.EventPermissionResolved:
+			if payload, ok := decodeApprovalResult(ev); ok {
+				if runID, found := calls[payload.CallID]; found {
+					results = appendApprovalResult(results, ApprovalResult{ApprovalResolvedPayload: payload, RunID: runID})
+				}
+			}
+		}
+	}
+	return results
 }
 
 type toolExecutionCompletedDTO struct {

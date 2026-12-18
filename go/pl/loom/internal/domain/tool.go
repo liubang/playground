@@ -303,6 +303,8 @@ type URLRequest struct {
 	// as opposed to an anonymous credential-less GET (web_fetch). The
 	// policy layer keeps per-call approval for real-identity fetches.
 	RealIdentity bool `json:"real_identity,omitempty"`
+	// AllowPrivate marks an HTTP request that can reach local services.
+	AllowPrivate bool `json:"allow_private,omitempty"`
 }
 
 // WriteRequest describes a file write the policy layer can classify

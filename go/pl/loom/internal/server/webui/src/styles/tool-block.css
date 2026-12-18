@@ -33,16 +33,43 @@
   font-size: var(--text-xs);
 }
 
+.tool-review-toggle {
+  flex: none;
+  border: 0;
+  padding: 2px 4px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.tool-review-toggle:hover:not(:disabled) {
+  color: var(--fg);
+}
+.tool-review-toggle:focus-visible {
+  outline: 2px solid var(--primary);
+  border-radius: var(--radius-sm);
+}
+.tool-review-toggle:disabled {
+  cursor: default;
+}
+.tool-review {
+  margin-top: 8px;
+}
+.tool-review > * + * {
+  margin-top: 8px;
+}
+.tool-review .card-approval {
+  border-width: 1px;
+  padding: 10px 12px;
+}
+
 .tool-kind {
   color: var(--muted);
   flex: none;
   display: inline-flex;
   font-size: 12px;
 }
-/* Non-default approval modes always show a warning color: prevents forgetting a
-switch to permissive/unattended. Soft tinted background + amber text instead of a
-hard outline — still the only colored capsule in the bar, but no longer the
-highest-contrast element (that rank belongs to the send button). */
+/* Full access is the only mode that bypasses both approvals and sandboxing. */
 .picker-btn.is-warn {
   background: color-mix(in srgb, var(--warning) 12%, transparent);
   color: var(--warning);
@@ -54,6 +81,10 @@ highest-contrast element (that rank belongs to the send button). */
 .menu .menu-item.menu-item-hint {
   flex-wrap: wrap;
   row-gap: 2px;
+}
+.menu .menu-item.menu-item-hint[aria-disabled='true'] {
+  color: var(--muted);
+  cursor: not-allowed;
 }
 .menu .menu-item.menu-item-hint .check {
   margin-left: auto;

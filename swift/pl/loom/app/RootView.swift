@@ -104,7 +104,9 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(
             for: NSApplication.didBecomeActiveNotification,
         )) { _ in
-            guard let list = appState.sessionList, !list.isLoading else { return }
+            guard let list = appState.sessionList else { return }
+            list.reloadActiveApprovalMode()
+            guard !list.isLoading else { return }
             // The user's own edits in another app (or another loom
             // client) produce no local events — the explorer's git
             // view revalidates on focus instead.
@@ -135,6 +137,10 @@ struct RootView: View {
         let wasArchived = selectedFromArchive
         selectedFromArchive = archived && id != nil
         guard id != selection || selectedFromArchive != wasArchived else { return }
+        if id != selection {
+            // Invalidate the previous session's actions before SwiftUI redraws the pane.
+            appState.sessionList?.setActive(id)
+        }
         viewMode = .chat
         selection = id
     }
@@ -145,9 +151,9 @@ struct RootView: View {
     private func openSettings(list: SessionListStore) {
         guard settingsStore == nil else { return }
         let store = SettingsStore(api: list.api)
-        // WebUI controller.refreshModelCatalog: saving config may
-        // change the composer's model catalog.
+        // Saving config can change both the model catalog and session permission availability.
         store.onConfigSaved = {
+            list.reloadActiveApprovalMode()
             Task { await list.loadModels() }
         }
         settingsStore = store
@@ -218,12 +224,7 @@ struct RootView: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: sidebarCollapsed)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: explorerCollapsed)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: selection == nil)
-        // Only the selected session streams: background stores pause their
-        // event loops (lossless — drafts/rows survive, resume is the
-        // gapless snapshot+stream handshake) instead of pinning one stream
-        // connection per visited session for the app's lifetime.
-        .onChange(of: selection) { _, newSelection in
-            list.setActive(newSelection)
+        .onChange(of: selection) { _, _ in
             bindExplorer(list)
         }
         // The default-workspace fallback may arrive after the shell

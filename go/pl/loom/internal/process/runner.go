@@ -549,6 +549,23 @@ func buildMinimalEnv(overrides map[string]string, allowlist map[string]struct{})
 	return result, dropped
 }
 
+// SessionID returns the Loom session identity associated with ctx: the
+// context-attached attribution first, then the configured SessionEnv hook
+// (which may fall back to a process-level default). It returns "" when no
+// identity is available.
+func (r *Runner) SessionID(ctx context.Context) string {
+	if id := SessionIDFromContext(ctx); id != "" {
+		return id
+	}
+	if r == nil || r.sessionEnv == nil {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return strings.TrimSpace(r.sessionEnv(ctx)[EnvSessionID])
+}
+
 // applySessionEnv merges the loom-authoritative attribution variables from
 // the SessionEnv hook into the minimal environment. Session values are
 // applied last and always win: they identify the owning agent session to

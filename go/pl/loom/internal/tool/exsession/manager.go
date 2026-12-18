@@ -44,6 +44,13 @@ type sessionEntry struct {
 	id      string
 	session *process.Session
 	argv    string
+	// owner is the Loom session identifier that started this entry; it is
+	// empty only for legacy context-less default-sandbox sessions. Every
+	// entry is owned by exactly one session, and drive/kill require a match.
+	owner string
+	// grant records the widening the session was started with. Non-default
+	// grants are revoked when the owning session changes authority or closes.
+	grant process.Grant
 
 	lastTouch time.Time
 
@@ -132,10 +139,18 @@ func NewManager(runner *process.Runner, artifacts domain.ArtifactStore, idleTTL 
 }
 
 // Start launches a new session under the granted sandbox mode and registers
-// it. displayArgv feeds approval and result rendering.
+// it. displayArgv feeds approval and result rendering. The entry is bound to
+// the session identity carried by ctx (via process.ContextWithSessionEnv or
+// the runner's SessionEnv fallback). A non-default grant requires an owning
+// session identity so privileged background processes can never be shared
+// across sessions or driven without attribution.
 func (m *Manager) Start(ctx context.Context, spec process.CommandSpec, grant process.Grant, displayArgv string) (*sessionEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	owner := m.ownerFromContext(ctx)
+	if owner == "" && !grant.IsZero() {
+		return nil, domain.NewError(domain.ErrSecurity, "exec_session with a non-default grant requires an owning session")
 	}
 	var stdoutStage, stderrStage domain.StagedArtifact
 	if m.artifacts != nil {
@@ -150,11 +165,17 @@ func (m *Manager) Start(ctx context.Context, spec process.CommandSpec, grant pro
 			return nil, domain.NewError(domain.ErrUnavailable, "begin stderr artifact", domain.WithCause(err))
 		}
 	}
+	entry := &sessionEntry{
+		id:          newSessionID(),
+		argv:        displayArgv,
+		owner:       owner,
+		grant:       grant,
+		stdoutStage: stdoutStage,
+		stderrStage: stderrStage,
+	}
 	spec.StdoutWriter = stdoutStage
 	spec.StderrWriter = stderrStage
-
-	session, err := m.runner.StartSessionWithGrant(ctx, spec, grant)
-	if err != nil {
+	if err := m.launch(ctx, spec, entry); err != nil {
 		if stdoutStage != nil {
 			_ = stdoutStage.Abort()
 		}
@@ -164,21 +185,124 @@ func (m *Manager) Start(ctx context.Context, spec process.CommandSpec, grant pro
 		return nil, err
 	}
 
-	entry := &sessionEntry{
-		id:          newSessionID(),
-		session:     session,
-		argv:        displayArgv,
-		lastTouch:   time.Now(),
-		stdoutStage: stdoutStage,
-		stderrStage: stderrStage,
-	}
-	m.mu.Lock()
-	m.sessions[entry.id] = entry
-	m.mu.Unlock()
 	return entry, nil
 }
 
-// Get returns the entry for id, refreshing its idle timer.
+func (m *Manager) launch(ctx context.Context, spec process.CommandSpec, entry *sessionEntry) error {
+	// Serialize launch and registration with revocation. A controller
+	// cancels a closing turn before revoking, so a start racing with it
+	// either gets registered in time to be killed or never launches.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-m.done:
+		return domain.NewError(domain.ErrUnavailable, "exec_session manager is closed")
+	default:
+	}
+	session, err := m.runner.StartSessionWithGrant(ctx, spec, entry.grant)
+	if err != nil {
+		return err
+	}
+	entry.session = session
+	entry.lastTouch = time.Now()
+	m.sessions[entry.id] = entry
+	return nil
+}
+
+// ownerFromContext resolves the owning Loom session for a tool call. The
+// context-attached attribution wins; the runner's SessionEnv hook is the
+// fallback for context-less headless runs that publish a process-level
+// identity.
+func (m *Manager) ownerFromContext(ctx context.Context) string {
+	if id := process.SessionIDFromContext(ctx); id != "" {
+		return id
+	}
+	if m.runner != nil {
+		return m.runner.SessionID(ctx)
+	}
+	return ""
+}
+
+// lookupOwned returns the entry for id and whether it belongs to owner.
+// found distinguishes an unknown id from an ownership mismatch; the idle
+// timer refreshes only on an authorized access.
+func (m *Manager) lookupOwned(owner, id string) (entry *sessionEntry, found, owned bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, found = m.sessions[id]
+	if !found {
+		return nil, false, false
+	}
+	if entry.owner != owner {
+		return nil, true, false
+	}
+	entry.lastTouch = time.Now()
+	return entry, true, true
+}
+
+// GetOwned returns the entry for id when the caller's context identifies its
+// owning session. Unknown and foreign session ids are rejected separately so
+// callers can surface the right error without exposing control.
+func (m *Manager) GetOwned(ctx context.Context, id string) (*sessionEntry, bool, bool) {
+	return m.lookupOwned(m.ownerFromContext(ctx), id)
+}
+
+// KillOwned terminates the named session's process group only when the
+// caller's context identifies the owning session. The entry stays registered
+// (its output remains drainable) until the idle reaper collects it.
+func (m *Manager) KillOwned(ctx context.Context, id string) (*sessionEntry, bool, bool) {
+	entry, found, owned := m.lookupOwned(m.ownerFromContext(ctx), id)
+	if !owned {
+		return nil, found, false
+	}
+	if entry.session.Running() {
+		entry.session.Kill()
+	}
+	return entry, true, true
+}
+
+// RevokeSession terminates and forgets every background session owned by
+// sessionID that was started with a non-default (widened) grant. Callers
+// must stop or cancel any turns using the old authority before revoking it.
+// Default-sandbox sessions are left running.
+func (m *Manager) RevokeSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	revoked := m.removeSessions(func(entry *sessionEntry) bool {
+		return entry.owner == sessionID && !entry.grant.IsZero()
+	})
+	for _, entry := range revoked {
+		_ = entry.commitArtifacts(context.Background())
+		abortStages(entry)
+	}
+}
+
+// removeSessions waits for the matching groups to stop before releasing the
+// registry lock. A concurrent revocation cannot miss a group because another
+// cleanup already unregistered it but has yet to stop it.
+func (m *Manager) removeSessions(match func(*sessionEntry) bool) []*sessionEntry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var removed []*sessionEntry
+	var stopped sync.WaitGroup
+	for id, entry := range m.sessions {
+		if match(entry) {
+			delete(m.sessions, id)
+			removed = append(removed, entry)
+			stopped.Go(entry.session.Kill)
+		}
+	}
+	stopped.Wait()
+	return removed
+}
+
+// Get returns the entry for id, refreshing its idle timer. This is the raw
+// manager lookup for introspection and tests; tool execution must use
+// GetOwned so ownership is enforced.
 func (m *Manager) Get(id string) (*sessionEntry, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -190,9 +314,10 @@ func (m *Manager) Get(id string) (*sessionEntry, bool) {
 }
 
 // Kill terminates the named session's process group and returns its
-// entry so the caller can drain the final output. The entry stays
-// registered (its output remains drainable) until the idle reaper
-// collects it. Killing an already-exited session is a no-op.
+// entry so the caller can drain the final output. This is the raw manager
+// operation for introspection and tests; tool execution must use KillOwned.
+// The entry stays registered (its output remains drainable) until the idle
+// reaper collects it. Killing an already-exited session is a no-op.
 func (m *Manager) Kill(id string) (*sessionEntry, bool) {
 	m.mu.Lock()
 	entry, ok := m.sessions[id]
@@ -213,15 +338,7 @@ func (m *Manager) Kill(id string) (*sessionEntry, bool) {
 func (m *Manager) Close() {
 	m.closeOnce.Do(func() {
 		close(m.done)
-		m.mu.Lock()
-		entries := make([]*sessionEntry, 0, len(m.sessions))
-		for _, entry := range m.sessions {
-			entries = append(entries, entry)
-		}
-		m.sessions = map[string]*sessionEntry{}
-		m.mu.Unlock()
-		for _, entry := range entries {
-			entry.session.Kill()
+		for _, entry := range m.removeSessions(func(*sessionEntry) bool { return true }) {
 			abortStages(entry)
 		}
 	})
@@ -238,19 +355,10 @@ func (m *Manager) reapLoop() {
 		case <-m.done:
 			return
 		case now := <-ticker.C:
-			m.mu.Lock()
-			var expired []*sessionEntry
-			for id, entry := range m.sessions {
-				if now.Sub(entry.lastTouch) > m.idleTTL {
-					expired = append(expired, entry)
-					delete(m.sessions, id)
-				}
-			}
-			m.mu.Unlock()
+			expired := m.removeSessions(func(entry *sessionEntry) bool {
+				return now.Sub(entry.lastTouch) > m.idleTTL
+			})
 			for _, entry := range expired {
-				if entry.session.Running() {
-					entry.session.Kill()
-				}
 				_ = entry.commitArtifacts(context.Background())
 				abortStages(entry)
 			}

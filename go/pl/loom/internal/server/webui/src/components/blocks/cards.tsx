@@ -1,31 +1,25 @@
 // cards.tsx — approval card and question card (correspond to the old blocks.js approvalCard/questionCard).
 
 import { memo, useState } from 'react'
-import type { ApprovalRequestedPayload, QuestionPayload } from '../../protocol/events'
+import type { ResolvedApproval, ToolApproval } from '../../app/transcript'
+import type { ApprovalDecision, QuestionPayload } from '../../protocol/events'
 import { Icon } from '../../lib/icons'
 import { DiffView } from './DiffView'
 
-// --- approval card ---
-// diff (optional): the diff text moved in from the tool block by the caller (dedup: during approval the tool block no
-// longer shows it again; it is restored once the approval is resolved).
+// --- approval review (inside the tool, or a fallback for an unmatched waiter) ---
 
 export const ApprovalCard = memo(function ApprovalCard({
-  payload,
+  approval: { payload, resolving },
   diff,
-  resolving,
   onResolve,
 }: {
-  payload: ApprovalRequestedPayload
+  approval: Extract<ToolApproval, { kind: 'pending' }>
   diff?: string
-  resolving?: boolean
-  onResolve: (decision: 'allow' | 'deny', always: boolean, trust?: string) => void
+  onResolve?: (approvalId: string, decision: ApprovalDecision) => void
 }) {
-  // An empty rule_preview means this call cannot be remembered (backend ApprovalRulePreview);
-  // hide Allow always in that case to avoid offering a silently ineffective option.
-  const preview = payload.rule_preview || ''
-  const trustPreview = payload.trust_preview || ''
+  const disabled = resolving || !payload.call_id || payload.args_hash === undefined
   return (
-    <div className="block card-approval">
+    <div className="card-approval">
       <div className="card-title">
         <span className="card-title-label">
           <Icon name="circle-question" /> Approval required
@@ -36,9 +30,7 @@ export const ApprovalCard = memo(function ApprovalCard({
       {payload.description && <div className="desc">{payload.description}</div>}
       {/* Consequence row: what this operation "will do" (the derived effect), not the command text itself */}
       {payload.consequence && <div className="consequence">{payload.consequence}</div>}
-      {/* Why row: the policy verdict's provenance — why THIS call needs a human decision. Hidden when the
-          consequence row already carries the same text (a danger-only destructive ask's reason IS the
-          effect description) — the card never says the same thing twice. */}
+      {/* Why row: why this call needs a human decision, if not already covered by the consequence. */}
       {payload.ask_reason && !(payload.consequence || '').includes(payload.ask_reason) && (
         <div className="why">
           <Icon name="circle-question" /> {payload.ask_reason}
@@ -51,53 +43,51 @@ export const ApprovalCard = memo(function ApprovalCard({
         </div>
       )}
       {diff && <DiffView diffText={diff} />}
-      <div className="actions">
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={resolving}
-          onClick={() => onResolve('allow', false)}
-        >
-          Allow
-        </button>
-        {preview && (
+      {onResolve && (
+        <div className="actions">
           <button
             type="button"
-            className="btn btn-secondary"
-            disabled={resolving}
-            onClick={() => onResolve('allow', true)}
+            className="btn btn-primary"
+            disabled={disabled}
+            onClick={() => onResolve(payload.approval_id, 'allow')}
           >
-            Always allow
+            Allow once
           </button>
-        )}
-        {trustPreview && (
           <button
             type="button"
             className="btn btn-danger"
-            disabled={resolving}
-            onClick={() => onResolve('allow', true, 'unsandboxed')}
+            disabled={disabled}
+            onClick={() => onResolve(payload.approval_id, 'deny')}
           >
-            Trust (no sandbox)
+            Deny
           </button>
-        )}
-        <button
-          type="button"
-          className="btn btn-danger"
-          disabled={resolving}
-          onClick={() => onResolve('deny', false)}
-        >
-          Deny
-        </button>
-        {preview && (
-          <span className="memo">{`"Always allow" remembers "${preview}" as a rule for this workspace`}</span>
-        )}
-        {trustPreview && (
-          <span className="memo">{`"Trust" remembers "${trustPreview}" with full user permissions`}</span>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   )
 })
+
+export function ApprovalReceipt({ approval }: { approval: ResolvedApproval }) {
+  const { decision, actor, reviewer, reason } = approval
+  const allowed = decision === 'allow'
+  const reviewerLabel =
+    reviewer === 'auto_review' ? 'auto review' : reviewer === 'human' ? 'human review' : undefined
+  const attribution = [actor, actor !== reviewerLabel ? reviewerLabel : undefined]
+    .filter(Boolean)
+    .join(' · ')
+  return (
+    <div className="resolved">
+      <span className={allowed ? 'ok' : 'no'}>
+        <Icon name={allowed ? 'check' : 'xmark'} />
+      </span>
+      <span className="resolved-copy">
+        <b>{allowed ? 'Allowed' : 'Denied'}</b>
+        {attribution && ` · ${attribution}`}
+        {reason && <span className="resolved-reason">{reason}</span>}
+      </span>
+    </div>
+  )
+}
 
 // --- question card ---
 

@@ -14,10 +14,12 @@ import {
   type AppController,
   type StopTarget,
 } from '../app/controller'
+import type { ApprovalMode } from '../protocol/types'
 import { useStore } from '../store/store'
 import { Icon, type IconName } from '../lib/icons'
 import { CtxGauge } from './CtxGauge'
 import { PlanPanel } from './blocks/PlanPanel'
+import { confirmDialog } from './ui/Confirm'
 import { toast } from './ui/Toast'
 
 // MAX_ATTACHMENTS matches the backend maxImageAttachments.
@@ -57,28 +59,33 @@ const REASONING_OPTIONS = [
   { value: 'high', label: 'High' },
 ]
 
-// Quick toggle for the approval baseline (same source as the settings panel's
-// approval.mode; this one is a workspace-level override that takes effect next
-// turn and is never persisted). Capsule: the default mode (standard) shows only
-// the shield icon — the normal state demands no attention; non-default modes
-// expand a short name with an amber warning.
-const APPROVAL_OPTIONS = [
+const APPROVAL_OPTIONS: { value: ApprovalMode; label: string; hint: string }[] = [
   {
-    value: 'on-request',
-    short: 'standard',
-    hint: 'Default: in-workspace reads/writes are auto-approved; out-of-bounds or dangerous actions ask',
+    value: 'request-approval',
+    label: 'Request approval',
+    hint: 'Ask before actions that need approval.',
   },
   {
-    value: 'danger-only',
-    short: 'dev',
-    hint: 'Dev: only dangerous commands/sites ask; dev commands and normal browsing are auto-approved',
+    value: 'auto-review',
+    label: 'Approve for me',
+    hint: 'Let a reviewer decide which actions to allow without prompting you.',
   },
   {
-    value: 'never',
-    short: 'auto',
-    hint: 'Unattended: dangerous actions are denied outright; never waits for approval',
+    value: 'full-access',
+    label: 'Full access',
+    hint: 'Run without sandbox isolation or approval prompts. Requires confirmation.',
   },
 ]
+
+function confirmFullAccess(sessionName: string) {
+  return confirmDialog({
+    title: 'Enable Full access?',
+    body:
+      'Loom can run commands outside the sandbox and access files with your user account’s permissions without asking. ' +
+      `This applies only to “${sessionName}”. Enable it only if you trust this session and its workspace.`,
+    okLabel: 'Enable Full access',
+  })
+}
 
 function fmtCtx(n: number): string {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(0) + 'M'
@@ -131,7 +138,25 @@ export function Composer({ controller }: { controller: AppController }) {
   const imagesDisabledReason = useStore(controller.store, (s) => s.imagesDisabledReason)
   const curModelRef = useStore(controller.store, (s) => s.curModelRef)
   const curReasoning = useStore(controller.store, (s) => s.curReasoning)
-  const approvalMode = useStore(controller.store, (s) => s.approvalMode)
+  const permissions = useStore(controller.store, (s) => s.sessionApprovalMode)
+  const approvalModePending = useStore(
+    controller.store,
+    (s) => !!s.sessionId && s.approvalModePending,
+  )
+  const approvalModeError = useStore(controller.store, (s) => s.approvalModeError)
+  const canEditPermissions = !locked && !sessionLoading && connState !== 'draining'
+  const waitForIdle = !!permissions && sessionState !== 'idle'
+  const approvalLocked = !canEditPermissions || approvalModePending || waitForIdle
+  const permissionsUnready = !!sessionId && (!permissions || approvalModePending)
+  const approvalLabel = APPROVAL_OPTIONS.find((option) => option.value === permissions?.mode)?.label
+  let approvalTitle = approvalLabel ? `Session permissions: ${approvalLabel}` : 'Permissions'
+  if (locked) approvalTitle = 'Permissions cannot be changed in a read-only session'
+  else if (!sessionId) approvalTitle = 'Create or select a session to change permissions'
+  else if (approvalModePending) approvalTitle += ' — updating…'
+  else if (waitForIdle) approvalTitle += ' — wait for the session to be idle to change permissions'
+  else if (approvalModeError) {
+    approvalTitle = `Could not load session permissions: ${approvalModeError}. Click to retry.`
+  } else if (!permissions) approvalTitle = 'Loading session permissions…'
   const models = useStore(controller.store, (s) => s.models)
   const plan = useStore(controller.store, (s) => s.plan)
 
@@ -139,6 +164,9 @@ export function Composer({ controller }: { controller: AppController }) {
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [focused, setFocused] = useState(false)
   const [picker, setPicker] = useState<'' | 'model' | 'reasoning' | 'approval'>('')
+  useEffect(() => {
+    setPicker((current) => (current === 'approval' ? '' : current))
+  }, [sessionId, approvalLocked])
   const [stopChoice, setStopChoice] = useState<StopTarget | null>(null)
   const closeStopChoice = useCallback(() => setStopChoice(null), [])
   // Keep an open choice bound to its original turn even across a relay;
@@ -362,7 +390,7 @@ export function Composer({ controller }: { controller: AppController }) {
   // followup=true: queue for the next turn (becomes the next turn's prompt once
   // this turn ends) instead of steering the current turn.
   const submit = (followup = false) => {
-    if (locked) return // read-only session: no follow-ups allowed
+    if (locked || sessionLoading || permissionsUnready) return
     const t = text.trim()
     if (!t && attachments.length === 0) return
     void controller.submitPrompt(
@@ -570,27 +598,37 @@ export function Composer({ controller }: { controller: AppController }) {
             </button>
             <button
               id="approval-btn"
+              type="button"
               className={
                 'picker-btn' +
                 (picker === 'approval' ? ' is-active' : '') +
-                (approvalMode && approvalMode !== 'on-request' ? ' is-warn' : '')
+                (permissions?.mode === 'full-access' ? ' is-warn' : '')
               }
-              title="Switch approval baseline (workspace-level; takes effect next turn)"
-              disabled={locked}
-              onClick={() => setPicker(picker === 'approval' ? '' : 'approval')}
+              title={approvalTitle}
+              aria-label={approvalTitle}
+              aria-haspopup={permissions ? 'menu' : undefined}
+              aria-expanded={permissions ? picker === 'approval' : undefined}
+              aria-busy={approvalModePending}
+              disabled={approvalLocked || (!!sessionId && !permissions && !approvalModeError)}
+              onClick={() => {
+                if (!sessionId) toast('Create or select a session to change permissions')
+                else if (!permissions) void controller.refreshApprovalMode()
+                else setPicker(picker === 'approval' ? '' : 'approval')
+              }}
             >
               <Icon name="shield-halved" />
-              {/* Zero text in the normal state: standard demands no attention;
-                  non-default modes expand a short name + caret */}
-              {approvalMode && approvalMode !== 'on-request' && (
-                <>
-                  <span className="picker-label">
-                    {APPROVAL_OPTIONS.find((o) => o.value === approvalMode)?.short || approvalMode}
-                  </span>
-                  <span className="picker-caret">
-                    <Icon name="caret-down" />
-                  </span>
-                </>
+              <span className="picker-label">
+                {approvalLabel ||
+                  (approvalModePending
+                    ? 'Changing permissions…'
+                    : approvalModeError
+                      ? 'Retry permissions'
+                      : 'Permissions')}
+              </span>
+              {permissions && (
+                <span className="picker-caret">
+                  <Icon name="caret-down" />
+                </span>
               )}
             </button>
           </div>
@@ -631,9 +669,11 @@ export function Composer({ controller }: { controller: AppController }) {
                     ? stopTarget
                       ? 'Stop and keep queue (Esc)'
                       : 'Waiting for the current turn to sync'
-                    : 'Send (Enter) · Ctrl+Enter to queue · Shift+Enter for newline'
+                    : permissionsUnready
+                      ? 'Wait for session permissions to sync before sending'
+                      : 'Send (Enter) · Ctrl+Enter to queue · Shift+Enter for newline'
               }
-              disabled={locked || sessionLoading || (busy && !stopTarget)}
+              disabled={locked || sessionLoading || (busy ? !stopTarget : permissionsUnready)}
               onClick={() => {
                 if (stopTarget) void controller.stopTurn(stopTarget)
                 else if (!busy) submit()
@@ -695,13 +735,14 @@ export function Composer({ controller }: { controller: AppController }) {
           />
         </PickerMenu>
       )}
-      {picker === 'approval' && (
-        <PickerMenu anchorId="approval-btn" navKeys onClose={() => setPicker('')}>
+      {picker === 'approval' && sessionId && permissions && !approvalLocked && (
+        <PickerMenu anchorId="approval-btn" navKeys autoFocus onClose={() => setPicker('')}>
           <ApprovalMenu
-            current={approvalMode || 'on-request'}
+            current={permissions.mode}
+            fullAccessAllowed={permissions.full_access_allowed === true}
             onPick={(mode) => {
               setPicker('')
-              if (mode !== (approvalMode || 'on-request')) void controller.pickApprovalMode(mode)
+              void controller.pickApprovalMode(sessionId, mode, confirmFullAccess)
             }}
           />
         </PickerMenu>
@@ -894,26 +935,40 @@ function ReasoningMenu({ current, onPick }: { current: string; onPick: (effort: 
   )
 }
 
-function ApprovalMenu({ current, onPick }: { current: string; onPick: (mode: string) => void }) {
-  // One name per mode in the UI: the friendly short name (standard/dev/auto).
-  // The config value (on-request/danger-only/never) stays in the tooltip —
-  // showing both invited "which one do I call it?" ambiguity.
+function ApprovalMenu({
+  current,
+  fullAccessAllowed,
+  onPick,
+}: {
+  current: ApprovalMode
+  fullAccessAllowed: boolean
+  onPick: (mode: ApprovalMode) => void
+}) {
   return (
     <>
-      {APPROVAL_OPTIONS.map((opt) => (
-        <button
-          key={opt.value}
-          type="button"
-          className={'menu-item menu-item-hint' + (opt.value === current ? ' is-active' : '')}
-          title={`config value: ${opt.value}`}
-          aria-label={`${opt.short} (config value ${opt.value}): ${opt.hint}`}
-          onClick={() => onPick(opt.value)}
-        >
-          {opt.short}
-          <span className="check">{opt.value === current && <Icon name="check" />}</span>
-          <span className="menu-item-desc">{opt.hint}</span>
-        </button>
-      ))}
+      {APPROVAL_OPTIONS.map(({ value, label, hint }) => {
+        const selected = value === current
+        const unavailable = value === 'full-access' && !fullAccessAllowed
+        return (
+          <button
+            key={value}
+            type="button"
+            role="menuitemradio"
+            aria-checked={selected}
+            aria-disabled={unavailable}
+            className={'menu-item menu-item-hint' + (selected ? ' is-active' : '')}
+            onClick={() => {
+              if (!unavailable) onPick(value)
+            }}
+          >
+            {label}
+            <span className="check">{selected && <Icon name="check" />}</span>
+            <span className="menu-item-desc">
+              {unavailable ? 'Unavailable under the current session or workspace policy.' : hint}
+            </span>
+          </button>
+        )
+      })}
     </>
   )
 }

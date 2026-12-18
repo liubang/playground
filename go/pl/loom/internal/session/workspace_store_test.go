@@ -117,8 +117,8 @@ func TestSessionWorkspaceBinding(t *testing.T) {
 	if err := store.CreateSession(ctx, unbound, domain.WorkspaceID{}); err != nil {
 		t.Fatalf("CreateSession unbound: %v", err)
 	}
-	if got, _ := store.SessionWorkspace(ctx, unbound); !got.IsZero() {
-		t.Fatalf("unbound session should report the zero workspace, got %s", got)
+	if got, err := store.SessionWorkspace(ctx, unbound); err != nil || !got.IsZero() {
+		t.Fatalf("SessionWorkspace unbound = %s, %v; want a zero ID and no error", got, err)
 	}
 }
 

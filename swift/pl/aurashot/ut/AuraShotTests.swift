@@ -504,7 +504,7 @@ final class ProfilingStorageTests: XCTestCase {
         let now = Date()
         // 8 profiles: stamps 100001..100008, 1 minute apart, one hour old.
         // 3 of them are older than the 7-day retention window.
-        for i in 1...8 {
+        for i in 1 ... 8 {
             let stamp = String(format: "20261201.1000%02d", i)
             let age: TimeInterval = i <= 3 ? 30 * 24 * 3600 : 3600
             try makeProfile(in: dir, stamp: stamp, date: now.addingTimeInterval(-age))
@@ -520,12 +520,12 @@ final class ProfilingStorageTests: XCTestCase {
             now: now,
         )
 
-        for i in 4...8 {
+        for i in 4 ... 8 {
             let stamp = String(format: "20261201.1000%02d", i)
             XCTAssertTrue(exists(dir.appendingPathComponent("\(stamp).cpu")), "kept \(stamp)")
             XCTAssertTrue(exists(dir.appendingPathComponent("\(stamp).cpu.cache")), "kept \(stamp) cache")
         }
-        for i in 1...3 {
+        for i in 1 ... 3 {
             let stamp = String(format: "20261201.1000%02d", i)
             XCTAssertFalse(exists(dir.appendingPathComponent("\(stamp).cpu")), "pruned \(stamp)")
             XCTAssertFalse(exists(dir.appendingPathComponent("\(stamp).cpu.cache")), "pruned \(stamp) cache")
@@ -538,14 +538,14 @@ final class ProfilingStorageTests: XCTestCase {
         let now = Date()
         // All 8 within retention: newest 5 are kept by count, the other 3
         // by age — nothing may be deleted.
-        for i in 1...8 {
+        for i in 1 ... 8 {
             let stamp = String(format: "20261201.1000%02d", i)
             try makeProfile(in: dir, stamp: stamp, date: now.addingTimeInterval(-3600))
         }
 
         ProfilingStorage.prune(in: root, retention: 7 * 24 * 3600, keepNewest: 5, now: now)
 
-        for i in 1...8 {
+        for i in 1 ... 8 {
             let stamp = String(format: "20261201.1000%02d", i)
             XCTAssertTrue(exists(dir.appendingPathComponent("\(stamp).cpu")), "kept \(stamp)")
             XCTAssertTrue(exists(dir.appendingPathComponent("\(stamp).cpu.cache")), "kept \(stamp)")
@@ -557,7 +557,7 @@ final class ProfilingStorageTests: XCTestCase {
         let now = Date()
         // 6 old profiles, keepNewest=5: one profile (2 entries) is deleted,
         // but 5 remain, so the directory survives.
-        for i in 1...6 {
+        for i in 1 ... 6 {
             let stamp = String(format: "20261201.1000%02d", i)
             try makeProfile(in: dir, stamp: stamp, date: now.addingTimeInterval(-30 * 24 * 3600))
         }

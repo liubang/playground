@@ -93,6 +93,7 @@ func TestClientTypesAreJSONSerializable(t *testing.T) {
 		},
 		"StopResult":              StopResult{Status: ControllerStateCancelling, ClearedIDs: []domain.MessageID{domain.NewMessageID()}},
 		"ApprovalBinding":         ApprovalBinding{ApprovalID: approvalID, CallID: domain.NewToolCallID(), ArgsHash: "hash"},
+		"ApprovalSettings":        ApprovalSettings{Mode: "request-approval", FullAccessAllowed: true},
 		"AnswerQuestionResult":    AnswerQuestionResult{Resolved: true},
 		"SetReasoningResult":      SetReasoningResult{},
 		"RequestCompactionResult": RequestCompactionResult{AlreadyPending: true},

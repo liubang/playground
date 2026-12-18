@@ -269,11 +269,7 @@ type ApprovalRequestedPayload struct {
 	ApprovalID domain.EventID    `json:"approval_id"`
 	CallID     domain.ToolCallID `json:"call_id"`
 	ToolName   string            `json:"tool_name"`
-	// Source is the tool's origin (builtin / MCP / subagent). It must
-	// survive the approval boundary: a remembered decision derives the
-	// call's effect from this payload, and an MCP tool re-derived from
-	// raw arguments alone would lose its identity (classified by
-	// argument shape instead of as an unauditable third-party tool).
+	// Source identifies the tool's origin (builtin / MCP / subagent).
 	Source      domain.ToolSource `json:"source,omitempty"`
 	Risk        domain.RiskLevel  `json:"risk"`
 	Description string            `json:"description"`
@@ -294,19 +290,8 @@ type ApprovalRequestedPayload struct {
 	// The argument diff is NOT part of this payload: it already travels
 	// with tool.prepared (single source), and frontends render it on the
 	// tool block. Duplicating it here sent the same diff twice per call.
-	// Arguments carries the raw call arguments so an "allow always" decision
-	// can derive a categorical approval rule. It is display-safe (the
-	// approval description already shows the same information).
+	// Arguments lets the frontend display the operation being approved.
 	Arguments json.RawMessage `json:"arguments,omitempty"`
-	// RulePreview renders what "allow always" would remember for this call
-	// (categorical argv prefixes with the grant, an exact host, or the bare
-	// tool name). Empty means the call cannot be remembered; frontends
-	// should hide the "allow always" affordance rather than offer a no-op.
-	RulePreview string `json:"rule_preview,omitempty"`
-	// TrustPreview renders the L2 "always trust (unsandboxed)" option for
-	// escalated calls whose memory shape is derivable. Empty means the
-	// trust option is not offered.
-	TrustPreview string `json:"trust_preview,omitempty"`
 	// Consequence renders the derived effect of the call in human terms —
 	// what the operation DOES (shared-state mutation, local destruction,
 	// boundary crossings) rather than what its text looks like — plus any
@@ -317,11 +302,12 @@ type ApprovalRequestedPayload struct {
 
 // ApprovalResolvedPayload describes an approval resolution.
 type ApprovalResolvedPayload struct {
-	ApprovalID domain.EventID    `json:"approval_id"`
-	CallID     domain.ToolCallID `json:"call_id"`
-	Decision   domain.Decision   `json:"decision"`
-	// Actor identifies who resolved the approval (e.g. a named serve client,
-	// or "system:timeout"); empty for the local interactive frontend.
+	ApprovalID domain.EventID              `json:"approval_id"`
+	CallID     domain.ToolCallID           `json:"call_id"`
+	Decision   domain.Decision             `json:"decision"`
+	Reviewer   domain.ApprovalReviewerKind `json:"reviewer"`
+	Reason     string                      `json:"reason"`
+	// Actor names the client that provided a human decision, if known.
 	Actor string `json:"actor,omitempty"`
 }
 

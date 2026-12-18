@@ -228,7 +228,7 @@ struct ModelResponseCompletedPayload: Decodable, Sendable {
     }
 }
 
-struct ApprovalRequestedPayload: Decodable, Sendable {
+struct ApprovalRequestedPayload: Decodable, Equatable, Sendable {
     let approvalId: String
     let callId: String
     let toolName: String
@@ -246,14 +246,18 @@ struct ApprovalRequestedPayload: Decodable, Sendable {
     /// Human-readable consequence of the operation ("will do" row).
     let consequence: String?
     /// The policy verdict's provenance — WHY this call needs a human
-    /// decision (indicator hit, explicit ask rule, boundary crossing
-    /// the mode does not auto-grant). Shown as the card's "why" row.
+    /// decision (such as a boundary crossing). Shown as the card's "why" row.
     let askReason: String?
-    /// Rule preview for "Always allow"; empty means the call cannot be
-    /// remembered, so the button must be hidden (WebUI cards.tsx).
-    let rulePreview: String?
-    /// Trust preview for "Trust (no sandbox)".
-    let trustPreview: String?
+    /// Client-side binding to the run from the event envelope or snapshot.
+    var runId: String? = nil
+
+    var scrollId: String {
+        "approval-\(approvalId)"
+    }
+
+    func hasSameBinding(as other: Self) -> Bool {
+        approvalId == other.approvalId && callId == other.callId && argsHash == other.argsHash && runId == other.runId
+    }
 
     enum CodingKeys: String, CodingKey {
         case approvalId = "approval_id"
@@ -266,22 +270,42 @@ struct ApprovalRequestedPayload: Decodable, Sendable {
         case arguments
         case target, consequence
         case askReason = "ask_reason"
-        case rulePreview = "rule_preview"
-        case trustPreview = "trust_preview"
     }
 }
 
-struct ApprovalResolvedPayload: Decodable, Sendable {
+struct ApprovalResolvedPayload: Decodable, Equatable, Identifiable, Sendable {
+    enum Reviewer: String, Decodable, Sendable {
+        case autoReview = "auto_review"
+        case human
+        case unknown
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .unknown
+        }
+    }
+
     let approvalId: String
+    var callId: String?
+    /// Snapshots include the run here; live events carry it in the envelope.
+    var runId: String?
     let decision: String
     /// Who resolved the approval (a named serve client, or "system:…");
     /// empty/nil for the local interactive frontend
     /// (runtimeevent.ApprovalResolvedPayload).
     let actor: String?
+    let reviewer: Reviewer?
+    let reason: String?
+
+    var id: String {
+        reviewer == .autoReview ? "auto-review:\(approvalId)" : approvalId
+    }
 
     enum CodingKeys: String, CodingKey {
         case approvalId = "approval_id"
-        case decision, actor
+        case callId = "call_id"
+        case runId = "run_id"
+        case decision, actor, reviewer, reason
     }
 }
 

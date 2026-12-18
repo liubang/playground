@@ -393,16 +393,20 @@ func ApplyRuntimeEvent(idx *BlockIndex, evt runtimeevent.RuntimeEvent) string {
 		var payload runtimeevent.ApprovalResolvedPayload
 		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
 			block, exists := idx.Get(fmt.Sprintf("tool-%s", payload.CallID))
-			if exists {
-				if payload.Decision == domain.DecisionAllow {
-					block.Status = "running"
-				} else {
-					block.Status = "cancelled"
-					block.Detail = "denied"
-				}
-				idx.touchBlock(block)
-				return block.ID
+			if !exists || block.Done || (!block.ApprovalID.IsZero() && block.ApprovalID != payload.ApprovalID) {
+				break
 			}
+			switch payload.Decision {
+			case domain.DecisionAllow:
+				block.Status = "running"
+			case domain.DecisionDeny:
+				block.Status = "cancelled"
+				block.Detail = "denied"
+			default:
+				return ""
+			}
+			idx.touchBlock(block)
+			return block.ID
 		}
 
 	case runtimeevent.KindToolStarted:
@@ -721,6 +725,9 @@ func firstLine(text string) string {
 
 // approvalTarget picks the display target for an approval-requested call.
 func approvalTarget(payload runtimeevent.ApprovalRequestedPayload) string {
+	if payload.Target != "" {
+		return payload.Target
+	}
 	if len(payload.WritePaths) > 0 {
 		return payload.WritePaths[0]
 	}

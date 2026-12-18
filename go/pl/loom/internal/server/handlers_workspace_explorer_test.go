@@ -231,37 +231,6 @@ func TestWorkspaceGitStatusNonRepo(t *testing.T) {
 	}
 }
 
-func TestWorkspaceApprovalModeRoundtrip(t *testing.T) {
-	ts, wsID := newExplorerFixture(t)
-	get := func() string {
-		_, body := getJSON(t, ts, "/v1/workspaces/"+wsID+"/approval-mode")
-		mode, _ := body["mode"].(string)
-		return mode
-	}
-	if got := get(); got != "on-request" {
-		t.Fatalf("default mode = %q, want on-request", got)
-	}
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/workspaces/"+wsID+"/approval-mode",
-		strings.NewReader(`{"mode":"danger-only"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	authed(t, req)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("post status = %d", resp.StatusCode)
-	}
-	// The live override must be readable back (the reload-consistency fix).
-	if got := get(); got != "danger-only" {
-		t.Fatalf("mode after switch = %q, want danger-only", got)
-	}
-}
-
 func TestWorkspaceFileRawImage(t *testing.T) {
 	dir := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {

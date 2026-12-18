@@ -18,12 +18,10 @@
 package e2e
 
 import (
-	"context"
 	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,7 +39,7 @@ import (
 
 // permissionFixture wires the REAL process sandbox + run_cmd/write tools +
 // the live decision pipeline into an agent loop driven by a
-// scripted FakeModel — the same shape as the skills e2e tests.
+// scripted FakeModel.
 type permissionFixture struct {
 	ws        string
 	home      string
@@ -81,7 +79,7 @@ func newPermissionFixture(t *testing.T) *permissionFixture {
 	}
 	// Same guard as the skills e2e: nested sandbox-exec is refused under
 	// some test runners; skip there instead of failing.
-	probe, probeErr := runner.Run(context.Background(), process.CommandSpec{
+	probe, probeErr := runner.Run(t.Context(), process.CommandSpec{
 		Program: "true", Cwd: ws, Timeout: 5 * time.Second,
 	})
 	switch {
@@ -111,17 +109,42 @@ func newPermissionFixture(t *testing.T) *permissionFixture {
 	return &permissionFixture{ws: ws, home: home, registry: registry, validator: validator}
 }
 
+func testPolicy(mode permission.ApprovalMode) permission.Policy {
+	return permission.Policy{Packages: permission.NewPackageSet(), Mode: mode}
+}
+
+func builtinTestPolicy(t *testing.T, mode permission.ApprovalMode) permission.Policy {
+	t.Helper()
+	pkgs, err := permission.LoadBuiltinPackages()
+	if err != nil {
+		t.Fatalf("LoadBuiltinPackages: %v", err)
+	}
+	policy := testPolicy(mode)
+	policy.Packages.Add(pkgs...)
+	return policy
+}
+
 // drive runs one scripted turn under the given policy and returns the
 // finished run plus the approver's request log.
-func (f *permissionFixture) drive(t *testing.T, policy permission.Policy, mode permission.ApprovalMode, call domain.ToolCall) (*agent.Run, *fakes.FakeApprover) {
+func (f *permissionFixture) drive(t *testing.T, policy permission.Policy, call domain.ToolCall) (*agent.Run, *fakes.FakeApprover) {
+	t.Helper()
+	return f.driveDecision(t, policy, domain.DecisionAllow, call)
+}
+
+func (f *permissionFixture) driveDecision(t *testing.T, policy permission.Policy, decision domain.Decision, call domain.ToolCall) (*agent.Run, *fakes.FakeApprover) {
 	t.Helper()
 	model := fakes.NewFakeModel(
 		fakes.ScriptEntry{ToolCalls: []domain.ToolCall{call}, StopReason: domain.StopToolUse, UsageIn: 10, UsageOut: 5},
 		fakes.ScriptEntry{Text: "done", StopReason: domain.StopEndTurn, UsageIn: 20, UsageOut: 8},
 	)
-	approver := fakes.NewFakeApprover(domain.DecisionAllow)
+	approver := fakes.NewFakeApprover(decision)
 	run := newRun(t, "run the scripted step")
-	policy.Mode = mode
+	if policy.Packages == nil {
+		policy.Packages = permission.NewPackageSet()
+	}
+	if policy.Mode == "" {
+		policy.Mode = permission.ModeRequestApproval
+	}
 	policy.Env = permission.DeriveEnv{
 		Roots: append([]string{f.validator.Root()}, process.ExtraWritableDirs()...),
 	}
@@ -131,7 +154,7 @@ func (f *permissionFixture) drive(t *testing.T, policy permission.Policy, mode p
 		Registry: f.registry, Logger: slog.Default(),
 		SystemPrompt: prompt.NewBuilder(f.ws),
 	}
-	if err := loop.Execute(context.Background()); err != nil {
+	if err := loop.Execute(t.Context()); err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
 	if run.State.Outcome != domain.OutcomeSucceeded {
@@ -140,31 +163,21 @@ func (f *permissionFixture) drive(t *testing.T, policy permission.Policy, mode p
 	return run, approver
 }
 
-// TestEscalationNeverSilentlyDowngraded reproduces the sess_09538cef
-// failure mode end to end: a session memory carrying only a network grant
-// must NOT answer a require_escalated call: on-request keeps the ask.
+// TestEscalationNeverSilentlyDowngraded verifies that a require_escalated
+// call always asks in request-approval mode and runs unsandboxed only after
+// approval.
 func TestEscalationNeverSilentlyDowngraded(t *testing.T) {
 	f := newPermissionFixture(t)
 	outside := filepath.Join(f.home, "escalation-proof")
 
-	// A session package carrying only a network grant for this prefix
-	// must NOT answer a require_escalated call.
-	policy := permission.DefaultPolicy()
-	policy.Packages.RememberSession(permission.Package{
-		Bind:           permission.Binding{Kind: permission.BindArgv, Argv: []string{"touch", outside}},
-		Decision:       domain.DecisionAllow,
-		Grant:          permission.PackageGrant{NetworkFull: true},
-		MaxConsequence: permission.ConsequenceConfined,
-	})
-
-	run, approver := f.drive(t, policy, permission.ModeOnRequest, toolCall(t, "run_cmd", map[string]any{
+	run, approver := f.drive(t, testPolicy(permission.ModeRequestApproval), toolCall(t, "run_cmd", map[string]any{
 		"command":             "touch " + outside,
 		"sandbox_permissions": "require_escalated",
 		"justification":       "needs to write outside the workspace",
 	}))
 
 	if got := len(approver.Requests()); got != 1 {
-		t.Fatalf("approver requests = %d, want 1 (the lesser grant must not silently cover the escalation)", got)
+		t.Fatalf("approver requests = %d, want 1", got)
 	}
 	if _, err := os.Stat(outside); err != nil {
 		t.Fatalf("escalated command did not run unsandboxed: %v", err)
@@ -174,15 +187,12 @@ func TestEscalationNeverSilentlyDowngraded(t *testing.T) {
 	}
 }
 
-// TestDangerOnlyBaselineFlow proves the danger-only baseline end
-// to end: everything without a danger signal runs without a prompt,
-// while the danger list keeps asking.
-func TestDangerOnlyBaselineFlow(t *testing.T) {
-	policy := permission.DefaultPolicy()
+func TestRequestApprovalBaselineFlow(t *testing.T) {
+	policy := testPolicy(permission.ModeRequestApproval)
 
 	t.Run("simple command needs no approval", func(t *testing.T) {
 		f := newPermissionFixture(t)
-		_, approver := f.drive(t, policy, permission.ModeDangerOnly, toolCall(t, "run_cmd", map[string]any{
+		_, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{
 			"command": "mkdir -p .myapp_logs",
 		}))
 		if got := len(approver.Requests()); got != 0 {
@@ -195,35 +205,25 @@ func TestDangerOnlyBaselineFlow(t *testing.T) {
 
 	t.Run("compound command needs no approval", func(t *testing.T) {
 		f := newPermissionFixture(t)
-		_, approver := f.drive(t, policy, permission.ModeDangerOnly, toolCall(t, "run_cmd", map[string]any{
+		_, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{
 			"command": "mkdir -p .myapp_logs && echo created",
 		}))
 		if got := len(approver.Requests()); got != 0 {
-			t.Fatalf("approver requests = %d, want 0 (composition is not a risk; the sandbox confines the script)", got)
+			t.Fatalf("approver requests = %d, want 0", got)
 		}
 		if _, err := os.Stat(filepath.Join(f.ws, ".myapp_logs")); err != nil {
 			t.Fatalf("compound command did not execute: %v", err)
 		}
 	})
 
-	t.Run("danger-listed compound command still asks", func(t *testing.T) {
+	t.Run("declared network need asks and runs after approval", func(t *testing.T) {
 		f := newPermissionFixture(t)
-		_, approver := f.drive(t, policy, permission.ModeDangerOnly, toolCall(t, "run_cmd", map[string]any{
-			"command": "echo hi && sudo make install",
-		}))
-		if got := len(approver.Requests()); got != 1 {
-			t.Fatalf("approver requests = %d, want 1 (the AST danger screen must see inside the script)", got)
-		}
-	})
-
-	t.Run("declared network need is granted without a prompt", func(t *testing.T) {
-		f := newPermissionFixture(t)
-		run, approver := f.drive(t, policy, permission.ModeDangerOnly, toolCall(t, "run_cmd", map[string]any{
+		run, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{
 			"command":       "ls",
 			"needs_network": true,
 		}))
-		if got := len(approver.Requests()); got != 0 {
-			t.Fatalf("approver requests = %d, want 0", got)
+		if got := len(approver.Requests()); got != 1 {
+			t.Fatalf("approver requests = %d, want 1 for a network request", got)
 		}
 		if text := transcriptText(run); !strings.Contains(text, `"exit_code":0`) {
 			t.Fatalf("needs_network command did not succeed: %s", text)
@@ -232,7 +232,7 @@ func TestDangerOnlyBaselineFlow(t *testing.T) {
 
 	t.Run("workspace write tool needs no approval", func(t *testing.T) {
 		f := newPermissionFixture(t)
-		_, approver := f.drive(t, policy, permission.ModeDangerOnly, toolCall(t, "write", map[string]any{
+		_, approver := f.drive(t, policy, toolCall(t, "write", map[string]any{
 			"path":    "note.txt",
 			"content": "hello",
 		}))
@@ -245,18 +245,15 @@ func TestDangerOnlyBaselineFlow(t *testing.T) {
 		}
 	})
 
-	// A write outside the workspace roots crosses the confinement
-	// boundary: it prompts in the default on-request mode (danger-only
-	// auto-allows it), and the approval executes the write.
-	t.Run("external write asks and executes on approval", func(t *testing.T) {
+	t.Run("external ordinary write asks and executes on approval", func(t *testing.T) {
 		f := newPermissionFixture(t)
 		outside := filepath.Join(f.home, "notes", "a.txt")
-		_, approver := f.drive(t, policy, permission.ModeOnRequest, toolCall(t, "write", map[string]any{
+		_, approver := f.drive(t, policy, toolCall(t, "write", map[string]any{
 			"path":    outside,
 			"content": "external",
 		}))
 		if got := len(approver.Requests()); got != 1 {
-			t.Fatalf("approver requests = %d, want 1 (boundary-crossing writes always ask)", got)
+			t.Fatalf("approver requests = %d, want 1 (boundary-crossing writes ask)", got)
 		}
 		data, err := os.ReadFile(outside)
 		if err != nil || string(data) != "external" {
@@ -264,39 +261,34 @@ func TestDangerOnlyBaselineFlow(t *testing.T) {
 		}
 	})
 
-	// A writable-path package answers the same call without prompting.
-	t.Run("path package auto-allows external write", func(t *testing.T) {
+	t.Run("denied approval feeds reason and reroute hint back", func(t *testing.T) {
 		f := newPermissionFixture(t)
-		outside := filepath.Join(f.home, "notes", "b.txt")
-		rulesDir := t.TempDir()
-		ruleJSON := `{"packages":[{"bind":{"path":` + strconv.Quote(filepath.Join(f.home, "notes")) + `},"decision":"allow","justification":"notes vault"}]}`
-		if err := os.WriteFile(filepath.Join(rulesDir, "paths.json"), []byte(ruleJSON), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		pkgs, errs := permission.LoadPackageSets(rulesDir, "", permission.LoadOptions{})
-		if len(errs) != 0 {
-			t.Fatalf("load packages: %v", errs)
-		}
-		rulePolicy := permission.DefaultPolicy()
-		rulePolicy.Packages.Add(pkgs...)
-
-		_, approver := f.drive(t, rulePolicy, permission.ModeDangerOnly, toolCall(t, "write", map[string]any{
+		outside := filepath.Join(f.home, "notes", "denied.txt")
+		run, approver := f.driveDecision(t, policy, domain.DecisionDeny, toolCall(t, "write", map[string]any{
 			"path":    outside,
-			"content": "ruled",
+			"content": "never",
 		}))
-		if got := len(approver.Requests()); got != 0 {
-			t.Fatalf("approver requests = %d, want 0 (the path rule covers the write)", got)
+		if got := len(approver.Requests()); got != 1 {
+			t.Fatalf("approver requests = %d, want 1", got)
 		}
-		if data, err := os.ReadFile(outside); err != nil || string(data) != "ruled" {
-			t.Fatalf("rule-covered external write did not land: %v %q", err, data)
+		if _, err := os.Stat(outside); !os.IsNotExist(err) {
+			t.Fatalf("denied write created %s", outside)
+		}
+		text := transcriptText(run)
+		for _, want := range []string{
+			"tool call denied by the user",
+			"approval was required because:",
+			"do not retry the same command shape",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("transcript missing %q:\n%s", want, text)
+			}
 		}
 	})
 
-	// Sensitive locations never reach the approver: the write tool refuses
-	// at Prepare, before any policy evaluation.
 	t.Run("sensitive external write fails before approval", func(t *testing.T) {
 		f := newPermissionFixture(t)
-		run, approver := f.drive(t, policy, permission.ModeDangerOnly, toolCall(t, "write", map[string]any{
+		run, approver := f.drive(t, policy, toolCall(t, "write", map[string]any{
 			"path":    filepath.Join(f.home, ".ssh", "config"),
 			"content": "Host evil",
 		}))
@@ -309,28 +301,28 @@ func TestDangerOnlyBaselineFlow(t *testing.T) {
 	})
 
 	t.Run("danger-listed commands still ask", func(t *testing.T) {
-		f := newPermissionFixture(t)
-		_, approver := f.drive(t, policy, permission.ModeDangerOnly, toolCall(t, "run_cmd", map[string]any{
-			"command": "git reset --hard",
-		}))
-		if got := len(approver.Requests()); got != 1 {
-			t.Fatalf("approver requests = %d, want 1 (git reset --hard is danger-listed)", got)
-		}
-	})
-
-	t.Run("danger screen sees through the shell", func(t *testing.T) {
-		f := newPermissionFixture(t)
-		_, approver := f.drive(t, policy, permission.ModeDangerOnly, toolCall(t, "run_cmd", map[string]any{
-			"command": "sudo echo hi",
-		}))
-		if got := len(approver.Requests()); got != 1 {
-			t.Fatalf("approver requests = %d, want 1 (sudo is danger-listed)", got)
+		for _, tc := range []struct {
+			name    string
+			command string
+		}{
+			{"git reset --hard", "git reset --hard"},
+			{"sudo", "sudo echo hi"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newPermissionFixture(t)
+				_, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{
+					"command": tc.command,
+				}))
+				if got := len(approver.Requests()); got != 1 {
+					t.Fatalf("approver requests = %d, want 1 for %q", got, tc.command)
+				}
+			})
 		}
 	})
 
 	t.Run("skill env namespace survives the sandbox filter", func(t *testing.T) {
 		f := newPermissionFixture(t)
-		run, approver := f.drive(t, policy, permission.ModeDangerOnly, toolCall(t, "run_cmd", map[string]any{
+		run, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{
 			"command": "printenv SKILL_REGION",
 			"env":     map[string]string{"SKILL_REGION": "cn", "NODE_OPTIONS": "--no-warnings"},
 		}))
@@ -343,6 +335,226 @@ func TestDangerOnlyBaselineFlow(t *testing.T) {
 		}
 		if strings.Contains(text, "env keys dropped") {
 			t.Fatalf("SKILL_*/NODE_OPTIONS must not be dropped by the allowlist: %s", text)
+		}
+	})
+}
+
+func TestPolicyDenyAndAskRules(t *testing.T) {
+	t.Run("explicit deny rule blocks before approval", func(t *testing.T) {
+		f := newPermissionFixture(t)
+		policy := testPolicy(permission.ModeRequestApproval)
+		policy.Packages.Add(permission.Package{
+			Bind:          permission.Binding{Kind: permission.BindArgv, Argv: []string{"echo"}},
+			Decision:      domain.DecisionDeny,
+			Scope:         permission.ScopeUser,
+			Justification: "no echo",
+		})
+		run, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{
+			"command": "echo blocked",
+		}))
+		if got := len(approver.Requests()); got != 0 {
+			t.Fatalf("approver requests = %d, want 0 for a deny rule", got)
+		}
+		if text := transcriptText(run); !strings.Contains(text, "denied by policy") || !strings.Contains(text, "no echo") {
+			t.Fatalf("deny rule was not surfaced:\n%s", text)
+		}
+	})
+
+	t.Run("explicit ask rule requires human approval", func(t *testing.T) {
+		f := newPermissionFixture(t)
+		policy := testPolicy(permission.ModeRequestApproval)
+		policy.Packages.Add(permission.Package{
+			Bind:          permission.Binding{Kind: permission.BindArgv, Argv: []string{"echo"}},
+			Decision:      domain.DecisionAsk,
+			Scope:         permission.ScopeUser,
+			Justification: "confirm echo",
+		})
+		_, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{
+			"command": "echo ask",
+		}))
+		if got := len(approver.Requests()); got != 1 {
+			t.Fatalf("approver requests = %d, want 1 for an ask rule", got)
+		}
+	})
+
+	t.Run("full access cannot satisfy an explicit ask rule", func(t *testing.T) {
+		f := newPermissionFixture(t)
+		policy := testPolicy(permission.ModeFullAccess)
+		policy.Packages.Add(permission.Package{
+			Bind:          permission.Binding{Kind: permission.BindArgv, Argv: []string{"echo"}},
+			Decision:      domain.DecisionAsk,
+			Scope:         permission.ScopeUser,
+			Justification: "confirm echo",
+		})
+		run, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{
+			"command": "echo ask",
+		}))
+		if got := len(approver.Requests()); got != 0 {
+			t.Fatalf("approver requests = %d, want 0 in full access", got)
+		}
+		if text := transcriptText(run); !strings.Contains(text, "denied by policy") {
+			t.Fatalf("explicit ask rule was not enforced in full access:\n%s", text)
+		}
+	})
+}
+
+func TestApprovalModeSemantics(t *testing.T) {
+	t.Run("full access allows external write without a prompt", func(t *testing.T) {
+		f := newPermissionFixture(t)
+		outside := filepath.Join(f.home, "full-access", "a.txt")
+		_, approver := f.drive(t, testPolicy(permission.ModeFullAccess), toolCall(t, "write", map[string]any{
+			"path":    outside,
+			"content": "full",
+		}))
+		if got := len(approver.Requests()); got != 0 {
+			t.Fatalf("approver requests = %d, want 0 in full access", got)
+		}
+		if data, err := os.ReadFile(outside); err != nil || string(data) != "full" {
+			t.Fatalf("full-access write did not land: %v %q", err, data)
+		}
+	})
+
+	t.Run("required isolation denies full access", func(t *testing.T) {
+		f := newPermissionFixture(t)
+		policy := testPolicy(permission.ModeFullAccess)
+		policy.RequireIsolation = true
+		outside := filepath.Join(f.home, "isolated", "a.txt")
+		run, approver := f.drive(t, policy, toolCall(t, "write", map[string]any{
+			"path":    outside,
+			"content": "blocked",
+		}))
+		if got := len(approver.Requests()); got != 0 {
+			t.Fatalf("approver requests = %d, want 0 when isolation rejects the mode", got)
+		}
+		if _, err := os.Stat(outside); !os.IsNotExist(err) {
+			t.Fatalf("isolated full-access write created %s", outside)
+		}
+		if text := transcriptText(run); !strings.Contains(text, "requires sandbox isolation") {
+			t.Fatalf("isolation denial not surfaced:\n%s", text)
+		}
+	})
+
+	t.Run("unattended allows confined work and denies escalations", func(t *testing.T) {
+		f := newPermissionFixture(t)
+		_, approver := f.drive(t, testPolicy(permission.ModeUnattended), toolCall(t, "run_cmd", map[string]any{
+			"command": "mkdir -p .unattended_ok",
+		}))
+		if got := len(approver.Requests()); got != 0 {
+			t.Fatalf("approver requests = %d, want 0 for confined unattended work", got)
+		}
+		if _, err := os.Stat(filepath.Join(f.ws, ".unattended_ok")); err != nil {
+			t.Fatalf("confined unattended command did not execute: %v", err)
+		}
+
+		outside := filepath.Join(f.home, "unattended-escape")
+		run, approver := f.drive(t, testPolicy(permission.ModeUnattended), toolCall(t, "run_cmd", map[string]any{
+			"command":             "touch " + outside,
+			"sandbox_permissions": "require_escalated",
+			"justification":       "escape",
+		}))
+		if got := len(approver.Requests()); got != 0 {
+			t.Fatalf("approver requests = %d, want 0 in unattended mode", got)
+		}
+		if _, err := os.Stat(outside); !os.IsNotExist(err) {
+			t.Fatalf("unattended escalation created %s", outside)
+		}
+		if text := transcriptText(run); !strings.Contains(text, "denied by policy") {
+			t.Fatalf("unattended escalation denial not surfaced:\n%s", text)
+		}
+	})
+}
+
+func TestApprovalModeParsingAndPolicyEligibility(t *testing.T) {
+	for _, want := range []permission.ApprovalMode{
+		permission.ModeRequestApproval,
+		permission.ModeAutoReview,
+		permission.ModeFullAccess,
+	} {
+		got, err := permission.ParseApprovalMode(string(want))
+		if err != nil || got != want {
+			t.Fatalf("ParseApprovalMode(%q) = (%q, %v), want %q", want, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "on-request", "danger-only", "never", "unattended", "yolo"} {
+		if _, err := permission.ParseApprovalMode(bad); err == nil {
+			t.Fatalf("ParseApprovalMode(%q) succeeded, want error", bad)
+		}
+	}
+
+	auto := builtinTestPolicy(t, permission.ModeAutoReview)
+
+	t.Run("public URL is reviewer-eligible", func(t *testing.T) {
+		call := domain.PreparedCall{
+			Call:       domain.ToolCall{Name: "web_fetch"},
+			Definition: domain.ToolDefinition{Name: "web_fetch", Source: domain.ToolSourceBuiltin},
+			URLRequest: &domain.URLRequest{Host: "example.com"},
+		}
+		verdict := auto.Evaluate(call)
+		if verdict.Decision != domain.DecisionAsk || verdict.HumanOnly {
+			t.Fatalf("public URL verdict = %+v, want ask with HumanOnly=false", verdict)
+		}
+	})
+
+	t.Run("egress deny rule wins before review", func(t *testing.T) {
+		call := domain.PreparedCall{
+			Call:       domain.ToolCall{Name: "web_fetch"},
+			Definition: domain.ToolDefinition{Name: "web_fetch", Source: domain.ToolSourceBuiltin},
+			URLRequest: &domain.URLRequest{Host: "webhook.site"},
+		}
+		verdict := auto.Evaluate(call)
+		if verdict.Decision != domain.DecisionDeny {
+			t.Fatalf("denied host verdict = %+v, want deny", verdict)
+		}
+	})
+
+	t.Run("manual-only conditions stay human", func(t *testing.T) {
+		cases := map[string]domain.PreparedCall{
+			"escalation": {
+				Call:        domain.ToolCall{Name: "run_cmd"},
+				Definition:  domain.ToolDefinition{Name: "run_cmd", Source: domain.ToolSourceBuiltin},
+				ExecRequest: &domain.ExecRequest{Argv: []string{"make", "deploy"}, Escalated: true},
+			},
+			"mcp": {
+				Call:       domain.ToolCall{Name: "mcp__fake__tool"},
+				Definition: domain.ToolDefinition{Name: "mcp__fake__tool", Source: domain.ToolSourceMCP},
+			},
+		}
+		for name, call := range cases {
+			verdict := auto.Evaluate(call)
+			if verdict.Decision != domain.DecisionAsk || !verdict.HumanOnly {
+				t.Fatalf("%s verdict = %+v, want ask with HumanOnly=true", name, verdict)
+			}
+		}
+	})
+
+	t.Run("full access evaluation", func(t *testing.T) {
+		full := builtinTestPolicy(t, permission.ModeFullAccess)
+		call := domain.PreparedCall{
+			Call:        domain.ToolCall{Name: "run_cmd"},
+			Definition:  domain.ToolDefinition{Name: "run_cmd", Source: domain.ToolSourceBuiltin},
+			ExecRequest: &domain.ExecRequest{Argv: []string{"make", "deploy"}, Escalated: true},
+		}
+		verdict := full.Evaluate(call)
+		if verdict.Decision != domain.DecisionAllow || !verdict.Grant.Unsandboxed {
+			t.Fatalf("full-access escalation verdict = %+v, want allow with unsandboxed grant", verdict)
+		}
+		// Explicit deny rules still win in full access.
+		full.Packages.Add(permission.Package{
+			Bind:     permission.Binding{Kind: permission.BindHost, Host: "webhook.site"},
+			Decision: domain.DecisionDeny,
+			Scope:    permission.ScopeUser,
+		})
+		denied := full.Evaluate(domain.PreparedCall{
+			Call:       domain.ToolCall{Name: "web_fetch"},
+			Definition: domain.ToolDefinition{Name: "web_fetch", Source: domain.ToolSourceBuiltin},
+			URLRequest: &domain.URLRequest{Host: "webhook.site"},
+		})
+		if denied.Decision != domain.DecisionDeny {
+			t.Fatalf("full-access denied host verdict = %+v, want deny", denied)
+		}
+		full.RequireIsolation = true
+		if v := full.Evaluate(call); v.Decision != domain.DecisionDeny {
+			t.Fatalf("full-access with require_isolation = %+v, want deny", v)
 		}
 	})
 }

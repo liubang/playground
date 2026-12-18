@@ -2,6 +2,7 @@
 // of the Go-side internal/server; field names keep the wire's snake_case).
 
 import type {
+  ApprovalResolvedPayload,
   ArtifactRef,
   FailurePayload,
   Plan,
@@ -59,6 +60,8 @@ export interface PendingRequest {
   approval?: import('./events').ApprovalRequestedPayload
   question?: import('./events').QuestionPayload
 }
+
+export type ApprovalResult = ApprovalResolvedPayload & { run_id?: string }
 
 export interface ContextWindow {
   nominal?: number
@@ -142,6 +145,7 @@ export interface Snapshot {
   messages?: Message[]
   turn_summaries?: TurnSummary[]
   pending_requests?: PendingRequest[]
+  approval_results?: ApprovalResult[]
   pending_prompts?: QueuedPrompt[]
   // Absent on legacy servers; present even when the new queue is empty.
   queue_revision?: number
@@ -236,7 +240,12 @@ export interface WorkspaceFileContent {
   content?: string
 }
 
-export type ApprovalMode = 'on-request' | 'danger-only' | 'never'
+export type ApprovalMode = 'request-approval' | 'auto-review' | 'full-access'
+
+export interface SessionApprovalMode {
+  mode: ApprovalMode
+  full_access_allowed: boolean
+}
 
 export interface GitFileEntry {
   path: string
@@ -339,18 +348,6 @@ export interface McpServerStatus {
   tools?: McpTool[]
 }
 
-// --- rule packs ---
-
-export interface RulePack {
-  id: string
-  name: string
-  risk?: 'low' | 'medium' | 'high' | string
-  description?: string
-  reason?: string
-  commands?: string[]
-  installed?: boolean
-}
-
 // --- environment report (settings-system-dev environment) ---
 
 export interface EnvTool {
@@ -385,6 +382,7 @@ export interface ShareCreateResult {
 }
 
 export interface SharedView {
+  approval_results?: ApprovalResult[]
   turn_closures?: TurnClosure[]
   title?: string
   session_id?: string

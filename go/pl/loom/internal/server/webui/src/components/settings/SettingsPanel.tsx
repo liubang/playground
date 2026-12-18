@@ -33,8 +33,6 @@ import { ProvidersTab } from './ProvidersTab'
 import { McpTab } from './McpTab'
 import { SkillsTab } from './SkillsTab'
 import { SectionsTab, SystemExtras } from './SectionsTab'
-import { RulePacks } from './RulePacks'
-
 // --- Panel-shared context (reveal / dirty flag / validation highlight) ---
 
 export interface SettingsCtx {
@@ -549,7 +547,8 @@ export function SettingsPanel({ controller }: { controller: AppController }) {
       setFlashSave(true)
       // Hot-apply may change MCP connection state (add/remove/reconnect); refresh badges
       setMcpStatusToken((t) => t + 1)
-      // Notify the caller to refresh config-dependent UI (model catalog, picker badges, attachment gating)
+      // Refresh live permissions from the server; config is not the effective session mode.
+      void controller.refreshApprovalMode()
       void controller.refreshModelCatalog()
       if (pathExtraChanged) setEnvReloadToken((t) => t + 1)
     } catch (e) {
@@ -686,8 +685,6 @@ export function SettingsPanel({ controller }: { controller: AppController }) {
                             active={activeTab === 'system'}
                             envReloadToken={envReloadToken}
                           />
-                        ) : activeSpec.id === 'permission' ? (
-                          <RulePacks controller={controller} active={activeTab === 'permission'} />
                         ) : null
                       }
                     />

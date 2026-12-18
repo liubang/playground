@@ -25,6 +25,7 @@ import Foundation
 struct DraftTurn: Sendable {
     var turnIndex: Int?
     var requestId: String?
+    var runId: String?
 
     private(set) var segments: [DraftSegment] = []
     private(set) var toolModels: [String: ToolRenderModel] = [:]
@@ -187,7 +188,20 @@ struct DraftTurn: Sendable {
         } else {
             segments.append(.tool(tool))
         }
-        toolModels[tool.id] = ToolRenderModel(live: tool)
+        var model = ToolRenderModel(live: tool)
+        if let approvals = toolModels[tool.id]?.approvals {
+            model.approvals = approvals
+        }
+        toolModels[tool.id] = model
+    }
+
+    mutating func setApprovals(_ approvals: [String: ToolApprovals]) {
+        for id in toolModels.keys {
+            let next = approvals[id] ?? .init()
+            if toolModels[id]?.approvals != next {
+                toolModels[id]?.approvals = next
+            }
+        }
     }
 
     func tool(callId: String) -> ToolCallState? {
@@ -312,26 +326,13 @@ enum LiveTurnActivity: Equatable {
     case executing(Execution, additional: Int)
 }
 
-// MARK: - Resolved-request receipt
+// MARK: - Question receipt
 
-/// A resolved pending card's folded one-line record in the transcript
-/// (WebUI collapseApproval → .resolved block, collapseQuestion →
-/// notice block): a resolved card never vanishes silently.
-struct ResolvedReceipt: Equatable, Identifiable, Sendable {
-    enum Kind: Equatable, Sendable {
-        /// WebUI ResolvedNotice: Allowed/Denied + the resolving actor.
-        case approval(allowed: Bool, actor: String)
-        /// WebUI question notice; `summary` carries the answer text
-        /// ("Answered: A, B") when THIS client supplied it — the
-        /// broadcast event reports only the skip flag.
-        case question(skipped: Bool, summary: String?)
-    }
-
-    /// The originating request's id (approval_id / question_id) —
-    /// receipts are idempotent by it (the local resolve and the
-    /// broadcast echo race; first writer wins).
+struct QuestionReceipt: Equatable, Identifiable, Sendable {
     let id: String
-    let kind: Kind
+    let skipped: Bool
+    /// Only this client knows the answer text; the broadcast reports whether it was skipped.
+    let summary: String?
     let runId: String?
 }
 
@@ -344,8 +345,7 @@ struct ResolvedReceipt: Equatable, Identifiable, Sendable {
 @Observable
 final class SessionStore {
     let sessionId: String
-    /// Owning workspace (from the session summary) — the approval-mode
-    /// quick toggle is a workspace-level override.
+    /// Owning workspace (from the session summary), used by the workspace explorer.
     let workspaceId: String?
     private let api: APIClient
     private let eventFrames: @Sendable (String, UInt64) -> AsyncThrowingStream<SSEFrame, Error>
@@ -362,7 +362,12 @@ final class SessionStore {
     private(set) var providerName = ""
     /// Composer pickers (the server applies them from the next turn on).
     private(set) var reasoningEffort = "default"
-    private(set) var approvalMode = "on-request"
+    private(set) var approvalModeStatus: SessionApprovalModeResponse?
+    private(set) var approvalModeLoadError: String?
+    private(set) var changingApprovalMode = false
+    /// Invalidates delayed responses and confirmation actions on reattach or resync.
+    private(set) var approvalModeGeneration = 0
+    private var approvalModeLoadTask: Task<Void, Never>?
     /// Catalog default model ref ("provider/model", the WebUI's
     /// defaultModelRef) — pushed in by SessionListStore; lets the
     /// composer mark the active row when the snapshot carries only a
@@ -388,8 +393,8 @@ final class SessionStore {
     }
 
     /// Precomputed transcript render data (rows, merged tool blocks,
-    /// diffs, action-row flags). Rebuilt ONLY when messages/summaries or
-    /// the state's busy boolean change — never on draft frames — so
+    /// diffs, action-row flags). Rebuilt for history, approvals, or
+    /// a busy-state transition — never for streamed text deltas — so
     /// view-body evaluation is a pure lookup instead of three O(history) walks plus an LCS diff
     /// per edit call. (Previously these were ChatView computed
     /// properties re-derived on every streaming frame.)
@@ -449,6 +454,22 @@ final class SessionStore {
     private(set) var showsLiveProcess = false
     private(set) var pendingApprovals: [ApprovalRequestedPayload] = []
     private(set) var pendingQuestions: [PendingRequest.Question] = []
+    private var approvalResults: [ApprovalResolvedPayload] = []
+
+    /// Retain an actionable tool shell if a snapshot/event omitted the call
+    /// or the approval arrived before tool.prepared. Never render it twice.
+    var unmatchedApprovalTools: [ToolRenderModel] {
+        pendingApprovals.compactMap { request in
+            guard transcript.pendingApprovalRows[request.approvalId] == nil,
+                  draft?.toolModels[request.callId]?.approvals.pending.contains(request) != true
+            else { return nil }
+            var tool = ToolRenderModel(live: ToolCallState(
+                id: request.callId, name: request.toolName, risk: request.risk, target: request.target,
+            ))
+            tool.approvals.pending = [request]
+            return tool
+        }
+    }
 
     var pendingRequestCount: Int {
         pendingApprovals.count + pendingQuestions.count
@@ -476,7 +497,8 @@ final class SessionStore {
             return .awaitingAnswer(questionId: question.id, text: question.text)
         }
         if state == .awaitingApproval {
-            return .awaitingApproval(approvalId: nil, target: nil)
+            return approvalModeStatus?.mode == .autoReview
+                ? .working : .awaitingApproval(approvalId: nil, target: nil)
         }
         if let liveRetry {
             return liveRetry
@@ -509,37 +531,25 @@ final class SessionStore {
         executingTools.removeAll()
     }
 
-    /// Folded outcome records of resolved pending cards (WebUI
-    /// collapseApproval/collapseQuestion): a resolved card never
-    /// vanishes silently — it collapses into a one-line receipt in
-    /// the conversation flow. Receipts render between the settled
-    /// history and the live draft; they clear at the next
-    /// turn.started, where the persisted history (the ask_user tool
-    /// block) takes over the narrative. A cold open rebuilds nothing,
-    /// exactly like the WebUI's live-only notice blocks.
-    private(set) var resolvedReceipts: [ResolvedReceipt] = []
+    /// Question receipts are live-only; approvals live on their tool models.
+    private(set) var questionReceipts: [QuestionReceipt] = []
 
-    /// Only trusted, collapsed successful processes absorb their successful receipts.
-    /// Keep the originals intact so expansion restores their identity and content.
-    var visibleResolvedReceipts: [ResolvedReceipt] {
-        resolvedReceipts.filter { receipt in
+    var visibleQuestionReceipts: [QuestionReceipt] {
+        questionReceipts.filter { receipt in
             guard let runId = receipt.runId, transcript.processes[runId] != nil,
-                  !processState.expandedRuns.contains(runId)
+                  !processState.expandedRuns.contains(runId), !transcript.pendingApprovalRuns.contains(runId)
             else { return true }
-            switch receipt.kind {
-            case let .approval(allowed, _): return !allowed
-            case let .question(skipped, _): return skipped
-            }
+            return receipt.skipped
         }
     }
 
-    /// Locally-initiated resolutions awaiting their broadcast echo:
-    /// the resolved/answered EVENT is the single receipt writer (it
-    /// reaches every client, this one included), and these tell the
-    /// writer the resolution was ours — the approval event's actor is
-    /// empty for the local frontend, and the answered event doesn't
-    /// carry the answer at all, so its summary rides along here.
-    private var localApprovalResolutions: Set<String> = []
+    /// Keep the waiter visible but non-interactive until its canonical result.
+    private var approvalSubmissions: [String: UUID] = [:]
+
+    var resolvingApprovalIds: Set<String> {
+        Set(approvalSubmissions.keys)
+    }
+
     private var localAnswerSummaries: [String: String] = [:]
     private(set) var plan: PlanPayload?
     /// Distinguishes a newly created plan from a previous one with identical goals.
@@ -660,9 +670,31 @@ final class SessionStore {
         transcript = TranscriptModel.build(
             messages: messages, midTurn: isBusy, turnSummaries: summaries,
             turnClosures: turnClosures, activeRunId: activeRunId,
+            pendingApprovals: pendingApprovals, approvalResults: approvalResults,
         )
+        syncDraftApprovals()
         processState.reconcile(eligibleRuns: Set(transcript.processes.keys))
         updateProjectedRows()
+    }
+
+    private func syncDraftApprovals() {
+        guard let draft else { return }
+        func ownsCall(_ callId: String, runId: String?) -> Bool {
+            guard draft.toolModels[callId] != nil,
+                  !transcript.containsApprovalOwner(callId: callId, runId: runId)
+            else { return false }
+            return runId == nil || runId == draft.runId
+        }
+        var byCall: [String: ToolApprovals] = [:]
+        for request in pendingApprovals where ownsCall(request.callId, runId: request.runId) {
+            byCall[request.callId, default: .init()].pending.append(request)
+        }
+        for result in approvalResults {
+            if let callId = result.callId, ownsCall(callId, runId: result.runId) {
+                byCall[callId, default: .init()].results.append(result)
+            }
+        }
+        self.draft?.setApprovals(byCall)
     }
 
     private func updateProjectedRows() {
@@ -731,7 +763,6 @@ final class SessionStore {
         turnRefreshRequested = false
         connection = .connecting
         loopTask = Task { [weak self] in await self?.eventLoop(epoch: epoch) }
-        Task { [weak self] in await self?.loadApprovalMode() }
     }
 
     /// Whether the event loop (snapshot refresh + event stream) is running.
@@ -754,6 +785,7 @@ final class SessionStore {
         loopEpoch += 1
         loopTask?.cancel()
         loopTask = nil
+        invalidateApprovalMode()
         deltaFlushTask?.cancel()
         deltaFlushTask = nil
         // Buffered deltas are safe to drop: the restart's snapshot refresh
@@ -766,6 +798,7 @@ final class SessionStore {
         loopEpoch += 1
         loopTask?.cancel()
         loopTask = nil
+        invalidateApprovalMode()
         deltaFlushTask?.cancel()
         deltaFlushTask = nil
         deltaBuffer.removeAll()
@@ -781,7 +814,7 @@ final class SessionStore {
     }
 
     var canSendDraft: Bool {
-        acceptsPrompt && !sendingPrompt && !requestingStop
+        acceptsPrompt && !sendingPrompt && !requestingStop && !changingApprovalMode
             && !composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -1067,53 +1100,97 @@ final class SessionStore {
         }
     }
 
-    func pickApprovalMode(_ mode: String) async {
-        guard let workspaceId else {
-            lastError = "Cannot change approval mode: this session has no workspace ID."
-            return
+    var canChangeApprovalMode: Bool {
+        isStreaming && !reconcileNeeded && !readOnly && state == .idle && connection != .drained
+            && !sendingPrompt && !requestingStop && !changingApprovalMode && approvalModeStatus != nil
+    }
+
+    func canPickApprovalMode(_ mode: SessionApprovalMode) -> Bool {
+        guard canChangeApprovalMode, let status = approvalModeStatus, status.mode != mode else { return false }
+        return mode != .fullAccess || status.fullAccessAllowed
+    }
+
+    func pickApprovalMode(
+        _ mode: SessionApprovalMode, expectedGeneration: Int, confirmFullAccess: Bool = false,
+    ) async {
+        guard !Task.isCancelled, expectedGeneration == approvalModeGeneration, canPickApprovalMode(mode),
+              mode != .fullAccess || confirmFullAccess else { return }
+        approvalModeGeneration += 1
+        let generation = approvalModeGeneration
+        changingApprovalMode = true
+        lastError = nil
+        defer {
+            // A switch away and back waits for this write to settle before making a fresh GET.
+            changingApprovalMode = false
+            loadApprovalModeIfNeeded()
         }
         do {
-            try await api.setWorkspaceApprovalMode(workspaceId, mode: mode)
-            approvalMode = mode
+            let status = try await api.setSessionApprovalMode(sessionId, mode: mode, confirmFullAccess: confirmFullAccess)
+            guard generation == approvalModeGeneration else { return }
+            approvalModeStatus = status
+            if status.mode != mode {
+                lastError = "The server did not switch to the requested approval mode."
+            }
         } catch {
-            lastError = error.localizedDescription
+            guard generation == approvalModeGeneration else { return }
+            lastError = "Couldn’t change approval mode. \(error.localizedDescription)"
+            // Capabilities may have changed, or a failed response may have followed a committed write.
+            invalidateApprovalMode()
         }
     }
 
-    private func loadApprovalMode() async {
-        guard let workspaceId else { return }
-        if let mode = try? await api.workspaceApprovalMode(workspaceId), !mode.isEmpty {
-            approvalMode = mode
+    func reloadApprovalMode() {
+        invalidateApprovalMode()
+        loadApprovalModeIfNeeded()
+    }
+
+    private func invalidateApprovalMode() {
+        approvalModeGeneration += 1
+        approvalModeLoadTask?.cancel()
+        approvalModeLoadTask = nil
+        approvalModeStatus = nil
+        approvalModeLoadError = nil
+    }
+
+    private func loadApprovalModeIfNeeded() {
+        // Wait for the snapshot: it resumes cold sessions before their policy can be read.
+        guard isStreaming, !reconcileNeeded, !readOnly, connection != .drained, !changingApprovalMode,
+              approvalModeStatus == nil, approvalModeLoadError == nil, approvalModeLoadTask == nil else { return }
+        let generation = approvalModeGeneration
+        approvalModeLoadTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer {
+                if generation == approvalModeGeneration {
+                    approvalModeLoadTask = nil
+                }
+            }
+            do {
+                let status = try await api.sessionApprovalMode(sessionId)
+                guard generation == approvalModeGeneration, !Task.isCancelled else { return }
+                approvalModeStatus = status
+            } catch {
+                guard generation == approvalModeGeneration, !Task.isCancelled else { return }
+                approvalModeLoadError = error.localizedDescription
+            }
         }
     }
 
-    /// WebUI parity: `always` sends an (optionally trusted) rule_hint so
-    /// the server remembers the call — plain "Always allow" for this
-    /// workspace, or "Trust (no sandbox)" when `trust` is set.
-    func resolveApproval(
-        _ approval: ApprovalRequestedPayload, decision: ApprovalDecision,
-        always: Bool = false, trust: String? = nil,
-    ) async {
-        // Snappy UI: remove now; a stale binding (409) triggers a reconcile
-        // which restores the authoritative pending set.
-        pendingApprovals.removeAll { $0.approvalId == approval.approvalId }
-        // The approval.resolved echo writes the receipt; mark it as ours
-        // so the actor reads "you" instead of the event's empty actor.
-        localApprovalResolutions.insert(approval.approvalId)
+    func resolveApproval(_ approval: ApprovalRequestedPayload, decision: ApprovalDecision) async {
+        guard !stopped, !readOnly, approvalSubmissions[approval.approvalId] == nil,
+              pendingApprovals.contains(where: { $0.hasSameBinding(as: approval) })
+        else { return }
+        let epoch = loopEpoch
+        let submission = UUID()
+        approvalSubmissions[approval.approvalId] = submission
         do {
             try await api.resolveApproval(
                 sessionId, approvalId: approval.approvalId,
                 callId: approval.callId, argsHash: approval.argsHash, decision: decision,
-                ruleHint: always ? ApprovalRuleHint(trust: trust) : nil,
             )
         } catch {
-            localApprovalResolutions.remove(approval.approvalId)
+            guard !stopped, epoch == loopEpoch, approvalSubmissions[approval.approvalId] == submission else { return }
+            approvalSubmissions.removeValue(forKey: approval.approvalId)
             lastError = error.localizedDescription
-            if state == .awaitingApproval,
-               !pendingApprovals.contains(where: { $0.approvalId == approval.approvalId })
-            {
-                pendingApprovals.append(approval)
-            }
             await refresh()
         }
     }
@@ -1161,12 +1238,13 @@ final class SessionStore {
         return text
     }
 
-    /// Idempotent by request id: the local resolve's optimistic path
-    /// and the broadcast echo race — the first writer wins (WebUI
-    /// collapse* parity).
-    private func addReceipt(_ receipt: ResolvedReceipt) {
-        guard !resolvedReceipts.contains(where: { $0.id == receipt.id }) else { return }
-        resolvedReceipts.append(receipt)
+    private func recordApprovalResult(_ result: ApprovalResolvedPayload) {
+        guard !approvalResults.contains(where: { $0.id == result.id }) else { return }
+        approvalResults.append(result)
+        // Match the server's bounded snapshot projection.
+        if approvalResults.count > 1024 {
+            approvalResults.removeFirst()
+        }
     }
 
     func dismissNotices() {
@@ -1297,9 +1375,13 @@ final class SessionStore {
         cursor = Self.reconciledCursor(
             previous: previousCursor, snapshot: snap.eventSeq, reset: resetCursorOnSnapshot,
         )
+        if resetCursorOnSnapshot {
+            invalidateApprovalMode()
+        }
         resetCursorOnSnapshot = false
         snapshotCommit += 1
         reconcileNeeded = false
+        loadApprovalModeIfNeeded()
     }
 
     /// A terminal event may arrive after the server captured its snapshot
@@ -1359,8 +1441,6 @@ final class SessionStore {
             activeRunId = nil
             processState.endRun()
         }
-        applyingSnapshot = false
-        rebuildTranscript()
         draft = nil
         setPlan(snap.plan)
         usage = snap.usage
@@ -1394,12 +1474,15 @@ final class SessionStore {
         readOnly = snap.delegated ?? false
         readOnlyTitle = snap.parentSessionId.map { "parent: \($0)" } ?? ""
 
+        approvalResults = snap.approvalResults ?? []
+        let settledApprovals = Set(approvalResults.filter { $0.reviewer != .autoReview }.map(\.approvalId))
         var approvals: [ApprovalRequestedPayload] = []
         var questions: [PendingRequest.Question] = []
         for request in snap.pendingRequests ?? [] {
             switch request.kind {
             case .approval:
-                if let approval = request.approval {
+                if var approval = request.approval, !settledApprovals.contains(approval.approvalId) {
+                    approval.runId = snap.runId.flatMap { $0.isEmpty ? nil : $0 }
                     approvals.append(approval)
                 }
             case .question:
@@ -1410,8 +1493,17 @@ final class SessionStore {
                 break
             }
         }
+        // A reconnect can sample the same waiter before the POST commits.
+        // Preserve its disabled state only for the same approval binding.
+        approvalSubmissions = approvalSubmissions.filter { id, _ in
+            guard isBusy, !resetCursorOnSnapshot, let next = approvals.first(where: { $0.approvalId == id })
+            else { return false }
+            return pendingApprovals.contains { $0.hasSameBinding(as: next) }
+        }
         pendingApprovals = approvals
         pendingQuestions = questions
+        applyingSnapshot = false
+        rebuildTranscript()
 
         hasLoaded = true
     }
@@ -1463,6 +1555,7 @@ final class SessionStore {
             switch outcome {
             case .drained:
                 connection = .drained
+                invalidateApprovalMode()
                 return
             case .resync:
                 // The handler already marked the barrier. A newer manual
@@ -1674,6 +1767,7 @@ final class SessionStore {
         projectionRevision += 1
         resyncRequested = true
         reconcileNeeded = true
+        invalidateApprovalMode()
         connection = .connecting
     }
 
@@ -1863,12 +1957,11 @@ final class SessionStore {
                     pendingPrompts.removeFirst()
                 }
             }
-            // The previous turn's resolved-card receipts end their
-            // life here: its persisted history (the ask_user tool
-            // block) now carries the narrative (WebUI receipts are
-            // live-only blocks too — a rebuild drops them).
-            resolvedReceipts = []
-            localApprovalResolutions = []
+            // Only questions still use a live-only receipt. Approval results
+            // stay attached to the tools from earlier turns.
+            questionReceipts = []
+            pendingApprovals = []
+            approvalSubmissions = [:]
             localAnswerSummaries = [:]
             if let prompt = payload?.prompt, !prompt.isEmpty {
                 messages.append(Message(
@@ -1981,33 +2074,44 @@ final class SessionStore {
             onFileActivity?()
 
         case .approvalRequested:
-            if let payload = tryDecode(ApprovalRequestedPayload.self, from: event),
-               !pendingApprovals.contains(where: { $0.approvalId == payload.approvalId })
+            if var request = tryDecode(ApprovalRequestedPayload.self, from: event),
+               !pendingApprovals.contains(where: { $0.approvalId == request.approvalId }),
+               !approvalResults.contains(where: { $0.approvalId == request.approvalId && $0.reviewer != .autoReview })
             {
-                pendingApprovals.append(payload)
+                request.runId = run ?? activeRunId
+                pendingApprovals.append(request)
                 if state != .cancelling {
                     state = .awaitingApproval
                 }
+                rebuildTranscript()
                 onTurnActivity?()
             }
 
         case .approvalResolved:
-            if let payload = tryDecode(ApprovalResolvedPayload.self, from: event) {
-                pendingApprovals.removeAll { $0.approvalId == payload.approvalId }
-                // Single receipt writer for local and cross-client
-                // resolutions alike (WebUI collapseApproval): ours was
-                // marked at resolve time so the actor reads "you".
-                let actor = localApprovalResolutions.remove(payload.approvalId) != nil
-                    ? "you"
-                    : (payload.actor.flatMap { $0.isEmpty ? nil : $0 } ?? "another client")
-                addReceipt(ResolvedReceipt(
-                    id: payload.approvalId,
-                    kind: .approval(allowed: payload.decision == "allow", actor: actor),
-                    runId: event.runId,
-                ))
-                if pendingApprovals.isEmpty, state == .awaitingApproval {
+            if var result = tryDecode(ApprovalResolvedPayload.self, from: event),
+               !result.approvalId.isEmpty, result.decision == "allow" || result.decision == "deny"
+            {
+                result.runId = run ?? result.runId
+                if result.reviewer != .autoReview {
+                    if let request = pendingApprovals.first(where: { $0.approvalId == result.approvalId }) {
+                        // A legacy echo may omit call_id; only its exact request
+                        // can fill it in. Never clear a waiter on conflicting evidence.
+                        guard result.callId == nil || result.callId == request.callId,
+                              result.runId == nil || request.runId == nil || result.runId == request.runId
+                        else { return }
+                        result.callId = result.callId ?? request.callId
+                        result.runId = result.runId ?? request.runId
+                        pendingApprovals.removeAll { $0.approvalId == result.approvalId }
+                        approvalSubmissions.removeValue(forKey: result.approvalId)
+                    }
+                }
+                recordApprovalResult(result)
+                if !alreadyFinished, result.runId == nil || activeRunId == nil || result.runId == activeRunId,
+                   pendingApprovals.isEmpty, state == .awaitingApproval
+                {
                     state = .running
                 }
+                rebuildTranscript()
                 onTurnActivity?()
             }
 
@@ -2027,11 +2131,11 @@ final class SessionStore {
                 // WebUI collapseQuestion: the card folds into a notice;
                 // a locally supplied answer's summary rides along.
                 let summary = localAnswerSummaries.removeValue(forKey: payload.questionId)
-                addReceipt(ResolvedReceipt(
-                    id: payload.questionId,
-                    kind: .question(skipped: payload.skipped ?? false, summary: summary),
-                    runId: event.runId,
-                ))
+                if !questionReceipts.contains(where: { $0.id == payload.questionId }) {
+                    questionReceipts.append(QuestionReceipt(
+                        id: payload.questionId, skipped: payload.skipped ?? false, summary: summary, runId: event.runId,
+                    ))
+                }
             }
 
         case .budgetUpdated:
@@ -2192,6 +2296,8 @@ final class SessionStore {
             }
             previousStartRunId = nil
             activeRunId = nil
+            pendingApprovals = []
+            approvalSubmissions = [:]
             processState.endRun()
             state = .idle
             turnRefreshRequested = true
@@ -2208,6 +2314,8 @@ final class SessionStore {
 
         case .sessionClosed:
             resetLiveActivity()
+            pendingApprovals = []
+            approvalSubmissions = [:]
             state = .closed
 
         case .sessionTitled:
@@ -2311,6 +2419,9 @@ final class SessionStore {
         if draft == nil {
             draft = DraftTurn()
         }
+        if let activeRunId {
+            draft?.runId = activeRunId
+        }
         // Entering the tool phase = thinking is over (tool-call
         // responses may not carry response_completed — WebUI parity).
         draft?.sealReasoning()
@@ -2338,15 +2449,23 @@ final class SessionStore {
                 risk: payload.risk, target: payload.target, diff: payload.diff,
             ))
         }
+        syncDraftApprovals()
     }
 
     private func updateTool(
         _ callId: String, name: String, mutate: (inout ToolCallState) -> Void,
     ) {
         if draft == nil {
-            draft = DraftTurn()
+            draft = DraftTurn(runId: activeRunId)
+        }
+        let needsApprovalSync = draft?.toolModels[callId] == nil || draft?.runId != activeRunId
+        if let activeRunId {
+            draft?.runId = activeRunId
         }
         draft?.updateTool(callId: callId, name: name, mutate: mutate)
+        if needsApprovalSync {
+            syncDraftApprovals()
+        }
     }
 
     private func tryDecode<T: Decodable>(_: T.Type, from event: RuntimeEvent) -> T? {

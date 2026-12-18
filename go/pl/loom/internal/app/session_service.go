@@ -42,6 +42,7 @@ var (
 	ErrDraining = errors.New("session service is draining")
 	// ErrSessionNotFound reports a command against a session with no live handle.
 	ErrSessionNotFound = errors.New("session not found")
+	errSessionRetiring = domain.NewError(domain.ErrConflict, "session is closing; retry after it shuts down")
 	// ErrCursorInvalid reports that a SubscribeEvents cursor can no longer be
 	// honored (rotated out, or from a previous process lifetime); the caller
 	// must resync via Snapshot.
@@ -91,10 +92,6 @@ type SessionServiceConfig struct {
 	// share section changes take effect immediately); nil leaves the
 	// listener lifecycle to the caller alone.
 	ShareEndpoint ShareEndpointController
-	// RulesDir is the user-layer rules directory (<loom home>/rules).
-	// Rule pack install/uninstall writes pack-*.json files here; empty
-	// disables pack management.
-	RulesDir string
 	// DisableApprovalNotify suppresses the desktop notification fired when
 	// a run blocks on an approval. Set by frontends that already surface
 	// the request prominently (WebUI) or mirror it to the notification
@@ -199,11 +196,13 @@ type SessionService struct {
 	maxActiveTurns        int
 	subscriberQueue       int
 	shareEndpoint         ShareEndpointController
-	rulesDir              string
 	disableApprovalNotify bool
 
 	mu       sync.Mutex
 	sessions map[domain.SessionID]*SessionHandle
+	// Keep a retiring controller visible to service shutdown but not to
+	// callers. Reserve its ID until both teardown and any deletion finish.
+	retiring map[domain.SessionID]struct{}
 	closing  bool
 
 	// applyMu serializes config hot-applies and MCP reconnects (they may
@@ -230,7 +229,6 @@ func NewSessionService(proc *ProcessRuntime, reg *WorkspaceRegistry, broker *run
 		registry:              reg,
 		broker:                broker,
 		logger:                logger,
-		rulesDir:              cfg.RulesDir,
 		maxSessions:           cfg.MaxSessions,
 		idleTTL:               cfg.IdleTTL,
 		replayCap:             cfg.ReplayCap,
@@ -239,6 +237,7 @@ func NewSessionService(proc *ProcessRuntime, reg *WorkspaceRegistry, broker *run
 		shareEndpoint:         cfg.ShareEndpoint,
 		disableApprovalNotify: cfg.DisableApprovalNotify,
 		sessions:              make(map[domain.SessionID]*SessionHandle),
+		retiring:              make(map[domain.SessionID]struct{}),
 	}
 	if s.maxSessions <= 0 {
 		s.maxSessions = defaultMaxSessions
@@ -284,6 +283,8 @@ func (s *SessionService) newHandle(ws *Bootstrap) (*SessionHandle, error) {
 		Runtime:   runtime,
 		Logger:    s.logger,
 	})
+	// A resume candidate is private until inserted in s.sessions.
+	controller.ownsSession = false
 	h := &SessionHandle{
 		WorkspaceID:  ws.WorkspaceID,
 		Controller:   controller,
@@ -392,6 +393,7 @@ func (s *SessionService) DeleteWorkspace(ctx context.Context, id domain.Workspac
 	live := make([]*SessionHandle, 0)
 	for sid, h := range s.sessions {
 		if h.WorkspaceID == id {
+			h.Controller.cancelSession()
 			live = append(live, h)
 			delete(s.sessions, sid)
 		}
@@ -427,16 +429,11 @@ func (s *SessionService) resolveWorkspace(ctx context.Context, id domain.Workspa
 // migration default ”) resolves to the zero ID — the caller falls back to
 // the default workspace and the controller reports the authoritative
 // resume error for a genuinely missing session.
-func (s *SessionService) sessionWorkspace(ctx context.Context, id domain.SessionID) domain.WorkspaceID {
-	store, ok := s.proc.Store.(domain.WorkspaceStore)
-	if !ok {
-		return domain.WorkspaceID{}
+func (s *SessionService) sessionWorkspace(ctx context.Context, id domain.SessionID) (domain.WorkspaceID, error) {
+	if store, ok := s.workspaceStore(); ok {
+		return store.SessionWorkspace(ctx, id)
 	}
-	wsID, err := store.SessionWorkspace(ctx, id)
-	if err != nil {
-		return domain.WorkspaceID{}
-	}
-	return wsID
+	return domain.WorkspaceID{}, nil
 }
 
 // CreateSession starts a brand-new session in the given workspace and
@@ -481,6 +478,7 @@ func (s *SessionService) CreateSession(ctx context.Context, workspaceID domain.W
 		_ = h.Controller.Shutdown(context.Background())
 		return nil, ErrWorkspaceNotFound
 	}
+	h.Controller.claimSession()
 	s.sessions[h.ID] = h
 	return h, nil
 }
@@ -494,9 +492,13 @@ func (s *SessionService) ResumeSession(ctx context.Context, id domain.SessionID)
 		s.mu.Unlock()
 		return nil, ErrDraining
 	}
-	if h, ok := s.sessions[id]; ok {
+	if _, retiring := s.retiring[id]; retiring {
 		s.mu.Unlock()
+		return nil, errSessionRetiring
+	}
+	if h, ok := s.sessions[id]; ok {
 		h.touch()
+		s.mu.Unlock()
 		return h, nil
 	}
 	if len(s.sessions) >= s.maxSessions {
@@ -508,7 +510,11 @@ func (s *SessionService) ResumeSession(ctx context.Context, id domain.SessionID)
 	// Assemble against the session's owning workspace (W1): the persisted
 	// workspace_id determines which PathValidator/policy/prompt assembly the
 	// resumed runtime binds to.
-	ws, err := s.resolveWorkspace(ctx, s.sessionWorkspace(ctx, id))
+	workspaceID, err := s.sessionWorkspace(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	ws, err := s.resolveWorkspace(ctx, workspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -521,24 +527,37 @@ func (s *SessionService) ResumeSession(ctx context.Context, id domain.SessionID)
 		return nil, fmt.Errorf("resume session: %w", err)
 	}
 	h.ID = id
+	registered, err := s.registerResumedHandle(ctx, h)
+	if registered != h {
+		_ = h.Controller.Shutdown(context.Background())
+	}
+	return registered, err
+}
 
+func (s *SessionService) registerResumedHandle(ctx context.Context, h *SessionHandle) (*SessionHandle, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing {
-		_ = h.Controller.Shutdown(context.Background())
 		return nil, ErrDraining
 	}
-	// Same workspace-deletion race guard as CreateSession (see above).
-	if _, ok := s.registry.Get(h.WorkspaceID); !ok {
-		_ = h.Controller.Shutdown(context.Background())
-		return nil, ErrWorkspaceNotFound
+	if _, retiring := s.retiring[h.ID]; retiring {
+		return nil, errSessionRetiring
 	}
-	if existing, ok := s.sessions[id]; ok {
-		// Lost a resume race against another caller; discard ours.
-		go func() { _ = h.Controller.Shutdown(context.Background()) }()
+	if existing, ok := s.sessions[h.ID]; ok {
+		existing.touch()
 		return existing, nil
 	}
-	s.sessions[id] = h
+	// Deletion can finish after the candidate loaded its checkpoint. Check
+	// the workspace and the persisted row again before publishing it.
+	if _, ok := s.registry.Get(h.WorkspaceID); !ok {
+		return nil, ErrWorkspaceNotFound
+	}
+	if _, err := s.sessionWorkspace(ctx, h.ID); err != nil {
+		return nil, err
+	}
+	h.Controller.claimSession()
+	h.touch()
+	s.sessions[h.ID] = h
 	return h, nil
 }
 
@@ -546,6 +565,9 @@ func (s *SessionService) ResumeSession(ctx context.Context, id domain.SessionID)
 func (s *SessionService) Get(id domain.SessionID) (*SessionHandle, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, retiring := s.retiring[id]; retiring {
+		return nil, false
+	}
 	h, ok := s.sessions[id]
 	return h, ok
 }
@@ -688,38 +710,85 @@ func (s *SessionService) ListSessions(ctx context.Context, cursor string, limit 
 // the descendant scan, so no in-flight turn can spawn a new child after the
 // scan — so no in-flight turn keeps writing into a deleted session.
 func (s *SessionService) DeleteSession(ctx context.Context, id domain.SessionID) error {
-	s.dropHandle(ctx, id)
 	store, ok := s.proc.Store.(*session.SQLiteStore)
 	if !ok {
 		return fmt.Errorf("session deletion is unavailable for this store")
+	}
+	retired := make(map[domain.SessionID]*SessionHandle)
+	defer func() {
+		for id, h := range retired {
+			s.finishRetirement(id, h)
+		}
+	}()
+	retire := func(id domain.SessionID) error {
+		s.mu.Lock()
+		h, err := s.beginRetirementLocked(id)
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		retired[id] = h
+		return shutdownHandle(ctx, h)
+	}
+	if err := retire(id); err != nil {
+		return err
 	}
 	descendants, err := store.DescendantSessionIDs(ctx, id)
 	if err != nil {
 		return err
 	}
 	for _, child := range descendants {
-		s.dropHandle(ctx, child)
+		if err := retire(child); err != nil {
+			return err
+		}
 	}
 	return store.DeleteSession(ctx, id)
 }
 
-// dropHandle removes the live handle for id (if any) and shuts its
-// controller down: subscribers see the stream end (and resync) rather
-// than a silently dead session.
-func (s *SessionService) dropHandle(ctx context.Context, id domain.SessionID) {
-	s.mu.Lock()
-	h, live := s.sessions[id]
-	if live {
-		delete(s.sessions, id)
+// beginRetirementLocked cancels the old controller before any request can
+// look up the session again. An absent handle still needs a reservation when
+// deletion is about to remove its persisted row.
+func (s *SessionService) beginRetirementLocked(id domain.SessionID) (*SessionHandle, error) {
+	if _, retiring := s.retiring[id]; retiring {
+		return nil, errSessionRetiring
 	}
-	s.mu.Unlock()
-	if !live {
-		return
+	s.retiring[id] = struct{}{}
+	h := s.sessions[id]
+	if h != nil {
+		h.Controller.cancelSession()
+	}
+	return h, nil
+}
+
+func shutdownHandle(ctx context.Context, h *SessionHandle) error {
+	if h == nil {
+		return nil
 	}
 	h.dropSubscribers()
-	if err := h.Controller.Shutdown(ctx); err != nil {
-		s.logger.Warn("session handle shutdown failed", "session_id", id, "error", err)
+	return h.Controller.Shutdown(ctx)
+}
+
+// finishRetirement releases the ID only after the old controller has
+// revoked its grants and stopped. A timed-out request cannot release it early.
+func (s *SessionService) finishRetirement(id domain.SessionID, h *SessionHandle) {
+	release := func() {
+		s.mu.Lock()
+		delete(s.sessions, id)
+		delete(s.retiring, id)
+		s.mu.Unlock()
 	}
+	if h != nil {
+		select {
+		case <-h.Controller.doneCh:
+		default:
+			go func() {
+				<-h.Controller.doneCh
+				release()
+			}()
+			return
+		}
+	}
+	release()
 }
 
 // evictPurgedSessions drops live handles for sessions the maintenance
@@ -727,7 +796,16 @@ func (s *SessionService) dropHandle(ctx context.Context, id domain.SessionID) {
 // session. Registered as the ProcessRuntime's purge hook.
 func (s *SessionService) evictPurgedSessions(ctx context.Context, ids []domain.SessionID) {
 	for _, id := range ids {
-		s.dropHandle(ctx, id)
+		s.mu.Lock()
+		h, err := s.beginRetirementLocked(id)
+		s.mu.Unlock()
+		if err != nil {
+			continue // already being reclaimed
+		}
+		if err := shutdownHandle(ctx, h); err != nil {
+			s.logger.Warn("purged session shutdown failed", "session_id", id, "error", err)
+		}
+		s.finishRetirement(id, h)
 	}
 }
 
@@ -866,13 +944,13 @@ func (s *SessionService) WithdrawQueuedPrompt(ctx context.Context, id domain.Ses
 
 // ResolveApproval resolves a pending approval with the resolving actor's
 // identity (audit + approval.resolved payload, §4.6).
-func (s *SessionService) ResolveApproval(ctx context.Context, id domain.SessionID, binding ApprovalBinding, decision domain.Decision, hint *ApprovalRuleHint, actor string) (string, error) {
+func (s *SessionService) ResolveApproval(ctx context.Context, id domain.SessionID, binding ApprovalBinding, decision domain.Decision, actor string) error {
 	h, err := s.handle(id)
 	if err != nil {
-		return "", err
+		return err
 	}
 	h.touch()
-	return h.Controller.ResolveApprovalWithActor(ctx, binding, decision, hint, actor)
+	return h.Controller.ResolveApproval(ctx, binding, decision, actor)
 }
 
 // AnswerQuestion resolves a pending ask_user question.
@@ -963,40 +1041,40 @@ func (s *SessionService) SetReasoning(ctx context.Context, id domain.SessionID, 
 	return result, nil
 }
 
-// WorkspaceApprovalMode reports the effective baseline approval mode of a
-// workspace: the live override when it is bootstrapped, else the configured
-// approval.mode it will start with. The WebUI reads this after session opens
-// so a page reload never misreports an earlier quick switch.
-func (s *SessionService) WorkspaceApprovalMode(ctx context.Context, id domain.WorkspaceID) (string, error) {
-	var mode permission.ApprovalMode
-	if b, ok := s.registry.Get(id); ok {
-		mode = b.CurrentApprovalMode()
-	} else {
-		if _, err := s.GetWorkspace(ctx, id); err != nil {
-			return "", err
-		}
-		mode = s.proc.Resolved().Approval.Mode
-	}
-	// An unset mode is the empty string; normalize to the documented default.
-	if mode == "" {
-		mode = permission.ModeOnRequest
-	}
-	return string(mode), nil
+// ApprovalSettings describes the current session preset and whether the
+// server permits full access at all. A busy session cannot change presets.
+type ApprovalSettings struct {
+	Mode              string `json:"mode"`
+	FullAccessAllowed bool   `json:"full_access_allowed"`
 }
 
-// SetWorkspaceApprovalMode overrides the baseline approval mode of a
-// workspace's live bootstrap (the WebUI composer quick switch). The change
-// rebuilds the decider chain immediately but is captured per run, so it
-// takes effect from the next turn; it is not persisted — config reloads and
-// restarts fall back to the configured approval.mode. The bootstrap is
-// resolved (lazily assembled) so the override survives the workspace's
-// first session.
-func (s *SessionService) SetWorkspaceApprovalMode(ctx context.Context, id domain.WorkspaceID, mode permission.ApprovalMode) error {
-	b, err := s.registry.Resolve(ctx, id)
+// ApprovalMode reports the effective preset for a live session.
+func (s *SessionService) ApprovalMode(_ context.Context, id domain.SessionID) (ApprovalSettings, error) {
+	h, err := s.handle(id)
 	if err != nil {
-		return err
+		return ApprovalSettings{}, err
 	}
-	return b.SetApprovalMode(ctx, mode)
+	return h.Controller.approvalSettings(), nil
+}
+
+// SetApprovalMode changes only this live session; nothing is persisted.
+func (s *SessionService) SetApprovalMode(ctx context.Context, id domain.SessionID, rawMode string, confirmFullAccess bool) (ApprovalSettings, error) {
+	mode, err := permission.ParseApprovalMode(rawMode)
+	if err != nil {
+		return ApprovalSettings{}, domain.NewError(domain.ErrInvalidInput, err.Error())
+	}
+	h, err := s.handle(id)
+	if err != nil {
+		return ApprovalSettings{}, err
+	}
+	// Compare presets and revoke grants against a stable config snapshot.
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	settings, err := h.Controller.setApprovalMode(ctx, id, mode, confirmFullAccess)
+	if err == nil {
+		h.touch()
+	}
+	return settings, err
 }
 
 // RequestCompaction schedules a forced compaction for the session's next turn.
@@ -1048,8 +1126,9 @@ type SharedSessionView struct {
 	// TurnSummaries carries the per-turn file-change projection so the
 	// public read-only transcript renders the same closing review blocks
 	// as the authenticated UI (derived from the event log — TurnSummary).
-	TurnSummaries []TurnSummary              `json:"turn_summaries,omitempty"`
-	TurnClosures  []runtimeevent.TurnClosure `json:"turn_closures,omitempty"`
+	TurnSummaries   []TurnSummary              `json:"turn_summaries,omitempty"`
+	TurnClosures    []runtimeevent.TurnClosure `json:"turn_closures,omitempty"`
+	ApprovalResults []ApprovalResult           `json:"approval_results,omitempty"`
 }
 
 // shareStore narrows the persisted-store capabilities the share flow needs.
@@ -1121,12 +1200,18 @@ func (s *SessionService) SharedView(ctx context.Context, token string) (SharedSe
 		return SharedSessionView{}, err
 	}
 	view := SharedSessionView{
-		SessionID:     sessionID,
-		CreatedAt:     inspection.Session.CreatedAt,
-		UpdatedAt:     inspection.Session.UpdatedAt,
-		Messages:      inspection.Transcript.Messages,
-		TurnSummaries: turnSummariesFromEvents(inspection.Events),
-		TurnClosures:  turnClosuresFromEvents(inspection.Events),
+		SessionID:       sessionID,
+		CreatedAt:       inspection.Session.CreatedAt,
+		UpdatedAt:       inspection.Session.UpdatedAt,
+		Messages:        inspection.Transcript.Messages,
+		TurnSummaries:   turnSummariesFromEvents(inspection.Events),
+		TurnClosures:    turnClosuresFromEvents(inspection.Events),
+		ApprovalResults: approvalResultsFromEvents(inspection.Events),
+	}
+	// Keep the review outcome and reviewer kind, not arbitrary client names,
+	// in the public transcript. Pending requests are never shared.
+	for i := range view.ApprovalResults {
+		view.ApprovalResults[i].Actor = ""
 	}
 	// Title enrichment mirrors the session listing: the persisted sidecar
 	// title wins, the first user prompt is the best-effort fallback (a
@@ -1226,7 +1311,7 @@ func (s *SessionService) SubscribeEvents(ctx context.Context, id domain.SessionI
 		s.wg.Done()
 		return nil, ErrCursorInvalid
 	}
-	return s.subscribeLocked(ctx, h, replay), nil
+	return s.subscribeLocked(ctx, h, replay)
 }
 
 // SubscribeLatest attaches a live-only subscription, skipping the replay
@@ -1250,7 +1335,7 @@ func (s *SessionService) SubscribeLatest(ctx context.Context, id domain.SessionI
 	s.wg.Add(1)
 	s.mu.Unlock()
 	h.mu.Lock()
-	return s.subscribeLocked(ctx, h, nil), nil
+	return s.subscribeLocked(ctx, h, nil)
 }
 
 // subscribeLocked registers a live subscription on h and returns the
@@ -1260,7 +1345,12 @@ func (s *SessionService) SubscribeLatest(ctx context.Context, id domain.SessionI
 // (nil for live-only) are delivered before live ones; ordering is exact
 // because the pump appends to the ring and forwards to live queues under
 // the same lock.
-func (s *SessionService) subscribeLocked(ctx context.Context, h *SessionHandle, replay []runtimeevent.RuntimeEvent) <-chan runtimeevent.RuntimeEvent {
+func (s *SessionService) subscribeLocked(ctx context.Context, h *SessionHandle, replay []runtimeevent.RuntimeEvent) (<-chan runtimeevent.RuntimeEvent, error) {
+	if h.Controller.sessionCtx.Err() != nil {
+		h.mu.Unlock()
+		s.wg.Done()
+		return nil, errSessionRetiring
+	}
 	subID := h.nextSubID
 	h.nextSubID++
 	live := make(chan runtimeevent.RuntimeEvent, s.subscriberQueue)
@@ -1269,8 +1359,12 @@ func (s *SessionService) subscribeLocked(ctx context.Context, h *SessionHandle, 
 	h.touch()
 
 	out := make(chan runtimeevent.RuntimeEvent, s.subscriberQueue)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(h.Controller.sessionCtx, cancel)
 	go func() {
 		defer s.wg.Done()
+		defer cancel()
+		defer stop()
 		defer close(out)
 		defer h.removeSubscriber(subID)
 		for _, evt := range replay {
@@ -1302,7 +1396,7 @@ func (s *SessionService) subscribeLocked(ctx context.Context, h *SessionHandle, 
 			}
 		}
 	}()
-	return out
+	return out, nil
 }
 
 // Shutdown stops accepting new sessions/prompts, disconnects all
@@ -1396,9 +1490,7 @@ func (s *SessionService) pump() {
 }
 
 func (s *SessionService) dispatch(evt runtimeevent.RuntimeEvent) {
-	s.mu.Lock()
-	h, ok := s.sessions[evt.SessionID]
-	s.mu.Unlock()
+	h, ok := s.Get(evt.SessionID)
 	if !ok {
 		return
 	}
@@ -1477,21 +1569,22 @@ func (s *SessionService) sweepIdle() {
 	var victims []*SessionHandle
 	s.mu.Lock()
 	for id, h := range s.sessions {
-		if h.Controller.State() == ControllerStateIdle && h.lastActiveNanos.Load() < cutoff {
-			delete(s.sessions, id)
+		if _, retiring := s.retiring[id]; retiring {
+			continue
+		}
+		if h.lastActiveNanos.Load() < cutoff && h.Controller.State() == ControllerStateIdle {
+			_, _ = s.beginRetirementLocked(id)
 			victims = append(victims, h)
 		}
 	}
 	s.mu.Unlock()
 	for _, h := range victims {
-		// Close live subscriptions first: clients must see the stream end
-		// (and resync) rather than a silently dead session (review M4).
-		h.dropSubscribers()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := h.Controller.Shutdown(ctx); err != nil {
+		if err := shutdownHandle(ctx, h); err != nil {
 			s.logger.Warn("idle session shutdown failed", "session_id", h.ID, "error", err)
 		}
 		cancel()
+		s.finishRetirement(h.ID, h)
 		s.logger.Info("idle session reclaimed", "session_id", h.ID)
 	}
 }

@@ -9,7 +9,9 @@
 // batching).
 
 import type {
+  ApprovalDecision,
   ApprovalRequestedPayload,
+  ApprovalResolvedPayload,
   ArtifactRef,
   ContextCompactedPayload,
   FailurePayload,
@@ -17,6 +19,7 @@ import type {
   QuestionPayload,
   RuntimeEvent,
   ToolCompletedPayload,
+  ToolPreparedPayload,
   TurnFileChange,
 } from '../protocol/events'
 import type {
@@ -69,6 +72,44 @@ export interface ToolCompletion {
   artifacts?: ArtifactRef[]
 }
 
+interface PendingApproval {
+  kind: 'pending'
+  payload: ApprovalRequestedPayload & { approval_id: string }
+  resolving?: boolean
+}
+
+export interface ResolvedApproval {
+  kind: 'resolved'
+  approvalId: string
+  decision: ApprovalDecision
+  actor?: string
+  reviewer?: ApprovalResolvedPayload['reviewer']
+  reason?: string
+}
+
+export type ToolApproval = PendingApproval | ResolvedApproval
+
+interface ApprovalEntry {
+  approval: ToolApproval
+  runId?: string
+  callId?: string
+  argsHash?: string
+  fallbackId?: string
+  // A successful POST disables the waiter, but the SSE result remains authoritative.
+  optimistic?: boolean
+}
+
+function approvalKey(approvalId: string, reviewer?: ApprovalResolvedPayload['reviewer']) {
+  return `${reviewer === 'auto_review' ? 'auto' : 'human'}:${approvalId}`
+}
+
+function sameApprovalBinding(entry: ApprovalEntry, callId?: string, runId?: string) {
+  return (
+    (!callId || !entry.callId || callId === entry.callId) &&
+    (!runId || !entry.runId || runId === entry.runId)
+  )
+}
+
 export interface AssistantActionContext {
   createdAt?: string
   runId?: string
@@ -105,17 +146,15 @@ export type BlockModel = Base &
         diff?: string
         // Lazy diff params for snapshot rebuilds: edit/write history diffs are not in the
         // snapshot, so recompute them locally (LCS 400×400 cap); ToolBlock computes on demand
-        // when the block enters the render window instead of batching LCS for 1K-message snapshots
-        // synchronously in buildFromSnapshot (once slowed first render). Approval cards compute synchronously once when quoting the diff (low-frequency path).
+        // when the block enters the render window instead of computing them during the rebuild.
         diffArgs?: { name: string; args: unknown }
-        diffSuppressed?: boolean // during approval the diff moves into the approval card
+        approvals?: readonly ToolApproval[]
         completion?: ToolCompletion
         completionUnverified?: boolean // no unique, final same-run result in the snapshot
       }
-    | { kind: 'approval'; payload: ApprovalRequestedPayload; diff?: string; resolving?: boolean }
+    | { kind: 'approval'; approval: PendingApproval } // actionable fallback until the tool arrives
     | { kind: 'question'; payload: QuestionPayload; resolving?: boolean }
     | { kind: 'notice'; text: string; warn?: boolean; queuedPromptId?: string }
-    | { kind: 'resolved'; ok: boolean; actor: string; what: string }
     | { kind: 'fatal'; text: string }
     | { kind: 'interrupted'; text: string }
     | { kind: 'compact'; payload: ContextCompactedPayload }
@@ -173,8 +212,8 @@ export interface TranscriptState {
 export interface TranscriptIO {
   resolveApproval: (
     payload: ApprovalRequestedPayload,
-    opts: { decision: 'allow' | 'deny'; always: boolean; trust?: string },
-  ) => Promise<unknown>
+    decision: ApprovalDecision,
+  ) => Promise<{ resolved: true }>
   answerQuestion: (questionId: string, answer: unknown) => Promise<unknown>
   sendFeedback?: (runId: string, value: 0 | 1) => Promise<unknown>
   getFeedback?: (runId: string) => string
@@ -235,8 +274,8 @@ export class TranscriptController {
   private reasoningScheduled = false
   private reasoningLastRender = 0
   private thinkingId: string | null = null
-  private tools = new Map<string, string>() // call_id → block id
-  private approvals = new Map<string, string>() // approval_id → block id
+  private tools = new Map<string, Map<string | undefined, string[]>>() // call_id → run_id → block ids
+  private approvals = new Map<string, ApprovalEntry>() // reviewer class + approval_id → waiter or receipt
   private questions = new Map<string, string>() // question_id → block id
   // Queue revisions are independent of event_seq. An absent revision uses
   // the legacy FIFO notices, while revision zero already opts into ID-based updates.
@@ -316,7 +355,7 @@ export class TranscriptController {
 
   // --- block operations ---
 
-  private append(block: DistributiveOmit<BlockModel, 'id' | 'v'>): string {
+  private append(block: DistributiveOmit<BlockModel, 'id' | 'v'>, forceFollow = true): string {
     const id = 'b' + nextBlockId++
     block = { ...this.sourceContext, ...block }
     if (block.kind === 'notice' && block.queuedPromptId)
@@ -328,9 +367,9 @@ export class TranscriptController {
     } else {
       this.store.update((s) => {
         s.blocks = [...s.blocks, { ...block, id, v: 0 } as BlockModel]
-        s.following = true // a new block means new conversation: force-snap to bottom
+        if (forceFollow) s.following = true
       })
-      this.requestFollow(true)
+      this.requestFollow(forceFollow)
     }
     return id
   }
@@ -453,9 +492,9 @@ export class TranscriptController {
 
   // --- thinking animation (waiting for model output) ---
 
-  private showThinking() {
+  private showThinking(source?: Pick<Base, 'runId' | 'sourceRequestId'>, forceFollow = true) {
     if (this.thinkingId) return
-    this.thinkingId = this.append({ kind: 'thinking' })
+    this.thinkingId = this.append({ kind: 'thinking', ...source }, forceFollow)
   }
 
   private hideThinking() {
@@ -474,6 +513,7 @@ export class TranscriptController {
     const wasFollowing = previous.following
     const previousHolds = preserveScroll ? previous.readingClosureRunIds : []
     const previouslyDeferred = preserveScroll ? previous.deferredClosureRunIds : []
+    const previousApprovals = preserveScroll ? new Map(this.approvals) : undefined
     const selected =
       typeof window !== 'undefined' &&
       !!window.getSelection() &&
@@ -484,7 +524,7 @@ export class TranscriptController {
     // meant hundreds of O(N) full array copies and render ticks, plus per-block requestFollow stacking into duplicate snap-to-bottom).
     this.batchedBlocks = []
     try {
-      this.buildFromSnapshot(snap)
+      this.buildFromSnapshot(snap, previousApprovals)
     } finally {
       const staged = this.batchedBlocks
       this.batchedBlocks = null
@@ -508,7 +548,7 @@ export class TranscriptController {
           for (const closure of s.closures) {
             if (!running || closure.run_id !== this.turnRunID) this.finishedRuns.add(closure.run_id)
           }
-          s.unknownActivity = (running && !this.turnRunID) || !!snap.pending_requests?.length
+          s.unknownActivity = (running && !this.turnRunID) || this.questions.size > 0
           s.following = true
         })
       }
@@ -530,11 +570,11 @@ export class TranscriptController {
     return { preserved: false }
   }
 
-  private buildFromSnapshot(snap: Snapshot) {
-    const histTools = new Map<
-      string,
-      { id: string; runId?: string; final: boolean; paired: boolean }
-    >()
+  private buildFromSnapshot(
+    snap: Snapshot,
+    previousApprovals?: ReadonlyMap<string, ApprovalEntry>,
+  ) {
+    const histTools = new Map<string, { runId?: string; final: boolean; paired: boolean }>()
     let lastAssistantId: string | null = null
     let lastAssistantText = ''
     let lastTs = ''
@@ -679,17 +719,12 @@ export class TranscriptController {
                 diffArgs: { name: p.tool_call.name || '', args: p.tool_call.arguments },
               })
               if (p.tool_call.id) {
-                histTools.set(p.tool_call.id, {
-                  id,
+                histTools.set(id, {
                   runId: this.sourceContext.runId,
                   final: m.role === 'assistant' && m.status === 'final',
                   paired: false,
                 })
-                // Mirror into the instance map: a pending approval card pulls
-                // the diff out of the tool block (dedup), and when a reconnect
-                // lands mid-run the later tool.completed must pair with this
-                // block.
-                this.tools.set(p.tool_call.id, id)
+                this.indexTool(p.tool_call.id, this.sourceContext.runId, id)
               }
             }
             break
@@ -697,9 +732,10 @@ export class TranscriptController {
           case 'tool_result':
             flushText()
             if (p.tool_result) {
-              const call = histTools.get(p.tool_result.call_id || '')
-              if (call) {
-                this.patchBlock(call.id, {
+              const id = this.findTool(p.tool_result.call_id, this.sourceContext.runId)
+              const call = id ? histTools.get(id) : undefined
+              if (id && call) {
+                this.patchBlock(id, {
                   completion: histCompletion(p.tool_result),
                   completionUnverified:
                     call.paired ||
@@ -748,9 +784,39 @@ export class TranscriptController {
       flushText()
     }
     this.sourceContext = {}
+    const running = ['running', 'awaiting_approval', 'cancelling', 'booting'].includes(
+      snap.state || '',
+    )
+    if (running) {
+      // Trust the current run even before its first assistant message. For a
+      // legacy snapshot, use its last assistant only if still in that run.
+      let lastAssistantIndex = messages.length - 1
+      while (lastAssistantIndex >= 0 && messages[lastAssistantIndex].role !== 'assistant')
+        lastAssistantIndex--
+      const closed = (snap.turn_closures || []).some((c) => c.run_id === lastRunId)
+      const laterPrompt = messages
+        .slice(lastAssistantIndex + 1)
+        .some((m) => m.role === 'user' && m.metadata?.run_id !== lastRunId)
+      this.turnRunID = snap.run_id || (!closed && !laterPrompt ? lastRunId : '')
+    }
     for (const pr of snap.pending_requests || []) {
-      if (pr.kind === 'approval' && pr.approval) this.addApprovalCard(pr.approval)
-      else if (pr.kind === 'question' && pr.question) this.addQuestionCard(pr.question)
+      if (pr.kind === 'approval' && pr.approval) {
+        const id = pr.approval.approval_id
+        this.addApprovalRequest(
+          pr.approval,
+          snap.run_id || this.turnRunID || undefined,
+          id ? previousApprovals?.get(approvalKey(id)) : undefined,
+        )
+      }
+    }
+    // A result wins over an overlapping waiter with the same binding, and may
+    // recover missing binding fields from it. Historical results otherwise
+    // never inherit the current snapshot run.
+    for (const result of snap.approval_results || [])
+      this.recordApprovalResult(result, result.run_id)
+    this.syncApprovalBlocks()
+    for (const pr of snap.pending_requests || []) {
+      if (pr.kind === 'question' && pr.question) this.addQuestionCard(pr.question)
     }
     // The new snapshot omits pending_prompts when empty. Do not fall back
     // to the legacy text mirrors if the queue revision is present.
@@ -772,21 +838,7 @@ export class TranscriptController {
     // The snapshot may cut mid-turn: an in-flight turn gets no action row
     // (left to the turn-terminal event; state hands off to the live path); a
     // finished turn is closed out here with its action row.
-    const running = ['running', 'awaiting_approval', 'cancelling', 'booting'].includes(
-      snap.state || '',
-    )
     if (running) {
-      // The envelope owns the current run even before its first assistant exists.
-      // Legacy history is only usable when its latest assistant run is not closed
-      // and no later user prompt establishes a different/unknown turn.
-      let lastAssistantIndex = messages.length - 1
-      while (lastAssistantIndex >= 0 && messages[lastAssistantIndex].role !== 'assistant')
-        lastAssistantIndex--
-      const closed = (snap.turn_closures || []).some((c) => c.run_id === lastRunId)
-      const laterPrompt = messages
-        .slice(lastAssistantIndex + 1)
-        .some((m) => m.role === 'user' && m.metadata?.run_id !== lastRunId)
-      this.turnRunID = snap.run_id || (!closed && !laterPrompt ? lastRunId : '')
       if (this.turnRunID && lastRunId === this.turnRunID) {
         this.turnAssistantId = lastAssistantId
         this.turnAssistantTs = lastTs
@@ -831,6 +883,39 @@ export class TranscriptController {
   // --- SSE event dispatch (§5; unknown kinds ignored) ---
 
   handleEvent(evt: RuntimeEvent, turnId?: string): false | void {
+    if (evt.kind === 'approval.resolved') {
+      const result = this.recordApprovalResult(evt.payload, evt.run_id || undefined)
+      if (!result) return false
+      this.syncApprovalBlocks()
+      // Receipt-only, replayed and out-of-turn events must not change waiting,
+      // thinking or run ownership. A canonical SSE result after a local POST
+      // still updates the composer, but does not restart the thinking block.
+      if (!result.settledWaiter || this.isInactiveApprovalRun(result.runId)) return false
+      if (result.settledWaiter.approval.kind === 'pending') this.resumeAfterApproval(result.runId)
+      return
+    }
+    if (evt.kind === 'approval.requested') {
+      const id = evt.payload?.approval_id
+      if (!id) return false
+      const entry = this.approvals.get(approvalKey(id))
+      const runId = evt.run_id || undefined
+      const callId = evt.payload?.call_id
+      if (entry) {
+        // A request replay can provide binding fields that a legacy receipt
+        // omitted, but must never reopen a decision or switch its owner.
+        if (
+          entry.approval.kind === 'resolved' &&
+          sameApprovalBinding(entry, callId, runId) &&
+          ((!entry.callId && callId) || (!entry.runId && runId))
+        ) {
+          entry.callId ||= callId
+          entry.runId ||= runId
+          this.syncApprovalBlocks()
+        }
+        return false
+      }
+      if (this.isInactiveApprovalRun(runId)) return false
+    }
     // Queue-only events must not change the current run's lifecycle state.
     if (evt.kind === 'steer.queued') {
       const p = evt.payload
@@ -968,6 +1053,7 @@ export class TranscriptController {
         this.finalizeReasoning(evt.time || '')
         this.sweepLiveReasoning()
         this.attachTurnActions()
+        this.dropPendingApprovals(evt.run_id || this.turnRunID)
         // Fallback display for turn-level failures not covered by
         // model.request_failed / runtime.fatal (e.g. persistence errors); skip
         // if an error block was already shown
@@ -1085,65 +1171,39 @@ export class TranscriptController {
         this.showThinking()
         break
       }
-      case 'tool.prepared': {
+      case 'tool.prepared':
         this.hideThinking()
-        // Entering the tool phase = thinking is over (tool-call responses may
-        // not carry response_completed)
+        // Tool-call responses may not carry response_completed.
         this.finalizeReasoning(evt.time || '')
-        const payload = p as unknown as import('../protocol/events').ToolPreparedPayload
-        // Dedup: a late/replayed prepared (catch-up leftovers from the old
-        // connection, or a call the snapshot already rebuilt) must not append
-        // a twin block — otherwise the same command shows an extra card stuck
-        // running forever.
-        if (payload.call_id && this.tools.has(payload.call_id)) break
-        const id = this.append({
-          kind: 'tool',
-          callId: payload.call_id,
-          toolName: payload.tool_name || 'tool',
-          target: payload.target,
-          diff: payload.diff || undefined,
-        })
-        if (payload.call_id) this.tools.set(payload.call_id, id)
+        this.addTool(evt.payload || {})
         break
-      }
       case 'tool.started':
-        if (evt.run_id && typeof p.call_id === 'string') {
-          const id = this.tools.get(p.call_id)
-          if (id) this.patchBlock(id, { runId: evt.run_id })
+        // Usually already present at tool.prepared, but a reconnect can first
+        // see a start (or an approval) without a prepared row in its snapshot.
+        if (typeof p.call_id === 'string' && p.call_id) {
+          this.addTool({
+            call_id: p.call_id,
+            tool_name: typeof p.tool_name === 'string' ? p.tool_name : undefined,
+          })
         }
-        break // block was created at prepared; running is the default state
+        break
       case 'tool.completed': {
         const payload = p as unknown as ToolCompletedPayload
-        const id = payload.call_id ? this.tools.get(payload.call_id) : undefined
-        if (id) {
-          // Idempotent: a late/replayed tool.completed must not append output twice.
-          // blocksNow() (not store.get()) so the check sees the in-batch state
-          // during applySnapshot; single findIndex, patchBlock would re-scan.
-          const blocks = this.blocksNow()
-          const i = blocks.findIndex((b) => b.id === id)
-          const cur = i >= 0 ? blocks[i] : null
-          if (cur && evt.run_id && cur.runId !== evt.run_id)
-            this.patchBlock(id, { runId: evt.run_id })
-          if (cur && cur.kind === 'tool' && !cur.completion) {
-            this.patchBlock(id, { completion: payload as ToolCompletion })
-          }
-        }
-        // After the tool completes the model keeps thinking about the next
-        // step — relight the waiting animation
-        this.showThinking()
+        const id = this.findTool(payload.call_id, this.sourceContext.runId)
+        const tool = id ? this.blocksNow().find((b) => b.id === id) : undefined
+        if (tool?.kind === 'tool' && !tool.completion)
+          this.patchBlock(tool.id, { completion: payload })
+        // After the tool completes the model keeps thinking about the next step.
+        if (!this.hasPendingApprovals) this.showThinking()
         break
       }
       case 'approval.requested':
         this.hideThinking()
-        this.addApprovalCard(p as unknown as ApprovalRequestedPayload)
-        break
-      case 'approval.resolved':
-        this.collapseApproval(
-          (p.approval_id as string) || '',
-          p.decision === 'allow',
-          (p.actor as string) || 'another client',
-        )
-        this.showThinking()
+        if (evt.payload && this.addApprovalRequest(evt.payload, this.sourceContext.runId)) {
+          this.syncApprovalBlocks()
+          this.setFollowing(true)
+          this.requestFollow(true)
+        }
         break
       case 'question.asked':
         this.hideThinking()
@@ -1463,88 +1523,243 @@ export class TranscriptController {
     }
   }
 
-  // --- approval / question card lifecycle ---
+  // --- tool and approval ownership ---
 
-  private addApprovalCard(payload: ApprovalRequestedPayload) {
-    if (!payload.approval_id || this.approvals.has(payload.approval_id)) return
-    // Diff dedup: the diff already rendered by the tool block moves into the
-    // approval card (concretely: the card holds a copy of the diff text, the
-    // tool block is marked suppressed); it moves back on collapse.
-    const toolBlockId = payload.call_id ? this.tools.get(payload.call_id) : undefined
-    let diff: string | undefined
-    if (toolBlockId) {
-      const tb = this.blocksNow().find((b) => b.id === toolBlockId)
-      if (tb && tb.kind === 'tool') {
-        // On the reconnect/snapshot path the diff may be lazy (diffArgs): approval
-        // cards are low-frequency, so computing once synchronously is an acceptable price
-        const d =
-          tb.diff ?? (tb.diffArgs ? diffForToolCall(tb.diffArgs.name, tb.diffArgs.args) : '')
-        if (d) {
-          diff = d
-          this.patchBlock(toolBlockId, { diffSuppressed: true })
-        }
+  private indexTool(callId: string, runId: string | undefined, id: string) {
+    const runs = this.tools.get(callId) ?? new Map<string | undefined, string[]>()
+    const ids = runs.get(runId) ?? []
+    ids.push(id)
+    runs.set(runId, ids)
+    this.tools.set(callId, runs)
+  }
+
+  private findTool(callId?: string, runId?: string): string | undefined {
+    const runs = callId ? this.tools.get(callId) : undefined
+    if (!runs) return undefined
+    // A known run never falls back to another run's tool. Legacy events without
+    // a run may match only if the call ID identifies exactly one transcript row.
+    const ids = runId ? runs.get(runId) : runs.size === 1 ? runs.values().next().value : undefined
+    return ids?.length === 1 ? ids[0] : undefined
+  }
+
+  private addTool(payload: ToolPreparedPayload) {
+    const { call_id: callId, tool_name: toolName, target, diff, arguments: args } = payload
+    const { runId } = this.sourceContext
+    const existing = callId && this.tools.get(callId)?.get(runId)
+    if (existing) {
+      // Hydrate a row first seen via tool.started, without overwriting a
+      // canonical snapshot/tool.prepared or creating a replay twin.
+      if (existing.length !== 1) return
+      const tool = this.blocksNow().find((b) => b.id === existing[0])
+      if (tool?.kind !== 'tool') return
+      const patch: Partial<typeof tool> = {}
+      if (toolName && tool.toolName === 'tool') patch.toolName = toolName
+      if (target && !tool.target) patch.target = target
+      if (diff && !tool.diff) patch.diff = diff
+      if (toolName && args && !tool.diffArgs) patch.diffArgs = { name: toolName, args }
+      if (Object.keys(patch).length) this.patchBlock(tool.id, patch)
+      return
+    }
+    const id = this.append({
+      kind: 'tool',
+      callId,
+      toolName: toolName || 'tool',
+      target,
+      diff: diff || undefined,
+      diffArgs: toolName && args ? { name: toolName, args } : undefined,
+    })
+    if (callId) {
+      this.indexTool(callId, runId, id)
+      for (const entry of this.approvals.values()) {
+        if (entry.callId !== callId) continue
+        this.syncApprovalBlocks()
+        break
       }
     }
-    const id = this.append({ kind: 'approval', payload, diff })
-    this.approvals.set(payload.approval_id, id)
+  }
+
+  get hasPendingApprovals(): boolean {
+    for (const entry of this.approvals.values()) if (entry.approval.kind === 'pending') return true
+    return false
+  }
+
+  private isInactiveApprovalRun(runId?: string): boolean {
+    if (!runId) return false
+    const active = this.store.get().activeRunIds
+    return (
+      this.finishedRuns.has(runId) ||
+      runId === this.previousTurnRunId ||
+      (active.length > 0 && !active.includes(runId))
+    )
+  }
+
+  private addApprovalRequest(
+    payload: ApprovalRequestedPayload,
+    runId?: string,
+    previous?: ApprovalEntry,
+  ) {
+    const { approval_id: id, call_id: callId, args_hash: argsHash } = payload
+    if (!id) return false
+    const key = approvalKey(id)
+    if (this.approvals.has(key)) return false
+    if (
+      previous &&
+      (previous.optimistic ||
+        (previous.approval.kind === 'pending' && previous.approval.resolving)) &&
+      sameApprovalBinding(previous, callId, runId) &&
+      previous.callId === callId &&
+      previous.argsHash === argsHash
+    ) {
+      // Same-session rebuild may sample the waiter just before our POST commits.
+      // Keep the in-flight identity only for the same binding; never across clear/switch.
+      previous.runId = runId || previous.runId
+      previous.fallbackId = undefined
+      this.approvals.set(key, previous)
+    } else {
+      this.approvals.set(key, {
+        approval: { kind: 'pending', payload: { ...payload, approval_id: id } },
+        callId,
+        runId,
+        argsHash,
+      })
+    }
+    return true
+  }
+
+  private recordApprovalResult(payload?: ApprovalResolvedPayload, runId?: string) {
+    const { approval_id: id, call_id, decision, reviewer, actor, reason } = payload || {}
+    if (!id || (decision !== 'allow' && decision !== 'deny')) return
+    const key = approvalKey(id, reviewer)
+    const previous = this.approvals.get(key)
+    if (previous && !sameApprovalBinding(previous, call_id, runId)) return
+    const oldReceipt = previous?.approval.kind === 'resolved' ? previous.approval : undefined
+    const canonical = previous?.optimistic ? undefined : oldReceipt
+    if (canonical && canonical.decision !== decision) return
+    const approval: ResolvedApproval = {
+      kind: 'resolved',
+      approvalId: id,
+      decision,
+      actor:
+        canonical?.actor ||
+        (typeof actor === 'string' ? actor.trim() : '') ||
+        (oldReceipt?.decision === decision ? oldReceipt.actor : undefined),
+      reviewer:
+        canonical?.reviewer ||
+        reviewer ||
+        oldReceipt?.reviewer ||
+        (previous?.approval.kind === 'pending' ? 'human' : undefined),
+      reason: canonical?.reason || (typeof reason === 'string' ? reason.trim() : '') || undefined,
+    }
+    const entry: ApprovalEntry = {
+      approval,
+      callId: call_id || previous?.callId,
+      runId: runId || previous?.runId,
+    }
+    if (
+      canonical &&
+      entry.runId === previous?.runId &&
+      entry.callId === previous?.callId &&
+      approval.actor === canonical.actor &&
+      approval.reviewer === canonical.reviewer &&
+      approval.reason === canonical.reason
+    )
+      return
+    this.approvals.set(key, entry)
+    const settledWaiter =
+      previous?.approval.kind === 'pending' || previous?.optimistic ? previous : undefined
+    return { settledWaiter, runId: entry.runId }
+  }
+
+  private syncApprovalBlocks() {
+    const byTool = new Map<string, ToolApproval[]>()
+    const fallbacks = new Map<string, { approval: PendingApproval; runId?: string }>()
+    for (const entry of this.approvals.values()) {
+      const toolId = this.findTool(entry.callId, entry.runId)
+      if (toolId) {
+        const list = byTool.get(toolId) ?? []
+        list.push(entry.approval)
+        byTool.set(toolId, list)
+        entry.fallbackId = undefined
+      } else if (entry.approval.kind === 'pending') {
+        entry.fallbackId ??= 'b' + nextBlockId++
+        fallbacks.set(entry.fallbackId, { approval: entry.approval, runId: entry.runId })
+      }
+    }
+    // Move waiters from fallback to their tool in one block update. Orphaned
+    // results are held for a later tool event, not appended as chat receipts.
+    let changed = false
+    const next: BlockModel[] = []
+    for (const b of this.blocksNow()) {
+      if (b.kind === 'tool') {
+        const approvals = byTool.get(b.id)
+        if (
+          approvals?.length !== b.approvals?.length ||
+          approvals?.some((approval, i) => approval !== b.approvals?.[i])
+        ) {
+          next.push({ ...b, approvals, v: b.v + 1 })
+          changed = true
+          continue
+        }
+      } else if (b.kind === 'approval') {
+        const fallback = fallbacks.get(b.id)
+        if (!fallback) {
+          changed = true
+          continue
+        }
+        fallbacks.delete(b.id)
+        if (b.approval !== fallback.approval || b.runId !== fallback.runId) {
+          next.push({ ...b, ...fallback, v: b.v + 1 })
+          changed = true
+          continue
+        }
+      }
+      next.push(b)
+    }
+    for (const [id, fallback] of fallbacks) next.push({ id, v: 0, kind: 'approval', ...fallback })
+    if (changed || fallbacks.size) this.setBlocks(next)
+  }
+
+  private resumeAfterApproval(runId?: string) {
+    if (!this.hasPendingApprovals && this.questions.size === 0)
+      this.showThinking({ runId, sourceRequestId: undefined }, false)
+  }
+
+  private dropPendingApprovals(runId?: string) {
+    let changed = false
+    for (const [key, entry] of this.approvals) {
+      if (entry.approval.kind === 'pending' && (!entry.runId || entry.runId === runId)) {
+        this.approvals.delete(key)
+        changed = true
+      }
+    }
+    if (changed) this.syncApprovalBlocks()
   }
 
   // Approval button callback (invoked by the view layer)
-  async resolveApproval(
-    approvalId: string,
-    decision: 'allow' | 'deny',
-    always: boolean,
-    trust?: string,
-  ) {
-    const id = this.approvals.get(approvalId)
-    if (!id) return
-    const block = this.blocksNow().find((b) => b.id === id)
-    if (!block || block.kind !== 'approval') return
-    this.patchBlock(id, { resolving: true })
+  async resolveApproval(approvalId: string, decision: ApprovalDecision) {
+    const key = approvalKey(approvalId)
+    const entry = this.approvals.get(key)
+    if (!entry || entry.approval.kind !== 'pending' || entry.approval.resolving) return
+    const approval = entry.approval
+    entry.approval = { ...approval, resolving: true }
+    this.syncApprovalBlocks()
     try {
-      await this.io.resolveApproval(block.payload, { decision, always, trust })
-      this.collapseApproval(approvalId, decision === 'allow', 'you')
+      const result = await this.io.resolveApproval(approval.payload, decision)
+      if (this.approvals.get(key) !== entry) return // SSE, a newer waiter, or a session change won
+      if (result?.resolved !== true) throw new Error('The server did not resolve this approval')
+      entry.approval = { kind: 'resolved', approvalId, decision, actor: 'you', reviewer: 'human' }
+      entry.optimistic = true
+      this.syncApprovalBlocks()
+      if (!this.isInactiveApprovalRun(entry.runId)) this.resumeAfterApproval(entry.runId)
     } catch (e) {
-      const err = e as Error & { code?: string; status?: number }
-      // binding_mismatch / not_idle both mean the approval was already handled
-      // or expired (e.g. a duplicate request from the same origin was auto-
-      // allowed by a remembered rule) — collapse silently
-      if (err.code === 'binding_mismatch' || err.code === 'not_idle') {
-        this.collapseApproval(approvalId, true, 'another client')
-      } else {
-        this.patchBlock(id, { resolving: false })
-        this.io.onError(err)
-      }
+      if (this.approvals.get(key) !== entry) return
+      entry.approval = approval
+      this.syncApprovalBlocks()
+      this.io.onError(e as Error)
     }
   }
 
-  private collapseApproval(approvalId: string, allowed: boolean, actor: string) {
-    const id = this.approvals.get(approvalId)
-    if (!id) return
-    this.approvals.delete(approvalId)
-    const blocks = this.blocksNow()
-    const i = blocks.findIndex((b) => b.id === id)
-    if (i < 0) return
-    const block = blocks[i]
-    // Move the diff back to the tool block
-    if (block.kind === 'approval' && block.payload.call_id) {
-      const toolBlockId = this.tools.get(block.payload.call_id)
-      if (toolBlockId) this.patchBlock(toolBlockId, { diffSuppressed: false })
-    }
-    // Single findIndex+slice in place of the old map(): no allocation when
-    // the id isn't present, and only the resolved block gets a new object.
-    const next = blocks.slice()
-    next[i] = {
-      id: block.id,
-      v: block.v + 1,
-      kind: 'resolved',
-      ok: allowed,
-      actor,
-      what: 'approval',
-    } as BlockModel
-    this.setBlocks(next)
-    this.requestFollow(false)
-  }
+  // --- question card lifecycle ---
 
   private addQuestionCard(payload: QuestionPayload) {
     const id = payload.question_id || payload.id
@@ -1576,7 +1791,7 @@ export class TranscriptController {
     const id = this.questions.get(questionId)
     if (!id) return
     this.questions.delete(questionId)
-    // findIndex+slice (same as collapseApproval / patchBlock): no full-array
+    // findIndex+slice (same as patchBlock): no full-array
     // allocation and goes through setBlocks so applySnapshot batching sees it.
     const blocks = this.blocksNow()
     const i = blocks.findIndex((b) => b.id === id)
@@ -1729,7 +1944,18 @@ export class TranscriptController {
   }
 }
 
-// blockSearchText extracts a block's searchable text (approval/question cards search by description+target).
+export function approvalSearchText(approval: ToolApproval): string {
+  if (approval.kind === 'resolved') {
+    const { actor, decision, reason, reviewer } = approval
+    const reviewerLabel =
+      reviewer === 'auto_review' ? 'auto review' : reviewer === 'human' ? 'human review' : undefined
+    return [decision === 'allow' ? 'Allowed' : 'Denied', actor, reviewerLabel, reason].join('\n')
+  }
+  const { tool_name, target, description, consequence, ask_reason } = approval.payload
+  return [tool_name, target, description, consequence, ask_reason].join('\n')
+}
+
+// blockSearchText extracts searchable text, including approvals within their tool.
 export function blockSearchText(b: BlockModel): string {
   switch (b.kind) {
     case 'user':
@@ -1743,12 +1969,16 @@ export function blockSearchText(b: BlockModel): string {
     case 'tool': {
       // Search is an explicit user action: compute the lazy diff once here (edit content is important corpus)
       const d = b.diff ?? (b.diffArgs ? diffForToolCall(b.diffArgs.name, b.diffArgs.args) : '')
-      return [b.toolName, b.target || '', d, b.completion?.preview || ''].join('\n')
+      return [
+        b.toolName,
+        b.target,
+        d,
+        b.completion?.preview,
+        ...(b.approvals || []).map(approvalSearchText),
+      ].join('\n')
     }
     case 'approval':
-      return [b.payload.tool_name || '', b.payload.target || '', b.payload.description || ''].join(
-        '\n',
-      )
+      return approvalSearchText(b.approval)
     case 'question':
       return b.payload.text || ''
     case 'turn_summary':

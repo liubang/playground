@@ -247,6 +247,26 @@ let defaultModelField = FieldSpec(
     ph: "provider/model",
 )
 
+private let approvalModeField = FieldSpec(
+    "approval.mode", label: "默认审批模式",
+    hint: "会话未单独指定审批模式时使用。",
+    type: .select,
+    options: [
+        (SessionApprovalMode.requestApproval.rawValue, "请求审批（默认）"),
+        (SessionApprovalMode.autoReview.rawValue, "自动审查"),
+    ],
+    optionHints: [
+        SessionApprovalMode.requestApproval.rawValue: "需要审批的工具调用会询问你。",
+        SessionApprovalMode.autoReview.rawValue: "需要审批的工具调用由审查模型判断，不弹出人工审批卡片。",
+    ],
+)
+
+let reviewModelField = FieldSpec(
+    "approval.review_model", label: "自动审查模型",
+    hint: "可选；留空时由服务端选择审查模型。",
+    ph: "provider/model",
+)
+
 let settingsTabs: [TabSpec] = [
     TabSpec(id: "providers", label: "模型", icon: "square.stack.3d.up"),
     TabSpec(id: "limits", label: "限额与保护", icon: "shield", sections: [
@@ -300,54 +320,14 @@ let settingsTabs: [TabSpec] = [
         ]),
     ]),
     TabSpec(id: "permission", label: "权限与审批", icon: "lock", sections: [
-        ("审批基线", [
+        ("审批", [approvalModeField, reviewModelField]),
+        ("沙箱隔离", [
             FieldSpec(
-                "approval.mode", label: "审批模式",
-                hint: "没有规则或记忆匹配时的决策策略",
-                type: .select,
-                // Option labels lead with the composer's friendly names
-                // (standard/dev/auto) so the settings page and the
-                // session page call the same mode by the same name; the
-                // config value stays visible in parentheses only for
-                // the default entry.
-                options: [
-                    ("", "默认（standard）"),
-                    ("on-request", "standard · 沙盒/工作区内自由执行"),
-                    ("danger-only", "dev · 仅危险操作弹窗"),
-                    ("never", "auto · 无人值守"),
-                ],
-                optionHints: [
-                    "": "standard（默认，配置值 on-request）：沙盒内的命令和工作区内的读写自动允许；沙盒提权、工作区外写入、外部网络访问以及危险信号会弹窗确认",
-                    "on-request": "standard：沙盒内的命令和工作区内的读写自动允许；沙盒提权、工作区外写入、外部网络访问以及危险信号会弹窗确认",
-                    "danger-only": "dev：仅明确危险的操作弹窗：危险站点拒绝列表、危险模式（curl|sh、凭证/启动文件写入等）、破坏性或有共享状态后果的操作（删除关键目标、git push 等）；开发命令、普通站点/API 以及沙盒提权自动允许",
-                    "never": "auto（无人值守）：沙盒内允许；提权、工作区外写入、破坏性/共享状态操作直接拒绝——永远不会阻塞等待审批",
-                ],
-            ),
-            FieldSpec(
-                "approval.trust_user_urls", label: "信任用户提供的 URL",
-                hint: "自动放行用户在对话中提到的站点（web_fetch、浏览器导航）；规则层的拒绝规则仍然优先",
-                type: .tristate,
-                def: "开",
+                "sandbox.require_isolation", label: "强制沙箱隔离",
+                hint: "开启后禁止会话使用全权限，也禁止单次工具调用退出沙箱。",
+                type: .bool,
             ),
         ]),
-        ("规则分层", [
-            FieldSpec("rules.enabled", label: "启用规则", type: .tristate),
-            FieldSpec("rules.builtin", label: "内置只读命令", type: .tristate),
-            FieldSpec("rules.project", label: "项目规则", type: .tristate),
-            FieldSpec(
-                "rules.project_allow", label: "允许项目层的 allow 规则",
-                hint: "不受信任的仓库只能收紧，不能放宽",
-                type: .tristate,
-                def: "关",
-            ),
-            FieldSpec(
-                "rules.persist_remembered", label: "持久化「始终允许」",
-                hint: "写入用户级规则文件，供后续会话继承",
-                type: .tristate,
-            ),
-        ]),
-        // Keep in sync with webui spec.ts (permission tab) and the
-        // sandbox section of internal/config/schema.go.
         ("沙箱网络", [
             FieldSpec(
                 "sandbox.network", label: "网络姿态",
@@ -360,8 +340,8 @@ let settingsTabs: [TabSpec] = [
                     ("full", "full · 不限制"),
                 ],
                 optionHints: [
-                    "": "off（默认）：出站与 DNS 默认拒绝，命令可声明 needs_network 经轻量审批后在沙箱内联网",
-                    "off": "出站与 DNS 默认拒绝，命令可声明 needs_network 经轻量审批后在沙箱内联网",
+                    "": "off（默认）：出站与 DNS 默认拒绝，命令可声明 needs_network 并按当前审批模式在沙箱内申请联网",
+                    "off": "出站与 DNS 默认拒绝，命令可声明 needs_network 并按当前审批模式在沙箱内申请联网",
                     "proxy": "出站一律经由 loom egress 代理：按域名规则过滤并逐条记录连接日志，沙箱内直连保持拒绝",
                     "full": "直接放行全部出站：无过滤、无连接日志，可见性最弱",
                 ],
@@ -643,17 +623,16 @@ private func setPath(
     obj[head] = .object(child)
 }
 
-/// UI-unmanaged config paths carried back verbatim on save (merge
-/// semantics: "unprovided key = removed from the file"); top-level keys
-/// outside KNOWN_TOP_KEYS (future config sections) are likewise always
-/// preserved — UI completeness is not a precondition of correctness.
+/// Unmanaged config paths and unknown sections are carried back on save.
+/// Managed and removed keys can be omitted from the replacement config.
 let preservePaths = ["ui.keymap", "skills.disabled"]
 
 let knownTopKeys: Set<String> = [
     "default", "providers", "limits", "context", "runaway", "prompt", "skills",
-    "rules", "approval", "tracing", "share", "logging", "ui", "subagent",
+    "approval", "sandbox", "tracing", "share", "logging", "ui", "subagent",
     "memory", "sessions", "image", "browser", "web_search", "knowledge_base", "mcp_servers",
     "workspaces",
+    "rules", // Removed: never preserve it as an unknown section.
 ]
 
 func preserveUnmanaged(_ cfg: inout [String: JSONValue], orig: [String: JSONValue]) {
@@ -718,6 +697,10 @@ func cascadeModelRef(_ ref: String, renames: [String: String]) -> String {
 func invalidInput(_ spec: FieldSpec, _ state: ControlState) -> String? {
     let text = state.textValue.trimmingCharacters(in: .whitespacesAndNewlines)
     switch spec.type {
+    case .select where spec.key == approvalModeField.key:
+        if !state.textValue.isEmpty, spec.options?.contains(where: { $0.0 == state.textValue }) != true {
+            return "请选择请求审批或自动审查"
+        }
     case .number:
         let numberText = state.textValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if !numberText.isEmpty, Int64(numberText) == nil, !(Double(numberText)?.isFinite ?? false) {
@@ -764,6 +747,11 @@ func invalidInput(_ spec: FieldSpec, _ state: ControlState) -> String? {
 
 /// Converts a config value to control state (fills on load).
 func fillValue(_ spec: FieldSpec, _ value: JSONValue?) -> ControlState {
+    if spec.key == approvalModeField.key {
+        let mode = value?.stringValue ?? ""
+        return .text(spec.options?.contains(where: { $0.0 == mode }) == true
+            ? mode : SessionApprovalMode.requestApproval.rawValue)
+    }
     guard let value, value != .null else {
         return spec.type == .bool || spec.type == .flagList ? .flag(false) : .text("")
     }

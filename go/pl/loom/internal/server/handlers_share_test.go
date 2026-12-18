@@ -237,9 +237,11 @@ func TestShareAbsoluteURL(t *testing.T) {
 		t.Fatalf("GET shared view via share listener status = %d (%s), want 200", status, body)
 	}
 	// …and nothing else: owner routes are not even registered there.
-	status, _ = getPublic(t, base+"/v1/sessions")
-	if status != http.StatusNotFound {
-		t.Fatalf("GET /v1/sessions via share listener status = %d, want 404", status)
+	for _, path := range []string{"/v1/sessions", "/v1/sessions/" + id + "/approval-mode"} {
+		status, _ = getPublic(t, base+path)
+		if status != http.StatusNotFound {
+			t.Fatalf("GET %s via share listener status = %d, want 404", path, status)
+		}
 	}
 
 	// Listener down → mints fall back to path-only responses.

@@ -324,6 +324,152 @@ func TestManagerCloseKillsSessions(t *testing.T) {
 	}
 }
 
+// TestExecSessionOwnershipIsolation pins per-session ownership: a session
+// started by one Loom session cannot be driven or killed by another.
+func TestExecSessionOwnershipIsolation(t *testing.T) {
+	python := ensurePython3(t)
+	validator, root := newValidator(t)
+	manager := newManager(t, validator)
+	execTool := newExecSessionTool(t, validator, manager)
+
+	script := writeScript(t, root, "sleep.py", []string{
+		"import time",
+		"print('ready', flush=True)",
+		"time.sleep(3600)",
+	})
+	ctxA := sessionContext(t, "sess_owner_a")
+	ctxB := sessionContext(t, "sess_owner_b")
+
+	startPrepared := prepareCall(t, execTool, "exec_session", sessionArgs{
+		Command:    python + " " + script,
+		WorkingDir: root,
+	})
+	started := decodeSuccess(t, execTool.Execute(ctxA, startPrepared))
+	if started.Status != "running" {
+		t.Fatalf("status = %q, want running", started.Status)
+	}
+
+	for _, args := range []sessionArgs{
+		{Action: actionPoll, SessionID: started.SessionID},
+		{Action: actionWrite, SessionID: started.SessionID, Chars: "ping\n"},
+		{Action: actionKill, SessionID: started.SessionID},
+	} {
+		prepared := prepareCall(t, execTool, "exec_session", args)
+		result := execTool.Execute(ctxB, prepared)
+		if result.Status != domain.ToolStatusError {
+			t.Fatalf("action=%s cross-session status = %s, want error", args.Action, result.Status)
+		}
+		if result.Error == nil || result.Error.Code != string(domain.ErrSecurity) {
+			t.Fatalf("action=%s cross-session error = %+v, want security", args.Action, result.Error)
+		}
+	}
+
+	entry, ok := manager.Get(started.SessionID)
+	if !ok {
+		t.Fatal("session missing from manager after rejected cross-session calls")
+	}
+	if !entry.session.Running() {
+		t.Fatal("session stopped by another session's kill")
+	}
+
+	killPrepared := prepareCall(t, execTool, "exec_session", sessionArgs{
+		Action:    actionKill,
+		SessionID: started.SessionID,
+	})
+	killed := decodeSuccess(t, execTool.Execute(ctxA, killPrepared))
+	if killed.Status != "killed" && killed.Status != "exited" {
+		t.Fatalf("status after owner kill = %q, want killed or exited", killed.Status)
+	}
+}
+
+// TestExecSessionNonDefaultGrantRequiresOwner rejects privileged background
+// sessions when no owning session identity is available.
+func TestExecSessionNonDefaultGrantRequiresOwner(t *testing.T) {
+	validator, root := newValidator(t)
+	manager := newManager(t, validator)
+
+	_, err := manager.Start(t.Context(), process.CommandSpec{
+		Program: "sh",
+		Args:    []string{"-c", "true"},
+		Cwd:     root,
+	}, process.Grant{Unsandboxed: true}, "true")
+	if err == nil {
+		t.Fatal("Start() with non-default grant and no owner succeeded, want error")
+	}
+	agentErr, ok := err.(*domain.AgentError)
+	if !ok || agentErr.Code != domain.ErrSecurity {
+		t.Fatalf("Start() error = %v, want security error", err)
+	}
+}
+
+// TestManagerRevokeSessionRevokesOnlyNonDefaultGrants pins mode-switch and
+// close revocation: elevated sessions owned by the target session are killed
+// and forgotten, while default-sandbox sessions and other sessions survive.
+func TestManagerRevokeSessionRevokesOnlyNonDefaultGrants(t *testing.T) {
+	python := ensurePython3(t)
+	validator, root := newValidator(t)
+	manager := newManager(t, validator)
+	execTool := newExecSessionTool(t, validator, manager)
+
+	script := writeScript(t, root, "sleep.py", []string{
+		"import time",
+		"print('ready', flush=True)",
+		"time.sleep(3600)",
+	})
+	spec := process.CommandSpec{
+		Program: python,
+		Args:    []string{script},
+		Cwd:     root,
+	}
+	ctxA := sessionContext(t, "sess_revoke_a")
+	ctxB := sessionContext(t, "sess_revoke_b")
+
+	defaultA, err := manager.Start(ctxA, spec, process.Grant{}, python+" "+script)
+	if err != nil {
+		t.Fatalf("start default session: %v", err)
+	}
+	elevatedA, err := manager.Start(ctxA, spec, process.Grant{Unsandboxed: true}, python+" "+script)
+	if err != nil {
+		t.Fatalf("start elevated session: %v", err)
+	}
+	elevatedB, err := manager.Start(ctxB, spec, process.Grant{NetworkFull: true}, python+" "+script)
+	if err != nil {
+		t.Fatalf("start other-session elevated session: %v", err)
+	}
+
+	manager.RevokeSession("sess_revoke_a")
+
+	if elevatedA.session.Running() {
+		t.Fatal("elevated session still running after RevokeSession")
+	}
+	if _, ok := manager.Get(elevatedA.id); ok {
+		t.Fatal("elevated session still registered after RevokeSession")
+	}
+	if !defaultA.session.Running() {
+		t.Fatal("default-sandbox session was stopped by RevokeSession")
+	}
+	if _, ok := manager.Get(defaultA.id); !ok {
+		t.Fatal("default-sandbox session disappeared after RevokeSession")
+	}
+	if !elevatedB.session.Running() {
+		t.Fatal("another session's elevated session was stopped by RevokeSession")
+	}
+
+	pollPrepared := prepareCall(t, execTool, "exec_session", sessionArgs{
+		Action:    actionPoll,
+		SessionID: elevatedA.id,
+	})
+	result := execTool.Execute(ctxA, pollPrepared)
+	if result.Status != domain.ToolStatusError || result.Error == nil || result.Error.Code != string(domain.ErrInvalidInput) {
+		t.Fatalf("poll after revoke = %+v, want unknown session error", result)
+	}
+}
+
+func sessionContext(t *testing.T, sessionID string) context.Context {
+	t.Helper()
+	return process.ContextWithSessionEnv(t.Context(), process.LoomSessionEnv("test", sessionID))
+}
+
 func decodeSuccess(t *testing.T, result domain.ToolResult) sessionOutput {
 	t.Helper()
 	if result.Status != domain.ToolStatusSuccess {

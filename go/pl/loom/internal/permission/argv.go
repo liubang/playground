@@ -15,15 +15,13 @@
 // Authors: liubang (it.liubang@gmail.com)
 // Created: 2026/08/23
 
-// argv-level helpers shared by package binding and memory derivation:
-// exact-token prefix matching, trusted-directory basename normalization,
-// and the categorical prefix a call may be remembered by.
+// argv-level helpers shared by package binding and command derivation:
+// exact-token prefix matching and trusted-directory basename normalization.
 package permission
 
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 )
 
@@ -119,26 +117,13 @@ func argvBindsPrefix(argv, prefix []string) bool {
 	return false
 }
 
-// --- categorical memory prefix derivation ---
-
-// subcommandToken matches simple subcommand words (test, run, vet) used
-// to widen a binding from ["go"] to ["go", "test"] without allowing
-// arbitrary scripting.
-var subcommandToken = regexp.MustCompile(`^[a-z][a-z0-9_+-]*$`)
-
-// neverPersistPrograms must never start a categorical memory: they
-// compose or destroy arbitrarily and do not deserve a standing approval.
+// neverPersistPrograms are programs destructive at any target, used by
+// indirect executors (find -exec/xargs) to keep the destructive
+// consequence when the payload names one of them.
 var neverPersistPrograms = map[string]struct{}{
 	"rm": {}, "rmdir": {}, "unlink": {}, "sudo": {}, "su": {}, "doas": {},
 	"dd": {}, "mkfs": {}, "shred": {}, "fdisk": {}, "diskutil": {},
 	"newfs_hfs": {}, "hdiutil": {},
-}
-
-// interpreterPrograms are memory-eligible ONLY when invoking a script
-// file (node scripts/lx.js) or a harmless informational flag, never for
-// inline evaluation or REPL/stdin.
-var interpreterPrograms = map[string]struct{}{
-	"python": {}, "python3": {}, "node": {}, "ruby": {}, "perl": {},
 }
 
 // scriptFileToken reports whether arg looks like a script path rather
@@ -153,119 +138,4 @@ func scriptFileToken(arg string) bool {
 		}
 	}
 	return false
-}
-
-// subcommandedPrograms are known subcommand-style tools for which the
-// first positional argument is a categorical subcommand worth including
-// (["go", "test"] instead of the too-broad ["go"]).
-var subcommandedPrograms = map[string]struct{}{
-	"go": {}, "npm": {}, "npx": {}, "pnpm": {}, "yarn": {}, "cargo": {},
-	"git": {}, "bazel": {}, "docker": {}, "kubectl": {}, "helm": {}, "gh": {},
-	"golangci-lint": {}, "ruff": {}, "eslint": {}, "tsc": {},
-}
-
-// DeriveMemoryPrefixes computes the categorical prefixes an exec call
-// may be remembered by: one prefix for a plain argv, one PER STEP for a
-// composed shell command. Derivable only when the plan is fully static
-// and every step is individually derivable. ok=false means the call may
-// only ever be remembered by its exact argv (indicated shapes) or not
-// at all.
-func DeriveMemoryPrefixes(d Derivation) ([][]string, bool) {
-	if len(d.Plan.Steps) == 0 || !d.StaticPlan {
-		return nil, false
-	}
-	var prefixes [][]string
-	for i, argv := range d.Argvs {
-		// A step that executes content not present in its argv (a
-		// container image, a runtime-downloaded package, a cluster
-		// payload, stdin-fed program text) must never be remembered
-		// categorically: the prefix would bless every future payload.
-		// StepEffects align with Argvs index-by-index on a static plan.
-		if i < len(d.StepEffects) && d.StepEffects[i].OpaquePayload {
-			return nil, false
-		}
-		prefix, ok := deriveArgvPrefix(argv)
-		if !ok {
-			return nil, false
-		}
-		duplicate := false
-		for _, existing := range prefixes {
-			if stringSliceEqual(existing, prefix) {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
-			prefixes = append(prefixes, prefix)
-		}
-	}
-	if len(prefixes) == 0 {
-		return nil, false
-	}
-	return prefixes, true
-}
-
-// deriveArgvPrefix computes the categorical prefix for one argv:
-// [program] plus the first subcommand-like positional argument.
-func deriveArgvPrefix(argv []string) ([]string, bool) {
-	if len(argv) == 0 {
-		return nil, false
-	}
-	program := argv[0]
-	base := programBase(program)
-	if _, banned := neverPersistPrograms[base]; banned {
-		return nil, false
-	}
-	if _, shell := stdinExecPrograms[base]; shell {
-		return nil, false // shells and interpreters-by-stdin
-	}
-	if _, interp := interpreterPrograms[base]; interp {
-		if len(argv) < 2 {
-			return nil, false
-		}
-		if strings.HasPrefix(argv[1], "-") {
-			if _, harmless := informationalInterpreterFlags[argv[1]]; harmless {
-				return []string{program, argv[1]}, true
-			}
-			return nil, false
-		}
-		if !scriptFileToken(argv[1]) {
-			return nil, false
-		}
-		return []string{program, argv[1]}, true
-	}
-	prefix := []string{program}
-	if _, subcommanded := subcommandedPrograms[base]; !subcommanded {
-		return prefix, true
-	}
-	rest := argv[1:]
-	if base == "git" {
-		// git's global options (-C/-c/--git-dir/...) must be stripped
-		// before the subcommand is visible; the shared parser answers.
-		sub, gitRest, ok := splitGitGlobalOpts(rest)
-		if !ok {
-			return nil, false
-		}
-		if subcommandToken.MatchString(sub) {
-			prefix = append(prefix, sub)
-		}
-		_ = gitRest
-		return prefix, true
-	}
-	if len(rest) > 0 && strings.HasPrefix(rest[0], "-") {
-		// Global options we cannot model: refuse the memory rather
-		// than degrading to the bare program name — [git]-shaped
-		// prefixes are far too wide to stand as user intent.
-		return nil, false
-	}
-	for _, arg := range rest {
-		if strings.HasPrefix(arg, "-") {
-			break
-		}
-		if subcommandToken.MatchString(arg) {
-			prefix = append(prefix, arg)
-		}
-		break
-	}
-	return prefix, true
 }

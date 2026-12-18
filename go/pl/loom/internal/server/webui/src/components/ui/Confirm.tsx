@@ -1,7 +1,7 @@
 // Confirm.tsx — Confirmation dialog (replaces the native confirm).
 // confirmDialog({title, body, okLabel}) → Promise<boolean>
-// Every call site is a destructive or costly operation (delete session/workspace/skill, unshare,
-// install rule packs, discard unsaved changes), so focus defaults to Cancel: Esc / clicking the overlay /
+// Destructive or sensitive actions (delete, unshare, enable Full access, discard changes)
+// default to Cancel: Esc / clicking the overlay /
 // Enter (while the cancel button is focused) = cancel; confirming requires an explicit click or Tab — so that a
 // single Enter does not run an irreversible action while the dialog overlays a focused input. <ConfirmHost /> lives at the App root.
 

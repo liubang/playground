@@ -254,9 +254,10 @@ func TestClassifyConfigChanges(t *testing.T) {
 		mutate              func(c *config.ResolvedConfig)
 		wantI, wantN, wantR string
 	}{
-		{"approval mode", func(c *config.ResolvedConfig) { c.Approval.Mode = permission.ModeNever }, "approval.mode", "", ""},
-		{"approval trust user urls", func(c *config.ResolvedConfig) { c.Approval.TrustUserURLs = !c.Approval.TrustUserURLs }, "approval.trust_user_urls", "", ""},
-		{"rules", func(c *config.ResolvedConfig) { c.Rules.Builtin = true }, "rules", "", ""},
+		{"approval mode", func(c *config.ResolvedConfig) { c.Approval.Mode = permission.ModeAutoReview }, "", "approval", ""},
+		{"approval review model", func(c *config.ResolvedConfig) {
+			c.Approval.ReviewModel = new(config.ProviderModelRef{Provider: "test", Model: "model-a"})
+		}, "", "approval", ""},
 		{"prompt", func(c *config.ResolvedConfig) { c.Prompt.Extra = "x" }, "prompt", "", ""},
 		{"mcp", func(c *config.ResolvedConfig) {
 			c.MCP.Servers = map[string]config.MCPServer{"s": {Command: "x"}}
@@ -304,9 +305,8 @@ func TestClassifyConfigChanges(t *testing.T) {
 	}
 }
 
-// TestApplyConfigHotSwap verifies the swap itself and the policy rebuild:
-// after ApplyConfig the runtime reads the new resolved config and the
-// workspace's approval mode without a restart.
+// TestApplyConfigHotSwap verifies that the default approval mode and turn
+// limits can change without a restart.
 func TestApplyConfigHotSwap(t *testing.T) {
 	ctx := context.Background()
 	store, err := session.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "sessions.db"))
@@ -321,11 +321,11 @@ func TestApplyConfigHotSwap(t *testing.T) {
 	t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
 
 	next := *b.Resolved()
-	next.Approval.Mode = permission.ModeDangerOnly
+	next.Approval.Mode = permission.ModeAutoReview
 	next.Limits.MaxTokens = 4242
 	report := svc.ApplyConfig(ctx, &next)
 
-	if !slices.Contains(report.Immediate, "approval.mode") || !slices.Contains(report.NextTurn, "limits") {
+	if !slices.Contains(report.NextTurn, "approval") || !slices.Contains(report.NextTurn, "limits") {
 		t.Fatalf("report = %+v", report)
 	}
 	if got := svc.proc.Resolved(); got != &next {
@@ -334,97 +334,8 @@ func TestApplyConfigHotSwap(t *testing.T) {
 	if got := svc.proc.Resolved().Limits.MaxTokens; got != 4242 {
 		t.Fatalf("Limits.MaxTokens = %d, want 4242", got)
 	}
-	if b.approvalMode != permission.ModeDangerOnly {
-		t.Fatalf("approvalMode = %q, want danger-only", b.approvalMode)
-	}
-}
-
-// TestRulePackHotReload is the end-to-end proof that enabling a rule pack
-// from the WebUI takes effect WITHOUT a restart: InstallRulePack writes
-// pack-<id>.json and reloads every assembled workspace's policy, so the
-// very next policy evaluation sees the unsandboxed grant. Uninstall
-// reverts it immediately.
-func TestRulePackHotReload(t *testing.T) {
-	ctx := context.Background()
-	store, err := session.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "sessions.db"))
-	if err != nil {
-		t.Fatalf("OpenSQLiteStore: %v", err)
-	}
-	t.Cleanup(func() { store.Close() })
-
-	// Build a resolved config with rules enabled and a writable rules dir.
-	// ResolvedStorage.RulesDir() == BaseDir/rules, and InstallRulePack
-	// writes through SessionServiceConfig.RulesDir — point both at the
-	// same directory so ReloadPolicy sees the installed pack file.
-	baseDir := t.TempDir()
-	rulesDir := filepath.Join(baseDir, "rules")
-	base := testResolvedConfig(fakes.NewFakeModel())
-	base.Rules = config.ResolvedRules{Enabled: true, Builtin: true}
-	base.Storage = config.ResolvedStorage{BaseDir: baseDir}
-	base.Approval = config.ResolvedApproval{Mode: permission.ModeDangerOnly, TrustUserURLs: true}
-
-	proc := &ProcessRuntime{Current: base.Default, Store: store, Logger: slog.Default()}
-	proc.SwapResolved(base)
-	// Mirror NewBootstrap's policy wiring (bootstrap.go:434-436): a test
-	// Bootstrap assembled by testBootstrap lacks permissionPolicy, which
-	// ReloadPolicy treats as "no policy loaded" and skips — the exact gap
-	// this test guards.
-	packages := permission.NewPackageSet()
-	permission.AttachPackages(ctx, packages, t.TempDir(), rulesDir, permission.PackageLoadOptions{Enabled: true, Builtin: true}, slog.Default())
-	policy := permission.Policy{
-		Packages:   packages,
-		Mode:       permission.ModeDangerOnly,
-		UserIntent: true,
-	}
-	b := &Bootstrap{
-		ProcessRuntime:   proc,
-		Registry:         agent.NewToolRegistry(),
-		SteerCell:        agent.NewSteerCell(),
-		WorkspaceRoot:    t.TempDir(),
-		Policy:           wirePolicy(policy),
-		permissionPolicy: &policy,
-		approvalMode:     permission.ModeDangerOnly,
-	}
-	broker := runtimeevent.NewBroker(runtimeevent.WithDurableQueue(64))
-	t.Cleanup(broker.Close)
-	svc := NewSingletonWorkspaceService(b, broker, SessionServiceConfig{RulesDir: rulesDir})
-	t.Cleanup(func() { _ = svc.Shutdown(ctx) })
-
-	// Before install: go mod download has no rule (baseline).
-	ev := b.Policy.Evaluate(domain.PreparedCall{
-		Call: domain.ToolCall{Name: "run_cmd", Arguments: json.RawMessage(`{"command":"go mod download x"}`)},
-		Risk: domain.R2,
-	})
-	if ev.Source == permission.SourceRule {
-		t.Fatalf("before install: verdict = %s from %s, want no rule", ev.Decision, ev.Source)
-	}
-
-	// Install go-toolchain: policy must see it immediately.
-	info, err := svc.InstallRulePack(ctx, "go-toolchain")
-	if err != nil {
-		t.Fatalf("InstallRulePack: %v", err)
-	}
-	if !info.Installed {
-		t.Fatalf("install info = %+v", info)
-	}
-	ev = b.Policy.Evaluate(domain.PreparedCall{
-		Call: domain.ToolCall{Name: "run_cmd", Arguments: json.RawMessage(`{"command":"go mod download x"}`)},
-		Risk: domain.R2,
-	})
-	if ev.Source != permission.SourceRule || ev.Decision != domain.DecisionAllow || !ev.Grant.Unsandboxed {
-		t.Fatalf("after install: verdict = %s (%s) grant=%+v, want rule allow + unsandboxed", ev.Decision, ev.Source, ev.Grant)
-	}
-
-	// Uninstall: policy reverts immediately.
-	if err := svc.UninstallRulePack(ctx, "go-toolchain"); err != nil {
-		t.Fatalf("UninstallRulePack: %v", err)
-	}
-	ev = b.Policy.Evaluate(domain.PreparedCall{
-		Call: domain.ToolCall{Name: "run_cmd", Arguments: json.RawMessage(`{"command":"go mod download x"}`)},
-		Risk: domain.R2,
-	})
-	if ev.Source == permission.SourceRule {
-		t.Fatalf("after uninstall: verdict = %s from %s, want no rule", ev.Decision, ev.Source)
+	if got := defaultApprovalMode(b.Resolved()); got != permission.ModeAutoReview {
+		t.Fatalf("default approval mode = %q, want auto-review", got)
 	}
 }
 

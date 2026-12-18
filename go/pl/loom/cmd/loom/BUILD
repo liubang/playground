@@ -26,7 +26,6 @@ go_library(
         "chat.go",
         "main.go",
         "offline.go",
-        "rules.go",
         "serve.go",
     ],
     importpath = "github.com/liubang/playground/go/pl/loom/cmd/loom",
@@ -46,7 +45,7 @@ go_library(
         "//go/pl/loom/internal/session:session_lib",
         "//go/pl/loom/internal/ui",
         "//go/pl/loom/internal/version",
-        "//go/pl/loom/internal/workspace:workspace_lib",
+        "@org_golang_x_term//:term",
     ],
 )
 
@@ -76,7 +75,9 @@ go_test(
     srcs = ["main_test.go"],
     embed = [":loom_lib"],
     deps = [
+        "//go/pl/loom/internal/app",
         "//go/pl/loom/internal/artifact:artifact_lib",
         "//go/pl/loom/internal/config:config_lib",
+        "//go/pl/loom/internal/permission:permission_lib",
     ],
 )

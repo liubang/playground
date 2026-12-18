@@ -206,7 +206,6 @@ for (const kind of [
   'approval',
   'question',
   'notice',
-  'resolved',
   'fatal',
   'interrupted',
   'compact',
@@ -298,7 +297,10 @@ const exclusions = [
   ['artifact', { completion: { status: 'success', artifacts: [{ id: 'artifact' }] } }],
   ['diff', { diff: '+new' }],
   ['empty actual diff', { diff: '' }],
-  ['approval diff suppression', { diffSuppressed: true }],
+  [
+    'inline approval receipt',
+    { approvals: [{ kind: 'resolved', approvalId: 'review', decision: 'allow' }] },
+  ],
 ]
 for (const [label, patch] of exclusions) {
   test(`exclusion is a visible boundary: ${label}`, () => {
@@ -637,11 +639,14 @@ test('single process member gets disclosure; pure QA does not', () => {
   assert.equal(processProjection([owned(block('user')), finalBody()]).length, 2)
 })
 
-test('complete process folds lifecycle, rich tools and nonfinal media; warnings and review stay visible', () => {
+test('complete process folds tool receipts and nonfinal media while preserving warnings and deliveries', () => {
+  const approvals = [
+    { kind: 'resolved', approvalId: 'auto', decision: 'allow', reason: 'Within scope' },
+    { kind: 'resolved', approvalId: 'human', decision: 'deny' },
+  ]
   const process = [
-    owned(tool('a')),
+    owned(tool('a', { approvals })),
     owned({ ...block('notice'), text: 'info' }),
-    owned({ ...block('resolved'), ok: true }),
     owned(block('compact')),
     owned({ ...block('image'), data: 'image', sourceBodyComplete: true }),
     owned({ ...block('artifact'), artifact: { id: 'art', size: 1 }, sourceBodyComplete: true }),
@@ -654,7 +659,6 @@ test('complete process folds lifecycle, rich tools and nonfinal media; warnings 
   const input = [
     ...process,
     owned({ ...block('notice', 'warning'), text: 'warning', warn: true }),
-    owned({ ...block('resolved', 'denied'), ok: false }),
     finalBody(),
     owned({ ...block('turn_summary'), changes: [] }),
   ]
@@ -665,7 +669,6 @@ test('complete process folds lifecycle, rich tools and nonfinal media; warnings 
     [
       'process:r',
       'warning',
-      'denied',
       'final',
       'image',
       'artifact',
@@ -676,6 +679,7 @@ test('complete process folds lifecycle, rich tools and nonfinal media; warnings 
     ],
   )
   assert.deepEqual(items[0].members, process)
+  assert.equal(items[0].members[0].approvals, approvals)
   assert.ok(!items.some((i) => i.kind === 'block' && i.block.kind === 'tool'))
   for (const item of items.filter((i) => i.kind === 'delivery-tool'))
     assert.equal(
@@ -691,6 +695,33 @@ test('complete process folds lifecycle, rich tools and nonfinal media; warnings 
   expanded
     .filter((i) => i.kind === 'block')
     .forEach((item, i) => assert.equal(item.block, input[i]))
+})
+
+test('a pending review pins its process open and a receipt releases the override', () => {
+  const pending = {
+    kind: 'pending',
+    payload: { approval_id: 'review', call_id: 'call-a', args_hash: 'hash' },
+  }
+  const step = owned(tool('a', { approvals: [pending] }))
+  const input = [step, finalBody()]
+  const live = processProjection(input, { activeRunIds: new Set(['r']) })
+  assertRefs(live, input)
+  const restored = processProjection(input)
+  assert.equal(restored[0].kind, 'process-head')
+  assert.equal(restored[0].hidden, false)
+  assert.equal(restored[0].awaitingApproval, true)
+  assert.equal(restored[1].block, step)
+
+  const done = processProjection([
+    { ...step, approvals: [{ kind: 'resolved', approvalId: 'review', decision: 'deny' }] },
+    finalBody(),
+  ])
+  assert.equal(done[0].hidden, true)
+  assert.equal(done[0].awaitingApproval, false)
+  assert.deepEqual(
+    done.map((item) => item.id),
+    ['process:r', 'final'],
+  )
 })
 
 test('unowned process is never guessed; final refs and failures never cross runs', () => {
@@ -918,14 +949,14 @@ const controllerTest = (name, fn) =>
     t.after(() => {
       globalThis.requestAnimationFrame = previousRAF
     })
-    const controller = new TranscriptController({
-      resolveApproval: async () => {},
+    const io = {
+      resolveApproval: async () => ({ resolved: true }),
       answerQuestion: async () => {},
       onError: (error) => {
         throw error
       },
-    })
-    fn(controller)
+    }
+    return fn(new TranscriptController(io), t, io)
   })
 const completedEvent = (message_id = 'M', text = 'Canonical final', request_id) => ({
   kind: 'model.response_completed',
@@ -2204,6 +2235,493 @@ function webController(t) {
     controller.transcript.store.get().blocks.flatMap((b) => b.queuedPromptId || [])
   return { controller, attached, resync, flush, queuedIds }
 }
+
+function permissionController(t) {
+  const fixture = webController(t)
+  const { controller } = fixture
+  controller.store.set({ view: 'app' })
+  t.mock.method(controller.api, 'snapshot', async () => ({ state: 'idle' }))
+  const request = { mode: 'request-approval', full_access_allowed: true }
+  const automatic = { mode: 'auto-review', full_access_allowed: false }
+  const get = t.mock.method(controller.api, 'getSessionApprovalMode', async (id) =>
+    id === 'a' ? request : automatic,
+  )
+  const mode = () => controller.store.get().sessionApprovalMode
+  return { ...fixture, get, mode, request, automatic }
+}
+
+test('session permissions reject delayed GETs across navigation and POST', async (t) => {
+  const { controller, get, mode, request, automatic } = permissionController(t)
+  const old = Promise.withResolvers()
+  get.mock.mockImplementationOnce(() => old.promise)
+  await controller.openSession('a')
+  assert.equal(mode(), null)
+  await controller.openSession('b')
+  assert.deepEqual(mode(), automatic)
+  await controller.openSession('a')
+  assert.deepEqual(mode(), request)
+  old.resolve(automatic)
+  await old.promise
+  assert.deepEqual(mode(), request)
+
+  const beforePost = Promise.withResolvers()
+  get.mock.mockImplementationOnce(() => beforePost.promise)
+  const refreshing = controller.refreshApprovalMode()
+  const post = t.mock.method(controller.api, 'setSessionApprovalMode', async () => automatic)
+  await controller.pickApprovalMode('a', 'auto-review')
+  beforePost.resolve(request)
+  await refreshing
+  assert.deepEqual(post.mock.calls[0].arguments, ['a', 'auto-review', false])
+  assert.deepEqual(mode(), automatic)
+})
+
+test('full access requires confirmation for the same session and respects its policy', async (t) => {
+  const { controller, get, mode, request, automatic } = permissionController(t)
+  const full = { mode: 'full-access', full_access_allowed: true }
+  const post = t.mock.method(controller.api, 'setSessionApprovalMode', async () => full)
+  const confirm = t.mock.fn(async () => true)
+  await controller.pickApprovalMode('a', 'full-access', confirm) // draft has no target
+  await controller.openSession('b')
+  await controller.pickApprovalMode('b', 'full-access', confirm) // disallowed by the backend
+  assert.equal(confirm.mock.callCount(), 0)
+  assert.equal(post.mock.callCount(), 0)
+
+  await controller.openSession('a')
+  await controller.pickApprovalMode('a', 'full-access')
+  await controller.pickApprovalMode('a', 'full-access', async () => false)
+  assert.equal(post.mock.callCount(), 0)
+  const confirmation = Promise.withResolvers()
+  const abandoned = controller.pickApprovalMode('a', 'full-access', () => confirmation.promise)
+  await controller.openSession('b')
+  await controller.openSession('a')
+  confirmation.resolve(true)
+  await abandoned
+  assert.equal(post.mock.callCount(), 0)
+  assert.deepEqual(mode(), request)
+
+  const write = Promise.withResolvers()
+  post.mock.mockImplementationOnce(() => write.promise)
+  const applying = controller.pickApprovalMode('a', 'full-access', confirm)
+  await Promise.resolve() // confirmation completed; POST is in flight
+  assert.deepEqual(post.mock.calls[0].arguments, ['a', 'full-access', true])
+  await controller.openSession('b')
+  write.resolve(full)
+  await applying
+  assert.deepEqual(mode(), automatic)
+
+  await controller.openSession('a')
+  controller.store.set({ sessionState: 'running' })
+  const confirmedBefore = confirm.mock.callCount()
+  await controller.pickApprovalMode('a', 'full-access', confirm)
+  assert.equal(confirm.mock.callCount(), confirmedBefore)
+  assert.equal(post.mock.callCount(), 1)
+  controller.store.set({ sessionState: 'idle' })
+  const refetch = Promise.withResolvers()
+  get.mock.mockImplementationOnce(() => refetch.promise)
+  post.mock.mockImplementationOnce(async () => {
+    throw new Error('Isolation is now required')
+  })
+  await controller.pickApprovalMode('a', 'full-access', confirm)
+  assert.equal(mode(), null, 'a failed POST cannot be treated as successful')
+  const send = t.mock.method(controller.api, 'submitPrompt', async () => ({}))
+  await controller.submitPrompt('not under an unverified mode')
+  assert.equal(send.mock.callCount(), 0)
+  const restricted = { ...request, full_access_allowed: false }
+  refetch.resolve(restricted)
+  await refetch.promise
+  assert.deepEqual(mode(), restricted)
+})
+
+test('a draft prompt cannot be delivered to a session opened during creation', async (t) => {
+  const { controller } = permissionController(t)
+  const creating = Promise.withResolvers()
+  t.mock.method(controller.api, 'createSession', () => creating.promise)
+  const send = t.mock.method(controller.api, 'submitPrompt', async () => ({}))
+  const sending = controller.submitPrompt('draft')
+  await controller.openSession('b')
+  creating.resolve({ session_id: 'new' })
+  await sending
+  assert.equal(controller.store.get().sessionId, 'b')
+  assert.equal(send.mock.callCount(), 0)
+  assert.equal(controller.store.get().sessionApprovalMode.mode, 'auto-review')
+})
+
+test('the first draft prompt goes to the newly created session under its default permissions', async (t) => {
+  const { controller, mode, request } = permissionController(t)
+  t.mock.method(controller.api, 'createSession', async () => ({ session_id: 'a' }))
+  const change = t.mock.method(controller.api, 'setSessionApprovalMode', async () => request)
+  const send = t.mock.method(controller.api, 'submitPrompt', async () => ({}))
+  await controller.submitPrompt('draft')
+  assert.equal(controller.store.get().sessionId, 'a')
+  assert.deepEqual(mode(), request)
+  assert.equal(change.mock.callCount(), 0)
+  assert.equal(send.mock.calls[0].arguments[0], 'a')
+})
+
+test('live reviews stay in their tool step; automatic reviews never settle a human waiter', async (t) => {
+  const { controller, flush } = permissionController(t)
+  await controller.openSession('b') // auto-review; human-only requests still arrive
+  const emit = (kind, payload, run_id = 'run') => {
+    controller.onRuntimeEvent({ session_id: 'b', run_id, kind, payload })
+    flush()
+  }
+  const transcript = controller.transcript
+  const blocks = () => transcript.store.get().blocks
+  const step = (callId) => blocks().find((b) => b.kind === 'tool' && b.callId === callId)
+  const approval = { approval_id: 'human', call_id: 'call', args_hash: 'hash' }
+  const resolved = { approval_id: 'human', call_id: 'call', decision: 'deny' }
+  const auto = {
+    approval_id: 'auto',
+    call_id: 'auto-call',
+    decision: 'allow',
+    reviewer: 'auto_review',
+    reason: '  Within the workspace.  ',
+  }
+
+  emit('turn.started', { prompt: 'working' }, '')
+  emit('tool.prepared', { call_id: 'auto-call', tool_name: 'read_file' })
+  emit('tool.prepared', { call_id: 'call', tool_name: 'write', diff: '+hello' })
+  const toolId = step('call').id
+  transcript.setFollowing(false)
+  emit('approval.resolved', auto)
+  const afterAuto = blocks()
+  emit('approval.resolved', auto)
+  assert.equal(blocks(), afterAuto)
+  assert.deepEqual(step('auto-call').approvals, [
+    {
+      kind: 'resolved',
+      approvalId: 'auto',
+      decision: 'allow',
+      reviewer: 'auto_review',
+      actor: undefined,
+      reason: 'Within the workspace.',
+    },
+  ])
+  assert.equal(controller.store.get().sessionState, 'running')
+  assert.equal(transcript.store.get().following, false)
+
+  emit('approval.requested', approval)
+  const [pending] = step('call').approvals
+  assert.deepEqual(pending, { kind: 'pending', payload: approval })
+  assert.equal(controller.store.get().sessionState, 'awaiting_approval')
+  emit('approval.resolved', auto)
+  emit('approval.resolved', { ...resolved, reviewer: 'auto_review' }) // overlapping ID
+  emit('approval.resolved', { ...resolved, reviewer: 'human' }, 'other-run')
+  emit('approval.resolved', { ...resolved, call_id: 'auto-call', reviewer: 'human' })
+  assert.equal(step('call').approvals[0], pending)
+  assert.equal(step('call').approvals[1].reviewer, 'auto_review')
+  assert.equal(controller.store.get().sessionState, 'awaiting_approval')
+
+  const response = Promise.withResolvers()
+  const post = t.mock.method(controller.api, 'resolveApproval', () => response.promise)
+  const submission = transcript.resolveApproval('human', 'deny')
+  assert.equal(step('call').approvals[0].resolving, true)
+  await transcript.resolveApproval('human', 'allow')
+  assert.equal(post.mock.callCount(), 1)
+  assert.deepEqual(post.mock.calls[0].arguments, [
+    'b',
+    'human',
+    { callId: 'call', argsHash: 'hash', decision: 'deny' },
+  ])
+  response.resolve({ resolved: true })
+  await submission
+  assert.equal(step('call').approvals[0].actor, 'you')
+
+  const result = { ...resolved, reviewer: 'human', actor: 'desktop', reason: '  Not requested  ' }
+  emit('approval.resolved', result)
+  assert.equal(controller.store.get().sessionState, 'running')
+  assert.equal(step('call').id, toolId)
+  assert.equal(step('call').diff, '+hello')
+  assert.deepEqual(step('call').approvals[0], {
+    kind: 'resolved',
+    approvalId: 'human',
+    decision: 'deny',
+    reviewer: 'human',
+    actor: 'desktop',
+    reason: 'Not requested',
+  })
+  emit('approval.requested', approval) // replay must not recreate a waiter
+  assert.equal(transcript.hasPendingApprovals, false)
+  assert.ok(blocks().every((b) => b.kind !== 'approval' && b.kind !== 'resolved'))
+  assert.equal(blocks().filter((b) => b.kind === 'thinking').length, 1)
+})
+
+const approvalToolMessage = (run_id, target) => ({
+  id: `message-${run_id}`,
+  role: 'assistant',
+  status: 'final',
+  metadata: { run_id },
+  parts: [
+    { kind: 'tool_call', tool_call: { id: 'call', name: 'write', arguments: { path: target } } },
+  ],
+})
+
+controllerTest(
+  'snapshot and live replays isolate approvals when runs reuse a provider call ID',
+  (c) => {
+    const pending = { approval_id: 'current', call_id: 'call', args_hash: 'current-hash' }
+    const history = { approval_id: 'past', call_id: 'call', decision: 'allow', run_id: 'past' }
+    const snap = freezeDeep({
+      state: 'awaiting_approval',
+      run_id: 'current',
+      messages: [
+        approvalToolMessage('past', 'past.txt'),
+        approvalToolMessage('current', 'current.txt'),
+      ],
+      pending_requests: [{ kind: 'approval', approval: pending }],
+      approval_results: [
+        history,
+        history,
+        { ...history, approval_id: 'ambiguous', run_id: undefined },
+      ],
+    })
+    const blocks = () => c.store.get().blocks
+    const tools = () => blocks().filter((b) => b.kind === 'tool')
+    c.applySnapshot(snap)
+    assert.deepEqual(
+      tools().map((b) => b.approvals.map((a) => a.kind)),
+      [['resolved'], ['pending']],
+    )
+    assert.equal(tools()[0].approvals[0].approvalId, 'past')
+    assert.deepEqual(tools()[1].approvals[0].payload, pending)
+
+    const before = blocks()
+    const decision = { approval_id: 'current', call_id: 'call', decision: 'deny' }
+    assert.equal(
+      c.handleEvent({ kind: 'approval.resolved', run_id: 'past', payload: decision }),
+      false,
+    )
+    assert.equal(blocks(), before)
+    assert.equal(
+      c.handleEvent({ kind: 'approval.resolved', run_id: 'past', payload: history }),
+      false,
+    )
+    assert.equal(blocks(), before, 'replaying a receipt with no optional metadata is a no-op')
+    const result = { ...decision, actor: 'web', reason: 'Not needed' }
+    c.handleEvent({ kind: 'approval.resolved', run_id: 'current', payload: result })
+    assert.equal(tools()[0], before[0])
+    assert.equal(tools()[1].id, before[1].id)
+    assert.equal(tools()[1].approvals[0].reason, 'Not needed')
+    assert.equal(c.hasPendingApprovals, false)
+
+    // A resync can project overlapping durable results and waiters. The result
+    // wins, and a replayed tool preparation and decision do not add duplicates.
+    c.applySnapshot(
+      {
+        ...snap,
+        state: 'running',
+        approval_results: [...snap.approval_results, { ...result, run_id: 'current' }],
+      },
+      { preserveScroll: true },
+    )
+    c.handleEvent({
+      kind: 'tool.prepared',
+      run_id: 'current',
+      payload: { call_id: 'call', tool_name: 'write' },
+    })
+    c.handleEvent({ kind: 'approval.resolved', run_id: 'current', payload: result })
+    c.handleEvent({
+      kind: 'tool.completed',
+      run_id: 'current',
+      payload: { call_id: 'call', status: 'error' },
+    })
+    assert.equal(tools().length, 2)
+    assert.deepEqual(
+      tools().map((b) => b.approvals.map((a) => a.approvalId)),
+      [['past'], ['current']],
+    )
+    assert.equal(tools()[0].completion, undefined)
+    assert.equal(tools()[1].completion.status, 'error')
+    assert.ok(blocks().every((b) => b.kind !== 'approval' && b.kind !== 'resolved'))
+  },
+)
+
+controllerTest(
+  'unmatched waiters stay actionable, and join only the matching tool when it arrives',
+  async (c, t, io) => {
+    const pending = { approval_id: 'request', call_id: 'call', args_hash: 'hash' }
+    const emit = (kind, payload, run_id = 'next') => c.handleEvent({ kind, payload, run_id })
+    const blocks = () => c.store.get().blocks
+    c.applySnapshot({
+      state: 'awaiting_approval',
+      run_id: 'next',
+      messages: [approvalToolMessage('previous', 'different.txt')],
+      pending_requests: [{ kind: 'approval', approval: pending }],
+    })
+    assert.equal(blocks()[0].approvals, undefined)
+    assert.deepEqual(blocks()[1].approval.payload, pending)
+
+    const missing = { approval_id: 'missing', call_id: 'no-tool', args_hash: 'other-hash' }
+    emit('approval.requested', missing)
+    const post = t.mock.method(io, 'resolveApproval', async () => ({ resolved: true }))
+    await c.resolveApproval('missing', 'deny')
+    assert.deepEqual(post.mock.calls[0].arguments, [missing, 'deny'])
+    assert.deepEqual(
+      blocks().map((b) => b.kind),
+      ['tool', 'approval'],
+    )
+
+    emit('tool.started', { call_id: 'call', tool_name: 'write' })
+    emit('tool.prepared', { call_id: 'call', tool_name: 'write', diff: '+context' })
+    assert.deepEqual(
+      blocks().map((b) => b.kind),
+      ['tool', 'tool'],
+    )
+    assert.equal(blocks()[0].approvals, undefined)
+    assert.equal(blocks()[1].diff, '+context')
+    assert.deepEqual(blocks()[1].approvals[0].payload, pending)
+
+    // The result arrives before its tool and an obsolete request overlaps it.
+    const receipt = { approval_id: 'early', call_id: 'later', decision: 'allow', reviewer: 'human' }
+    emit('approval.resolved', receipt)
+    emit('approval.requested', { ...receipt, args_hash: 'ignored' })
+    assert.equal(blocks().length, 2)
+    emit('tool.prepared', { call_id: 'later', tool_name: 'write' })
+    assert.equal(blocks()[2].approvals[0].kind, 'resolved')
+    assert.equal(blocks()[2].approvals[0].approvalId, 'early')
+  },
+)
+
+controllerTest(
+  'same-binding resync keeps the POST in flight; its error restores the inline waiter',
+  async (c, t, io) => {
+    const pending = { approval_id: 'request', call_id: 'call', args_hash: 'hash' }
+    const snap = {
+      state: 'awaiting_approval',
+      run_id: 'run',
+      messages: [approvalToolMessage('run', 'file.txt')],
+      pending_requests: [{ kind: 'approval', approval: pending }],
+    }
+    const approval = () => c.store.get().blocks.find((b) => b.kind === 'tool').approvals[0]
+    const response = Promise.withResolvers()
+    const onError = t.mock.method(io, 'onError', () => {})
+    const post = t.mock.method(io, 'resolveApproval', () => response.promise)
+    c.applySnapshot(snap)
+    const sending = c.resolveApproval('request', 'allow')
+    c.applySnapshot(snap, { preserveScroll: true })
+    assert.equal(approval().resolving, true)
+    await c.resolveApproval('request', 'deny')
+    assert.equal(post.mock.callCount(), 1)
+    const error = Object.assign(new Error('Stale approval'), { code: 'binding_mismatch' })
+    response.reject(error)
+    await sending
+    assert.equal(onError.mock.calls[0].arguments[0], error)
+    assert.equal(approval().resolving, undefined)
+    assert.deepEqual(approval().payload, pending)
+
+    const retry = Promise.withResolvers()
+    post.mock.mockImplementationOnce(() => retry.promise)
+    const resending = c.resolveApproval('request', 'allow')
+    c.handleEvent({
+      kind: 'approval.resolved',
+      run_id: 'run',
+      payload: { approval_id: 'request', call_id: 'call', decision: 'deny', actor: 'terminal' },
+    })
+    retry.reject(error)
+    await resending
+    assert.equal(approval().decision, 'deny')
+    assert.equal(approval().actor, 'terminal')
+    assert.equal(
+      onError.mock.callCount(),
+      1,
+      'a superseded POST cannot restore the waiter or show an error',
+    )
+  },
+)
+
+controllerTest(
+  'snapshot and live questions keep their own card, binding and answered/skipped notices',
+  async (c, t, io) => {
+    const question = { question_id: 'q', text: 'Which option?', options: [{ label: 'First' }] }
+    const answer = { selected: ['First'], custom_text: '', skipped: false }
+    const pending = { approval_id: 'review', call_id: 'call', args_hash: 'hash' }
+    c.applySnapshot({
+      state: 'awaiting_approval',
+      run_id: 'run',
+      messages: [approvalToolMessage('run', 'file.txt')],
+      pending_requests: [
+        { kind: 'question', question },
+        { kind: 'approval', approval: pending },
+      ],
+    })
+    const blocks = () => c.store.get().blocks
+    const [step, card] = blocks()
+    assert.equal(step.approvals[0].kind, 'pending')
+    assert.equal(card.kind, 'question')
+    assert.equal(card.payload, question)
+    c.handleEvent({
+      kind: 'approval.resolved',
+      run_id: 'run',
+      payload: { approval_id: 'review', decision: 'allow' },
+    })
+    assert.equal(blocks()[1], card)
+    assert.equal(blocks().length, 2)
+
+    const reply = Promise.withResolvers()
+    const post = t.mock.method(io, 'answerQuestion', () => reply.promise)
+    const sending = c.answerQuestion('q', answer, false)
+    assert.equal(blocks()[1].resolving, true)
+    assert.deepEqual(post.mock.calls[0].arguments, ['q', answer])
+    reply.resolve({})
+    await sending
+    assert.equal(blocks()[1].id, card.id)
+    assert.equal(blocks()[1].text, 'Question answered')
+
+    c.handleEvent({
+      kind: 'question.asked',
+      run_id: 'run',
+      payload: { ...question, question_id: 'q2' },
+    })
+    c.handleEvent({
+      kind: 'question.answered',
+      run_id: 'run',
+      payload: { question_id: 'q2', skipped: true },
+    })
+    assert.equal(blocks()[2].text, 'Question skipped')
+    assert.equal(blocks()[0].approvals[0].decision, 'allow')
+  },
+)
+
+controllerTest('a read-only history shows tool receipts without creating pending requests', (c) => {
+  const snap = {
+    ...processSnapshot(),
+    state: 'closed',
+    approval_results: [
+      {
+        approval_id: 'history',
+        call_id: 'call',
+        run_id: 'r',
+        reviewer: 'human',
+        decision: 'allow',
+        actor: 'desktop',
+        reason: 'Confirmed for this call',
+      },
+    ],
+  }
+  c.applySnapshot(freezeDeep(snap))
+  assert.equal(c.hasPendingApprovals, false)
+  const blocks = c.store.get().blocks
+  assert.deepEqual(
+    blocks.map((b) => b.kind),
+    ['tool', 'assistant'],
+  )
+  assert.equal(controllerProjection(c)[0].hidden, true)
+  const [head, toolRow] = controllerProjection(c, new Set(['r']))
+  assert.equal(head.hidden, false)
+  assert.equal(toolRow.block, blocks[0])
+  assert.equal(toolRow.block.approvals[0].actor, 'desktop')
+  assert.equal(toolRow.block.approvals[0].reason, 'Confirmed for this call')
+})
+
+test('automatic review reason styles preserve lines and wrap long tokens', () => {
+  const css = readFileSync(new URL('../styles/blocks.css', import.meta.url), 'utf8')
+  const copy = css.match(/\.resolved-copy\s*\{([^}]+)\}/)?.[1] || ''
+  const reason = css.match(/\.resolved-reason\s*\{([^}]+)\}/)?.[1] || ''
+  assert.match(copy, /min-width:\s*0;/)
+  assert.match(copy, /overflow-wrap:\s*anywhere;/)
+  assert.match(reason, /display:\s*block;/)
+  assert.match(reason, /white-space:\s*pre-line;/)
+})
 
 test('queue resync coalesces gaps and rejects stale snapshots', async (t) => {
   const { controller, attached, resync, flush } = webController(t)

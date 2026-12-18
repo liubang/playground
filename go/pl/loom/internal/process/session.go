@@ -156,15 +156,8 @@ func (r *Runner) StartSession(ctx context.Context, spec CommandSpec, sandbox San
 	}
 
 	var copyWG sync.WaitGroup
-	copyWG.Add(2)
-	go func() {
-		defer copyWG.Done()
-		s.pump(stdoutR, spec.StdoutWriter, true)
-	}()
-	go func() {
-		defer copyWG.Done()
-		s.pump(stderrR, spec.StderrWriter, false)
-	}()
+	copyWG.Go(func() { s.pump(stdoutR, spec.StdoutWriter, true) })
+	copyWG.Go(func() { s.pump(stderrR, spec.StderrWriter, false) })
 
 	if err := cmd.Start(); err != nil {
 		_ = stdoutW.Close()
@@ -194,11 +187,15 @@ func (r *Runner) StartSession(ctx context.Context, spec CommandSpec, sandbox San
 		var waitErr error
 		select {
 		case waitErr = <-waitErrCh:
+			// The leader can exit before other members of its group. Clean
+			// up the group before reporting the session as finished.
+			s.signalGroup(syscall.SIGKILL)
 		case <-s.killCh:
 			s.signalGroup(syscall.SIGTERM)
 			timer := time.NewTimer(s.grace)
 			select {
 			case waitErr = <-waitErrCh:
+				s.signalGroup(syscall.SIGKILL)
 			case <-timer.C:
 				s.signalGroup(syscall.SIGKILL)
 				waitErr = <-waitErrCh

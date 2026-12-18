@@ -109,7 +109,7 @@ func TestExecSessionE2E(t *testing.T) {
 	loop := &agent.Loop{
 		Run: run, Model: model, ModelName: "fake",
 		Approver: fakes.NewFakeApprover(domain.DecisionAllow),
-		Policy:   permission.DefaultPolicy(),
+		Policy:   permission.Policy{Packages: permission.NewPackageSet(), Mode: permission.ModeRequestApproval},
 		Registry: registry, Logger: slog.Default(),
 		SystemPrompt: prompt.NewBuilder(ws),
 	}
@@ -215,7 +215,7 @@ func TestSessionDriveE2E(t *testing.T) {
 	loop := &agent.Loop{
 		Run: run, Model: model, ModelName: "fake",
 		Approver: fakes.NewFakeApprover(domain.DecisionAllow),
-		Policy:   permission.DefaultPolicy(),
+		Policy:   permission.Policy{Packages: permission.NewPackageSet(), Mode: permission.ModeRequestApproval},
 		Registry: registry, Logger: slog.Default(),
 		SystemPrompt: prompt.NewBuilder(ws),
 	}

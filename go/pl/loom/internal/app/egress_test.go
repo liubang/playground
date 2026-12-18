@@ -68,22 +68,18 @@ func TestEgressPolicyWorkspaceIsolation(t *testing.T) {
 
 // TestEgressPolicyGlobalOnly: the SOCKS5 leg evaluates global-scope
 // rules only — an unauthenticated client must not ride another
-// workspace's project/session approvals.
+// workspace's project egress exceptions.
 func TestEgressPolicyGlobalOnly(t *testing.T) {
 	set := permission.NewPackageSet()
 	set.Add(hostPackage("global.example.com", domain.DecisionAllow, permission.ScopeUser, "", "user rule"))
 	set.Add(hostPackage("project.example.com", domain.DecisionAllow, permission.ScopeProject, workspaceA, "project rule of A"))
-	set.Add(hostPackage("session.example.com", domain.DecisionAllow, permission.ScopeSession, workspaceA, "remembered in A"))
-
 	socks := egressPolicy{packages: set, workspace: workspaceA, globalOnly: true}
 
 	if d := socks.Decide("global.example.com", 443); !d.Allow || !d.Matched {
 		t.Fatalf("global rule decision = %+v, want allowed", d)
 	}
-	for _, host := range []string{"project.example.com", "session.example.com"} {
-		if d := socks.Decide(host, 443); d.Allow || d.Matched || d.Rule != "unmatched-deny" {
-			t.Fatalf("socks decision for %s = %+v, want unmatched-deny", host, d)
-		}
+	if d := socks.Decide("project.example.com", 443); d.Allow || d.Matched || d.Rule != "unmatched-deny" {
+		t.Fatalf("socks decision for project host = %+v, want unmatched-deny", d)
 	}
 }
 

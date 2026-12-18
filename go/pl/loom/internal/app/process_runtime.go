@@ -39,8 +39,8 @@ import (
 
 // ProcessRuntime holds every process-level resource that is independent of
 // any workspace: the session store, artifact store, model configuration,
-// tracing, the shared MCP manager, the user-global memory system, and the
-// process-wide approval-memory stores. Its lifetime equals the process's
+// tracing, the shared MCP manager, the user-global memory system, and
+// explicit policy restrictions. Its lifetime equals the process's
 // (docs/WORKSPACE_DESIGN.md §5.1).
 //
 // Workspace-scoped assembly (Bootstrap) embeds *ProcessRuntime so the
@@ -74,12 +74,8 @@ type ProcessRuntime struct {
 	// spawned command; per-session values ride the turn context (SERVE_DESIGN
 	// G3), this process-level atomic is the context-less fallback.
 	SessionEnv *process.AtomicSessionEnv
-	// Packages is the process-shared capability set: the declarative
-	// layers (builtin/user/project/remembered) load into it per
-	// workspace, and interactive "allow always" approvals live in it
-	// as session-scope packages.
-	Packages        *permission.PackageSet
-	RememberedStore *permission.RememberedStore
+	// Packages holds explicit call restrictions and proxy host rules.
+	Packages *permission.PackageSet
 	// MCPManager owns every running MCP server subprocess (process-level:
 	// per-workspace assembly would spawn N×M subprocesses, WORKSPACE_DESIGN
 	// D2). Its tools are registered into each workspace's registry.
@@ -329,21 +325,6 @@ func NewProcessRuntime(ctx context.Context, resolved *config.ResolvedConfig, cfg
 		questioner = domain.AutonomousQuestioner{}
 	}
 
-	// The capability set is process-shared (WORKSPACE_DESIGN D4):
-	// declarative layers load into it per workspace; session-remembered
-	// approvals ("allow always") live in it as session-scope packages.
-	packages := permission.NewPackageSet()
-	var rememberedStore *permission.RememberedStore
-	if resolved.Rules.PersistRemembered {
-		rulesDir := resolved.Storage.RulesDir()
-		if store, err := permission.OpenRememberedStore(ctx, permission.RememberedDBPath(rulesDir)); err != nil {
-			logger.Warn("remembered rules disabled: open store failed", "error", err)
-		} else {
-			rememberedStore = store
-		}
-	}
-	logger.Info("approval mode", "mode", resolved.Approval.Mode)
-
 	// Langfuse tracing comes from the config file's tracing.* section.
 	// Setup failure degrades to a no-op recorder — observability must never
 	// break the agent.
@@ -445,8 +426,7 @@ func NewProcessRuntime(ctx context.Context, resolved *config.ResolvedConfig, cfg
 		Logger:             logger,
 		Version:            cfg.Version,
 		SessionEnv:         sessionEnv,
-		Packages:           packages,
-		RememberedStore:    rememberedStore,
+		Packages:           permission.NewPackageSet(),
 		MCPManager:         mcpManager,
 		MemoryStore:        memoryStore,
 		MemoryExtractor:    memoryExtractor,
@@ -597,11 +577,6 @@ func (p *ProcessRuntime) Close() {
 	// with the cancelled context.
 	if p.sessionSweepStop != nil {
 		p.sessionSweepStop()
-	}
-	if p.RememberedStore != nil {
-		if err := p.RememberedStore.Close(); err != nil && p.Logger != nil {
-			p.Logger.Warn("remembered store shutdown failed", "error", err)
-		}
 	}
 	if mgr := p.MCP(); mgr != nil {
 		if err := mgr.Close(); err != nil && p.Logger != nil {

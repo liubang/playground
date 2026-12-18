@@ -41,6 +41,7 @@ import (
 	"github.com/liubang/playground/go/pl/loom/internal/config"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 	"github.com/liubang/playground/go/pl/loom/internal/fakes"
+	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
 	"github.com/liubang/playground/go/pl/loom/internal/session"
 	"github.com/liubang/playground/go/pl/loom/internal/trace"
@@ -79,7 +80,7 @@ func newTestServiceWithSidecar(t *testing.T, model domain.Model) *app.SessionSer
 	return svc
 }
 
-func buildTestService(t *testing.T, model domain.Model, rec trace.Recorder, svcCfg app.SessionServiceConfig, withSidecar bool) (*app.SessionService, *runtimeevent.Broker) {
+func buildTestService(t *testing.T, model domain.Model, rec trace.Recorder, svcCfg app.SessionServiceConfig, withSidecar bool, configure ...func(*config.ResolvedConfig)) (*app.SessionService, *runtimeevent.Broker) {
 	t.Helper()
 	ctx := context.Background()
 	store, err := session.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "sessions.db"))
@@ -93,11 +94,17 @@ func buildTestService(t *testing.T, model domain.Model, rec trace.Recorder, svcC
 			Model:  model,
 			Models: []config.Model{{Name: "model-a", ContextWindow: 128000}},
 		}},
-		Default: config.ProviderModelRef{Provider: "test", Model: "model-a"},
-		Limits:  domain.DefaultLimits(),
+		Default:  config.ProviderModelRef{Provider: "test", Model: "model-a"},
+		Limits:   domain.DefaultLimits(),
+		Approval: config.ResolvedApproval{Mode: permission.ModeRequestApproval},
 		// A random loopback port keeps share-endpoint tests free of
 		// conflicts with any real listener.
 		Share: config.ResolvedShare{Listen: "127.0.0.1:0"},
+	}
+	for _, fn := range configure {
+		if fn != nil {
+			fn(resolved)
+		}
 	}
 	broker := runtimeevent.NewBroker(runtimeevent.WithDurableQueue(4096))
 	t.Cleanup(broker.Close)

@@ -28,6 +28,7 @@ struct MessageRow: View {
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
     var hidesInterruptedStatus = false
     var toolRevealRequest: ToolRevealRequest?
+    var approvalActions: ToolApprovalActions?
 
     private var message: Message {
         row.message
@@ -98,7 +99,7 @@ struct MessageRow: View {
                         live: false,
                     )
                 case let .tool(model):
-                    ToolBlock(model: model, artifactLoader: artifactLoader)
+                    ToolBlock(model: model, artifactLoader: artifactLoader, approvalActions: approvalActions)
                         .id(ToolRevealRequest.scrollId(callId: model.callId ?? message.id, rowId: message.id))
                 case let .toolDelivery(model):
                     ToolDeliveryMedia(tool: model, artifactLoader: artifactLoader)
@@ -171,6 +172,8 @@ extension MessageRow: Equatable {
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.row == rhs.row && lhs.hidesInterruptedStatus == rhs.hidesInterruptedStatus
             && lhs.toolRevealRequest == rhs.toolRevealRequest
+            && lhs.approvalActions?.shortcutsEnabled == rhs.approvalActions?.shortcutsEnabled
+            && lhs.approvalActions?.resolvingIds == rhs.approvalActions?.resolvingIds
     }
 }
 
@@ -490,15 +493,18 @@ struct ToolBlock: View {
     let model: ToolRenderModel
     /// Authenticated loader for result artifacts, including command attachments.
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
+    var approvalActions: ToolApprovalActions?
 
     @State private var targetExpanded = false
     @State private var outputExpanded = false
+    @State private var reviewExpanded = false
     @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            approvalDetails
 
             if let error = model.errorMessage, !error.isEmpty {
                 Text(error)
@@ -545,6 +551,47 @@ struct ToolBlock: View {
         }
     }
 
+    @ViewBuilder private var approvalDetails: some View {
+        if let approvalActions, !model.approvals.pending.isEmpty {
+            ForEach(model.approvals.pending, id: \.approvalId) { request in
+                ApprovalCard(
+                    approval: request, shortcutsEnabled: approvalActions.shortcutsEnabled,
+                    resolving: approvalActions.resolvingIds.contains(request.approvalId),
+                ) { decision in
+                    approvalActions.resolve(request, decision)
+                }
+                .padding(.top, 8)
+                .modifier(TranscriptScrollTarget(target: .approval(request.scrollId)))
+            }
+            .onAppear { reviewExpanded = true }
+        }
+        if let first = model.approvals.results.first {
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { reviewExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: reviewExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .medium))
+                        Text(model.approvals.results.count > 1 ? "Approval results" :
+                            (first.decision == "allow" ? "Approval allowed" : "Approval denied"))
+                    }
+                    .foregroundStyle(first.decision == "deny" ? Theme.warningText : Theme.muted)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(reviewExpanded ? "Expanded" : "Collapsed")
+                if reviewExpanded {
+                    ForEach(model.approvals.results) { result in
+                        ToolApprovalReceipt(result: result)
+                    }
+                }
+            }
+            .font(.system(size: Theme.textSm))
+            .padding(.top, 8)
+        }
+    }
+
     // MARK: Header (.tool-head)
 
     private var header: some View {
@@ -569,8 +616,13 @@ struct ToolBlock: View {
                     .help(target)
             }
 
-            statusView
-                .fixedSize()
+            if model.approvals.pending.isEmpty || approvalActions == nil {
+                statusView.fixedSize()
+            } else {
+                Text("Awaiting approval")
+                    .foregroundStyle(Theme.warningText)
+                    .fixedSize()
+            }
 
             Spacer(minLength: 4)
 
@@ -1401,6 +1453,7 @@ struct DraftView: View {
     let draft: DraftTurn
     let showsProcess: Bool
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
+    var approvalActions: ToolApprovalActions?
 
     var body: some View {
         let segments = draft.visibleSegments(showingProcess: showsProcess)
@@ -1417,8 +1470,8 @@ struct DraftView: View {
                         MarkdownText(source: text.text, live: text.live, streamCursor: text.live)
                     case let .tool(tool):
                         if let model = draft.toolModels[tool.id] {
-                            if showsProcess || model.needsAttention {
-                                ToolBlock(model: model, artifactLoader: artifactLoader)
+                            if showsProcess || model.requiresFullToolBlock {
+                                ToolBlock(model: model, artifactLoader: artifactLoader, approvalActions: approvalActions)
                                     .id(ToolRevealRequest.scrollId(callId: tool.id))
                             } else {
                                 ToolDeliveryMedia(tool: model, artifactLoader: artifactLoader)

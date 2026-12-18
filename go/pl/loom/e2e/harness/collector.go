@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liubang/playground/go/pl/loom/internal/app"
 	"github.com/liubang/playground/go/pl/loom/internal/client"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
@@ -129,9 +128,9 @@ func (c *Collector) Run() {
 				c.wg.Add(1)
 				go func() {
 					defer c.wg.Done()
-					_, err := c.client.ResolveApproval(c.ctx, app.ApprovalBinding{
+					err := c.client.ResolveApproval(c.ctx, client.ApprovalBinding{
 						ApprovalID: p.ApprovalID, CallID: p.CallID, ArgsHash: p.ArgsHash,
-					}, decision, nil)
+					}, decision)
 					if err != nil {
 						c.recordErr(fmt.Errorf("resolve approval %s (%s): %w", p.ApprovalID, decision, err))
 					}

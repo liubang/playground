@@ -22,6 +22,7 @@ export type RenderItem =
       members: BlockModel[]
       toolSummary: ProcessToolSummary
       hidden: boolean
+      awaitingApproval: boolean
     }
   | { kind: 'delivery-tool'; id: string; runId: string; tool: ToolModel; review: boolean }
 
@@ -32,6 +33,10 @@ export function shouldHoldProcessOpen(
   searching: boolean,
 ): boolean {
   return !following || selected || interacted || searching
+}
+
+export function hasPendingToolApproval(tool: Pick<ToolModel, 'approvals'>): boolean {
+  return tool.approvals?.some((approval) => approval.kind === 'pending') ?? false
 }
 
 export interface ProcessOptions {
@@ -222,7 +227,6 @@ export function processMembers(
       // Explicit run ownership is sufficient for completed live tools and
       // same-run lifecycle rows, but never infer an assistant message's identity.
       if (b.kind === 'tool' || b.kind === 'reasoning') return true
-      if (b.kind === 'resolved') return b.ok
       if (b.kind === 'compact') return true
       if (b.kind === 'notice') return !b.warn
       if (!b.sourceMessageId) return false
@@ -321,7 +325,6 @@ export function isReviewTool(tool: ToolModel): boolean {
   return (
     MUTATION_TOOLS.has(tool.toolName) ||
     tool.diff != null ||
-    !!tool.diffSuppressed ||
     MUTATION_TOOLS.has(tool.diffArgs?.name || '')
   )
 }
@@ -446,6 +449,12 @@ export function projectRenderItems(
     const members = processMembers(blocks, process)
     const revealRuns = revealedProcessRuns(blocks, revealedIds)
     const memberIds = new Set([...members.values()].flat().map((b) => b.id))
+    const approvalRuns = new Set<string>()
+    for (const [runId, rows] of members) {
+      if (rows.some((b) => b.kind === 'tool' && hasPendingToolApproval(b))) approvalRuns.add(runId)
+    }
+    const expanded = (runId: string) =>
+      approvalRuns.has(runId) || process.expandedRunIds?.has(runId) || revealRuns.has(runId)
     const closureRuns = new Set(process.closures.map((c) => c.run_id))
     const emitted = new Set<string>()
     const deliveries = new Map<string, RenderItem[]>()
@@ -462,7 +471,7 @@ export function projectRenderItems(
       if (b.kind === 'turn_summary' && b.changes?.length) reviewRuns.add(b.runId)
     }
     for (const [runId, runMembers] of members) {
-      if (process.expandedRunIds?.has(runId) || revealRuns.has(runId)) continue
+      if (expanded(runId)) continue
       // Last final body part, not last message or last process member. Preserve
       // final media order and any trailing review summary in the original stream.
       anchors.set(lastFinal.get(runId)!, runId)
@@ -496,7 +505,7 @@ export function projectRenderItems(
       flushLegacy()
       const runMembers = members.get(b.runId)
       if (runMembers && memberIds.has(b.id)) {
-        const hidden = !process.expandedRunIds?.has(b.runId) && !revealRuns.has(b.runId)
+        const hidden = !expanded(b.runId)
         if (!emitted.has(b.runId)) {
           emitted.add(b.runId)
           result.push({
@@ -506,6 +515,7 @@ export function projectRenderItems(
             members: runMembers,
             toolSummary: summarizeProcessTools(runMembers),
             hidden,
+            awaitingApproval: approvalRuns.has(b.runId),
           })
         }
         if (hidden) continue
@@ -544,7 +554,8 @@ export function projectRenderItems(
     // write; same-name whitelisted read-only args cannot produce a diff.
     // Mismatched names remain excluded, even when both names are read-only.
     (b.diffArgs == null || b.diffArgs.name === b.toolName) &&
-    !b.diffSuppressed &&
+    // A review belongs to a particular tool, never to a legacy success group.
+    !b.approvals?.length &&
     !revealedIds.has(b.id)
   const result: RenderItem[] = []
   for (let i = 0; i < blocks.length;) {

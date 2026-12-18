@@ -19,6 +19,7 @@ import {
   type ReactNode,
 } from 'react'
 import type { BlockModel, TranscriptController } from '../app/transcript'
+import type { ApprovalDecision } from '../protocol/events'
 import type { RunChangeStat } from '../protocol/types'
 import { useStore } from '../store/store'
 import { Icon } from '../lib/icons'
@@ -29,7 +30,6 @@ import {
   InterruptedBlock,
   NoticeBlock,
   ReasoningBlock,
-  ResolvedNotice,
   StreamBlock,
   ThinkingBlock,
   TurnSummaryBlock,
@@ -47,7 +47,7 @@ import {
   type RenderItem,
 } from '../lib/toolGroups'
 import { fmtDuration } from '../lib/format'
-import { ApprovalCard, QuestionCard } from './blocks/cards'
+import { QuestionCard } from './blocks/cards'
 import { ArtifactBlock, InlineImage } from './blocks/images'
 import { useRafScroll } from '../lib/rafScroll'
 
@@ -89,7 +89,9 @@ function estimateHeight(b: BlockModel): number {
       const prevLines = b.completion?.preview
         ? Math.min(b.completion.preview.split('\n').length, 12)
         : 0
-      return 60 + (diffLines + (diffLines ? 8 : 0) + prevLines) * 19
+      const pendingCount =
+        b.approvals?.filter((approval) => approval.kind === 'pending').length ?? 0
+      return 60 + pendingCount * 220 + (diffLines + (diffLines ? 8 : 0) + prevLines) * 19
     }
     case 'approval':
       return 300
@@ -101,19 +103,14 @@ function estimateHeight(b: BlockModel): number {
     case 'turn_summary':
       return 64 // collapsed head + action row; expansion is measured once rendered
     default:
-      return 48 // notice / resolved / compact / fatal / interrupted
+      return 48 // notice / compact / fatal / interrupted
   }
 }
 
-// View-layer callback collection (injected by App; the share page passes only the fetchToolOutput subset —
-// approvals/questions/feedback don't appear there; pass undefined to skip rendering those interactions)
+// View-layer callbacks injected by App. The share page has historical receipts
+// but supplies no approval/question/feedback actions.
 export interface TranscriptViewIO {
-  onResolveApproval?: (
-    approvalId: string,
-    decision: 'allow' | 'deny',
-    always: boolean,
-    trust?: string,
-  ) => void
+  onResolveApproval?: (approvalId: string, decision: ApprovalDecision) => void
   onAnswerQuestion?: (
     questionId: string,
     answer: { selected: string[]; custom_text: string; skipped: boolean },
@@ -132,7 +129,15 @@ export interface TranscriptViewIO {
 }
 
 const BlockView = memo(
-  function BlockView({ block, io }: { block: BlockModel; io: TranscriptViewIO }) {
+  function BlockView({
+    block,
+    io,
+    searchHit,
+  }: {
+    block: BlockModel
+    io: TranscriptViewIO
+    searchHit?: boolean
+  }) {
     switch (block.kind) {
       case 'user':
         return <UserBlock text={block.text} createdAt={block.createdAt} images={block.images} />
@@ -154,7 +159,9 @@ const BlockView = memo(
             target={block.target}
             diff={block.diff}
             diffArgs={block.diffArgs}
-            diffSuppressed={block.diffSuppressed}
+            approvals={block.approvals}
+            onResolveApproval={io.onResolveApproval}
+            revealApproval={searchHit}
             completion={block.completion}
             fetchToolOutput={
               io.fetchToolOutput && block.callId
@@ -164,14 +171,14 @@ const BlockView = memo(
           />
         )
       case 'approval':
+        // The tool may not have arrived yet. Keep a tool shell instead of a
+        // standalone card, then replace it when the call can be matched.
         return (
-          <ApprovalCard
-            payload={block.payload}
-            diff={block.diff}
-            resolving={block.resolving}
-            onResolve={(decision, always, trust) =>
-              io.onResolveApproval?.(block.payload.approval_id || '', decision, always, trust)
-            }
+          <ToolBlock
+            toolName={block.approval.payload.tool_name || 'tool'}
+            target={block.approval.payload.target}
+            approvals={[block.approval]}
+            onResolveApproval={io.onResolveApproval}
           />
         )
       case 'question': {
@@ -199,8 +206,6 @@ const BlockView = memo(
           />
         )
       }
-      case 'resolved':
-        return <ResolvedNotice ok={block.ok} actor={block.actor} what={block.what} />
       case 'fatal':
         return <FatalBlock text={block.text} />
       case 'interrupted':
@@ -235,7 +240,8 @@ const BlockView = memo(
         return null
     }
   },
-  (prev, next) => prev.block === next.block && prev.io === next.io,
+  (prev, next) =>
+    prev.block === next.block && prev.io === next.io && prev.searchHit === next.searchHit,
 )
 
 function ToolGroupView({
@@ -301,10 +307,15 @@ function ProcessDisclosure({
         type="button"
         className="process-toggle"
         aria-expanded={!item.hidden}
+        disabled={item.awaitingApproval}
         onClick={onToggle}
       >
         <span aria-hidden="true">{item.hidden ? '▸' : '▾'}</span>
-        {item.hidden ? 'View processing details' : 'Hide processing details'}
+        {item.awaitingApproval
+          ? 'Processing details · awaiting approval'
+          : item.hidden
+            ? 'View processing details'
+            : 'Hide processing details'}
         {total > 0 && (
           <span>
             · {total} tool {total === 1 ? 'call' : 'calls'}
@@ -614,6 +625,7 @@ export function TranscriptView({
 
   // --- search state (opened/closed by the TranscriptSearch bar) ---
   const searchNavSeq = search?.navSeq ?? 0
+  const searchTarget = search?.matches[search.index]
 
   const layoutSignature = useMemo(() => items.map(layoutKey).join('|'), [items, layoutKey])
   // Shared geometry: scroll-only updates reuse these arrays, rather than scanning
@@ -1062,7 +1074,7 @@ export function TranscriptView({
             seenIds={seenIdsRef.current}
           >
             {b.kind === 'block' ? (
-              <BlockView block={b.block} io={io} />
+              <BlockView block={b.block} io={io} searchHit={b.id === searchTarget} />
             ) : b.kind === 'delivery-tool' ? (
               <ToolBlock
                 {...b.tool}

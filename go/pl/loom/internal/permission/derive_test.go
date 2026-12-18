@@ -19,7 +19,6 @@ package permission
 
 import (
 	"encoding/json"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -27,17 +26,23 @@ import (
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 )
 
-// deriveExec is the test shorthand: derive a run_cmd call via the typed
-// ExecRequest path.
-func deriveExec(argv []string, flags ...func(*domain.ExecRequest)) Derivation {
+// execCall builds a run_cmd PreparedCall via the typed ExecRequest path.
+func execCall(argv []string, flags ...func(*domain.ExecRequest)) domain.PreparedCall {
 	req := &domain.ExecRequest{Argv: argv}
 	for _, f := range flags {
 		f(req)
 	}
-	return DeriveEffect(domain.PreparedCall{
+	return domain.PreparedCall{
 		Call:        domain.ToolCall{Name: "run_cmd"},
+		Definition:  domain.ToolDefinition{Name: "run_cmd", Source: domain.ToolSourceBuiltin},
 		ExecRequest: req,
-	}, DeriveEnv{Roots: []string{"/ws"}})
+	}
+}
+
+// deriveExec is the test shorthand: derive a run_cmd call via the typed
+// ExecRequest path.
+func deriveExec(argv []string, flags ...func(*domain.ExecRequest)) Derivation {
+	return DeriveEffect(execCall(argv, flags...), DeriveEnv{Roots: []string{"/ws"}})
 }
 
 func escalated(req *domain.ExecRequest) { req.Escalated = true }
@@ -47,23 +52,23 @@ func needsWrite(p string) func(*domain.ExecRequest) {
 	return func(req *domain.ExecRequest) { req.WritablePaths = []string{p} }
 }
 
-// Memory mutations are R2 confined writes: they auto-allow in every
-// approval mode, matching the background extraction pipeline, which also
-// writes memory unattended. Memory is advisory context — a wrong mutation
-// is recovered by restating the fact, not by an approval gate.
-func TestDeriveMemoryMutationAutoAllowed(t *testing.T) {
+// Plain builtin calls without a typed contract derive the confined zero
+// capability effect: R0–R2 auto-allow in every approval mode, matching the
+// background extraction pipeline, which also runs unattended. Memory is
+// advisory context — a wrong mutation is recovered by restating the fact,
+// not by an approval gate.
+func TestDerivePlainBuiltinAutoAllowed(t *testing.T) {
 	call := domain.PreparedCall{
 		Call:       domain.ToolCall{Name: "memory", Arguments: json.RawMessage(`{"action":"forget","id":"mem-1","revision":1}`)},
 		Definition: domain.ToolDefinition{Name: "memory", Source: domain.ToolSourceBuiltin},
 		Risk:       domain.R2,
 	}
 	d := DeriveEffect(call, DeriveEnv{})
-	if !reflect.DeepEqual(d.Effect, ZeroEffect) || d.ForcedAsk != "" {
+	if d.ForcedAsk != "" || !reflect.DeepEqual(d.Effect, Effect{Proven: true}) {
 		t.Fatalf("R2 memory must derive the zero effect without a forced ask: %+v", d)
 	}
-	for _, mode := range []ApprovalMode{ModeOnRequest, ModeDangerOnly, ModeNever} {
-		policy := DefaultPolicy()
-		policy.Mode = mode
+	for _, mode := range []ApprovalMode{ModeRequestApproval, ModeAutoReview, ModeFullAccess, ModeUnattended} {
+		policy := Policy{Packages: NewPackageSet(), Mode: mode}
 		if got := policy.Evaluate(call); got.Decision != domain.DecisionAllow {
 			t.Errorf("mode %s: %+v, want allow", mode, got)
 		}
@@ -213,7 +218,7 @@ func TestDeriveDeclaredNeeds(t *testing.T) {
 
 func TestDeriveSemanticBeatsDeclaration(t *testing.T) {
 	// curl's URL is statically present: the egress requirement is the
-	// ENUMERATED host, which a host package can cover exactly.
+	// ENUMERATED host.
 	d := deriveExec([]string{"curl", "-s", "https://api.example.com/x"})
 	if len(d.Effect.Network.Hosts) != 1 || d.Effect.Network.Hosts[0] != "api.example.com" {
 		t.Fatalf("curl enumerated host = %+v", d.Effect.Network)
@@ -250,11 +255,31 @@ func TestDeriveURLShape(t *testing.T) {
 		Call:       domain.ToolCall{Name: "web_fetch"},
 		URLRequest: &domain.URLRequest{Host: "example.com"},
 	}, DeriveEnv{Roots: []string{"/ws"}})
-	if d.Host != "example.com" || len(d.Effect.Network.Hosts) != 1 {
+	if d.Host != "example.com" || len(d.Effect.Network.Hosts) != 1 || d.Effect.Network.Hosts[0] != "example.com" {
 		t.Fatalf("url derivation = host %q effect %+v", d.Host, d.Effect)
 	}
 	if len(d.Effect.Indicators) != 0 {
-		t.Fatalf("anonymous web_fetch must not be indicated: %v", d.Effect.Indicators)
+		t.Fatalf("anonymous public web_fetch must not be indicated: %v", d.Effect.Indicators)
+	}
+	// Native URL tools are outside the command sandbox: even loopback or
+	// private services require network and carry the private/local
+	// indicator.
+	d = DeriveEffect(domain.PreparedCall{
+		Call:       domain.ToolCall{Name: "web_fetch"},
+		URLRequest: &domain.URLRequest{Host: "127.0.0.1"},
+	}, DeriveEnv{})
+	if len(d.Effect.Network.Hosts) != 1 || d.Effect.Network.Hosts[0] != "127.0.0.1" {
+		t.Fatalf("loopback URL network = %+v, want enumerated host", d.Effect.Network)
+	}
+	if len(d.Effect.Indicators) == 0 {
+		t.Fatal("loopback URL must carry the private/local services indicator")
+	}
+	d = DeriveEffect(domain.PreparedCall{
+		Call:       domain.ToolCall{Name: "web_fetch"},
+		URLRequest: &domain.URLRequest{Host: "internal.example.com", AllowPrivate: true},
+	}, DeriveEnv{})
+	if len(d.Effect.Indicators) == 0 {
+		t.Fatal("AllowPrivate URL must carry the private/local services indicator")
 	}
 	// Real-identity fetch (browser) carries a standing indicator.
 	d = DeriveEffect(domain.PreparedCall{
@@ -271,84 +296,142 @@ func TestDeriveWriteShape(t *testing.T) {
 		Call:         domain.ToolCall{Name: "write"},
 		WriteRequest: &domain.WriteRequest{Path: "/ws/file.txt"},
 	}, DeriveEnv{Roots: []string{"/ws"}})
-	if d.Effect.CrossesBoundary() || !d.Effect.Proven || d.Effect.Consequence != ConsequenceConfined {
-		t.Fatalf("workspace-confined write = %+v, want zero effect", d.Effect)
+	if d.WritePath != "/ws/file.txt" || !reflect.DeepEqual(d.Effect, Effect{Proven: true}) {
+		t.Fatalf("workspace-confined write = %+v (path %q), want zero-capability effect", d.Effect, d.WritePath)
 	}
 	d = DeriveEffect(domain.PreparedCall{
 		Call:         domain.ToolCall{Name: "write"},
-		WriteRequest: &domain.WriteRequest{Path: "/outside/file.txt"},
+		WriteRequest: &domain.WriteRequest{Path: "/outside/file.txt", OutsideRoots: true},
 	}, DeriveEnv{Roots: []string{"/ws"}})
-	if len(d.Effect.Writes.Paths) != 1 || d.WritePath != "/outside/file.txt" {
-		t.Fatalf("outside write = %+v", d.Effect)
+	if len(d.Effect.Writes.Paths) != 1 || d.Effect.Writes.Paths[0] != "/outside/file.txt" || d.WritePath != "/outside/file.txt" {
+		t.Fatalf("outside write = %+v (path %q)", d.Effect, d.WritePath)
+	}
+	if !d.Effect.Proven || d.Effect.Consequence != ConsequenceConfined {
+		t.Fatalf("outside write must stay proven and confined: %+v", d.Effect)
+	}
+	d = DeriveEffect(domain.PreparedCall{
+		Call:         domain.ToolCall{Name: "edit"},
+		WriteRequest: &domain.WriteRequest{Path: "/home/u/.zshrc", OutsideRoots: true},
+	}, DeriveEnv{})
+	if len(d.Effect.Indicators) == 0 {
+		t.Fatal("outside write to a sensitive target must carry the persistence indicator")
 	}
 }
 
 func TestDeriveMCP(t *testing.T) {
-	d := DeriveEffect(domain.PreparedCall{
-		Call:       domain.ToolCall{Name: "mcp__srv__do"},
-		Definition: domain.ToolDefinition{Source: domain.ToolSourceMCP},
-		Risk:       domain.R3,
-	}, DeriveEnv{})
-	if d.Effect.Proven {
-		t.Fatal("MCP tools must be unprovable")
-	}
-	if d.ForcedAsk == "" {
-		t.Fatal("R3 MCP tool must force an ask")
-	}
-	d = DeriveEffect(domain.PreparedCall{
-		Call:       domain.ToolCall{Name: "mcp__srv__read"},
-		Definition: domain.ToolDefinition{Source: domain.ToolSourceMCP},
-		Risk:       domain.R1,
-	}, DeriveEnv{})
-	if d.ForcedAsk != "" {
-		t.Fatal("read-only MCP tool must not force an ask")
-	}
-}
-
-func TestDeriveRawArgsPreservesActualRisk(t *testing.T) {
-	for _, source := range []domain.ToolSource{domain.ToolSourceBuiltin, domain.ToolSourceMCP} {
-		for _, risk := range []domain.RiskLevel{domain.R1, domain.R2, domain.R3, domain.R4} {
-			t.Run(fmt.Sprintf("source=%s/risk=%d", source, risk), func(t *testing.T) {
-				raw := json.RawMessage(`{"action":"forget","id":"mem_test","revision":1}`)
-				name := "memory"
-				if source == domain.ToolSourceMCP {
-					name = "mcp__srv__mutate"
-					// MCP argument shapes must not override source or actual risk.
-					raw = json.RawMessage(`{"command":"git push --force","url":"https://example.com","path":"/outside/file"}`)
-				}
-				prepared := domain.PreparedCall{
-					Call:       domain.ToolCall{Name: name, Arguments: raw},
-					Definition: domain.ToolDefinition{Name: name, Source: source},
-					Risk:       risk,
-				}
-				got := DeriveRawArgs(name, source, risk, raw, DeriveEnv{})
-				want := DeriveEffect(prepared, DeriveEnv{})
-				if !reflect.DeepEqual(got, want) {
-					t.Fatalf("raw derivation = %+v, prepared = %+v", got, want)
-				}
-				if source == domain.ToolSourceBuiltin {
-					// Memory mutations stay confined at any risk; the generic
-					// forced ask starts above R2.
-					if got.Effect.Consequence != ConsequenceConfined || (got.ForcedAsk != "") != (risk > domain.R2) {
-						t.Fatalf("memory derivation does not reflect actual risk: %+v", got)
-					}
-				} else if got.Effect.Proven || (got.ForcedAsk != "") != (risk > domain.R1) {
-					t.Fatalf("MCP actual risk or identity lost: %+v", got)
-				}
-			})
+	// Third-party MCP tools always carry the third-party forced ask,
+	// regardless of the reported risk level.
+	for _, risk := range []domain.RiskLevel{domain.R1, domain.R3} {
+		d := DeriveEffect(domain.PreparedCall{
+			Call:       domain.ToolCall{Name: "mcp__srv__read"},
+			Definition: domain.ToolDefinition{Source: domain.ToolSourceMCP},
+			Risk:       risk,
+		}, DeriveEnv{})
+		if d.ForcedAsk == "" {
+			t.Fatalf("MCP risk %d must force an ask", risk)
+		}
+		if d.Effect.CrossesBoundary() {
+			t.Fatalf("MCP without a typed contract must not derive capabilities: %+v", d.Effect)
 		}
 	}
+	// A typed contract on an MCP call is still derived, alongside the
+	// third-party forced ask.
+	d := DeriveEffect(domain.PreparedCall{
+		Call:        domain.ToolCall{Name: "mcp__srv__exec"},
+		Definition:  domain.ToolDefinition{Source: domain.ToolSourceMCP},
+		Risk:        domain.R3,
+		ExecRequest: &domain.ExecRequest{Argv: []string{"git", "push"}},
+	}, DeriveEnv{})
+	if d.ForcedAsk == "" || d.Effect.Consequence != ConsequenceSharedState {
+		t.Fatalf("typed MCP derivation = %+v", d)
+	}
 }
 
-func TestDeriveRawArgs(t *testing.T) {
-	raw, _ := json.Marshal(map[string]any{"command": "git push --force"})
-	d := DeriveRawArgs("run_cmd", domain.ToolSourceBuiltin, domain.R2, raw, DeriveEnv{Roots: []string{"/ws"}})
-	if d.Effect.Consequence != ConsequenceSharedDestructive {
-		t.Fatalf("raw-args derivation = %s", d.Effect.Consequence)
+func TestDeriveNoRawFallback(t *testing.T) {
+	rawInputs := []struct {
+		name string
+		raw  string
+	}{
+		{"command", `{"command":"git push --force"}`},
+		{"url", `{"url":"https://example.com/x"}`},
+		{"path", `{"path":"/outside/file"}`},
 	}
-	raw, _ = json.Marshal(map[string]string{"url": "https://Example.com/x"})
-	d = DeriveRawArgs("web_fetch", domain.ToolSourceBuiltin, domain.R3, raw, DeriveEnv{})
-	if d.Host != "example.com" {
-		t.Fatalf("raw url host = %q", d.Host)
+	for _, tc := range rawInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			call := domain.PreparedCall{
+				Call:       domain.ToolCall{Name: "run_cmd", Arguments: json.RawMessage(tc.raw)},
+				Definition: domain.ToolDefinition{Name: "run_cmd", Source: domain.ToolSourceBuiltin},
+				Risk:       domain.R2,
+			}
+			d := DeriveEffect(call, DeriveEnv{Roots: []string{"/ws"}})
+			if !reflect.DeepEqual(d.Effect, Effect{Proven: true}) {
+				t.Fatalf("raw arguments must not synthesize typed contracts: %+v", d.Effect)
+			}
+			if d.Host != "" || d.WritePath != "" || d.ForcedAsk != "" {
+				t.Fatalf("raw arguments leaked into derivation: %+v", d)
+			}
+		})
+	}
+	// R3+ builtin without a typed contract keeps only the generic ask.
+	d := DeriveEffect(domain.PreparedCall{
+		Call:       domain.ToolCall{Name: "generate_image"},
+		Definition: domain.ToolDefinition{Name: "generate_image", Source: domain.ToolSourceBuiltin},
+		Risk:       domain.R3,
+	}, DeriveEnv{})
+	if d.ForcedAsk == "" || !reflect.DeepEqual(d.Effect, Effect{Proven: true}) {
+		t.Fatalf("R3 builtin raw call = %+v", d)
+	}
+	// MCP keeps its third-party identity and never re-parses raw arguments.
+	d = DeriveEffect(domain.PreparedCall{
+		Call:       domain.ToolCall{Name: "mcp__fs__write_file", Arguments: json.RawMessage(`{"path":"/tmp/notes/a.md"}`)},
+		Definition: domain.ToolDefinition{Name: "mcp__fs__write_file", Source: domain.ToolSourceMCP},
+		Risk:       domain.R2,
+	}, DeriveEnv{})
+	if d.ForcedAsk == "" || !reflect.DeepEqual(d.Effect, Effect{Proven: true}) || d.WritePath != "" {
+		t.Fatalf("MCP raw call = %+v", d)
+	}
+}
+
+func TestDeriveMultipleTypedContracts(t *testing.T) {
+	// A call may carry several signed contracts (download + write, etc.):
+	// every contract contributes its effect and the results are joined.
+	call := domain.PreparedCall{
+		Call:       domain.ToolCall{Name: "combo"},
+		Definition: domain.ToolDefinition{Name: "combo", Source: domain.ToolSourceBuiltin},
+		ExecRequest: &domain.ExecRequest{
+			Argv: []string{"curl", "-s", "https://api.example.com/x"},
+		},
+		URLRequest: &domain.URLRequest{Host: "docs.example.com", RealIdentity: true},
+		WriteRequest: &domain.WriteRequest{
+			Path:         "/outside/notes.md",
+			OutsideRoots: true,
+		},
+	}
+	d := DeriveEffect(call, DeriveEnv{Roots: []string{"/ws"}})
+	if d.Host != "docs.example.com" || d.WritePath != "/outside/notes.md" {
+		t.Fatalf("multi-contract shape = %+v", d)
+	}
+	if len(d.Effect.Network.Hosts) != 2 ||
+		d.Effect.Network.Hosts[0] != "api.example.com" ||
+		d.Effect.Network.Hosts[1] != "docs.example.com" {
+		t.Fatalf("multi-contract network = %+v, want [api.example.com docs.example.com]", d.Effect.Network)
+	}
+	if len(d.Effect.Writes.Paths) != 1 || d.Effect.Writes.Paths[0] != "/outside/notes.md" {
+		t.Fatalf("multi-contract writes = %+v", d.Effect.Writes)
+	}
+	foundIdentity := false
+	for _, ind := range d.Effect.Indicators {
+		if ind == realIdentityIndicator {
+			foundIdentity = true
+		}
+	}
+	if !foundIdentity {
+		t.Fatalf("multi-contract indicators lost real-identity marker: %v", d.Effect.Indicators)
+	}
+	if !d.Effect.Proven || d.Effect.Consequence != ConsequenceConfined {
+		t.Fatalf("multi-contract effect = %+v", d.Effect)
+	}
+	if d.ForcedAsk != "" {
+		t.Fatalf("multi-contract must not force an ask: %q", d.ForcedAsk)
 	}
 }

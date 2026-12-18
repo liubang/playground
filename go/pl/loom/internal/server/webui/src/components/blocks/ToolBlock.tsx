@@ -2,8 +2,8 @@
 // The live event's preview is a bounded excerpt; full content is fetched on demand
 // via fetchToolOutput. The snapshot rebuild path has full_text and never needs it.
 
-import { memo, useMemo, useState } from 'react'
-import type { ToolCompletion } from '../../app/transcript'
+import { memo, useEffect, useId, useMemo, useState } from 'react'
+import type { ToolApproval, ToolCompletion } from '../../app/transcript'
 import {
   combinedToolTime,
   runCmdResult,
@@ -16,7 +16,8 @@ import { diffForToolCall } from '../../lib/diff'
 import { Icon, type IconName } from '../../lib/icons'
 import { DiffView } from './DiffView'
 import { ArtifactBlock, InlineImage, RunCmdAttachment } from './images'
-import type { ArtifactRef } from '../../protocol/events'
+import type { ApprovalDecision, ArtifactRef } from '../../protocol/events'
+import { ApprovalCard, ApprovalReceipt } from './cards'
 import { useBlocksIO } from './context'
 
 const TOOL_STATUS = {
@@ -94,7 +95,9 @@ export interface ToolBlockProps {
   diff?: string
   // Snapshot-rebuilt block: the diff is not in the snapshot; it is recomputed from edit/write args only inside the render window
   diffArgs?: { name: string; args: unknown }
-  diffSuppressed?: boolean // during approval the diff moves into the approval card
+  approvals?: readonly ToolApproval[]
+  onResolveApproval?: (approvalId: string, decision: ApprovalDecision) => void
+  revealApproval?: boolean // search hit: open the tool's review without persisting a preference
   completion?: ToolCompletion
   // fetchToolOutput: for copying the full output (the live path's preview is bounded)
   fetchToolOutput?: () => Promise<string>
@@ -109,7 +112,9 @@ export const ToolBlock = memo(function ToolBlock({
   target,
   diff,
   diffArgs,
-  diffSuppressed,
+  approvals,
+  onResolveApproval,
+  revealApproval,
   completion,
   fetchToolOutput,
   presentation = 'process',
@@ -117,6 +122,17 @@ export const ToolBlock = memo(function ToolBlock({
   onShowProcess,
 }: ToolBlockProps) {
   const [targetExpanded, setTargetExpanded] = useState(false)
+  const [reviewExpanded, setReviewExpanded] = useState(false)
+  const reviewId = useId()
+  const firstPendingReview = approvals?.find((approval) => approval.kind === 'pending')
+  const awaitingApproval = !!firstPendingReview
+  const reviewOpen = awaitingApproval || !!revealApproval || reviewExpanded
+  // Pending reviews are pinned open. Leave the result open on this mounted
+  // tool after the decision, but let it be folded again like historical reviews.
+  useEffect(() => {
+    if (awaitingApproval) setReviewExpanded(true)
+  }, [awaitingApproval])
+  const firstReview = approvals?.[0]
   const { revealFile } = useBlocksIO()
   // A file path we can hand to the right panel: prefer structured args, fall
   // back to the display target for the known file tools.
@@ -136,7 +152,9 @@ export const ToolBlock = memo(function ToolBlock({
 
   const outcome = toolOutcome({ toolName, completion })
   let statusEl
-  if (outcome === 'pending') {
+  if (awaitingApproval) {
+    statusEl = <span className="tool-status awaiting">Awaiting approval</span>
+  } else if (outcome === 'pending') {
     statusEl = <span className="tool-status running">Running</span>
   } else {
     const [className, icon, label] = TOOL_STATUS[outcome]
@@ -220,10 +238,49 @@ export const ToolBlock = memo(function ToolBlock({
             </span>
           ))}
         {statusEl}
+        {!!approvals?.length && (
+          <button
+            type="button"
+            className="tool-review-toggle"
+            aria-expanded={reviewOpen}
+            aria-controls={reviewId}
+            disabled={awaitingApproval || revealApproval}
+            onClick={() => setReviewExpanded((open) => !open)}
+          >
+            <span aria-hidden="true">{reviewOpen ? '▾' : '▸'}</span>{' '}
+            {awaitingApproval
+              ? 'Review'
+              : approvals.length > 1
+                ? `${approvals.length} reviews`
+                : firstReview?.kind === 'resolved' && firstReview.decision === 'allow'
+                  ? 'Allowed'
+                  : 'Denied'}
+          </button>
+        )}
         <span className="tool-dur mono">
           {completion?.duration_ms != null ? fmtDuration(completion.duration_ms) : ''}
         </span>
       </div>
+      {!!approvals?.length && (
+        <div id={reviewId} className="tool-review" hidden={!reviewOpen}>
+          {reviewOpen &&
+            approvals.map((approval) =>
+              approval.kind === 'pending' ? (
+                <ApprovalCard
+                  key={`human:${approval.payload.approval_id}`}
+                  approval={approval}
+                  diff={approval === firstPendingReview ? diffText : undefined}
+                  onResolve={onResolveApproval}
+                />
+              ) : (
+                <ApprovalReceipt
+                  key={`${approval.reviewer || 'human'}:${approval.approvalId}`}
+                  approval={approval}
+                />
+              ),
+            )}
+        </div>
+      )}
       {completion && (completion.error_message || completion.error) && (
         <div className="tool-error">{completion.error_message || completion.error}</div>
       )}
@@ -249,7 +306,7 @@ export const ToolBlock = memo(function ToolBlock({
           image (run_cmd's stdout artifact is text) — ArtifactBlock dispatches by
           media type. */}
       {mediaEl}
-      {diffText && !diffSuppressed && <DiffView diffText={diffText} />}
+      {diffText && !awaitingApproval && <DiffView diffText={diffText} />}
     </div>
   )
 })

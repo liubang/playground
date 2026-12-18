@@ -193,32 +193,44 @@ struct APIClient: Sendable {
 
     // MARK: - Approvals / questions
 
-    /// Mirrors the WebUI's resolveApproval (api.ts): the server
-    /// reconstructs the call's identity from the projected approval
-    /// card; `ruleHint` carries only the trust flavor — present for
-    /// "Always allow" (empty trust) and "Trust" (unsandboxed).
+    func sessionApprovalMode(_ id: String) async throws -> SessionApprovalModeResponse {
+        try await request("GET", "/v1/sessions/\(id)/approval-mode", body: nil, headers: ["Cache-Control": "no-cache"])
+    }
+
+    func setSessionApprovalMode(
+        _ id: String, mode: SessionApprovalMode, confirmFullAccess: Bool = false,
+    ) async throws -> SessionApprovalModeResponse {
+        struct Body: Encodable {
+            let mode: SessionApprovalMode
+            let confirmFullAccess: Bool?
+
+            enum CodingKeys: String, CodingKey {
+                case mode
+                case confirmFullAccess = "confirm_full_access"
+            }
+        }
+        return try await post(
+            "/v1/sessions/\(id)/approval-mode",
+            json: Body(mode: mode, confirmFullAccess: mode == .fullAccess && confirmFullAccess ? true : nil),
+        )
+    }
+
+    /// A one-time decision bound to the exact call and argument hash shown on the card.
     func resolveApproval(
         _ sessionId: String, approvalId: String,
         callId: String, argsHash: String, decision: ApprovalDecision,
-        ruleHint: ApprovalRuleHint? = nil,
     ) async throws {
-        struct ApprovalResponse: Decodable { let note: String? }
-        var body: [String: JSONValue] = [
-            "call_id": .string(callId),
-            "args_hash": .string(argsHash),
-            "decision": .string(decision.rawValue),
-            "client": .string("loom-native"),
-        ]
-        if let ruleHint {
-            var hint: [String: JSONValue] = [:]
-            if let trust = ruleHint.trust {
-                hint["trust"] = .string(trust)
-            }
-            body["rule_hint"] = .object(hint)
+        struct ApprovalResponse: Decodable { let resolved: Bool }
+        let path = "/v1/sessions/\(sessionId)/approvals/\(approvalId)"
+        let response: ApprovalResponse = try await post(path, json: [
+            "call_id": callId,
+            "args_hash": argsHash,
+            "decision": decision.rawValue,
+            "client": "loom-native",
+        ])
+        guard response.resolved else {
+            throw LoomAPIError.decoding("POST \(path): approval was not resolved")
         }
-        let _: ApprovalResponse = try await post(
-            "/v1/sessions/\(sessionId)/approvals/\(approvalId)", jsonValue: .object(body),
-        )
     }
 
     func answerQuestion(
@@ -304,23 +316,6 @@ struct APIClient: Sendable {
     /// disk is left untouched). The default workspace cannot be deleted.
     func deleteWorkspace(_ id: String) async throws {
         try await requestNoContent("DELETE", "/v1/workspaces/\(id)")
-    }
-
-    /// Effective approval baseline (live override or config default).
-    func workspaceApprovalMode(_ id: String) async throws -> String? {
-        struct Response: Decodable { let mode: String? }
-        let response: Response = try await get("/v1/workspaces/\(id)/approval-mode")
-        return response.mode
-    }
-
-    /// Workspace-level approval override; effective next turn, not persisted.
-    func setWorkspaceApprovalMode(_ id: String, mode: String) async throws {
-        struct Response: Decodable { let mode: String? }
-        let response: Response = try await post(
-            "/v1/workspaces/\(id)/approval-mode",
-            json: ["mode": mode],
-        )
-        _ = response
     }
 
     // MARK: - Workspace explorer (right panel)
@@ -489,22 +484,6 @@ struct APIClient: Sendable {
         try await postEmpty("/v1/mcp/servers/\(name)/reconnect")
     }
 
-    // MARK: - Rule packs
-
-    func listRulePacks() async throws -> [RulePack] {
-        let response: RulePacksResponse = try await get("/v1/rules/packs")
-        return response.packs ?? []
-    }
-
-    func installRulePack(_ id: String) async throws {
-        struct Response: Decodable { let installed: Bool? }
-        let _: Response = try await postEmpty("/v1/rules/packs/\(id)/install")
-    }
-
-    func uninstallRulePack(_ id: String) async throws {
-        try await requestNoContent("DELETE", "/v1/rules/packs/\(id)")
-    }
-
     // MARK: - Meta environment (dev toolchain report)
 
     func metaEnvironment() async throws -> EnvironmentReport {
@@ -612,11 +591,4 @@ enum WorkspaceFileListResult: Sendable {
 
 enum ApprovalDecision: String, Sendable {
     case allow, deny
-}
-
-/// rule_hint payload: `trust == nil` remembers the rule for this
-/// workspace ("Always allow"); `trust == "unsandboxed"` grants full
-/// user permissions ("Trust (no sandbox)").
-struct ApprovalRuleHint: Sendable {
-    var trust: String?
 }

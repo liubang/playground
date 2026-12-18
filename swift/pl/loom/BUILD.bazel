@@ -36,22 +36,16 @@ swift_library(
 )
 
 # Protocol + store sources recompiled with -enable-testing for
-# //swift/pl/loom/ut (see the aurashot pattern). The @main entry point
-# is excluded (its _main would collide with the test runner's), and so
-# are the views — except the markdown block parser's self-contained
-# trio, which carries the unit-tested LiveBlockCache/splitBlocks logic.
+# //swift/pl/loom/ut (see the aurashot pattern). Include the views so
+# tests can host the real conversation without running the app entry point,
+# whose @main would collide with the test runner.
 filegroup(
     name = "sources_for_tests",
     srcs = glob([
         "protocol/*.swift",
         "store/*.swift",
-    ]) + [
-        "views/MarkdownText.swift",
-        "views/MazeAxis.swift",
-        "views/MessageViews.swift",
-        "views/SyntaxHighlighter.swift",
-        "views/Theme.swift",
-    ],
+        "views/*.swift",
+    ]),
     visibility = ["//visibility:public"],
 )
 

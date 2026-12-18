@@ -181,7 +181,7 @@ func (t *WebFetchTool) Prepare(ctx context.Context, call domain.ToolCall) (domai
 	// (validateFetchArgs rejects other schemes).
 	var urlReq *domain.URLRequest
 	if host, ok := domain.HostFromURL(args.URL); ok {
-		urlReq = &domain.URLRequest{Host: host}
+		urlReq = &domain.URLRequest{Host: host, AllowPrivate: args.AllowPrivate}
 	}
 	opts.URLRequest = urlReq
 	return t.base.PrepareCall(ctx, call, canonical, opts)

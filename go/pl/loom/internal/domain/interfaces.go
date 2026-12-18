@@ -376,7 +376,31 @@ type ApprovalRequest struct {
 	Description string
 }
 
-// Approver handles permission decisions.
+// Approver asks a person to decide on the exact prepared call.
 type Approver interface {
 	RequestApproval(ctx context.Context, req ApprovalRequest) (Decision, error)
+}
+
+// ApprovalReviewerKind identifies which approval path resolved a call.
+type ApprovalReviewerKind string
+
+const (
+	ApprovalReviewerHuman ApprovalReviewerKind = "human"
+	ApprovalReviewerAuto  ApprovalReviewerKind = "auto_review"
+)
+
+// ApprovalReviewRequest is the context available to the independent reviewer.
+// It has no tool handles, execution grant, raw arguments or tool outputs.
+type ApprovalReviewRequest struct {
+	UserPrompt   string `json:"user_request"`
+	ToolName     string `json:"tool"`
+	Description  string `json:"operation"`
+	Consequence  string `json:"consequence"`
+	PolicyReason string `json:"policy_reason"`
+}
+
+// ApprovalReviewer decides on a policy-eligible request. It returns an allow
+// or deny and an application-generated audit reason, never execution rights.
+type ApprovalReviewer interface {
+	ReviewApproval(ctx context.Context, req ApprovalReviewRequest) (Decision, string)
 }

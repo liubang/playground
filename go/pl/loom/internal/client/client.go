@@ -37,7 +37,6 @@ import (
 
 	"github.com/liubang/playground/go/pl/loom/internal/app"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
-	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
 )
 
@@ -51,7 +50,7 @@ type (
 	SubmitResult            = app.SubmitResult
 	StopResult              = app.StopResult
 	ApprovalBinding         = app.ApprovalBinding
-	ApprovalRuleHint        = app.ApprovalRuleHint
+	ApprovalSettings        = app.ApprovalSettings
 	AnswerQuestionResult    = app.AnswerQuestionResult
 	ControllerState         = app.ControllerState
 	SessionSummary          = app.SessionSummary
@@ -132,7 +131,7 @@ type Client interface {
 
 	// ResolveApproval resolves a pending approval; the binding must match
 	// the canonical prepared call (one-shot CAS).
-	ResolveApproval(ctx context.Context, binding ApprovalBinding, decision domain.Decision, hint *ApprovalRuleHint) (string, error)
+	ResolveApproval(ctx context.Context, binding ApprovalBinding, decision domain.Decision) error
 	// AnswerQuestion resolves a pending ask_user question (one-shot).
 	AnswerQuestion(ctx context.Context, id domain.EventID, answer domain.QuestionAnswer) (AnswerQuestionResult, error)
 
@@ -151,6 +150,12 @@ type Client interface {
 
 	// --- session configuration ---
 
+	// ApprovalMode returns the bound session's effective approval mode and
+	// whether full access can be enabled for it.
+	ApprovalMode(ctx context.Context) (ApprovalSettings, error)
+	// SetApprovalMode switches the bound session's approval mode. Enabling
+	// full access requires confirmFullAccess.
+	SetApprovalMode(ctx context.Context, mode string, confirmFullAccess bool) (ApprovalSettings, error)
 	// SetModel switches the session's model from the next turn on.
 	SetModel(ctx context.Context, ref string) (SetModelResult, error)
 	// SetReasoning sets the session-scoped reasoning dial.
@@ -192,10 +197,6 @@ type Client interface {
 	// ToolchainEnvironment returns the PATH-augmentation report behind the
 	// /doctor listing and the settings environment card.
 	ToolchainEnvironment(ctx context.Context) (*ToolchainReport, error)
-	// ListPackages returns the effective capability set.
-	ListPackages(ctx context.Context) ([]permission.Package, error)
-	// ForgetPackage removes a remembered capability package by binding.
-	ForgetPackage(ctx context.Context, bind permission.Binding) error
 
 	// --- workspaces ---
 

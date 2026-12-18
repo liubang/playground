@@ -500,6 +500,84 @@ func TestSessionServiceResumeFromStore(t *testing.T) {
 	}
 }
 
+func TestSessionServiceDoesNotResumeWhileClosing(t *testing.T) {
+	svc, _ := newTestService(t, fakes.NewFakeModel())
+	ctx := t.Context()
+	h, err := svc.CreateSession(ctx, domain.WorkspaceID{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold the controller open after cancellation, as would happen while a
+	// turn drains. Canceling the delete request must not release ownership.
+	turnDone := make(chan struct{})
+	closeTurn := sync.OnceFunc(func() { close(turnDone) })
+	t.Cleanup(closeTurn)
+	h.Controller.mu.Lock()
+	h.Controller.turnDone = turnDone
+	h.Controller.mu.Unlock()
+
+	deleteCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := svc.DeleteSession(deleteCtx, h.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DeleteSession: %v, want context cancellation", err)
+	}
+	if _, ok := svc.Get(h.ID); ok {
+		t.Fatal("closing session is still discoverable")
+	}
+	if resumed, err := svc.ResumeSession(ctx, h.ID); resumed != nil || !errors.Is(err, errSessionRetiring) {
+		t.Fatalf("ResumeSession during shutdown = %v, %v", resumed, err)
+	}
+	closeTurn()
+	deadline, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		resumed, err := svc.ResumeSession(deadline, h.ID)
+		if err == nil {
+			if resumed == h {
+				t.Fatal("resumed the canceled controller instead of a new one")
+			}
+			return
+		}
+		if !errors.Is(err, errSessionRetiring) {
+			t.Fatalf("ResumeSession after shutdown: %v", err)
+		}
+		select {
+		case <-tick.C:
+		case <-deadline.Done():
+			t.Fatal("session could not be resumed after the controller stopped")
+		}
+	}
+}
+
+func TestSessionServiceRejectsResumeCandidateAfterDeletion(t *testing.T) {
+	svc, _ := newTestService(t, fakes.NewFakeModel())
+	ctx := t.Context()
+	h, err := svc.CreateSession(ctx, domain.WorkspaceID{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := svc.newHandle(h.Controller.bootstrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = candidate.Controller.Shutdown(context.Background()) })
+	if err := candidate.Controller.ResumeSession(ctx, h.ID); err != nil {
+		t.Fatal(err)
+	}
+	candidate.ID = h.ID
+	if err := svc.DeleteSession(ctx, h.ID); err != nil {
+		t.Fatal(err)
+	}
+	if resumed, err := svc.registerResumedHandle(ctx, candidate); resumed != nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("registerResumedHandle after deletion = %v, %v", resumed, err)
+	}
+	if _, ok := svc.Get(h.ID); ok {
+		t.Fatal("deleted session was published again")
+	}
+}
+
 // TestSessionServiceSnapshotWatermarkHandoff is the H2 regression lock:
 // Snapshot.EventSeq is a GLOBAL watermark that routinely exceeds a quiet
 // session's own replay max — subscribing with it must succeed.

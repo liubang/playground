@@ -128,6 +128,7 @@ function ShareApp() {
       setView(v)
       document.title = `${v.title || 'shared session'} · loom`
       transcript.applySnapshot({
+        approval_results: v.approval_results,
         turn_closures: v.turn_closures || [],
         turn_summaries: v.turn_summaries || [],
         messages: v.messages || [],

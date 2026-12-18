@@ -207,6 +207,20 @@ func SessionEnvFromContext(ctx context.Context) map[string]string {
 	return nil
 }
 
+// SessionIDFromContext returns the Loom session identifier attached to ctx
+// via ContextWithSessionEnv (LOOM_SESSION_ID), or "" when none is attached.
+// Tools use it to bind workspace-scoped resources to the owning session.
+func SessionIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	env := SessionEnvFromContext(ctx)
+	if env == nil {
+		return ""
+	}
+	return strings.TrimSpace(env[EnvSessionID])
+}
+
 // AtomicSessionEnv is a concurrency-safe holder for the loom attribution
 // environment injected into every spawned command (RunnerOptions.SessionEnv).
 // The session controller rewrites it on session create/resume while a running

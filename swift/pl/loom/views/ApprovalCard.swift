@@ -14,32 +14,21 @@
 
 import SwiftUI
 
-/// Approval request card — pixel-faithful port of the WebUI's
-/// `.card-approval` (blocks/cards.tsx): 2px warning border on bg0,
-/// title row with risk pill + mono tool name, desc / consequence /
-/// target cmd block, then Allow / Always allow / Trust / Deny with
-/// rule-preview memos.
+struct ToolApprovalActions {
+    let shortcutsEnabled: Bool
+    let resolvingIds: Set<String>
+    let resolve: (ApprovalRequestedPayload, ApprovalDecision) -> Void
+}
+
+/// One-time approval request card: risk, tool, consequence, target, and decision.
 ///
 /// Resolutions are one-shot: the first client to decide wins, everyone
 /// else gets 409 binding_mismatch (SERVE_DESIGN §4.6).
 struct ApprovalCard: View {
     let approval: ApprovalRequestedPayload
     var shortcutsEnabled = true
-    /// (decision, always, trust) — mirrors the WebUI's onResolve.
-    let onResolve: (ApprovalDecision, _ always: Bool, _ trust: String?) -> Void
-
-    @State private var submitting = false
-
-    /// An empty rule_preview means this call cannot be remembered
-    /// (backend ApprovalRulePreview); hide "Always allow" in that case
-    /// to avoid offering a silently ineffective option.
-    private var rulePreview: String {
-        approval.rulePreview ?? ""
-    }
-
-    private var trustPreview: String {
-        approval.trustPreview ?? ""
-    }
+    var resolving = false
+    let onResolve: (ApprovalDecision) -> Void
 
     /// Mirrors domain.RiskLevel (render.RiskDescription): R0 none,
     /// R1 read-only, R2 write, R3 destructive, R4 critical.
@@ -113,13 +102,8 @@ struct ApprovalCard: View {
                     .padding(.top, 6)
             }
 
-            // Why row: the policy verdict's provenance — why THIS call
-            // needs a human decision (indicator hit, ask rule, boundary
-            // crossing the mode does not auto-grant). This is what makes
-            // every prompt answerable instead of a blind interruption.
-            // Hidden when the consequence row already carries the same
-            // text (a danger-only destructive ask's reason IS the effect
-            // description) — the card never says the same thing twice.
+            // Why this specific call needs a human decision.
+            // Hide it when the consequence row already carries the same text.
             if let askReason = approval.askReason, !askReason.isEmpty,
                !(approval.consequence ?? "").contains(askReason)
             {
@@ -152,16 +136,14 @@ struct ApprovalCard: View {
             actionsRow
                 .padding(.top, 12)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
-        // Cap the line length: edge-to-edge cards made the consequence
-        // text unreadable on wide windows.
-        .frame(maxWidth: 720, alignment: .leading)
-        .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.warning, lineWidth: 2),
-        )
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.warningText.opacity(0.06), in: .rect(cornerRadius: Theme.radiusSm))
+        .overlay(alignment: .leading) {
+            UnevenRoundedRectangle(topLeadingRadius: 2, bottomLeadingRadius: 2)
+                .fill(Theme.warningText.opacity(0.65))
+                .frame(width: 2)
+        }
     }
 
     // MARK: Title (.card-title)
@@ -181,9 +163,6 @@ struct ApprovalCard: View {
                 .padding(.vertical, 2)
                 .overlay(Capsule().strokeBorder(riskColor, lineWidth: 1))
                 .help("Risk level R\(approval.risk): \(riskLabel)")
-
-            Text(approval.toolName)
-                .font(Theme.monoSm)
 
             Spacer(minLength: 0)
         }
@@ -215,50 +194,17 @@ struct ApprovalCard: View {
     // MARK: Actions (.actions)
 
     private var actionsRow: some View {
-        // The rule/trust memo sits on its own line: squeezed in beside
-        // the buttons it compressed them on narrow windows.
-        VStack(alignment: .leading, spacing: 6) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    actionButtons
-                    Spacer(minLength: 0)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        allowButton
-                        denyButton
-                        Spacer(minLength: 0)
-                    }
-                    if !rulePreview.isEmpty || !trustPreview.isEmpty {
-                        HStack(spacing: 10) {
-                            alwaysAllowButton
-                            trustButton
-                            Spacer(minLength: 0)
-                        }
-                    }
-                }
-            }
-            .disabled(submitting)
-
-            if !rulePreview.isEmpty {
-                Text("\"Always allow\" remembers \"\(rulePreview)\" as a rule for this workspace")
-                    .font(.system(size: Theme.textXs))
+        HStack(spacing: 10) {
+            allowButton
+            denyButton
+            if resolving {
+                Text("Submitting…")
+                    .font(.system(size: Theme.textSm))
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(2)
-            } else if !trustPreview.isEmpty {
-                Text("\"Trust\" remembers \"\(trustPreview)\" with full user permissions")
-                    .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(2)
             }
+            Spacer(minLength: 0)
         }
-    }
-
-    @ViewBuilder private var actionButtons: some View {
-        allowButton
-        alwaysAllowButton
-        trustButton
-        denyButton
+        .disabled(resolving)
     }
 
     private var allowButton: some View {
@@ -266,40 +212,57 @@ struct ApprovalCard: View {
         // ⌘Return window-wide, and a ⌘Return here would shadow
         // (or be shadowed by) it whenever the card and the
         // composer are both visible.
-        Button("Allow") { submit(.allow, always: false, trust: nil) }
+        Button("Allow Once") { onResolve(.allow) }
             .lineLimit(1)
             .buttonStyle(PrimaryButtonStyle())
-            .keyboardShortcut(shortcutsEnabled && !submitting ? KeyboardShortcut(.return, modifiers: .option) : nil)
-            .help("Allow (⌥Return)")
-    }
-
-    @ViewBuilder private var alwaysAllowButton: some View {
-        if !rulePreview.isEmpty {
-            Button("Always allow") { submit(.allow, always: true, trust: nil) }
-                .lineLimit(1)
-                .buttonStyle(OutlineButtonStyle())
-        }
-    }
-
-    @ViewBuilder private var trustButton: some View {
-        if !trustPreview.isEmpty {
-            Button("Trust (no sandbox)") { submit(.allow, always: true, trust: "unsandboxed") }
-                .lineLimit(1)
-                .buttonStyle(OutlineButtonStyle(color: Theme.errorText))
-        }
+            .keyboardShortcut(shortcutsEnabled && !resolving ? KeyboardShortcut(.return, modifiers: .option) : nil)
+            .help("Allow once (⌥Return)")
     }
 
     private var denyButton: some View {
-        Button("Deny") { submit(.deny, always: false, trust: nil) }
+        Button("Deny") { onResolve(.deny) }
             .lineLimit(1)
             .buttonStyle(OutlineButtonStyle(color: Theme.errorText))
-            .keyboardShortcut(shortcutsEnabled && !submitting ? KeyboardShortcut(.delete, modifiers: .option) : nil)
+            .keyboardShortcut(shortcutsEnabled && !resolving ? KeyboardShortcut(.delete, modifiers: .option) : nil)
             .help("Deny (⌥⌫)")
     }
+}
 
-    private func submit(_ decision: ApprovalDecision, always: Bool, trust: String?) {
-        guard !submitting else { return }
-        submitting = true
-        onResolve(decision, always, trust)
+/// An approval verdict is distinct from the tool's execution result.
+struct ToolApprovalReceipt: View {
+    let result: ApprovalResolvedPayload
+
+    private var allowed: Bool {
+        result.decision == "allow"
+    }
+
+    private var reviewer: String {
+        if result.reviewer == .autoReview {
+            return "Auto review"
+        }
+        if let actor = result.actor?.trimmingCharacters(in: .whitespacesAndNewlines), !actor.isEmpty {
+            return actor
+        }
+        return result.reviewer == .human ? "Human review" : "Reviewer not recorded"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Label(allowed ? "Approved" : "Denied", systemImage: allowed ? "checkmark.shield" : "xmark.shield")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(allowed ? Theme.successText : Theme.errorText)
+                Text("· \(reviewer)")
+            }
+            if let reason = result.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                Text(verbatim: reason)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .font(.system(size: Theme.textSm))
+        .foregroundStyle(Theme.muted)
+        .padding(.leading, 2)
+        .accessibilityElement(children: .combine)
     }
 }

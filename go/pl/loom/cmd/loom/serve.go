@@ -150,7 +150,6 @@ func runServe(ctx context.Context, args []string) error {
 	service = app.NewSessionService(proc, registry, broker, app.SessionServiceConfig{
 		Logger:        logger,
 		ShareEndpoint: shareMgr,
-		RulesDir:      resolved.Storage.RulesDir(),
 		// The WebUI surfaces approval requests in-page; a desktop banner on
 		// top of that is noise for the user staring at the browser.
 		DisableApprovalNotify: true,

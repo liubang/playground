@@ -256,8 +256,7 @@ func (t *ExecSessionTool) Prepare(ctx context.Context, call domain.ToolCall) (do
 	if args.Action == actionStart {
 		opts.ReadPaths = []string{t.validator.Root()}
 		opts.WritePaths = []string{t.validator.Root()}
-		// Same typed execution contract as run_cmd: argv rules, the
-		// danger screen, and session memory apply to sessions too.
+		// Use the same execution policy and single-call grants as run_cmd.
 		opts.ExecRequest = &domain.ExecRequest{
 			Argv:         []string{"sh", "-c", args.Command},
 			Escalated:    args.SandboxPermissions == toolkit.SandboxRequireEscalated,
@@ -351,11 +350,15 @@ func (t *ExecSessionTool) executeStart(ctx context.Context, prepared domain.Prep
 }
 
 // executeDrive implements write and poll: feed optional input, wait the
-// yield budget, drain the incremental output.
+// yield budget, drain the incremental output. The session must belong to
+// the calling session.
 func (t *ExecSessionTool) executeDrive(ctx context.Context, prepared domain.PreparedCall, args sessionArgs, startedAt time.Time) domain.ToolResult {
-	entry, ok := t.manager.Get(args.SessionID)
-	if !ok {
+	entry, found, owned := t.manager.GetOwned(ctx, args.SessionID)
+	if !found {
 		return toolkit.ErrorResult(prepared.Call.ID, startedAt, unknownSessionError(args.SessionID))
+	}
+	if !owned {
+		return toolkit.ErrorResult(prepared.Call.ID, startedAt, sessionOwnershipError(args.SessionID))
 	}
 	if args.Chars != "" {
 		if err := entry.session.Write(args.Chars); err != nil {
@@ -377,9 +380,12 @@ func (t *ExecSessionTool) executeDrive(ctx context.Context, prepared domain.Prep
 }
 
 func (t *ExecSessionTool) executeKill(ctx context.Context, prepared domain.PreparedCall, args sessionArgs, startedAt time.Time) domain.ToolResult {
-	entry, ok := t.manager.Kill(args.SessionID)
-	if !ok {
+	entry, found, owned := t.manager.KillOwned(ctx, args.SessionID)
+	if !found {
 		return toolkit.ErrorResult(prepared.Call.ID, startedAt, unknownSessionError(args.SessionID))
+	}
+	if !owned {
+		return toolkit.ErrorResult(prepared.Call.ID, startedAt, sessionOwnershipError(args.SessionID))
 	}
 	// Give the process group a moment to reap so the drain reports the
 	// final status instead of a still-running snapshot.
@@ -402,6 +408,13 @@ func unknownSessionError(sessionID string) error {
 	return domain.NewError(
 		domain.ErrInvalidInput,
 		fmt.Sprintf("unknown session %q: it never existed or was reaped after 30 minutes idle; start a new one with action=start", sessionID),
+	)
+}
+
+func sessionOwnershipError(sessionID string) error {
+	return domain.NewError(
+		domain.ErrSecurity,
+		fmt.Sprintf("session %q belongs to a different session", sessionID),
 	)
 }
 

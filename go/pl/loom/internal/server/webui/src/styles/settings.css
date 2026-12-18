@@ -761,41 +761,6 @@ textarea.set-input {
   border-color: color-mix(in srgb, var(--warning) 40%, transparent);
 }
 
-/* Rule pack cards: command chips + risk badge (permissions tab). Pack cards have no floating
-   title, so they don't need set-sec-card's legend spacing; the summary clamps to two lines and expands on click */
-.pack-card {
-  margin-top: 0;
-  margin-bottom: 10px;
-}
-.pack-card .skill-head {
-  margin-bottom: 6px;
-}
-.pack-desc {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  cursor: pointer;
-}
-.pack-desc.is-expanded {
-  display: block;
-  overflow: visible;
-}
-.pack-cmds {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 8px 0;
-}
-.pack-cmd {
-  font-size: 12px;
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--muted) 12%, transparent);
-  color: var(--fg);
-  white-space: nowrap;
-}
-
 /* System tab: dev environment card (toolchain/PATH runtime report) */
 .set-env-sub {
   margin: 10px 0 4px;

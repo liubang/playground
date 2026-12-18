@@ -11,6 +11,7 @@ import type {
   ApprovalMode,
   ContextWindow,
   ModelEntry,
+  SessionApprovalMode,
   SessionSummary,
   Snapshot,
   Workspace,
@@ -142,9 +143,9 @@ export interface AppState {
   // transcript path clicks bump seq, the Files tab consumes it.
   rightPanelWidth: number | null
   panelRequest: { path: string; seq: number } | null
-  // Baseline approval mode (quick switch in composer; initial value from
-  // config approval.mode)
-  approvalMode: string
+  sessionApprovalMode: SessionApprovalMode | null
+  approvalModePending: boolean
+  approvalModeError: string
 }
 
 function initialState(): AppState {
@@ -198,7 +199,9 @@ function initialState(): AppState {
     gitStamp: 0,
     rightPanelWidth: null,
     panelRequest: null,
-    approvalMode: 'on-request',
+    sessionApprovalMode: null,
+    approvalModePending: false,
+    approvalModeError: '',
   }
 }
 
@@ -222,6 +225,10 @@ export class AppController {
   private eventQueue: RuntimeEvent[] = []
   private eventFlushScheduled = false
   private sessionLoad = 0 // invalidates older snapshots, even after switching away and back
+  private approvalModeRead = 0
+  // A write can outlive its view. Don't read or start another change for the
+  // same session until it settles, including when switching away and back.
+  private approvalModeChanges = new Set<string>()
   private queueRecoveryRevision = 0 // minimum revision a recovery snapshot must cover
   private snapshotAfterCommand = false // a snapshot already in flight may predate the command
   // Event watermark: snapshot's event_seq is the server-side projection
@@ -276,16 +283,19 @@ export class AppController {
       onUnauthorized: () => this.onUnauthorized(),
     })
     this.transcript = new TranscriptController({
-      resolveApproval: (payload, { decision, always, trust }) =>
-        this.api.resolveApproval(this.store.get().sessionId || '', payload.approval_id || '', {
-          callId: payload.call_id,
-          argsHash: payload.args_hash,
+      resolveApproval: (payload, decision) => {
+        const { sessionId, archived, readOnly, sessionLoading } = this.store.get()
+        if (archived || readOnly || sessionLoading) throw new Error('Session is not writable')
+        const { approval_id, call_id, args_hash } = payload
+        if (!sessionId || !approval_id || !call_id || args_hash === undefined) {
+          throw new Error('Missing approval binding')
+        }
+        return this.api.resolveApproval(sessionId, approval_id, {
+          callId: call_id,
+          argsHash: args_hash,
           decision,
-          // The server reconstructs the call's identity from the
-          // projected approval card; the hint carries only the
-          // trust flavor.
-          ruleHint: always ? { trust } : undefined,
-        }),
+        })
+      },
       answerQuestion: (questionId, answer) =>
         this.api.answerQuestion(this.store.get().sessionId || '', questionId, answer),
       // Feedback vote: write localStorage only on success (in-block selection
@@ -519,55 +529,108 @@ export class AppController {
     return def ? def.id : ''
   }
 
-  // ---------- approval mode quick switch ----------
+  // ---------- session permissions ----------
 
-  // Initial value comes from config approval.mode (the settings panel's single
-  // source of truth); afterwards tracked locally by pickApprovalMode (override
-  // is not persisted — restart/hot reload falls back to config).
-  private async loadApprovalMode() {
+  private isCurrentApprovalSession(sessionId: string, load: number) {
+    const s = this.store.get()
+    return (
+      this.sessionLoad === load &&
+      s.view === 'app' &&
+      s.sessionId === sessionId &&
+      !s.sessionLoading &&
+      !s.archived &&
+      !s.readOnly
+    )
+  }
+
+  async refreshApprovalMode() {
+    const { sessionId } = this.store.get()
+    const load = this.sessionLoad
+    if (
+      !sessionId ||
+      !this.isCurrentApprovalSession(sessionId, load) ||
+      this.approvalModeChanges.has(sessionId)
+    )
+      return
+    const read = ++this.approvalModeRead
+    const isCurrent = () =>
+      this.approvalModeRead === read && this.isCurrentApprovalSession(sessionId, load)
+    this.store.set({ approvalModeError: '' })
     try {
-      const env = await this.api.getConfig()
-      const cfg = (env.config || {}) as Record<string, unknown>
-      const nested = cfg.approval as Record<string, unknown> | undefined
-      const mode =
-        (nested && typeof nested.mode === 'string' && nested.mode) ||
-        (typeof cfg['approval.mode'] === 'string' ? (cfg['approval.mode'] as string) : '') ||
-        'on-request'
-      this.store.set({ approvalMode: mode })
+      const result = await this.api.getSessionApprovalMode(sessionId)
+      if (isCurrent()) this.store.set({ sessionApprovalMode: result })
     } catch (e) {
-      if ((e as ApiError).status !== 401) console.warn('load approval mode:', e)
+      if (isCurrent() && (e as ApiError).status !== 401) {
+        this.store.set({ sessionApprovalMode: null, approvalModeError: (e as Error).message })
+      }
     }
   }
 
-  // Re-read the workspace's effective approval mode (live override or config
-  // default): after a session open/reload the page must not misreport an
-  // override set earlier in the process.
-  refreshApprovalMode = async () => {
-    const wsId = this.currentWorkspaceId()
-    if (!wsId) return
-    try {
-      const r = await this.api.getWorkspaceApprovalMode(wsId)
-      if (r.mode) this.store.set({ approvalMode: r.mode })
-    } catch (e) {
-      if ((e as ApiError).status !== 401) console.warn('approval mode:', e)
-    }
-  }
-
-  async pickApprovalMode(mode: string) {
-    const wsId = this.currentWorkspaceId()
-    if (!wsId) {
-      toast('Add a workspace first')
+  async pickApprovalMode(
+    sessionId: string,
+    mode: ApprovalMode,
+    confirmFullAccess?: (sessionName: string) => Promise<boolean>,
+  ) {
+    const load = this.sessionLoad
+    const isCurrent = () => this.isCurrentApprovalSession(sessionId, load)
+    const s = this.store.get()
+    if (
+      !isCurrent() ||
+      s.sessionState !== 'idle' ||
+      s.connState === 'draining' ||
+      !s.sessionApprovalMode ||
+      s.sessionApprovalMode.mode === mode ||
+      this.approvalModeChanges.has(sessionId)
+    )
+      return
+    if (
+      mode === 'full-access' &&
+      (!s.sessionApprovalMode.full_access_allowed || !confirmFullAccess)
+    ) {
       return
     }
+
+    // Invalidate even same-session GETs started before this change.
+    this.approvalModeRead++
+    this.approvalModeChanges.add(sessionId)
+    this.store.set({ approvalModePending: true })
+    let refresh = true
     try {
-      await this.api.setWorkspaceApprovalMode(wsId, mode as ApprovalMode)
-      this.store.set({ approvalMode: mode })
-      // Policy is captured at run construction: no effect on the currently
-      // running turn
-      toast(`Approval mode: ${mode} (takes effect next turn; not persisted)`, true)
+      if (mode === 'full-access') {
+        const name = s.sessions.find((item) => item.id === sessionId)?.title || shortId(sessionId)
+        const confirmed = await confirmFullAccess?.(name)
+        const current = this.store.get()
+        if (
+          !confirmed ||
+          !isCurrent() ||
+          current.sessionState !== 'idle' ||
+          current.connState === 'draining' ||
+          !current.sessionApprovalMode?.full_access_allowed
+        )
+          return
+      }
+      const result = await this.api.setSessionApprovalMode(sessionId, mode, mode === 'full-access')
+      if (!isCurrent()) return
+      refresh = false
+      this.store.set({ sessionApprovalMode: result })
+      if (result.mode !== mode) {
+        toast('The server did not switch to the requested permission mode', false, true)
+      }
     } catch (e) {
-      if ((e as ApiError).status !== 401)
-        toast('Failed to switch approval mode: ' + (e as Error).message)
+      if (isCurrent() && (e as ApiError).status !== 401) {
+        // A lost response may follow a committed change. Don't send under an
+        // unverified mode while waiting for a fresh read.
+        this.store.set({ sessionApprovalMode: null })
+        toast('Failed to change session permissions: ' + (e as Error).message, false, true)
+      }
+    } finally {
+      this.approvalModeChanges.delete(sessionId)
+      if (this.store.get().sessionId === sessionId) {
+        this.store.set({ approvalModePending: false })
+        // Re-read after rejection or reopening; the old view's response
+        // must never be projected into a new view.
+        if (refresh) void this.refreshApprovalMode()
+      }
     }
   }
 
@@ -620,6 +683,7 @@ export class AppController {
     window.addEventListener('focus', () => {
       this.ensureSessionLive()
       void this.refreshSessions()
+      void this.refreshApprovalMode()
     })
     window.addEventListener('online', this.ensureSessionLive)
     // Sidebar polling (while page is visible, 15s). The event stream itself drives
@@ -646,7 +710,6 @@ export class AppController {
       // Load the model catalog (picker data source; modalities ship with the
       // catalog and drive the attachment entry)
       await this.refreshModelCatalog()
-      void this.loadApprovalMode()
       this.store.set({ view: 'app' })
       await this.loadWorkspaces()
       await this.refreshSessions()
@@ -768,8 +831,9 @@ export class AppController {
 
   // setArchived toggles the archived read-only state of the current session.
   setArchived(archived: boolean) {
-    this.store.set({ archived })
+    this.store.set({ archived, sessionApprovalMode: null, approvalModeError: '' })
     this.updateComposerLock()
+    if (!archived) void this.refreshApprovalMode()
   }
 
   // ---------- artifact / tool output ----------
@@ -1073,7 +1137,14 @@ export class AppController {
           // Deleted the currently open session: detach the stream, return to
           // the empty state (read-only state resets too)
           this.stream.detach()
-          this.store.set({ sessionId: null, archived: false, readOnly: false })
+          this.store.set({
+            sessionId: null,
+            archived: false,
+            readOnly: false,
+            sessionApprovalMode: null,
+            approvalModePending: false,
+            approvalModeError: '',
+          })
           this.updateComposerLock()
           this.transcript.clear()
           this.store.set({ window: null, occupancy: 0, plan: null, hdrWorkspace: '' })
@@ -1133,6 +1204,9 @@ export class AppController {
       sessionId: id,
       landingVisible: false,
       sessionLoading: true,
+      sessionApprovalMode: null,
+      approvalModePending: this.approvalModeChanges.has(id),
+      approvalModeError: '',
       ...(!isResync && { turnId: '', turnProtocol: 'unknown', sessionState: '', busy: false }),
     })
     this.updateComposerLock()
@@ -1285,9 +1359,17 @@ export class AppController {
   }
 
   newSession = async (workspaceId?: string) => {
+    const { sessionId } = this.store.get()
+    const fromLoad = this.sessionLoad
     const { session_id } = await this.api.createSession(workspaceId || '')
     await this.refreshSessions()
+    const current = this.store.get()
+    if (fromLoad !== this.sessionLoad || current.sessionId !== sessionId || current.view !== 'app')
+      return null
+    // openSession increments the generation before any async work.
+    const load = this.sessionLoad + 1
     await this.openSession(session_id, { archived: false })
+    return this.isCurrentApprovalSession(session_id, load) ? { sessionId: session_id, load } : null
   }
 
   onNewSession = (wsId: string) => {
@@ -1324,7 +1406,17 @@ export class AppController {
       const sess = s.sessions.find((x) => x.id === s.sessionId)
       if (sess && sess.workspace_id === wsId) {
         this.stream.detach()
-        this.store.set({ sessionId: null, plan: null, hdrWorkspace: '' })
+        this.store.set({
+          sessionId: null,
+          plan: null,
+          hdrWorkspace: '',
+          archived: false,
+          readOnly: false,
+          sessionApprovalMode: null,
+          approvalModePending: false,
+          approvalModeError: '',
+        })
+        this.updateComposerLock()
         this.transcript.clear()
         this.setSessionState('closed')
       }
@@ -1387,6 +1479,8 @@ export class AppController {
       toast('This session is archived and read-only; unarchive it to continue')
       return
     }
+    if (s.view !== 'app' || s.sessionLoading) return
+    if (s.sessionId && (!s.sessionApprovalMode || s.approvalModePending)) return
     // followup is text-only: images go with a normal prompt (the backend also
     // rejects followup+images)
     if (followup && images.length) {
@@ -1403,22 +1497,34 @@ export class AppController {
       key = randomId()
     }
     this.lastSubmit = { fp, key }
+    let sid = s.sessionId
+    let load = this.sessionLoad
+    const isCurrent = () =>
+      this.sessionLoad === load &&
+      this.store.get().sessionId === sid &&
+      this.store.get().view === 'app'
     try {
-      if (!this.store.get().sessionId) await this.newSession(this.recentWorkspaceId())
-      const sid = this.store.get().sessionId || ''
-      const result = await this.api.submitPrompt(sid, text, key, images, followup)
-      if (
-        this.store.get().sessionId === sid &&
-        (result?.queue_id !== undefined || result?.queue_revision !== undefined)
-      ) {
-        this.noteVersionedTurnControl()
+      if (!sid) {
+        const created = await this.newSession(this.recentWorkspaceId())
+        if (!created) return
+        sid = created.sessionId
+        load = created.load
       }
-      this.onComposerRestore?.('')
-      this.lastSubmit = null
+      // The first prompt belongs to the session we created, not a session
+      // the user navigated to while creation was in flight.
+      if (!isCurrent()) return
+      const result = await this.api.submitPrompt(sid, text, key, images, followup)
+      if (isCurrent()) {
+        if (result?.queue_id !== undefined || result?.queue_revision !== undefined) {
+          this.noteVersionedTurnControl()
+        }
+        this.onComposerRestore?.('')
+        this.lastSubmit = null
+      }
       void this.refreshSessions()
     } catch (e) {
       const err = e as ApiError
-      if (err.status === 401) return
+      if (err.status === 401 || !isCurrent()) return
       // On failure restore only the text; attachments stay in the composer for retry
       this.onComposerRestore?.(text)
       // Session was archived meanwhile (manual/auto): switch to read-only and
@@ -1554,6 +1660,7 @@ export class AppController {
         this.setSessionState('idle', evt.payload?.turn_id || turnId)
         this.bumpGitStamp()
         void this.refreshSessions()
+        void this.refreshApprovalMode()
         break
       }
       case 'session.titled':
@@ -1570,7 +1677,9 @@ export class AppController {
         void this.refreshSessions()
         break
       case 'approval.resolved':
-        if (sessionState === 'awaiting_approval') this.setSessionState('running')
+        if (sessionState === 'awaiting_approval' && !this.transcript.hasPendingApprovals) {
+          this.setSessionState('running')
+        }
         void this.refreshSessions()
         break
       case 'run.cancel_requested':

@@ -33,6 +33,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/liubang/playground/go/pl/loom/internal/app"
+	"github.com/liubang/playground/go/pl/loom/internal/client"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
 )
@@ -44,6 +45,10 @@ const maxEventResubscribes = 3
 // quitConfirmWindow bounds how long the idle Ctrl+C quit confirmation
 // stays armed. A stop keypress never arms an exit confirmation.
 const quitConfirmWindow = 2 * time.Second
+
+// Bound how long a stalled permissions request can hold the dialog or
+// block a session switch. A timed-out write is not treated as a rejection.
+const permissionsRequestTimeout = 10 * time.Second
 
 // maxCompletionRows bounds the visible completion candidates. An uncapped
 // popup (one row per command) consumed over half a 24-row terminal and
@@ -75,10 +80,10 @@ var slashCommands = []slashCommand{
 	{name: "/agent", usage: "/agent", desc: "View the sub-agent run (read-only)"},
 	{name: "/model", usage: "/model [name]", desc: "Show or switch the active model"},
 	{name: "/reasoning", usage: "/reasoning [level]", desc: "Show or adjust the reasoning level"},
+	{name: "/permissions", usage: "/permissions [preset]", desc: "Show or switch this session's approval preset"},
 	{name: "/skill", usage: "/skill", desc: "List discovered skills"},
 	{name: "/mcp", usage: "/mcp", desc: "List MCP servers and their status"},
 	{name: "/doctor", usage: "/doctor", desc: "Show the toolchain/PATH environment report"},
-	{name: "/rules", usage: "/rules", desc: "View and manage permission rules"},
 	{name: "/exit", usage: "/exit", desc: "Exit"},
 }
 
@@ -96,6 +101,7 @@ type promptSubmittedMsg struct {
 type sessionAction struct {
 	name    string // display name used in status messages
 	command string // original composer input, restored on failure when non-empty
+	pending string // status message while switching
 	success string // status message on success
 	run     func(context.Context) error
 }
@@ -120,6 +126,19 @@ type reasoningChangedMsg struct {
 	command string
 	result  app.SetReasoningResult
 	err     error
+}
+
+type permissionsLoadedMsg struct {
+	dialog            *permissionsDialog
+	requestFullAccess bool // open the warning instead of the preset menu
+	settings          client.ApprovalSettings
+	err               error
+}
+
+type permissionsChangedMsg struct {
+	sessionID domain.SessionID
+	settings  client.ApprovalSettings
+	err       error
 }
 
 // compactRequestedMsg reports the result of a /compact request.
@@ -179,8 +198,9 @@ type promptWithdrawnMsg struct {
 
 // approvalResolvedMsg reports the result of an approval resolution.
 type approvalResolvedMsg struct {
-	err      error
-	ruleNote string
+	sessionID domain.SessionID
+	binding   client.ApprovalBinding
+	err       error
 }
 
 // resizeTickMsg arrives resizeSettleDelay after a WindowSizeMsg. While the
@@ -257,28 +277,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.sessionFinder.Load(sessionFinderItems(msg.sessions), msg.err)
 		}
 		next = m
-	case rulesLoadedMsg:
-		if m.rulesFinder != nil {
-			// The picker is open (initial load or post-delete refresh):
-			// reload items in place so deletions become visible.
-			m.rulesFinder.Load(rulesFinderItems(msg.packages), msg.err)
-		} else if msg.err != nil {
-			m.setStatus(fmt.Sprintf("Load rules: %v", msg.err), true)
-			m.mode = ModeChat
-		} else {
-			m.rulesFinder = m.NewRulesFinder(msg.packages)
-		}
-		next = m
-	case ruleForgottenMsg:
-		if msg.err != nil {
-			m.setStatus(fmt.Sprintf("Delete failed: %v", msg.err), true)
-		} else {
-			m.setStatus(fmt.Sprintf("Deleted %s rule %q", msg.entry.Kind, msg.entry.Label), false)
-		}
-		m.rulesDeletePending = nil
-		// Refresh the rules list after deletion.
-		next = m
-		cmd = m.requestRules()
 	case promptSubmittedMsg:
 		next = m.handlePromptSubmitted(msg)
 	case sessionSwitchedMsg:
@@ -287,6 +285,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		next = m.handleModelChanged(msg)
 	case reasoningChangedMsg:
 		next = m.handleReasoningChanged(msg)
+	case permissionsLoadedMsg:
+		next = m.handlePermissionsLoaded(msg)
+	case permissionsChangedMsg:
+		next = m.handlePermissionsChanged(msg)
 	case compactRequestedMsg:
 		next = m.handleCompactRequested(msg)
 	case checkpointsListedMsg:
@@ -309,12 +311,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case promptWithdrawnMsg:
 		next, cmd = m.handlePromptWithdrawn(msg)
 	case approvalResolvedMsg:
-		if msg.err != nil {
-			m.setStatus(fmt.Sprintf("Approval resolution rejected: %v", msg.err), true)
-		} else if msg.ruleNote != "" {
-			m.setStatus(fmt.Sprintf("Allowed; future %q commands auto-approved this session", msg.ruleNote), false)
-		}
-		next = m
+		next, cmd = m.handleApprovalResponse(msg)
 	case imageAttachedMsg:
 		next, cmd = m.handleImageAttached(msg)
 	case imageBytesMsg:
@@ -361,11 +358,13 @@ func (m *Model) layout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
-	if m.pendingApproval != nil {
+	if m.mode == ModeApproval && m.pendingApproval != nil {
 		// The approval band is consumed twice per frame (height reservation
 		// in visibleTranscriptHeight, then the render); build it once per
 		// state change instead — layout() runs after every Update.
 		m.approvalLinesCache = m.approvalOverlayLines()
+	} else {
+		m.approvalLinesCache = nil
 	}
 	if m.baseMode() == ModeHelp && !m.altScreen {
 		// The help dialog replaces the composer inline: the reservation and
@@ -596,6 +595,9 @@ func (m Model) visibleTranscriptHeight() int {
 		// Like the approval band, the listing dialog is line-count variable.
 		reserved++ // spacer row
 		reserved += m.listingOverlayHeight()
+	case ModePermissions:
+		reserved++ // spacer row
+		reserved += m.permissionsDialogHeight()
 	case ModeQuestion:
 		// Like the approval band, the question overlay is line-count
 		// variable (question text wraps, option list varies).
@@ -699,12 +701,12 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleListingKey(msg)
 	case ModeSessionPicker:
 		return m.handleSessionFinderKey(msg)
-	case ModeRules:
-		return m.handleRulesFinderKey(msg)
 	case ModeModelPicker:
 		return m.handleModelFinderKey(msg)
 	case ModeReasoningPicker:
 		return m.handleReasoningFinderKey(msg)
+	case ModePermissions:
+		return m.handlePermissionsKey(msg)
 	case ModeQuestion:
 		return m.handleQuestionKey(msg)
 	case ModeSearch:
@@ -860,11 +862,6 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		case ModeReasoningPicker:
 			wheelFinder(m.reasoningFinder, msg.Button)
 			return m, nil
-		case ModeRules:
-			if m.rulesDeletePending == nil {
-				wheelFinder(m.rulesFinder, msg.Button)
-			}
-			return m, nil
 		case ModeQuestion:
 			if m.choiceList != nil {
 				switch msg.Button {
@@ -990,6 +987,10 @@ func (m Model) queueFollowup() (tea.Model, tea.Cmd) {
 	}
 	if m.eventsDead {
 		m.setStatus("Cannot submit: runtime event stream is down. Press Ctrl+C to exit.", true)
+		return m, nil
+	}
+	if m.permissionsWritePending {
+		m.setStatus("Wait for the permissions change before submitting a prompt", true)
 		return m, nil
 	}
 	m.textArea.Reset()
@@ -1185,9 +1186,9 @@ func (m Model) handleSessionFinderKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m2, nil
 	}
 	sessionID := sel.ID
-	m2.setStatus("Resuming session...", false)
-	return m2, m2.sessionCmd(sessionAction{
+	return m2.startSessionSwitch(sessionAction{
 		name:    "Resume",
+		pending: "Resuming session...",
 		success: "Session resumed",
 		run:     func(ctx context.Context) error { return m2.controller.ResumeSession(ctx, sessionID) },
 	})
@@ -1246,77 +1247,6 @@ func (m Model) handleReasoningFinderKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m2, m2.setReasoningCmd(level.Arg, "/reasoning "+level.Arg)
 }
 
-func (m Model) handleRulesFinderKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.rulesFinder == nil {
-		m.mode = ModeChat
-		return m, nil
-	}
-	// Delete confirmation sub-mode: only y/n/Esc are accepted.
-	if m.rulesDeletePending != nil {
-		switch msg.Type {
-		case tea.KeyRunes:
-			switch msg.String() {
-			case "y", "Y":
-				entry := *m.rulesDeletePending
-				return m, m.forgetRuleCmd(entry)
-			case "n", "N":
-				m.rulesDeletePending = nil
-				return m, nil
-			}
-		case tea.KeyEsc:
-			m.rulesDeletePending = nil
-			return m, nil
-		}
-		return m, nil
-	}
-	// Paging works in both insert and normal mode; routeFinderKey does
-	// not handle PgUp/PgDn, so intercept them here.
-	switch msg.Type {
-	case tea.KeyPgUp:
-		m.rulesFinder.PageUp(m.rulesBodyHeight())
-		return m, nil
-	case tea.KeyPgDown:
-		m.rulesFinder.PageDown(m.rulesBodyHeight())
-		return m, nil
-	}
-	// Delete is normal-mode only so typing 'd' into the filter works.
-	if m.rulesFinder.Normal() && msg.Type == tea.KeyRunes && msg.String() == "d" {
-		sel := m.rulesFinder.Selected()
-		if sel == nil || !sel.Deletable {
-			return m, nil
-		}
-		entry := *sel
-		m.rulesDeletePending = &entry
-		return m, nil
-	}
-	m2, confirmed := routeFinderKey(m, msg, m.rulesFinder)
-	if confirmed {
-		// Enter on a rules entry just closes the picker (no action).
-		m2.mode = ModeChat
-		return m2, nil
-	}
-	return m2, nil
-}
-
-// rulesBodyHeight estimates the list body height for page navigation.
-func (m Model) rulesBodyHeight() int {
-	_, h := m.rulesFinderDimensions()
-	return max(h-4, 1)
-}
-
-// rulesFinderDimensions returns the inner content (width, height) of the
-// rules picker float. The frame formula matches pickerFloat; the inner
-// size subtracts the DialogBorder inset (4 horizontal, 2 vertical).
-func (m Model) rulesFinderDimensions() (int, int) {
-	w, h := m.width, m.height
-	fw := min(max(w*4/5, 62), 110)
-	if fw > w-2 {
-		fw = max(w-2, 20)
-	}
-	fh := min(max(h*3/5, 10), 26)
-	return fw - 4, fh - 2 // DialogBorder: border×2 + horizontal padding×2
-}
-
 // --- follow-tail helpers ---
 
 // followTailSnapLines bounds the "near bottom" zone: when the viewport is
@@ -1360,6 +1290,10 @@ func (m Model) submitUserInput(raw string) (tea.Model, tea.Cmd) {
 	}
 	if m.eventsDead {
 		m.setStatus("Cannot submit: runtime event stream is down. Press Ctrl+C to exit.", true)
+		return m, nil
+	}
+	if m.permissionsWritePending {
+		m.setStatus("Wait for the permissions change before submitting a prompt", true)
 		return m, nil
 	}
 	// A previous submission is still waiting on image loads. Submitting
@@ -1603,11 +1537,10 @@ func (m Model) handleSlashCommand(cmd string) (tea.Model, tea.Cmd) {
 		m.helpScroll = 0 // reopen at the top, like openListing does
 		m.mode = ModeHelp
 	case "/new":
-		m.textArea.Reset()
-		m.setStatus("Creating session...", false)
-		return m, m.sessionCmd(sessionAction{
+		return m.startSessionSwitch(sessionAction{
 			name:    "New session",
 			command: cmd,
+			pending: "Creating session...",
 			success: "New session created",
 			run:     m.controller.NewSession,
 		})
@@ -1626,11 +1559,10 @@ func (m Model) handleSlashCommand(cmd string) (tea.Model, tea.Cmd) {
 			m.setStatus(fmt.Sprintf("Invalid session ID: %v", err), true)
 			return m, nil
 		}
-		m.textArea.Reset()
-		m.setStatus("Resuming session...", false)
-		return m, m.sessionCmd(sessionAction{
+		return m.startSessionSwitch(sessionAction{
 			name:    "Resume",
 			command: cmd,
+			pending: "Resuming session...",
 			success: "Session resumed",
 			run:     func(ctx context.Context) error { return m.controller.ResumeSession(ctx, sessionID) },
 		})
@@ -1694,6 +1626,8 @@ func (m Model) handleSlashCommand(cmd string) (tea.Model, tea.Cmd) {
 		m.textArea.Reset()
 		m.setStatus("Updating reasoning...", false)
 		return m, m.setReasoningCmd(fields[1], cmd)
+	case "/permissions":
+		return m.handlePermissionsCommand(fields[1:])
 	case "/exit":
 		return m, tea.Quit
 	case "/agent":
@@ -1751,16 +1685,6 @@ func (m Model) handleSlashCommand(cmd string) (tea.Model, tea.Cmd) {
 		m.textArea.Reset()
 		m.setStatus("Loading MCP servers...", false)
 		return m, m.listMCPServersCmd()
-	case "/rules":
-		if len(fields) != 1 {
-			m.setStatus("Usage: /rules", true)
-			return m, nil
-		}
-		m.textArea.Reset()
-		m.mode = ModeRules
-		m.rulesFinder = nil
-		m.rulesDeletePending = nil
-		return m, m.requestRules()
 	default:
 		m.setStatus(fmt.Sprintf("Unknown command: %s", fields[0]), true)
 	}
@@ -1768,6 +1692,7 @@ func (m Model) handleSlashCommand(cmd string) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleSessionSwitched(msg sessionSwitchedMsg) (tea.Model, tea.Cmd) {
+	m.sessionSwitchPending = false
 	if msg.err != nil {
 		if msg.action.command != "" {
 			m.textArea.SetValue(msg.action.command)
@@ -1777,6 +1702,7 @@ func (m Model) handleSessionSwitched(msg sessionSwitchedMsg) (tea.Model, tea.Cmd
 	}
 	m.blocks = NewBlockIndex()
 	m.sessionID = m.controller.SessionID()
+	m.closePermissionsDialog()
 	m.usage = domain.Usage{}
 	m.pendingApproval = nil
 	m.pendingQuestion = nil
@@ -1846,6 +1772,176 @@ func (m Model) setReasoningCmd(arg, command string) tea.Cmd {
 		result, err := m.controller.SetReasoning(context.Background(), arg)
 		return reasoningChangedMsg{command: command, result: result, err: err}
 	}
+}
+
+func (m Model) handlePermissionsCommand(args []string) (tea.Model, tea.Cmd) {
+	var requested string
+	if len(args) > 0 {
+		if len(args) != 1 || !slices.ContainsFunc(approvalPresets[:], func(item ChoiceItem) bool { return item.Label == args[0] }) {
+			m.setStatus("Usage: "+permissionsUsage, true)
+			return m, nil
+		}
+		requested = args[0]
+	}
+	if m.permissionsWritePending {
+		m.setStatus("A permissions change is already pending", true)
+		return m, nil
+	}
+	c := m.controller
+	sessionID := c.SessionID()
+	if !m.matchesPermissionsSession(sessionID) {
+		m.setStatus("Wait for the current session before changing permissions", true)
+		return m, nil
+	}
+	if requested != "" && requested != approvalModeFull {
+		return m.changePermissionsMode(sessionID, requested, false)
+	}
+	m.textArea.Reset()
+	m.quitConfirm = false
+	dialog := &permissionsDialog{sessionID: sessionID}
+	m.permissionsDialog = dialog
+	m.mode = ModePermissions
+	return m, func() tea.Msg {
+		msg := permissionsLoadedMsg{dialog: dialog, requestFullAccess: requested == approvalModeFull}
+		if c.SessionID() != sessionID {
+			msg.err = app.ErrSessionNotFound
+			return msg
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), permissionsRequestTimeout)
+		defer cancel()
+		msg.settings, msg.err = c.ApprovalMode(ctx)
+		return msg
+	}
+}
+
+func (m Model) matchesPermissionsSession(id domain.SessionID) bool {
+	return !m.sessionSwitchPending && !id.IsZero() &&
+		(m.sessionID.IsZero() || m.sessionID == id) && m.controller.SessionID() == id
+}
+
+func (m *Model) closePermissionsDialog() {
+	m.permissionsDialog = nil
+	if m.mode == ModePermissions {
+		m.mode = ModeChat
+	}
+}
+
+func (m Model) handlePermissionsLoaded(msg permissionsLoadedMsg) Model {
+	// The dialog identity also rejects a late load after closing and
+	// reopening /permissions in the same session.
+	if msg.dialog == nil || m.mode != ModePermissions || m.permissionsDialog != msg.dialog {
+		return m
+	}
+	if !m.matchesPermissionsSession(msg.dialog.sessionID) {
+		m.closePermissionsDialog()
+		m.setStatus("Session changed; reopen /permissions", true)
+		return m
+	}
+	if msg.err != nil {
+		m.closePermissionsDialog()
+		m.setStatus(fmt.Sprintf("Load session permissions failed: %v", msg.err), true)
+		return m
+	}
+	m.permissionsDialog.fullAccessAllowed = msg.settings.FullAccessAllowed
+	if msg.requestFullAccess {
+		m.promptFullAccess()
+	} else {
+		m.permissionsDialog.menu = newPermissionsMenu(msg.settings)
+	}
+	return m
+}
+
+func (m *Model) promptFullAccess() {
+	if !m.permissionsDialog.fullAccessAllowed {
+		if m.permissionsDialog.menu == nil {
+			m.closePermissionsDialog()
+		}
+		m.setStatus("Full access is not available for this session", true)
+		return
+	}
+	m.permissionsDialog.confirmFullAccess = true
+}
+
+func (m Model) handlePermissionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	dialog := m.permissionsDialog
+	if dialog == nil || !m.matchesPermissionsSession(dialog.sessionID) {
+		m.closePermissionsDialog()
+		m.setStatus("Session changed; reopen /permissions", true)
+		return m, nil
+	}
+	if msg.Paste {
+		return m, nil
+	}
+	key := msg.String()
+	if key == "esc" || key == "ctrl+c" {
+		m.closePermissionsDialog()
+		return m, nil
+	}
+	if dialog.confirmFullAccess {
+		if key == "y" || key == "Y" {
+			return m.changePermissionsMode(dialog.sessionID, approvalModeFull, true)
+		}
+		return m, nil
+	}
+	menu := dialog.menu
+	if menu == nil {
+		return m, nil
+	}
+	switch key {
+	case "up", "k":
+		menu.MoveUp()
+	case "down", "j":
+		menu.MoveDown()
+	case "enter":
+		mode := menu.items[menu.cursor].Label
+		if mode == approvalModeFull {
+			m.promptFullAccess()
+			return m, nil
+		}
+		return m.changePermissionsMode(dialog.sessionID, mode, false)
+	}
+	return m, nil
+}
+
+func (m Model) changePermissionsMode(sessionID domain.SessionID, mode string, confirmFullAccess bool) (tea.Model, tea.Cmd) {
+	if m.pendingSubmitID != "" || m.pendingSubmitAttachTotal > 0 {
+		m.setStatus("Wait for the pending prompt before changing permissions", true)
+		return m, nil
+	}
+	m.closePermissionsDialog()
+	m.textArea.Reset()
+	m.quitConfirm = false
+	m.permissionsWritePending = true
+	m.setStatus("Updating session permissions...", false)
+	c := m.controller
+	return m, func() tea.Msg {
+		msg := permissionsChangedMsg{sessionID: sessionID}
+		if c.SessionID() != sessionID {
+			msg.err = app.ErrSessionNotFound
+			return msg
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), permissionsRequestTimeout)
+		defer cancel()
+		msg.settings, msg.err = c.SetApprovalMode(ctx, mode, confirmFullAccess)
+		return msg
+	}
+}
+
+func (m Model) handlePermissionsChanged(msg permissionsChangedMsg) Model {
+	m.permissionsWritePending = false
+	if !m.matchesPermissionsSession(msg.sessionID) {
+		return m
+	}
+	if errors.Is(msg.err, context.DeadlineExceeded) {
+		m.setStatus("Permissions update timed out; check /permissions", true)
+		return m
+	}
+	if msg.err != nil {
+		m.setStatus(fmt.Sprintf("Set session permissions failed: %v", msg.err), true)
+		return m
+	}
+	m.setStatus("Session permissions: "+msg.settings.Mode, false)
+	return m
 }
 
 // handleCompactRequested applies the ack of a /compact request: the pass
@@ -2324,12 +2420,8 @@ func (m Model) handlePromptWithdrawn(msg promptWithdrawnMsg) (tea.Model, tea.Cmd
 
 // --- approval ---
 
-// approval cursor positions: 0 = allow once, 1 = allow always (persist a
-// categorical rule with its derived minimal grant), 2 = always trust
-// unsandboxed (escalated run_cmd calls only), last = deny.
-
 // approvalDecisionGuard is the window right after the approval overlay
-// appears during which decision keys (Enter/y/a/n/Esc/Ctrl+C) are ignored.
+// appears during which decision keys (Enter/y/n/Esc/Ctrl+C) are ignored.
 // Rationale: back-to-back approvals are common with parallel tool calls,
 // and a held key's terminal auto-repeat (typically starting ~500ms in) or
 // an accidental double tap otherwise leaks from the previous overlay into
@@ -2344,125 +2436,57 @@ func (m Model) handleApprovalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = ModeChat
 		return m, nil
 	}
+	key := msg.String()
+	switch key {
+	case "left", "shift+tab", "up", "k":
+		m.approvalCursor = max(0, m.approvalCursor-1)
+		return m, nil
+	case "right", "tab", "down", "j":
+		m.approvalCursor = min(1, m.approvalCursor+1)
+		return m, nil
+	}
 	if !m.approvalShownAt.IsZero() && time.Since(m.approvalShownAt) < approvalDecisionGuard {
-		switch msg.Type {
-		case tea.KeyEnter, tea.KeyRunes, tea.KeyEsc, tea.KeyCtrlC:
-			return m, nil
-		}
+		return m, nil
 	}
 	var decision domain.Decision
-	remember := false
-	trust := ""
-	maxCursor := m.approvalOptionCount() - 1
-	switch msg.Type {
-	case tea.KeyLeft, tea.KeyShiftTab, tea.KeyUp:
-		if m.approvalCursor > 0 {
-			m.approvalCursor--
-		}
-		return m, nil
-	case tea.KeyRight, tea.KeyTab, tea.KeyDown:
-		if m.approvalCursor < maxCursor {
-			m.approvalCursor++
-		}
-		return m, nil
-	case tea.KeyEnter:
-		switch m.approvalCursor {
-		case 0:
-			decision = domain.DecisionAllow
-		case 1:
-			if !m.approvalAlwaysAvailable() {
-				return m, nil
-			}
-			decision = domain.DecisionAllow
-			remember = true
-		case 2:
-			if m.approvalOptionCount() == 4 {
-				decision = domain.DecisionAllow
-				remember = true
-				trust = app.TrustUnsandboxed
-			} else {
-				decision = domain.DecisionDeny
-			}
-		default:
-			decision = domain.DecisionDeny
-		}
-	case tea.KeyRunes:
-		switch msg.String() {
-		case "y", "Y", "1":
-			decision = domain.DecisionAllow
-		case "a", "A", "2":
-			if !m.approvalAlwaysAvailable() {
-				return m, nil
-			}
-			decision = domain.DecisionAllow
-			remember = true
-		case "t", "T", "3":
-			if m.approvalOptionCount() != 4 {
-				if msg.String() == "3" {
-					decision = domain.DecisionDeny
-					break
-				}
-				return m, nil
-			}
-			decision = domain.DecisionAllow
-			remember = true
-			trust = app.TrustUnsandboxed
-		case "n", "N", "4":
-			decision = domain.DecisionDeny
-		case "k":
-			if m.approvalCursor > 0 {
-				m.approvalCursor--
-			}
-			return m, nil
-		case "j":
-			if m.approvalCursor < maxCursor {
-				m.approvalCursor++
-			}
-			return m, nil
-		default:
-			return m, nil
-		}
-	case tea.KeyEsc:
+	switch key {
+	case "enter":
 		decision = domain.DecisionDeny
-	case tea.KeyCtrlC:
+		if m.approvalCursor == 0 {
+			decision = domain.DecisionAllow
+		}
+	case "y", "Y", "1":
+		decision = domain.DecisionAllow
+	case "n", "N", "2", "esc":
+		decision = domain.DecisionDeny
+	case "ctrl+c":
 		// Unlike Esc (deny), stop cancels the whole turn, including the
 		// pending approval. Do not separately resume the tool batch.
 		return m.requestTurnStop(false)
 	default:
 		return m, nil
 	}
-	payload := m.pendingApproval
-	m.pendingApproval = nil
+	binding := client.ApprovalBinding{
+		ApprovalID: m.pendingApproval.ApprovalID,
+		CallID:     m.pendingApproval.CallID,
+		ArgsHash:   m.pendingApproval.ArgsHash,
+	}
+	// Hide the card while the RPC is in flight, but keep the pending
+	// identity until the event (or a new snapshot) reconciles it.
 	m.mode = ModeChat
-	return m, m.resolveApprovalCmd(payload, decision, remember, trust)
+	return m, m.resolveApprovalCmd(binding, decision)
 }
 
-// approvalAlwaysAvailable reports whether "always allow" can persist a
-// rule for the pending call. It mirrors the overlay's disabled option:
-// the projection computes the preview once (RulePreview on the card).
-func (m Model) approvalAlwaysAvailable() bool {
-	if m.pendingApproval == nil {
-		return false
+func (m Model) handleApprovalResponse(msg approvalResolvedMsg) (tea.Model, tea.Cmd) {
+	if msg.err == nil || m.pendingApproval == nil || m.controller.SessionID() != msg.sessionID ||
+		m.pendingApproval.ApprovalID != msg.binding.ApprovalID || m.pendingApproval.CallID != msg.binding.CallID ||
+		m.pendingApproval.ArgsHash != msg.binding.ArgsHash {
+		return m, nil
 	}
-	return m.pendingApproval.RulePreview != ""
-}
-
-// approvalOptionCount reports how many rows the approval overlay offers:
-// escalated run_cmd calls get a fourth "always trust (unsandboxed)" row
-// between "always allow" and "deny".
-func (m Model) approvalOptionCount() int {
-	if m.pendingApproval != nil && m.pendingApproval.TrustPreview != "" {
-		return 4
-	}
-	return 3
-}
-
-func approvalBinding(payload *runtimeevent.ApprovalRequestedPayload) app.ApprovalBinding {
-	return app.ApprovalBinding{
-		ApprovalID: payload.ApprovalID,
-		CallID:     payload.CallID,
-		ArgsHash:   payload.ArgsHash,
-	}
+	m.setStatus(fmt.Sprintf("Approval resolution rejected: %v", msg.err), true)
+	m.showApprovalOverlay(*m.pendingApproval)
+	cmd := m.refreshSnapshot()
+	return m, cmd
 }
 
 // displayModelRef renders the status-bar model label: provider/model when
@@ -2505,6 +2529,7 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 		if msg.queueOnly {
 			return m, nil
 		}
+		m.closePermissionsDialog()
 		m.queueRevision, m.queueGapRevision = 0, 0
 		m.turnID, m.turnEventSeq = domain.TurnID{}, 0
 	}
@@ -2683,6 +2708,7 @@ func (m *Model) reconcilePendingRequests(pending []app.PendingRequest) {
 // pinned to the tail: a user who scrolled up to read earlier output would
 // otherwise never see the decision prompt.
 func (m *Model) showApprovalOverlay(payload runtimeevent.ApprovalRequestedPayload) {
+	m.closePermissionsDialog()
 	m.pendingApproval = &payload
 	m.approvalCursor = 0
 	m.approvalShownAt = time.Now()
@@ -2693,6 +2719,7 @@ func (m *Model) showApprovalOverlay(payload runtimeevent.ApprovalRequestedPayloa
 // showQuestionOverlay raises the ask_user overlay for a pending question,
 // pinning the viewport to the tail exactly like the approval overlay.
 func (m *Model) showQuestionOverlay(q domain.Question) {
+	m.closePermissionsDialog()
 	items := make([]ChoiceItem, 0, len(q.Options))
 	for _, opt := range q.Options {
 		items = append(items, ChoiceItem{Label: opt.Label, Desc: opt.Description})
@@ -2966,21 +2993,28 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 			if m.controllerState == app.ControllerStateRunning {
 				m.controllerState = app.ControllerStateAwaitingApproval
 			}
+			m.phase = "approval"
+			m.setActivity("Waiting for your approval")
 		}
-		m.phase = "approval"
-		m.setActivity("Waiting for your approval")
 	case runtimeevent.KindApprovalResolved:
 		var payload runtimeevent.ApprovalResolvedPayload
-		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
-			if m.pendingApproval != nil && m.pendingApproval.ApprovalID == payload.ApprovalID && liveTurnEvent {
-				m.turnEventSeq = evt.Sequence
-				if m.controllerState == app.ControllerStateAwaitingApproval {
-					m.controllerState = app.ControllerStateRunning
-				}
-				m.pendingApproval = nil
-				if m.mode == ModeApproval {
-					m.mode = ModeChat
-				}
+		// Auto-review resolutions can arrive without any human request.
+		// Only a resolution for this exact pending tool may dismiss its card.
+		if liveTurnEvent && m.pendingApproval != nil && json.Unmarshal(evt.Payload, &payload) == nil &&
+			!payload.ApprovalID.IsZero() && payload.ApprovalID == m.pendingApproval.ApprovalID &&
+			payload.CallID == m.pendingApproval.CallID &&
+			(payload.Decision == domain.DecisionAllow || payload.Decision == domain.DecisionDeny) {
+			m.turnEventSeq = evt.Sequence
+			if m.controllerState == app.ControllerStateAwaitingApproval {
+				m.controllerState = app.ControllerStateRunning
+			}
+			if m.phase == "approval" {
+				m.phase = "tool"
+				m.setActivity("Approval resolved")
+			}
+			m.pendingApproval = nil
+			if m.mode == ModeApproval {
+				m.mode = ModeChat
 			}
 		}
 	case runtimeevent.KindModelRequestFailed:
@@ -3126,19 +3160,34 @@ func (m Model) submitPromptWithImagesCmd(prompt string, images []domain.ImageCon
 	}
 }
 
-func (m Model) resolveApprovalCmd(payload *runtimeevent.ApprovalRequestedPayload, decision domain.Decision, remember bool, trust string) tea.Cmd {
+func (m Model) resolveApprovalCmd(binding client.ApprovalBinding, decision domain.Decision) tea.Cmd {
+	c, sessionID := m.controller, m.sessionID
 	return func() tea.Msg {
-		var hint *app.ApprovalRuleHint
-		if remember && decision == domain.DecisionAllow {
-			hint = &app.ApprovalRuleHint{Trust: trust}
+		msg := approvalResolvedMsg{sessionID: sessionID, binding: binding}
+		if !sessionID.IsZero() && c.SessionID() != sessionID {
+			return msg
 		}
-		note, err := m.controller.ResolveApproval(context.Background(), approvalBinding(payload), decision, hint)
-		return approvalResolvedMsg{err: err, ruleNote: note}
+		msg.err = c.ResolveApproval(context.Background(), binding, decision)
+		return msg
 	}
 }
 
-func (m Model) sessionCmd(action sessionAction) tea.Cmd {
-	return func() tea.Msg {
+func (m Model) startSessionSwitch(action sessionAction) (tea.Model, tea.Cmd) {
+	// The permissions setter takes no session ID; don't let any TUI path
+	// rebind this client until the setter's acknowledgement arrives.
+	if m.permissionsWritePending {
+		m.setStatus("Wait for the permissions change before switching sessions", true)
+		return m, nil
+	}
+	if m.sessionSwitchPending {
+		m.setStatus("A session switch is already pending", true)
+		return m, nil
+	}
+	m.closePermissionsDialog()
+	m.sessionSwitchPending = true
+	m.textArea.Reset()
+	m.setStatus(action.pending, false)
+	return m, func() tea.Msg {
 		err := action.run(context.Background())
 		return sessionSwitchedMsg{action: action, err: err}
 	}

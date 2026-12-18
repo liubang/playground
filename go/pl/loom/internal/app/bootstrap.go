@@ -91,17 +91,9 @@ type Bootstrap struct {
 	WorkspaceID   domain.WorkspaceID
 	WorkspaceRoot string
 	Registry      *agent.ToolRegistry
-	// Policy is the agent-facing permission policy (the capability set
-	// evaluated by decide.go, docs/PERMISSION_DESIGN.md §4.3; wrapped in
-	// the transcript adapter when user-intent trust is enabled). Read it
-	// via CurrentPolicy: ReloadPolicy swaps it when rules change at runtime.
-	Policy           agent.Policy
-	permissionPolicy *permission.Policy
-	approvalMode     permission.ApprovalMode
-	// policyMu guards Policy/permissionPolicy/approvalMode against
-	// concurrent ReloadPolicy/SetApprovalMode writes and
-	// run-construction/ListRules reads.
-	policyMu sync.RWMutex
+	// Policy is the workspace boundary. Turns take a copy with their own
+	// session mode; shared workspace objects never acquire full access.
+	Policy agent.Policy
 	// PromptBuilder is set at assembly; reads go through CurrentPrompt,
 	// hot-reload rebuilds through RebuildPrompt — both under promptMu.
 	PromptBuilder agent.PromptBuilder
@@ -186,12 +178,14 @@ func NewWorkspaceBootstrap(ctx context.Context, proc *ProcessRuntime, cfg Bootst
 		return nil, fmt.Errorf("create path validator: %w", err)
 	}
 
+	permission.AttachPackages(proc.Packages, validator.Root(), resolved.Storage.RulesDir(), logger)
+
 	// Start the egress proxy when the config selects the proxy network
 	// posture. It must come up BEFORE the runner: the sandbox handed to
 	// the runner carries the proxy endpoint. A start failure is a hard
 	// bootstrap error — silently falling back to the no-network sandbox
 	// would fail every networked command with a message pointing nowhere.
-	egressServer, proxyEnv, err := startEgressProxy(resolved, proc.Packages, cfg.WorkspaceRoot, logger)
+	egressServer, proxyEnv, err := startEgressProxy(resolved, proc.Packages, validator.Root(), logger)
 	if err != nil {
 		return nil, err
 	}
@@ -314,26 +308,12 @@ func NewWorkspaceBootstrap(ctx context.Context, proc *ProcessRuntime, cfg Bootst
 		}
 	}
 
-	// Approval policy: the capability set (process-shared via
-	// ProcessRuntime, WORKSPACE_DESIGN D4) plus the per-workspace
-	// derivation environment and approval mode. The declarative layers
-	// (builtin + user + project + remembered) are (re)loaded into the
-	// shared set; the session's in-memory approvals live in the same
-	// set and survive reloads.
-	permission.AttachPackages(ctx, proc.Packages, cfg.WorkspaceRoot, resolved.Storage.RulesDir(), permission.PackageLoadOptions{
-		Enabled:      resolved.Rules.Enabled,
-		Builtin:      resolved.Rules.Builtin,
-		Project:      resolved.Rules.Project,
-		ProjectAllow: resolved.Rules.ProjectAllow,
-	}, logger)
 	policy := permission.Policy{
-		Packages:   proc.Packages,
-		Env:        permission.DeriveEnv{Roots: append([]string{validator.Root()}, process.ExtraWritableDirs()...)},
-		Mode:       resolved.Approval.Mode,
-		UserIntent: resolved.Approval.TrustUserURLs,
-		Workspace:  workspace.Canonicalize(cfg.WorkspaceRoot),
+		Packages:       proc.Packages,
+		Env:            permission.DeriveEnv{Roots: append([]string{validator.Root()}, process.ExtraWritableDirs()...)},
+		Workspace:      validator.Root(),
+		SandboxNetwork: resolved.Sandbox.Network != config.SandboxNetworkOff && resolved.Sandbox.Network != "",
 	}
-	decider := wirePolicy(policy)
 
 	// Skills assembly (read_skill tool + catalog prompt option) happens
 	// once here; the option is cached on the Bootstrap so prompt rebuilds
@@ -531,28 +511,26 @@ func NewWorkspaceBootstrap(ctx context.Context, proc *ProcessRuntime, cfg Bootst
 	}
 
 	b := &Bootstrap{
-		ProcessRuntime:   proc,
-		WorkspaceID:      cfg.WorkspaceID,
-		WorkspaceRoot:    cfg.WorkspaceRoot,
-		Registry:         registry,
-		Policy:           decider,
-		permissionPolicy: &policy,
-		approvalMode:     resolved.Approval.Mode,
-		skillsPromptOpt:  skillsOpt,
-		promptEnv:        cfg.PromptEnv,
-		Validator:        validator,
-		Runner:           runner,
-		FileStateBook:    book,
-		GoalCell:         goalCell,
-		PlanCell:         planCell,
-		SteerCell:        steerCell,
-		SubagentModels:   subagentModels,
-		SubagentFactory:  subagentFactory,
-		SubagentManager:  subagentManager,
-		SessionManager:   sessionManager,
-		Skills:           skills,
-		BrowserManager:   browserMgr,
-		egressServer:     egressServer,
+		ProcessRuntime:  proc,
+		WorkspaceID:     cfg.WorkspaceID,
+		WorkspaceRoot:   cfg.WorkspaceRoot,
+		Registry:        registry,
+		Policy:          policy,
+		skillsPromptOpt: skillsOpt,
+		promptEnv:       cfg.PromptEnv,
+		Validator:       validator,
+		Runner:          runner,
+		FileStateBook:   book,
+		GoalCell:        goalCell,
+		PlanCell:        planCell,
+		SteerCell:       steerCell,
+		SubagentModels:  subagentModels,
+		SubagentFactory: subagentFactory,
+		SubagentManager: subagentManager,
+		SessionManager:  sessionManager,
+		Skills:          skills,
+		BrowserManager:  browserMgr,
+		egressServer:    egressServer,
 	}
 	b.PromptBuilder = b.buildPrompt(ctx, resolved)
 	return b, nil
@@ -622,93 +600,32 @@ func (b *Bootstrap) RebuildPrompt(ctx context.Context) {
 	b.promptMu.Unlock()
 }
 
-// CurrentPolicy returns the active agent-facing policy; safe for
-// concurrent use with ReloadPolicy.
-func (b *Bootstrap) CurrentPolicy() agent.Policy {
-	b.policyMu.RLock()
-	defer b.policyMu.RUnlock()
+// PolicyFor binds the workspace policy to the preset and configuration
+// snapshot selected for this turn.
+func (b *Bootstrap) PolicyFor(mode permission.ApprovalMode, resolved *config.ResolvedConfig) agent.Policy {
+	if p, ok := b.Policy.(permission.Policy); ok {
+		p.Mode = mode
+		// Network reflects the assembled runner; isolation is a live
+		// restriction on whether a call can leave that sandbox at all.
+		p.RequireIsolation = !b.fullAccessAllowed(resolved)
+		return p
+	}
 	return b.Policy
 }
 
-// CurrentPermissionPolicy returns the assembled permission policy
-// (capability set + derivation environment + approval mode) for the
-// approval layer; safe for concurrent use with ReloadPolicy.
-func (b *Bootstrap) CurrentPermissionPolicy() permission.Policy {
-	b.policyMu.RLock()
-	defer b.policyMu.RUnlock()
-	if b.permissionPolicy == nil {
-		return permission.DefaultPolicy()
+func defaultApprovalMode(resolved *config.ResolvedConfig) permission.ApprovalMode {
+	if resolved != nil && resolved.Approval.Mode == permission.ModeAutoReview {
+		return permission.ModeAutoReview
 	}
-	return *b.permissionPolicy
+	return permission.ModeRequestApproval
 }
 
-// CurrentPackages returns the active capability set's packages
-// (builtin + user + project + remembered + session), for the /rules
-// picker and `loom rules list`; safe for concurrent use with
-// ReloadPolicy.
-func (b *Bootstrap) CurrentPackages() []permission.Package {
-	b.policyMu.RLock()
-	defer b.policyMu.RUnlock()
-	if b.permissionPolicy == nil {
-		return nil
+func (b *Bootstrap) fullAccessAllowed(resolved *config.ResolvedConfig) bool {
+	if resolved == nil || resolved.Sandbox.RequireIsolation {
+		return false
 	}
-	return b.permissionPolicy.Packages.Packages()
-}
-
-// ReloadPolicy re-reads packages from files and the remembered store
-// (atomically replacing the shared set's declarative layers while
-// session approvals survive), refreshes the approval mode from the
-// live config, and rewires b.Policy so subsequent evaluations reflect
-// the update.
-func (b *Bootstrap) ReloadPolicy(ctx context.Context) error {
-	resolved := b.Resolved()
-	b.policyMu.RLock()
-	if b.permissionPolicy == nil || resolved == nil {
-		b.policyMu.RUnlock()
-		return nil
-	}
-	packages := b.permissionPolicy.Packages
-	env := b.permissionPolicy.Env
-	mode := b.approvalMode
-	b.policyMu.RUnlock()
-	// File and store I/O happens outside the lock; only the swap is
-	// serialized against readers.
-	permission.AttachPackages(ctx, packages, b.WorkspaceRoot, resolved.Storage.RulesDir(), permission.PackageLoadOptions{
-		Enabled:      resolved.Rules.Enabled,
-		Builtin:      resolved.Rules.Builtin,
-		Project:      resolved.Rules.Project,
-		ProjectAllow: resolved.Rules.ProjectAllow,
-	}, b.Logger)
-	policy := permission.Policy{
-		Packages:   packages,
-		Env:        env,
-		Mode:       mode,
-		UserIntent: resolved.Approval.TrustUserURLs,
-		Workspace:  workspace.Canonicalize(b.WorkspaceRoot),
-	}
-	b.policyMu.Lock()
-	defer b.policyMu.Unlock()
-	*b.permissionPolicy = policy
-	b.Policy = wirePolicy(policy)
-	return nil
-}
-
-// CurrentApprovalMode returns the active baseline approval mode; safe for
-// concurrent use with SetApprovalMode/ReloadPolicy.
-func (b *Bootstrap) CurrentApprovalMode() permission.ApprovalMode {
-	b.policyMu.RLock()
-	defer b.policyMu.RUnlock()
-	return b.approvalMode
-}
-
-// SetApprovalMode updates the baseline approval mode and rebuilds the
-// agent-facing policy so subsequent evaluations use it (config
-// hot-reload).
-func (b *Bootstrap) SetApprovalMode(ctx context.Context, mode permission.ApprovalMode) error {
-	b.policyMu.Lock()
-	b.approvalMode = mode
-	b.policyMu.Unlock()
-	return b.ReloadPolicy(ctx)
+	p, ok := b.Policy.(permission.Policy)
+	return !ok || !p.RequireIsolation
 }
 
 // SyncMCPTools reconciles the workspace registry with the shared MCP

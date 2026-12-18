@@ -29,8 +29,8 @@ import (
 // LoadOptions controls loading behavior.
 type LoadOptions struct {
 	// RequireProviders demands at least one provider (chat/run/resume).
-	// Offline commands (sessions/inspect/gc/rules) set false: they only
-	// need storage/rules and must work before any provider is configured.
+	// Offline commands (sessions/inspect/gc) set false: they only need
+	// storage and must work before any provider is configured.
 	RequireProviders bool
 	// Logger receives deprecation and permission warnings; nil discards.
 	Logger *slog.Logger

@@ -802,6 +802,35 @@ func TestLoomSessionEnv(t *testing.T) {
 	}
 }
 
+func TestSessionIDFromContext(t *testing.T) {
+	if got := SessionIDFromContext(nil); got != "" {
+		t.Fatalf("SessionIDFromContext(nil) = %q, want empty", got)
+	}
+	if got := SessionIDFromContext(t.Context()); got != "" {
+		t.Fatalf("SessionIDFromContext(background) = %q, want empty", got)
+	}
+	ctx := ContextWithSessionEnv(t.Context(), LoomSessionEnv("0.2.0-dev", " sess_ctx "))
+	if got := SessionIDFromContext(ctx); got != "sess_ctx" {
+		t.Fatalf("SessionIDFromContext(ctx) = %q, want sess_ctx", got)
+	}
+}
+
+func TestRunnerSessionID(t *testing.T) {
+	r := &Runner{sessionEnv: func(context.Context) map[string]string {
+		return map[string]string{EnvSessionID: "sess_process"}
+	}}
+	if got := r.SessionID(t.Context()); got != "sess_process" {
+		t.Fatalf("SessionID(fallback) = %q, want sess_process", got)
+	}
+	ctx := ContextWithSessionEnv(t.Context(), LoomSessionEnv("0.2.0-dev", "sess_ctx"))
+	if got := r.SessionID(ctx); got != "sess_ctx" {
+		t.Fatalf("SessionID(ctx) = %q, want sess_ctx (context wins)", got)
+	}
+	if got := (&Runner{}).SessionID(t.Context()); got != "" {
+		t.Fatalf("SessionID(no hook) = %q, want empty", got)
+	}
+}
+
 func TestAtomicSessionEnv(t *testing.T) {
 	holder := &AtomicSessionEnv{}
 	if got := holder.Get(); got == nil || len(got) != 0 {

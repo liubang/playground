@@ -23,20 +23,16 @@ package domain
 // default sandbox (loopback-only network, workspace+tmp writes), and grants
 // only ever widen it, never narrow it.
 type ExecGrant struct {
-	// Unsandboxed runs the call outside the sandbox entirely (L2 trust):
-	// full user environment, network, and credentials. The remaining
-	// fields are meaningless when this is set.
+	// Unsandboxed runs a process without the Loom sandbox. The remaining
+	// fields are unused for that process.
 	Unsandboxed bool `json:"unsandboxed,omitempty"`
-	// NetworkFull allows outbound network and DNS inside the sandbox (L1).
+	// NetworkFull allows outbound network and DNS in the sandbox.
 	NetworkFull bool `json:"network_full,omitempty"`
 	// WritablePaths are additional absolute paths writable inside the
-	// sandbox (L1). Protected subpaths (.git/hooks, .loom) stay excluded.
+	// sandbox. Protected subpaths (.git/hooks, .loom) stay excluded.
 	WritablePaths []string `json:"writable_paths,omitempty"`
 	// GUIOpen lets sandboxed commands drive macOS GUI applications via
-	// `open` (LaunchServices + Apple Events; docs/BROWSER_DESIGN.md §4).
-	// Unlike network, this asks in EVERY approval mode: Apple Events are
-	// TCC-attributed to the loom process itself, so loom-level approval is
-	// the only per-call gate.
+	// LaunchServices and Apple Events.
 	GUIOpen bool `json:"gui_open,omitempty"`
 }
 
@@ -74,18 +70,12 @@ func (g ExecGrant) Summary() string {
 // verdict always carries a valid Decision.
 type Verdict struct {
 	Decision Decision
-	// Grant is the execution capability contract the verdict carries: on
-	// allow it is the covering package's grant (or the sandbox baseline);
-	// on ask it is the gap grant the call declared, so an approved call
-	// runs with exactly the power the user was shown. It rides the
-	// prepared call into execution either way.
-	Grant ExecGrant
-	// Source identifies the deciding factor for audits and the UI:
-	// "rule" (a declarative deny/ask/exact package), "session" (a
-	// session-remembered package), "baseline" (the default sandbox or
-	// the approval-mode residual), "user_intent", or "indicator".
-	Source string
-	// Reason is the human-readable provenance (rule justification,
-	// indicator description, baseline mode).
-	Reason string
+	// Grant is the execution capability authorized by an allow or offered
+	// for one call on ask. It is never taken from a reviewer's response.
+	Grant       ExecGrant
+	Source      string
+	Reason      string
+	Consequence string
+	// HumanOnly marks requests that an automatic reviewer cannot approve.
+	HumanOnly bool
 }

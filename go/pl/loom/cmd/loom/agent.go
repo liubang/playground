@@ -27,15 +27,15 @@ import (
 
 	"github.com/liubang/playground/go/pl/loom/internal/agent"
 	"github.com/liubang/playground/go/pl/loom/internal/app"
+	"github.com/liubang/playground/go/pl/loom/internal/config"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
+	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/process"
 	"github.com/liubang/playground/go/pl/loom/internal/session"
-	"github.com/liubang/playground/go/pl/loom/internal/version"
 )
 
-// runAgent executes a single prompt headlessly (loom run / loom resume).
-// It shares the TUI's Bootstrap assembly so both paths behave identically;
-// only the approver (console vs. channel) and the absence of a broker differ.
+// runAgent executes a single prompt (loom run / loom resume) using the shared
+// Bootstrap. Approval is interactive only when the console can prompt and read.
 func runAgent(ctx context.Context, userPrompt string, resumeSessionID *domain.SessionID) error {
 	root, err := resolveWorkspace("")
 	if err != nil {
@@ -90,7 +90,7 @@ func runAgent(ctx context.Context, userPrompt string, resumeSessionID *domain.Se
 		// per-prompt budget window (same semantics as agent.ContinueRun).
 		run.ResetUsageForNewTurn()
 	}
-	bootstrap.SessionEnv.Store(process.LoomSessionEnv(version.Version, run.SessionID.String()))
+	ctx = process.ContextWithSessionEnv(ctx, process.LoomSessionEnv(bootstrap.Version, run.SessionID.String()))
 	run.AddUserMessage(domain.Message{
 		ID: domain.NewMessageID(), Role: domain.RoleUser,
 		Parts:     []domain.ContentPart{{Kind: domain.PartText, Text: userPrompt}},
@@ -112,9 +112,10 @@ func runAgent(ctx context.Context, userPrompt string, resumeSessionID *domain.Se
 	// Publish the model selection for delegate_task's child loops — the
 	// same mailbox the controller uses on the interactive path.
 	app.PublishSubagentSnapshot(bootstrap.SubagentModels, resolved, current, meta.Reasoning.DomainSpec(), run.SessionID)
+	policy, approver, reviewer := runApprovals(bootstrap, resolved, current, hasApprovalTerminal(os.Stdin, os.Stderr))
 	loop := agent.Loop{
 		Run: run, Model: provider.ModelFor(current.Model), ModelName: current.Model, Store: bootstrap.Store,
-		Approver: &consoleApprover{}, Policy: bootstrap.CurrentPolicy(), Registry: bootstrap.Registry,
+		Policy: policy, Approver: approver, Reviewer: reviewer, Registry: bootstrap.Registry,
 		Logger: slog.Default(), SystemPrompt: bootstrap.CurrentPrompt(), Artifacts: bootstrap.Artifact,
 		Recorder: bootstrap.Recorder, Prompt: userPrompt, Workspace: root,
 		Window:  agent.NewWindowModel(meta.ContextWindow, resolved.Limits.MaxInputTokens, contextCfg),
@@ -144,6 +145,24 @@ func runAgent(ctx context.Context, userPrompt string, resumeSessionID *domain.Se
 		}
 	}
 	return errors.New("model produced no final answer")
+}
+
+func runApprovals(
+	bootstrap *app.Bootstrap,
+	resolved *config.ResolvedConfig,
+	fallback config.ProviderModelRef,
+	interactive bool,
+) (agent.Policy, domain.Approver, domain.ApprovalReviewer) {
+	if !interactive {
+		// Deny calls that need approval in the policy, before any approval is requested.
+		return bootstrap.PolicyFor(permission.ModeUnattended, resolved), nil, nil
+	}
+	approver := &consoleApprover{}
+	if resolved.Approval.Mode == permission.ModeAutoReview {
+		return bootstrap.PolicyFor(permission.ModeAutoReview, resolved), approver, app.NewApprovalReviewer(resolved, fallback)
+	}
+	// Full access is never a CLI default.
+	return bootstrap.PolicyFor(permission.ModeRequestApproval, resolved), approver, nil
 }
 
 // saveTerminalCheckpoint persists the terminal snapshot of a finished run.

@@ -31,6 +31,7 @@ import (
 	"github.com/liubang/playground/go/pl/loom/internal/config"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 	"github.com/liubang/playground/go/pl/loom/internal/fakes"
+	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
 	"github.com/liubang/playground/go/pl/loom/internal/server"
 	"github.com/liubang/playground/go/pl/loom/internal/session"
@@ -39,7 +40,7 @@ import (
 // The client contract suite (docs/SERVE_DESIGN.md §10): the SAME scenarios
 // run against every Client implementation, so inproc and http can never
 // drift apart. Cover the wire-supported method set; unsupported methods
-// (checkpoint/rewind/subagent/skills/MCP/rules) are out of scope until M3.
+// (checkpoint/rewind/subagent/skills/MCP) are out of scope until M3.
 
 type contractFactory func(t *testing.T, model domain.Model) Client
 
@@ -57,8 +58,9 @@ func testBootstrapForContract(t *testing.T, model domain.Model) (*app.Bootstrap,
 			Model:  model,
 			Models: []config.Model{{Name: "model-a", ContextWindow: 128000}},
 		}},
-		Default: config.ProviderModelRef{Provider: "test", Model: "model-a"},
-		Limits:  domain.DefaultLimits(),
+		Default:  config.ProviderModelRef{Provider: "test", Model: "model-a"},
+		Limits:   domain.DefaultLimits(),
+		Approval: config.ResolvedApproval{Mode: permission.ModeRequestApproval},
 	}
 	proc := &app.ProcessRuntime{
 		Current: resolved.Default,
@@ -105,6 +107,7 @@ func TestClientContract(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Run("lifecycle", func(t *testing.T) { runClientContract(t, factory) })
 			t.Run("queue_control", func(t *testing.T) { runQueueControlContract(t, factory) })
+			t.Run("approval_mode", func(t *testing.T) { runApprovalModeContract(t, factory) })
 		})
 	}
 }
@@ -292,6 +295,57 @@ func runQueueControlContract(t *testing.T, factory contractFactory) {
 	stopped, err = c.StopTurn(ctx, snap.TurnID, false)
 	if err != nil || stopped.Status != ControllerStateIdle || len(stopped.ClearedIDs) != 0 {
 		t.Fatalf("StopTurn after finish = %+v, %v; want idle with nothing cleared", stopped, err)
+	}
+}
+
+func runApprovalModeContract(t *testing.T, factory contractFactory) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	c := factory(t, fakes.NewFakeModel())
+	if err := c.NewSession(ctx); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	settings, err := c.ApprovalMode(ctx)
+	if err != nil {
+		t.Fatalf("ApprovalMode: %v", err)
+	}
+	if settings.Mode != "request-approval" || !settings.FullAccessAllowed {
+		t.Fatalf("ApprovalMode = %+v, want request-approval with full access allowed", settings)
+	}
+
+	settings, err = c.SetApprovalMode(ctx, "auto-review", false)
+	if err != nil {
+		t.Fatalf("SetApprovalMode(auto-review): %v", err)
+	}
+	if settings.Mode != "auto-review" {
+		t.Fatalf("SetApprovalMode(auto-review) = %+v", settings)
+	}
+
+	// Full access requires the explicit confirmation flag.
+	if _, err := c.SetApprovalMode(ctx, "full-access", false); err == nil {
+		t.Fatal("SetApprovalMode(full-access without confirmation) must fail")
+	}
+	settings, err = c.SetApprovalMode(ctx, "full-access", true)
+	if err != nil {
+		t.Fatalf("SetApprovalMode(full-access confirmed): %v", err)
+	}
+	if settings.Mode != "full-access" {
+		t.Fatalf("confirmed SetApprovalMode(full-access) = %+v", settings)
+	}
+
+	if _, err := c.SetApprovalMode(ctx, "bogus", false); err == nil {
+		t.Fatal("SetApprovalMode(bogus) must fail")
+	}
+
+	binding := ApprovalBinding{
+		ApprovalID: domain.NewEventID(),
+		CallID:     domain.NewToolCallID(),
+		ArgsHash:   "bogus",
+	}
+	if err := c.ResolveApproval(ctx, binding, domain.DecisionAllow); err == nil {
+		t.Fatal("ResolveApproval with a mismatched binding must fail")
 	}
 }
 

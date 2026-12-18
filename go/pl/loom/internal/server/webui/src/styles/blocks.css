@@ -468,6 +468,9 @@
 .tool-status.running {
   color: var(--success);
 }
+.tool-status.awaiting {
+  color: var(--warning);
+}
 .tool-status.running::before {
   content: '●';
   margin-right: 4px;
@@ -727,15 +730,6 @@ body.lightbox-open {
   align-items: center;
   flex-wrap: wrap;
 }
-.card-approval .memo {
-  font-size: var(--text-xs);
-  color: var(--muted);
-  margin-left: 4px;
-}
-.card-approval.is-resolved {
-  opacity: 0.75;
-}
-
 /* Question card */
 .card-question {
   border: 2px solid var(--primary);
@@ -835,7 +829,6 @@ body.lightbox-open {
 .resolved {
   color: var(--muted);
   font-size: var(--text-md);
-  padding-left: 16px;
   display: flex;
   gap: 8px;
   align-items: baseline;
@@ -845,6 +838,15 @@ body.lightbox-open {
 }
 .resolved .no {
   color: var(--error);
+}
+.resolved-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.resolved-reason {
+  display: block;
+  font-size: var(--text-sm);
+  white-space: pre-line;
 }
 
 /* --- turn summary (closing review card of a finished turn) --- */

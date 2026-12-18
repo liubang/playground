@@ -128,22 +128,6 @@ struct McpServerStatus: Decodable, Sendable, Identifiable {
     }
 }
 
-// MARK: - Rule packs (server/handlers_packs.go)
-
-struct RulePacksResponse: Decodable, Sendable {
-    let packs: [RulePack]?
-}
-
-struct RulePack: Decodable, Sendable, Identifiable {
-    let id: String
-    let name: String
-    let risk: String?
-    let description: String?
-    let reason: String?
-    let commands: [String]?
-    let installed: Bool?
-}
-
 // MARK: - Environment report (GET /v1/meta/environment)
 
 /// Read-only dev-toolchain discovery report (the system tab's card):

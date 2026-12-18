@@ -293,6 +293,12 @@ final class SessionListStore {
         }
     }
 
+    func reloadActiveApprovalMode() {
+        for store in stores.values where store.isStreaming {
+            store.reloadApprovalMode()
+        }
+    }
+
     // MARK: Session commands
 
     /// Every entry point shares the in-flight gate. Open the new session as soon

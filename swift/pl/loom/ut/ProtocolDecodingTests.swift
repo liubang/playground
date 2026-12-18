@@ -80,6 +80,10 @@ private final class RunStatsURLProtocol: URLProtocol {
             .queryItems?.compactMap { item in item.value.map { (item.name, $0) } } ?? [])
     }
 
+    static func request(_ path: String) -> URLRequest? {
+        lock.withLock { pending.first { $0.request.url?.path == path }?.request }
+    }
+
     static func onRequest(_ callback: (() -> Void)?) {
         lock.lock()
         requested = callback
@@ -176,6 +180,14 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertEqual(event.kind, .unknown)
     }
 
+    func testSessionApprovalModeRequiresKnownModeAndCapability() throws {
+        XCTAssertEqual(SessionApprovalMode.allCases.map(\.rawValue), ["request-approval", "auto-review", "full-access"])
+        let status = try decode(SessionApprovalModeResponse.self, #"{"mode":"auto-review","full_access_allowed":false}"#)
+        XCTAssertEqual(status, SessionApprovalModeResponse(mode: .autoReview, fullAccessAllowed: false))
+        XCTAssertThrowsError(try decode(SessionApprovalModeResponse.self, #"{"mode":"request-approval"}"#))
+        XCTAssertThrowsError(try decode(SessionApprovalModeResponse.self, #"{"mode":"other","full_access_allowed":true}"#))
+    }
+
     func testApprovalRequestedPayload() throws {
         let payload = try decode(ApprovalRequestedPayload.self, """
         {
@@ -189,6 +201,22 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertEqual(payload.risk, 3)
         XCTAssertEqual(payload.readPaths, ["a.go"])
         XCTAssertEqual(payload.arguments?["cmd"]?.stringValue, "rm -rf build/")
+    }
+
+    func testApprovalResolvedPayloadDecodesOptionalReason() throws {
+        let automatic = try decode(ApprovalResolvedPayload.self, #"{"approval_id":"review","decision":"deny","reviewer":"auto_review","reason":"Outside the workspace."}"#)
+        XCTAssertEqual(automatic.approvalId, "review")
+        XCTAssertEqual(automatic.decision, "deny")
+        XCTAssertEqual(automatic.reviewer, .autoReview)
+        XCTAssertEqual(automatic.reason, "Outside the workspace.")
+
+        let human = try decode(ApprovalResolvedPayload.self, #"{"approval_id":"approval","decision":"allow","reviewer":"human"}"#)
+        XCTAssertEqual(human.reviewer, .human)
+        XCTAssertNil(human.reason)
+
+        let legacy = try decode(ApprovalResolvedPayload.self, #"{"approval_id":"approval","decision":"allow"}"#)
+        XCTAssertNil(legacy.reviewer)
+        XCTAssertNil(legacy.reason)
     }
 
     func testSnapshotWithPendingRequestsAndFractionalDate() throws {
@@ -211,6 +239,8 @@ final class ProtocolDecodingTests: XCTestCase {
              "approval": {"approval_id": "evt_1", "call_id": "c", "tool_name": "edit_file",
                           "risk": 2, "description": "edit", "args_hash": "h"}}
           ],
+          "approval_results": [{"approval_id": "review", "call_id": "old-call", "run_id": "old-run",
+                                "decision": "deny", "reviewer": "auto_review", "reason": "Outside scope"}],
           "event_seq": 42, "timestamp": "2026-09-19T10:20:30Z"
         }
         """)
@@ -219,6 +249,10 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertEqual(snapshot.occupancy, 45000)
         XCTAssertEqual(snapshot.messages?.count, 1)
         XCTAssertEqual(snapshot.pendingRequests?.count, 1)
+        XCTAssertEqual(snapshot.approvalResults?.first?.callId, "old-call")
+        XCTAssertEqual(snapshot.approvalResults?.first?.runId, "old-run")
+        XCTAssertEqual(snapshot.approvalResults?.first?.reviewer, .autoReview)
+        XCTAssertEqual(snapshot.approvalResults?.first?.reason, "Outside scope")
 
         let request = try XCTUnwrap(snapshot.pendingRequests?[0])
         XCTAssertEqual(request.kind, .approval)
@@ -779,13 +813,18 @@ final class ProtocolDecodingTests: XCTestCase {
     }
 
     @MainActor
-    private func runStatsStore() throws -> (SessionStore, URLSession) {
+    private func delayedAPI() throws -> (APIClient, URLSession) {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [RunStatsURLProtocol.self]
         let session = URLSession(configuration: config)
-        return try (SessionStore(sessionId: "s", api: APIClient(
-            baseURL: XCTUnwrap(URL(string: "http://localhost")), token: "", session: session,
-        )), session)
+        let api = try APIClient(baseURL: XCTUnwrap(URL(string: "http://localhost")), token: "", session: session)
+        return (api, session)
+    }
+
+    @MainActor
+    private func runStatsStore() throws -> (SessionStore, URLSession) {
+        let (api, session) = try delayedAPI()
+        return (SessionStore(sessionId: "s", api: api), session)
     }
 
     @MainActor
@@ -797,8 +836,85 @@ final class ProtocolDecodingTests: XCTestCase {
         RunStatsURLProtocol.onRequest(nil)
     }
 
+    private func jsonBody(_ request: URLRequest) throws -> JSONValue {
+        if let data = request.httpBody {
+            return try LoomJSON.decoder.decode(JSONValue.self, from: data)
+        }
+        let stream = try XCTUnwrap(request.httpBodyStream)
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        return try LoomJSON.decoder.decode(JSONValue.self, from: data)
+    }
+
     @MainActor
-    func testFailedApprovalRestoresPendingAfterConcurrentSnapshot() async throws {
+    func testSessionApprovalModeUsesScopedEndpointAndExplicitConfirmation() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (api, session) = try delayedAPI()
+        defer { session.invalidateAndCancel() }
+        let path = "/v1/sessions/s/approval-mode"
+
+        var read: Task<SessionApprovalModeResponse, Error>!
+        await waitForRunRequest { read = Task { try await api.sessionApprovalMode("s") } }
+        XCTAssertEqual(RunStatsURLProtocol.request(path)?.httpMethod, "GET")
+        RunStatsURLProtocol.complete(path, body: #"{"mode":"request-approval","full_access_allowed":true}"#)
+        let initial = try await read.value
+        XCTAssertEqual(initial.mode, .requestApproval)
+        XCTAssertTrue(initial.fullAccessAllowed)
+
+        for mode in [SessionApprovalMode.autoReview, .fullAccess] {
+            var write: Task<SessionApprovalModeResponse, Error>!
+            await waitForRunRequest {
+                write = Task { try await api.setSessionApprovalMode("s", mode: mode, confirmFullAccess: mode == .fullAccess) }
+            }
+            let request = try XCTUnwrap(RunStatsURLProtocol.request(path))
+            XCTAssertEqual(request.httpMethod, "POST")
+            var expected: [String: JSONValue] = ["mode": .string(mode.rawValue)]
+            if mode == .fullAccess {
+                expected["confirm_full_access"] = .bool(true)
+            }
+            XCTAssertEqual(try jsonBody(request), .object(expected))
+            RunStatsURLProtocol.complete(path, body: #"{"mode":"\#(mode.rawValue)","full_access_allowed":true}"#)
+            let result = try await write.value
+            XCTAssertEqual(result.mode, mode)
+        }
+    }
+
+    @MainActor
+    func testOneTimeApprovalRequiresResolvedAcknowledgement() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (api, session) = try delayedAPI()
+        defer { session.invalidateAndCancel() }
+        let path = "/v1/sessions/s/approvals/approval"
+
+        for resolved in [true, false] {
+            var write: Task<Void, Error>!
+            await waitForRunRequest {
+                write = Task {
+                    try await api.resolveApproval("s", approvalId: "approval", callId: "call", argsHash: "hash", decision: .deny)
+                }
+            }
+            _ = try XCTUnwrap(RunStatsURLProtocol.request(path))
+            RunStatsURLProtocol.complete(path, body: #"{"resolved":\#(resolved)}"#)
+            switch await write.result {
+            case .success: XCTAssertTrue(resolved)
+            case let .failure(error):
+                XCTAssertFalse(resolved)
+                XCTAssertTrue(error.localizedDescription.contains("approval was not resolved"))
+            }
+        }
+    }
+
+    @MainActor
+    func testLateApprovalFailureDoesNotRestoreRequestRemovedBySnapshot() async throws {
         RunStatsURLProtocol.reset()
         defer { RunStatsURLProtocol.reset() }
         let (store, session) = try runStatsStore()
@@ -819,28 +935,37 @@ final class ProtocolDecodingTests: XCTestCase {
         await waitForRunRequest {
             resolving = Task { await store.resolveApproval(approval, decision: .allow) }
         }
-        XCTAssertTrue(store.pendingApprovals.isEmpty)
+        let request = try XCTUnwrap(RunStatsURLProtocol.request(approvalPath))
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(try jsonBody(request), .object([
+            "call_id": .string("call"), "args_hash": .string("hash"),
+            "decision": .string("allow"), "client": .string("loom-native"),
+        ]))
+        XCTAssertEqual(store.pendingApprovals, [approval])
+        XCTAssertEqual(store.resolvingApprovalIds, ["original"])
         var concurrent: Task<Void, Never>!
         await waitForRunRequest { concurrent = Task { await store.refresh() } }
         RunStatsURLProtocol.complete(snapshotPath, body: #"{"state":"awaiting_approval","session_id":"s","model_name":"test","turn_count":1,"event_seq":2,"pending_requests":[\#(other)]}"#)
         await concurrent.value
         XCTAssertEqual(store.pendingApprovals.map(\.approvalId), ["other"])
+        XCTAssertTrue(store.resolvingApprovalIds.isEmpty)
 
-        let retrySnapshot = expectation(description: "approval failure triggers refresh")
-        RunStatsURLProtocol.onRequest { retrySnapshot.fulfill() }
+        // Any extra fetch must complete so a regression fails the assertions rather than hanging.
+        RunStatsURLProtocol.onRequest {
+            RunStatsURLProtocol.complete(snapshotPath,
+                                         body: #"{"error":{"code":"unavailable","message":"offline"}}"#,
+                                         status: 503)
+        }
         RunStatsURLProtocol.complete(approvalPath,
                                      body: #"{"error":{"code":"binding_mismatch","message":"stale binding"}}"#,
                                      status: 409)
-        await fulfillment(of: [retrySnapshot], timeout: 5)
-        RunStatsURLProtocol.onRequest(nil)
-        XCTAssertEqual(Set(store.pendingApprovals.map(\.approvalId)), ["original", "other"])
-        RunStatsURLProtocol.complete(snapshotPath,
-                                     body: #"{"error":{"code":"unavailable","message":"offline"}}"#,
-                                     status: 503)
         await resolving.value
-        XCTAssertEqual(Set(store.pendingApprovals.map(\.approvalId)), ["original", "other"])
+        RunStatsURLProtocol.onRequest(nil)
+        XCTAssertEqual(store.pendingApprovals.map(\.approvalId), ["other"])
+        XCTAssertTrue(store.resolvingApprovalIds.isEmpty)
+        XCTAssertNil(store.lastError)
         XCTAssertEqual(RunStatsURLProtocol.count(approvalPath), 1)
-        XCTAssertEqual(RunStatsURLProtocol.count(snapshotPath), 3)
+        XCTAssertEqual(RunStatsURLProtocol.count(snapshotPath), 2)
     }
 
     @MainActor

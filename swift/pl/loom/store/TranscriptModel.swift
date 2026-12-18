@@ -180,6 +180,20 @@ struct ProcessSummary: Equatable {
     }
 }
 
+struct ToolApprovalKey: Equatable, Hashable {
+    let callId: String
+    let runId: String?
+}
+
+struct ToolApprovals: Equatable, Sendable {
+    var pending: [ApprovalRequestedPayload] = []
+    var results: [ApprovalResolvedPayload] = []
+
+    var isEmpty: Bool {
+        pending.isEmpty && results.isEmpty
+    }
+}
+
 // MARK: - Transcript model (derived render data, built on state change)
 
 /// Everything the transcript view needs, derived from the authoritative
@@ -271,6 +285,29 @@ struct TranscriptModel: Equatable {
     let rows: [Row]
     var processes: [String: Set<String>] = [:]
     var processSummaries: [String: ProcessSummary] = [:]
+    var pendingApprovalRows: [String: String] = [:] // approval ID → message ID
+    var pendingApprovalRuns: Set<String> = []
+    var approvalToolOwners: [String: [ToolApprovalKey: Int]] = [:]
+
+    /// An explicit run never falls through to a tool in another run. Untagged
+    /// approvals from older servers are safe only when the call has one owner.
+    private static func approvalTool(
+        callId: String, runId: String?, owners: [String: [ToolApprovalKey: Int]],
+    ) -> ToolApprovalKey? {
+        guard let calls = owners[callId] else { return nil }
+        if let runId, !runId.isEmpty {
+            let key = ToolApprovalKey(callId: callId, runId: runId)
+            return calls[key] == 1 ? key : nil
+        }
+        guard calls.count == 1, let (key, count) = calls.first, count == 1 else { return nil }
+        return key
+    }
+
+    func containsApprovalOwner(callId: String, runId: String?) -> Bool {
+        guard let calls = approvalToolOwners[callId] else { return false }
+        guard let runId, !runId.isEmpty else { return true }
+        return calls[ToolApprovalKey(callId: callId, runId: runId)] != nil
+    }
 
     private static func isProcessItem(_ item: Item, isFinal: Bool) -> Bool {
         switch item {
@@ -282,6 +319,8 @@ struct TranscriptModel: Equatable {
     /// Visibility is a separate flat projection: hidden rows do not consume the
     /// first-paint/backfill window, and expanded rows keep their source IDs/order.
     func projectedRows(expandedRuns: Set<String>, showsLiveProcess: Bool = true) -> [Row] {
+        // Force open without rewriting the reader's disclosure preference.
+        let expandedRuns = expandedRuns.union(pendingApprovalRuns)
         var output: [Row] = []
         var emitted: Set<String> = []
         var anchors: [String: String] = [:]
@@ -315,7 +354,7 @@ struct TranscriptModel: Equatable {
                 let items = model.items.compactMap { item -> Item? in
                     switch item {
                     case .reasoning: nil
-                    case let .tool(tool) where !tool.needsAttention:
+                    case let .tool(tool) where !tool.requiresFullToolBlock:
                         tool.isVisibleDuringWork ? .toolDelivery(tool) : nil
                     default: item
                     }
@@ -402,6 +441,7 @@ struct TranscriptModel: Equatable {
     static func build(
         messages: [Message], midTurn: Bool, turnSummaries: [TurnSummary] = [],
         turnClosures: [TurnClosure] = [], activeRunId: String? = nil,
+        pendingApprovals: [ApprovalRequestedPayload] = [], approvalResults: [ApprovalResolvedPayload] = [],
     ) -> TranscriptModel {
         // Folding requires strict same-run evidence. Display prefers same-run
         // results but preserves legacy last-by-call-ID pairing for recovery and
@@ -409,13 +449,30 @@ struct TranscriptModel: Equatable {
         let byRun = Dictionary(grouping: messages.filter { $0.role == .assistant }, by: { $0.metadata?["run_id"] })
         var resultsByRun: [String?: [String: [ContentPart.ToolResult]]] = [:]
         var globalResults: [String: ContentPart.ToolResult] = [:]
+        var approvalToolOwners: [String: [ToolApprovalKey: Int]] = [:]
         for message in messages where message.role == .assistant {
             let run = message.metadata?["run_id"]
             for part in message.parts {
                 if case let .toolResult(result) = part {
                     resultsByRun[run, default: [:]][result.callId, default: []].append(result)
                     globalResults[result.callId] = result
+                } else if case let .toolCall(call) = part, !call.id.isEmpty {
+                    let key = ToolApprovalKey(callId: call.id, runId: run)
+                    approvalToolOwners[call.id, default: [:]][key, default: 0] += 1
                 }
+            }
+        }
+        var approvalsByTool: [ToolApprovalKey: ToolApprovals] = [:]
+        for request in pendingApprovals {
+            if let key = approvalTool(callId: request.callId, runId: request.runId, owners: approvalToolOwners) {
+                approvalsByTool[key, default: .init()].pending.append(request)
+            }
+        }
+        for result in approvalResults {
+            if let callId = result.callId,
+               let key = approvalTool(callId: callId, runId: result.runId, owners: approvalToolOwners)
+            {
+                approvalsByTool[key, default: .init()].results.append(result)
             }
         }
         let pairedResults = resultsByRun.mapValues { results in results.compactMapValues { $0.last } }
@@ -512,6 +569,8 @@ struct TranscriptModel: Equatable {
         rows.reserveCapacity(messages.count + summariesByRun.count)
         var renderableProcessRuns: Set<String> = []
         var processTools: [String: [ProcessSummary.Tool]] = [:]
+        var pendingApprovalRows: [String: String] = [:]
+        var pendingApprovalRuns: Set<String> = []
         // Preserve the immediate next assistant's run (including nil metadata)
         // without repeatedly scanning suffixes containing only user/system rows.
         var nextAssistantRuns = [String?](repeating: nil, count: messages.count)
@@ -570,6 +629,7 @@ struct TranscriptModel: Equatable {
                     of: message,
                     toolResults: pairedResults[run] ?? [:],
                     fallbackToolResults: globalResults,
+                    approvalsByTool: approvalsByTool,
                     groupTools: processes[run ?? ""] == nil && !live && index < activeTurnStart
                         && message.status == .final && !actionIds.contains(message.id),
                 )
@@ -577,6 +637,14 @@ struct TranscriptModel: Equatable {
                 // and leave no row of their own (WebUI parity).
                 if items.isEmpty {
                     continue
+                }
+                for case let .tool(tool) in items where !tool.approvals.pending.isEmpty {
+                    for request in tool.approvals.pending {
+                        pendingApprovalRows[request.approvalId] = message.id
+                    }
+                    if let run, processes[run] != nil {
+                        pendingApprovalRuns.insert(run)
+                    }
                 }
                 if let run, let finals = processes[run] {
                     if items.contains(where: { isProcessItem($0, isFinal: finals.contains(message.id)) }) {
@@ -606,7 +674,11 @@ struct TranscriptModel: Equatable {
         for run in processes.keys {
             processSummaries[run] = ProcessSummary(tools: processTools[run] ?? [])
         }
-        return TranscriptModel(rows: rows, processes: processes, processSummaries: processSummaries)
+        return TranscriptModel(
+            rows: rows, processes: processes, processSummaries: processSummaries,
+            pendingApprovalRows: pendingApprovalRows, pendingApprovalRuns: pendingApprovalRuns,
+            approvalToolOwners: approvalToolOwners,
+        )
     }
 
     /// Folding needs exactly one known, terminal, same-run result per call.
@@ -664,6 +736,7 @@ struct TranscriptModel: Equatable {
         of message: Message,
         toolResults: [String: ContentPart.ToolResult],
         fallbackToolResults: [String: ContentPart.ToolResult],
+        approvalsByTool: [ToolApprovalKey: ToolApprovals],
         groupTools: Bool,
     ) -> [Item] {
         var items: [Item] = []
@@ -687,9 +760,14 @@ struct TranscriptModel: Equatable {
             case let .reasoning(reasoning):
                 items.append(.reasoning(reasoning))
             case let .toolCall(call):
-                pendingTools.append(.tool(ToolRenderModel(
+                var tool = ToolRenderModel(
                     item: ToolBlockItem(call: call, result: toolResults[call.id] ?? fallbackToolResults[call.id]),
-                )))
+                )
+                let key = ToolApprovalKey(callId: call.id, runId: message.metadata?["run_id"])
+                if let approvals = approvalsByTool[key] {
+                    tool.approvals = approvals
+                }
+                pendingTools.append(.tool(tool))
             case .toolResult:
                 // Consumed by the pairing map; an orphaned result (no
                 // call anywhere) is dropped, exactly like the WebUI.
@@ -798,6 +876,7 @@ struct ToolRenderModel: Equatable, Sendable {
     var commandOutputFormatted = false
     var commandExitCode: Int?
     var commandFailed = false
+    var approvals = ToolApprovals()
     /// Do not inherit the renderer's lenient status aliases or filtered media.
     /// Only an explicit historical success with no raw rich result is eligible.
     private var explicitPlainSuccess = false
@@ -840,12 +919,16 @@ struct ToolRenderModel: Equatable, Sendable {
         }
     }
 
+    var requiresFullToolBlock: Bool {
+        !approvals.pending.isEmpty || needsAttention
+    }
+
     var isVisibleDuringWork: Bool {
-        needsAttention || hasDelivery(showsReview: false)
+        requiresFullToolBlock || hasDelivery(showsReview: false)
     }
 
     var canGroupReadOnlySuccess: Bool {
-        explicitPlainSuccess && Self.readOnlyNames.contains(name)
+        approvals.isEmpty && explicitPlainSuccess && Self.readOnlyNames.contains(name)
             && callId?.isEmpty == false && status == .success && errorMessage == nil
             && images.isEmpty && artifacts.isEmpty && outputAttachments.isEmpty && diff == nil
     }

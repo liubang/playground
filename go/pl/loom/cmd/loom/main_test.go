@@ -31,9 +31,11 @@ import (
 	"time"
 
 	"github.com/liubang/playground/go/pl/loom/internal/agent"
+	"github.com/liubang/playground/go/pl/loom/internal/app"
 	"github.com/liubang/playground/go/pl/loom/internal/artifact"
 	"github.com/liubang/playground/go/pl/loom/internal/config"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
+	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/session"
 )
 
@@ -505,6 +507,80 @@ func TestInspectSessionDoesNotCreateMissingStore(t *testing.T) {
 	}
 }
 
+func TestRunApprovalsNonTTY(t *testing.T) {
+	input, output, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	defer output.Close()
+	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+
+	bootstrap := &app.Bootstrap{Policy: permission.Policy{}}
+	resolved := &config.ResolvedConfig{Approval: config.ResolvedApproval{Mode: permission.ModeAutoReview}}
+	call := domain.PreparedCall{
+		Call:       domain.ToolCall{Name: "generate_image"},
+		Definition: domain.ToolDefinition{Name: "generate_image", Source: domain.ToolSourceBuiltin},
+		Risk:       domain.R3,
+	}
+	for _, tc := range []struct {
+		name   string
+		stdin  *os.File
+		stderr *os.File
+	}{
+		{"pipe", input, output},
+		{"null_device", null, null},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy, approver, reviewer := runApprovals(bootstrap, resolved, resolved.Default, hasApprovalTerminal(tc.stdin, tc.stderr))
+			if approver != nil || reviewer != nil {
+				t.Fatalf("non-TTY attached approval handlers: approver=%T, reviewer=%T", approver, reviewer)
+			}
+			if p, ok := policy.(permission.Policy); !ok || p.Mode != permission.ModeUnattended {
+				t.Fatalf("non-TTY policy = %+v, want unattended", policy)
+			}
+			if verdict := policy.Evaluate(call); verdict.Decision != domain.DecisionDeny || !verdict.Grant.IsZero() {
+				t.Fatalf("approval-required call: verdict = %+v, want policy denial with no grant", verdict)
+			}
+		})
+	}
+}
+
+func TestRunApprovalsTTYDefaults(t *testing.T) {
+	bootstrap := &app.Bootstrap{Policy: permission.Policy{}}
+	for _, tc := range []struct {
+		configured, want permission.ApprovalMode
+	}{
+		{permission.ModeRequestApproval, permission.ModeRequestApproval},
+		{permission.ModeAutoReview, permission.ModeAutoReview},
+		{permission.ModeFullAccess, permission.ModeRequestApproval},
+	} {
+		t.Run(string(tc.configured), func(t *testing.T) {
+			resolved := &config.ResolvedConfig{
+				Default:  config.ProviderModelRef{Provider: "test", Model: "stub"},
+				Approval: config.ResolvedApproval{Mode: tc.configured},
+				Providers: []config.ResolvedProvider{{
+					Name: "test", Model: &failingModel{}, Models: []config.Model{{Name: "stub", WireAPI: "chat"}},
+				}},
+			}
+			policy, approver, reviewer := runApprovals(bootstrap, resolved, resolved.Default, true)
+			if p, ok := policy.(permission.Policy); !ok || p.Mode != tc.want {
+				t.Fatalf("TTY policy = %+v, want mode %q", policy, tc.want)
+			}
+			if _, ok := approver.(*consoleApprover); !ok {
+				t.Fatalf("TTY approver = %T, want console approver", approver)
+			}
+			if (reviewer != nil) != (tc.want == permission.ModeAutoReview) {
+				t.Fatalf("TTY reviewer = %T for mode %q", reviewer, tc.want)
+			}
+		})
+	}
+}
+
 // Regression (REVIEW M13): consoleApprover used to create a fresh
 // bufio.Reader per approval — bytes the previous reader had already
 // buffered were silently dropped, and every ctx-cancelled approval leaked a
@@ -513,26 +589,28 @@ func TestInspectSessionDoesNotCreateMissingStore(t *testing.T) {
 func TestConsoleApproverSharedReaderPreservesBufferedInput(t *testing.T) {
 	approver := &consoleApprover{}
 	approver.start(strings.NewReader("y\nn\n"))
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
 
-	first, err := approver.awaitAnswer(context.Background())
+	first, err := approver.awaitAnswer(ctx)
 	if err != nil || first != domain.DecisionAllow {
 		t.Fatalf("first answer = %v, %v; want allow", first, err)
 	}
-	second, err := approver.awaitAnswer(context.Background())
+	second, err := approver.awaitAnswer(ctx)
 	if err != nil || second != domain.DecisionDeny {
 		t.Fatalf("second answer = %v, %v; want deny (buffered line must not be lost)", second, err)
 	}
 	// EOF closes the line channel; further approvals deny without blocking.
-	third, err := approver.awaitAnswer(context.Background())
+	third, err := approver.awaitAnswer(ctx)
 	if err != nil || third != domain.DecisionDeny {
 		t.Fatalf("answer after EOF = %v, %v; want deny", third, err)
 	}
 }
 
 func TestConsoleApproverAwaitAnswerRespectsCancellation(t *testing.T) {
-	approver := &consoleApprover{}
-	approver.start(strings.NewReader("")) // no input ever arrives until EOF
-	ctx, cancel := context.WithCancel(context.Background())
+	// Block input without racing cancellation against EOF.
+	approver := &consoleApprover{lines: make(chan string)}
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := approver.awaitAnswer(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("awaitAnswer error = %v, want context.Canceled", err)

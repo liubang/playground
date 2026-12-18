@@ -29,6 +29,7 @@ import (
 
 	"github.com/liubang/playground/go/pl/loom/internal/app"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
+	"github.com/liubang/playground/go/pl/loom/internal/permission"
 )
 
 // decodeBody decodes a JSON request body with the global size cap.
@@ -515,15 +516,7 @@ type resolveApprovalRequest struct {
 	CallID   string `json:"call_id"`
 	ArgsHash string `json:"args_hash"`
 	Decision string `json:"decision"`
-	// RuleHint carries ONLY the trust flavor of an "allow always"
-	// decision. The call's identity is reconstructed server-side from
-	// the projected approval card whose hash matches the binding —
-	// client-supplied tool names or arguments are never trusted as
-	// the basis for a standing approval.
-	RuleHint *struct {
-		Trust string `json:"trust,omitempty"`
-	} `json:"rule_hint,omitempty"`
-	Client string `json:"client,omitempty"`
+	Client   string `json:"client,omitempty"`
 }
 
 func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
@@ -552,19 +545,14 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 		writeError(w, invalidInput("invalid call_id"))
 		return
 	}
-	var hint *app.ApprovalRuleHint
-	if req.RuleHint != nil {
-		hint = &app.ApprovalRuleHint{Trust: req.RuleHint.Trust}
-	}
-	note, err := s.svc.ResolveApproval(r.Context(), id, app.ApprovalBinding{
+	if err := s.svc.ResolveApproval(r.Context(), id, app.ApprovalBinding{
 		ApprovalID: approvalID, CallID: callID, ArgsHash: req.ArgsHash,
-	}, decision, hint, req.Client)
-	if err != nil {
+	}, decision, req.Client); err != nil {
 		writeError(w, err)
 		return
 	}
 	s.auditf("approval.resolve", id, "approval_id", approvalID, "decision", decision, "actor", req.Client)
-	writeJSON(w, http.StatusOK, map[string]string{"note": note})
+	writeJSON(w, http.StatusOK, map[string]bool{"resolved": true})
 }
 
 type answerQuestionRequest struct {
@@ -606,6 +594,50 @@ func (s *Server) handleAnswerQuestion(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- session configuration ---
+
+type setSessionApprovalModeRequest struct {
+	Mode              string `json:"mode"`
+	ConfirmFullAccess bool   `json:"confirm_full_access,omitempty"`
+}
+
+func (s *Server) handleGetSessionApprovalMode(w http.ResponseWriter, r *http.Request) {
+	id, err := parseSessionParam(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	settings, err := s.svc.ApprovalMode(r.Context(), id)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, settings)
+}
+
+func (s *Server) handleSetSessionApprovalMode(w http.ResponseWriter, r *http.Request) {
+	id, err := parseSessionParam(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var req setSessionApprovalModeRequest
+	if err := decodeBody(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	mode, err := permission.ParseApprovalMode(strings.TrimSpace(req.Mode))
+	if err != nil {
+		writeError(w, invalidInput(err.Error()))
+		return
+	}
+	settings, err := s.svc.SetApprovalMode(r.Context(), id, string(mode), req.ConfirmFullAccess)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	s.auditf("session.approval_mode", id, "mode", settings.Mode)
+	writeJSON(w, http.StatusOK, settings)
+}
 
 type setModelRequest struct {
 	Provider string `json:"provider"`

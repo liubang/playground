@@ -45,6 +45,7 @@ struct ComposerView: View {
     @State private var gaugeHoverTask: Task<Void, Never>?
     @State private var steerQueueExpanded = false
     @State private var stopSelection: StopSelection?
+    @State private var approvalConfirmationID: UUID?
     @State private var sendHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -160,6 +161,14 @@ struct ComposerView: View {
                 gaugeHoverTask?.cancel()
                 gaugeCardShown = false
                 stopSelection = nil
+                dismissApprovalConfirmation()
+            }
+        }
+        .onDisappear { dismissApprovalConfirmation() }
+        .onChange(of: store.approvalModeGeneration) { _, _ in dismissApprovalConfirmation() }
+        .onChange(of: store.canPickApprovalMode(.fullAccess)) { _, canPick in
+            if !canPick {
+                dismissApprovalConfirmation()
             }
         }
         .onChange(of: store.turnId) { _, _ in stopSelection = nil }
@@ -521,7 +530,9 @@ struct ComposerView: View {
 
     private var keyboardHint: some View {
         HStack(spacing: 4) {
-            if store.acceptsPrompt {
+            if store.changingApprovalMode {
+                Text("Updating approval mode…")
+            } else if store.acceptsPrompt {
                 Text(store.isBusy ? "↵ Queue follow-up" : "↵ Send")
                 Text("·")
                 Text("⇧↵ New line")
@@ -601,34 +612,76 @@ struct ComposerView: View {
     }
 
     private var approvalPicker: some View {
-        let mode = ApprovalOption(rawValue: store.approvalMode)
-        let label = mode?.short ?? store.approvalMode
+        let status = store.approvalModeStatus
+        let mode = status?.mode
+        let generation = store.approvalModeGeneration
+        let unavailable = store.approvalModeLoadError != nil || store.connection == .drained
+        let label = mode?.label ?? (unavailable ? "Unavailable" : "Loading…")
         return PickerCapsule(
             title: "Approval mode",
             icon: mode?.icon ?? "shield",
             label: label,
             labelPrefix: "Approval",
-            isWarn: store.approvalMode != "on-request",
+            isWarn: mode == .fullAccess,
             maxPopoverWidth: 320,
-            help: "Approval: \(label) (workspace-level; changes take effect next turn)",
+            help: "Approval: \(label) (applies to this session only)",
         ) { close in
-            ForEach(ApprovalOption.all, id: \.rawValue) { option in
-                // One name per mode in the UI: the friendly short name
-                // (standard/dev/auto); the config value stays in the
-                // tooltip. The hint rides a second line (the WebUI's
-                // .menu-item-hint) — as a trailing detail it ragged
-                // against the varying title widths.
+            if store.changingApprovalMode {
+                approvalPickerNotice("Updating approval mode…")
+            } else if let error = store.approvalModeLoadError {
+                approvalPickerNotice("Couldn’t load approval mode. \(error)")
+                PickerMenuItem(title: "Retry", isCurrent: false) { store.reloadApprovalMode() }
+            } else if store.isBusy {
+                approvalPickerNotice("Wait for the current turn to finish before changing approval mode.")
+            }
+            ForEach(SessionApprovalMode.allCases, id: \.self) { option in
+                let disallowed = option == .fullAccess && status?.fullAccessAllowed == false
                 PickerMenuItem(
-                    title: option.short,
-                    desc: option.hint,
-                    isCurrent: store.approvalMode == option.rawValue,
-                    help: "config value: \(option.rawValue)",
+                    title: option.label,
+                    desc: disallowed ? "Full access is disabled by the server’s sandbox policy." : option.hint,
+                    isCurrent: mode == option,
+                    help: option.rawValue,
+                    role: option == .fullAccess ? .destructive : nil,
                 ) {
                     close()
-                    Task { await store.pickApprovalMode(option.rawValue) }
+                    selectApprovalMode(option, generation: generation)
                 }
+                .disabled(!store.canPickApprovalMode(option))
             }
         }
+    }
+
+    private func approvalPickerNotice(_ message: String) -> some View {
+        Text(message)
+            .font(.system(size: Theme.textXs))
+            .foregroundStyle(Theme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(8)
+    }
+
+    private func selectApprovalMode(_ mode: SessionApprovalMode, generation: Int) {
+        guard editorActive, ConfirmCenter.shared.current == nil, generation == store.approvalModeGeneration,
+              store.canPickApprovalMode(mode) else { return }
+        if mode != .fullAccess {
+            Task { await store.pickApprovalMode(mode, expectedGeneration: generation) }
+            return
+        }
+        let request = ConfirmRequest(
+            title: "Enable full access for this session?",
+            message: "Loom can run tools without sandbox isolation or approval prompts. Tools may use your account’s permissions to access files and services outside the workspace. This does not affect other sessions.",
+            confirmTitle: "Enable Full Access",
+        ) {
+            Task { await store.pickApprovalMode(.fullAccess, expectedGeneration: generation, confirmFullAccess: true) }
+        }
+        approvalConfirmationID = request.id
+        ConfirmCenter.shared.ask(request)
+    }
+
+    private func dismissApprovalConfirmation() {
+        if let id = approvalConfirmationID, ConfirmCenter.shared.current?.id == id {
+            ConfirmCenter.shared.dismiss()
+        }
+        approvalConfirmationID = nil
     }
 
     // MARK: Submit
@@ -715,38 +768,28 @@ private struct ReasoningOption {
     ]
 }
 
-private enum ApprovalOption: String, CaseIterable {
-    case onRequest = "on-request"
-    case dangerOnly = "danger-only"
-    case never
-
-    static let all: [ApprovalOption] = [.onRequest, .dangerOnly, .never]
-
-    var short: String {
+private extension SessionApprovalMode {
+    var label: String {
         switch self {
-        case .onRequest: "Standard"
-        case .dangerOnly: "Dev"
-        case .never: "Auto"
+        case .requestApproval: "Request Approval"
+        case .autoReview: "Auto Review"
+        case .fullAccess: "Full Access"
         }
     }
 
-    /// The capsule's shield state mirrors how much the mode asks.
     var icon: String {
         switch self {
-        case .onRequest: "shield"
-        case .dangerOnly: "shield.lefthalf.filled"
-        case .never: "shield.slash"
+        case .requestApproval: "shield"
+        case .autoReview: "shield.lefthalf.filled"
+        case .fullAccess: "shield.slash"
         }
     }
 
     var hint: String {
         switch self {
-        case .onRequest:
-            "Default: in-workspace reads/writes are auto-approved; out-of-bounds or dangerous actions ask"
-        case .dangerOnly:
-            "Dev: only dangerous commands/sites ask; dev commands and normal browsing are auto-approved"
-        case .never:
-            "Unattended: dangerous actions are denied outright; never waits for approval"
+        case .requestApproval: "Ask you when a tool needs approval."
+        case .autoReview: "Let a review model decide approval requests without prompting you."
+        case .fullAccess: "Run without sandbox isolation or approval prompts in this session."
         }
     }
 }

@@ -69,8 +69,7 @@ func runChat(ctx context.Context, workspaceRoot string, resumeSessionID *domain.
 	// same SessionService + in-proc client assembly that `loom serve` uses,
 	// so every frontend shares one behavior.
 	service := app.NewSessionService(proc, registry, broker, app.SessionServiceConfig{
-		Logger:   logger,
-		RulesDir: resolved.Storage.RulesDir(),
+		Logger: logger,
 	})
 	sessionClient := client.NewInProc(service)
 

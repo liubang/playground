@@ -77,8 +77,7 @@
   gap: 8px;
 }
 
-/* Picker button: fixed capsule height so icon-only variants (approval in
-standard mode) stay level with the text capsules beside them */
+/* Picker buttons share a fixed capsule height. */
 .picker-btn {
   display: inline-flex;
   align-items: center;

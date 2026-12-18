@@ -110,7 +110,6 @@ type ResolvedConfig struct {
 	Runaway       domain.RunawayConfig
 	Prompt        Prompt
 	Skills        ResolvedSkills
-	Rules         ResolvedRules
 	Approval      ResolvedApproval
 	Sandbox       ResolvedSandbox
 	Tools         ResolvedTools
@@ -318,8 +317,8 @@ func (s ResolvedStorage) LogsDir() string { return filepath.Join(s.BaseDir, "log
 // snapshot, ...): losing it costs one recompute, never correctness.
 func (s ResolvedStorage) CacheDir() string { return filepath.Join(s.BaseDir, "cache") }
 
-// RulesDir is the user-layer permission rules directory (plus the
-// remembered-approvals store).
+// RulesDir is the user-layer policy directory for explicit deny, ask,
+// and egress rules.
 func (s ResolvedStorage) RulesDir() string { return filepath.Join(s.BaseDir, "rules") }
 
 // SkillsDir is the user-scope skills discovery root.
@@ -493,22 +492,12 @@ type ResolvedSkills struct {
 	Disabled []string
 }
 
-// ResolvedRules is the rules section with defaults applied. The zero-value
-// bools are load-bearing defaults chosen in resolveRules.
-type ResolvedRules struct {
-	Enabled           bool
-	Builtin           bool
-	Project           bool
-	ProjectAllow      bool
-	PersistRemembered bool
-}
-
 // ResolvedApproval is the approval section with defaults applied.
 type ResolvedApproval struct {
 	Mode permission.ApprovalMode
-	// TrustUserURLs enables the user-intent decider (auto-allow hosts the
-	// user mentioned); defaults to true.
-	TrustUserURLs bool
+	// ReviewModel pins the model used by auto-review; nil follows the
+	// runtime's selected model.
+	ReviewModel *ProviderModelRef
 }
 
 // SandboxNetwork is the sandboxed commands' network posture.
@@ -526,6 +515,8 @@ const (
 // ResolvedSandbox is the sandbox section with defaults applied.
 type ResolvedSandbox struct {
 	Network SandboxNetwork
+	// RequireIsolation forbids Full access and per-call sandbox escape.
+	RequireIsolation bool
 	// ProxyUnmatchedAllow is the proxy's posture for destinations no host
 	// rule covers: true = allow (and log), false = allowlist posture.
 	ProxyUnmatchedAllow bool
@@ -538,6 +529,7 @@ type ResolvedSandbox struct {
 func resolveSandbox(s Sandbox) (ResolvedSandbox, error) {
 	resolved := ResolvedSandbox{
 		Network:             SandboxNetworkOff,
+		RequireIsolation:    s.RequireIsolation,
 		ProxyUnmatchedAllow: true,
 		ProxyDenyPrivate:    s.Proxy.DenyPrivate,
 	}
@@ -687,14 +679,6 @@ func resolve(f *File, baseDir string, lookup EnvLookup) (*ResolvedConfig, error)
 	if err != nil {
 		return nil, err
 	}
-	mode, err := permission.ParseApprovalMode(f.Approval.Mode)
-	if err != nil {
-		return nil, fmt.Errorf("config: %w", err)
-	}
-	approval := ResolvedApproval{
-		Mode:          mode,
-		TrustUserURLs: f.Approval.TrustUserURLs == nil || *f.Approval.TrustUserURLs,
-	}
 	sandbox, err := resolveSandbox(f.Sandbox)
 	if err != nil {
 		return nil, err
@@ -718,8 +702,6 @@ func resolve(f *File, baseDir string, lookup EnvLookup) (*ResolvedConfig, error)
 		Runaway:   runawayCfg,
 		Prompt:    f.Prompt,
 		Skills:    skills,
-		Rules:     resolveRules(f.Rules),
-		Approval:  approval,
 		Sandbox:   sandbox,
 		Tracing:   tracing,
 		Storage:   ResolvedStorage{BaseDir: baseDir},
@@ -741,6 +723,11 @@ func resolve(f *File, baseDir string, lookup EnvLookup) (*ResolvedConfig, error)
 		}
 		out.Default = ref
 	}
+	approval, err := resolveApproval(f.Approval, out)
+	if err != nil {
+		return nil, err
+	}
+	out.Approval = approval
 	sub := ResolvedSubagent{
 		Enabled:         f.Subagent.Enabled == nil || *f.Subagent.Enabled,
 		MaxOutputTokens: 8192,
@@ -1472,27 +1459,30 @@ func resolveRunaway(in Runaway) (domain.RunawayConfig, error) {
 	return out, nil
 }
 
-// LoadOptions maps the resolved rules section onto the permission layer's
-// load switches (shared by the TUI bootstrap and the headless entry).
-func (r ResolvedRules) LoadOptions() permission.PackageLoadOptions {
-	return permission.PackageLoadOptions{
-		Enabled:      r.Enabled,
-		Builtin:      r.Builtin,
-		Project:      r.Project,
-		ProjectAllow: r.ProjectAllow,
+// resolveApproval validates the default approval mode and the optional
+// auto-review model reference. Empty mode selects request-approval; full
+// access (and internal unattended) are rejected as config defaults.
+func resolveApproval(in Approval, cfg *ResolvedConfig) (ResolvedApproval, error) {
+	mode := permission.ModeRequestApproval
+	if raw := strings.TrimSpace(in.Mode); raw != "" {
+		parsed, err := permission.ParseApprovalMode(raw)
+		if err != nil {
+			return ResolvedApproval{}, fmt.Errorf("config: approval.mode: %w", err)
+		}
+		if parsed == permission.ModeFullAccess {
+			return ResolvedApproval{}, fmt.Errorf("config: approval.mode: %q is not allowed as a default; full access must be enabled per session", parsed)
+		}
+		mode = parsed
 	}
-}
-
-// resolveRules applies the rule-layer defaults: every layer loads, and
-// project rules may only tighten policy, never loosen it.
-func resolveRules(in Rules) ResolvedRules {
-	return ResolvedRules{
-		Enabled:           in.Enabled == nil || *in.Enabled,
-		Builtin:           in.Builtin == nil || *in.Builtin,
-		Project:           in.Project == nil || *in.Project,
-		ProjectAllow:      in.ProjectAllow != nil && *in.ProjectAllow,
-		PersistRemembered: in.PersistRemembered == nil || *in.PersistRemembered,
+	out := ResolvedApproval{Mode: mode}
+	if refRaw := strings.TrimSpace(in.ReviewModel); refRaw != "" {
+		ref, err := cfg.ResolveRef(refRaw)
+		if err != nil {
+			return ResolvedApproval{}, fmt.Errorf("config: approval.review_model: %w", err)
+		}
+		out.ReviewModel = &ref
 	}
+	return out, nil
 }
 
 // resolveLogging converts the MiB quotas to bytes, keeping the built-in

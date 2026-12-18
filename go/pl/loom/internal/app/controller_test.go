@@ -225,7 +225,7 @@ func TestControllerMemoryLoopPersistsExecutionSourceAcrossSessions(t *testing.T)
 	cfg := testResolvedConfig(nil)
 	cfg.Storage.BaseDir = t.TempDir()
 	cfg.Memory.Enabled = true
-	cfg.Approval.Mode = permission.ModeOnRequest
+	cfg.Approval.Mode = permission.ModeRequestApproval
 	if err := os.MkdirAll(cfg.Storage.SessionsDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -2030,8 +2030,8 @@ func forceAwaitingApproval(controller *Controller) {
 	controller.mu.Unlock()
 }
 
-// Approval projection and remembrance must preserve the producing call's
-// actual risk instead of inferring it again from raw arguments.
+// The approval card must preserve the facts emitted by Prepare and policy
+// instead of re-deriving them from raw tool arguments.
 func TestPublishingStoreApprovalPreservesActualRisk(t *testing.T) {
 	ctx := t.Context()
 	store, err := session.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "sessions.db"))
@@ -2054,25 +2054,25 @@ func TestPublishingStoreApprovalPreservesActualRisk(t *testing.T) {
 			broker := runtimeevent.NewBroker()
 			t.Cleanup(broker.Close)
 			b := testBootstrap(store, fakes.NewFakeModel())
-			b.Packages = permission.NewPackageSet()
-			b.permissionPolicy = &permission.Policy{Packages: b.Packages, Mode: permission.ModeOnRequest}
 			controller := NewController(ControllerConfig{Bootstrap: b, Broker: broker, Approver: NewChannelApprover(), Clock: domain.RealClock{}})
 			callID, approvalID, sessionID := domain.NewToolCallID(), domain.NewEventID(), domain.NewSessionID()
 			ps := &publishingStore{broker: broker, sessionID: sessionID, runID: domain.NewRunID(), clock: domain.RealClock{}, controller: controller, pendingArgs: map[domain.ToolCallID]json.RawMessage{callID: tc.args}}
 			events, unsubscribe := broker.Subscribe()
 			defer unsubscribe()
-			raw, err := json.Marshal(toolCallAuditDTO{CallID: callID, Tool: tc.name, Source: tc.source, Risk: tc.risk, ApprovalDesc: "approve operation"})
+			const consequence = "changes state outside the workspace"
+			raw, err := json.Marshal(toolCallAuditDTO{
+				CallID: callID, Tool: tc.name, Source: tc.source, Risk: tc.risk,
+				ApprovalDesc: "approve operation", Consequence: consequence,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			ps.publishForEvent(sessionID, domain.Event{ID: approvalID, Type: domain.EventPermissionRequested, Payload: raw})
-			prepared := domain.PreparedCall{Call: domain.ToolCall{Name: tc.name, Arguments: tc.args}, Definition: domain.ToolDefinition{Source: tc.source}, Risk: tc.risk}
-			derivation := permission.DeriveEffect(prepared, controller.deriveEnv())
 			controller.mu.Lock()
 			card, ok := controller.pendingCards[approvalID]
 			controller.mu.Unlock()
-			if !ok || card.Risk != tc.risk || card.Source != tc.source || card.Consequence != approvalConsequence(derivation) {
-				t.Fatalf("pending card diverged from actual Prepare: %+v, %+v", card, derivation)
+			if !ok || card.Risk != tc.risk || card.Source != tc.source || card.Consequence != consequence {
+				t.Fatalf("pending card diverged from the audit event: %+v", card)
 			}
 			select {
 			case event := <-events:
@@ -2088,12 +2088,6 @@ func TestPublishingStoreApprovalPreservesActualRisk(t *testing.T) {
 				}
 			case <-time.After(time.Second):
 				t.Fatal("approval frame missing")
-			}
-			// Remembering must use the same actual risk shown by the card.
-			label := controller.rememberApprovalRule(ApprovalBinding{ApprovalID: approvalID, CallID: callID, ArgsHash: card.ArgsHash}, "")
-			wantLabel, _, canRemember := permission.MemoryPreviewLabel(derivation, "")
-			if (label != "") != canRemember || (canRemember && label != wantLabel) {
-				t.Fatalf("remembered label = %q, want %q (eligible=%v)", label, wantLabel, canRemember)
 			}
 		})
 	}
@@ -2219,12 +2213,9 @@ func TestPublishingStoreApprovalResolvedKeysByApprovalID(t *testing.T) {
 	}
 }
 
-// Regression: the "allow always" memory must land BEFORE the decision wakes
-// the agent loop — the woken loop re-evaluates the batch's remaining calls
-// against session memory immediately, and a late memory re-prompts a call
-// the user just approved categorically (which then auto-resolves underneath
-// its still-visible card).
-func TestControllerResolveApprovalRemembersBeforeWakingLoop(t *testing.T) {
+// An allow applies to only the original request, even for an identical
+// operation later in the same session.
+func TestControllerResolveApprovalIsOneShot(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -2249,12 +2240,8 @@ func TestControllerResolveApprovalRemembersBeforeWakingLoop(t *testing.T) {
 	forceAwaitingApproval(controller)
 
 	binding, result := startPendingApproval(t, approver, controller, "https://example.com/a", "hash-a")
-	note, err := controller.ResolveApproval(ctx, binding, domain.DecisionAllow, &ApprovalRuleHint{})
-	if err != nil {
+	if err := controller.ResolveApproval(ctx, binding, domain.DecisionAllow, ""); err != nil {
 		t.Fatalf("ResolveApproval: %v", err)
-	}
-	if !strings.Contains(note, "example.com") {
-		t.Fatalf("note = %q, want the remembered host", note)
 	}
 	select {
 	case decision := <-result:
@@ -2264,39 +2251,24 @@ func TestControllerResolveApprovalRemembersBeforeWakingLoop(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("pending approval was not resolved")
 	}
-	if !hasSessionHostPackage(controller, "example.com") {
-		t.Fatal("domain was not remembered as a session package")
+	followUp, followUpResult := startPendingApproval(t, approver, controller, "https://example.com/a", "hash-a")
+	if err := controller.ResolveApproval(ctx, binding, domain.DecisionAllow, ""); err == nil {
+		t.Fatal("replayed approval was accepted")
 	}
-
-	// The loop's re-evaluation path: a follow-up call on the remembered host
-	// auto-allows without ever registering a pending slot.
-	followUp, followUpResult := domain.ApprovalRequest{
-		ID: domain.NewEventID(),
-		Call: domain.PreparedCall{
-			Call:     domain.ToolCall{ID: domain.NewToolCallID(), Name: "web_fetch", Arguments: json.RawMessage(`{"url":"https://example.com/b"}`)},
-			ArgsHash: "hash-b",
-		},
-	}, make(chan domain.Decision, 1)
-	go func() {
-		decision, _ := controller.rulesApprover.RequestApproval(ctx, followUp)
-		followUpResult <- decision
-	}()
+	if err := controller.ResolveApproval(ctx, followUp, domain.DecisionDeny, ""); err != nil {
+		t.Fatalf("resolve follow-up: %v", err)
+	}
 	select {
 	case decision := <-followUpResult:
-		if decision != domain.DecisionAllow {
-			t.Fatalf("follow-up decision = %q, want auto-allow", decision)
+		if decision != domain.DecisionDeny {
+			t.Fatalf("follow-up decision = %q, want deny", decision)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("follow-up request reached the user instead of auto-allowing")
-	}
-	if got := approver.PendingCount(); got != 0 {
-		t.Fatalf("pending = %d, want 0 (no user-facing request for the follow-up)", got)
+		t.Fatal("follow-up approval was not resolved")
 	}
 }
 
-// A decision whose binding belongs to nobody's pending request must not
-// write an "allow always" memory.
-func TestControllerResolveApprovalMismatchedBindingDoesNotRemember(t *testing.T) {
+func TestControllerResolveApprovalMismatchedBindingLeavesRequestPending(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -2323,37 +2295,20 @@ func TestControllerResolveApprovalMismatchedBindingDoesNotRemember(t *testing.T)
 	binding, result := startPendingApproval(t, approver, controller, "https://example.com/a", "hash-a")
 	tampered := binding
 	tampered.ArgsHash = "tampered"
-	if _, err := controller.ResolveApproval(ctx, tampered, domain.DecisionAllow, &ApprovalRuleHint{}); err == nil {
+	if err := controller.ResolveApproval(ctx, tampered, domain.DecisionAllow, ""); err == nil {
 		t.Fatal("mismatched binding was accepted")
-	}
-	if hasSessionHostPackage(controller, "example.com") {
-		t.Fatal("mismatched binding wrote an allow-always memory")
 	}
 	if got := approver.PendingCount(); got != 1 {
 		t.Fatalf("pending = %d, want 1 (the mismatched resolve must not consume the slot)", got)
 	}
 
 	// The genuine resolve still works afterwards.
-	if _, err := controller.ResolveApproval(ctx, binding, domain.DecisionAllow, nil); err != nil {
+	if err := controller.ResolveApproval(ctx, binding, domain.DecisionAllow, ""); err != nil {
 		t.Fatalf("ResolveApproval: %v", err)
 	}
 	if decision := <-result; decision != domain.DecisionAllow {
 		t.Fatalf("decision = %q, want allow", decision)
 	}
-}
-
-// hasSessionHostPackage reports whether the controller's capability set
-// holds a session-scope host package for the given host.
-func hasSessionHostPackage(c *Controller, host string) bool {
-	if c.packages == nil {
-		return false
-	}
-	for _, p := range c.packages.Packages() {
-		if p.Bind.Kind == permission.BindHost && p.Bind.Host == host {
-			return true
-		}
-	}
-	return false
 }
 
 // TestLastErrorFromEvents pins the resume-time rebuild of the failure

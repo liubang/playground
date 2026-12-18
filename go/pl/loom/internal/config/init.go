@@ -201,21 +201,14 @@ providers:
 # tools:
 #   path_extra: []                # 补充内置 PATH 候选之外的目录，支持 ~/，保存即热应用
 
-# 权限规则（argv 前缀作用于 run_cmd，domains 作用于 web_fetch，paths 作用于工作区外写）：
-# rules:
-#   enabled: true                 # 默认 true
-#   builtin: true                 # 默认 true，内置只读命令集
-#   project: true                 # 默认 true，项目层 <workspace>/.loom/rules
-#   project_allow: false          # 默认 false，不可信仓库只能收紧策略
-#   persist_remembered: true      # 默认 true，"始终允许"写入用户层规则文件
-
-# 审批基线（无规则/记忆命中时的决策策略）：
+# 默认审批模式（新会话的基线；full-access 不能作为默认，只能在会话中显式开启）：
 # approval:
-#   mode: on-request              # on-request（默认）| danger-only | never
-#   trust_user_urls: true         # 默认 true，自动放行用户在对话中提到的 host
+#   mode: request-approval        # request-approval（默认）| auto-review
+#   review_model: ""              # auto-review 使用的模型（provider/model）；空 = 跟随运行所选模型
 
 # 沙箱网络姿态（仅 macOS 生效；Linux 沙箱一律 fail-closed）：
 # sandbox:
+#   require_isolation: false      # 默认 false；true 时禁止 full-access 与单次工具调用退出沙箱
 #   network: off                  # off（默认：default-deny + needs_network 声明流）| proxy（egress 代理：
 #                                 # 直连仍拒绝，代理连接按域名过滤并逐条记录）| full（放开网络，无策略无日志）
 #   proxy:

@@ -52,7 +52,6 @@ type File struct {
 	Prompt    Prompt    `yaml:"prompt,omitempty"`
 	Skills    Skills    `yaml:"skills,omitempty"`
 	Tools     Tools     `yaml:"tools,omitempty"`
-	Rules     Rules     `yaml:"rules,omitempty"`
 	Approval  Approval  `yaml:"approval,omitempty"`
 	Sandbox   Sandbox   `yaml:"sandbox,omitempty"`
 	Tracing   Tracing   `yaml:"tracing,omitempty"`
@@ -245,36 +244,15 @@ type Tools struct {
 	PathExtra []string `yaml:"path_extra,omitempty"`
 }
 
-// Rules configures the declarative permission rule layers. All bools are
-// nil-typed: absent keeps the built-in default (documented per field in
-// resolve.go).
-type Rules struct {
-	Enabled           *bool `yaml:"enabled,omitempty"`
-	Builtin           *bool `yaml:"builtin,omitempty"`
-	Project           *bool `yaml:"project,omitempty"`
-	ProjectAllow      *bool `yaml:"project_allow,omitempty"`
-	PersistRemembered *bool `yaml:"persist_remembered,omitempty"`
-}
-
-// Approval configures the baseline approval strategy
-// (docs/PERMISSION_DESIGN.md §4.3). Mode selects how calls no capability
-// package covers are decided: "on-request" (default: everything the
-// sandbox or path validator confines runs without prompting; escalation,
-// boundary crossings, and indicated shapes prompt),
-// "danger-only" (only explicitly dangerous shapes prompt: deny rules,
-// danger indicators, and above-confined consequences; every other
-// boundary crossing — network, extra writes, GUI, escalation — is
-// granted as declared), or
-// "never" (unattended: sandboxed calls run, escalations and
-// above-confined consequences are denied outright so a run can never
-// hang on a prompt).
+// Approval configures the default approval mode for new sessions.
+// Mode is "request-approval" (default) or "auto-review". Full access is
+// intentionally not a configurable default: it can only be enabled for
+// one session with an explicit confirmation. ReviewModel optionally pins
+// the model used by auto-review; empty follows the runtime's selected
+// model.
 type Approval struct {
-	Mode string `yaml:"mode,omitempty"`
-	// TrustUserURLs auto-allows fetching a host the user mentioned in the
-	// conversation (web_fetch, browser navigate): the user handed the
-	// agent the URL, so asking again is pure friction. Rule-layer denies
-	// still win, and never mode ignores it. Nil means enabled.
-	TrustUserURLs *bool `yaml:"trust_user_urls,omitempty"`
+	Mode        string `yaml:"mode,omitempty"`
+	ReviewModel string `yaml:"review_model,omitempty"`
 }
 
 // Sandbox configures the sandboxed commands' network posture. Network
@@ -288,6 +266,9 @@ type Approval struct {
 type Sandbox struct {
 	Network string       `yaml:"network,omitempty"`
 	Proxy   SandboxProxy `yaml:"proxy,omitempty"`
+	// RequireIsolation forbids Full access and any per-call sandbox
+	// escape when true.
+	RequireIsolation bool `yaml:"require_isolation,omitempty"`
 }
 
 // SandboxProxy tunes the egress proxy. Unmatched decides what happens

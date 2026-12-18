@@ -89,6 +89,34 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertTrue(TranscriptModel.build(messages: [duplicate, duplicate], midTurn: false, turnClosures: [successClosure]).processes.isEmpty)
     }
 
+    func testApprovalProjectionMatchesOnlyTheOwningRunAndForcesPendingProcessOpen() throws {
+        var request = try LoomJSON.decoder.decode(ApprovalRequestedPayload.self, from: Data(#"{"approval_id":"pending","call_id":"shared","tool_name":"run_cmd","risk":2,"description":"review","args_hash":"hash"}"#.utf8))
+        request.runId = "r"
+        let result = try LoomJSON.decoder.decode(ApprovalResolvedPayload.self, from: Data(#"{"approval_id":"old-review","call_id":"shared","run_id":"old","decision":"deny","reviewer":"auto_review","reason":"Outside scope"}"#.utf8))
+        let ambiguous = try LoomJSON.decoder.decode(ApprovalResolvedPayload.self, from: Data(#"{"approval_id":"untagged","call_id":"shared","decision":"allow"}"#.utf8))
+        let messages = [
+            runMessage("old-call", [call("shared", name: "run_cmd"), self.result("shared")], run: "old"),
+            runMessage("current-call", [call("shared", name: "run_cmd"), self.result("shared")]),
+            runMessage("final", [.text("answer")]),
+        ]
+        let model = TranscriptModel.build(
+            messages: messages, midTurn: false, turnClosures: [successClosure],
+            pendingApprovals: [request], approvalResults: [result, ambiguous],
+        )
+        XCTAssertEqual(model.pendingApprovalRows, ["pending": "current-call"])
+        XCTAssertEqual(model.pendingApprovalRuns, ["r"])
+        XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["old-call", "process-r", "current-call", "final"])
+        guard case let .message(old) = model.rows[0], case let .tool(oldTool) = old.items.first,
+              case let .message(current) = model.rows[1], case let .tool(currentTool) = current.items.first
+        else { return XCTFail("missing tool rows") }
+        XCTAssertEqual(oldTool.approvals, ToolApprovals(results: [result]))
+        XCTAssertEqual(currentTool.approvals, ToolApprovals(pending: [request]))
+
+        let settled = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure], approvalResults: [result])
+        XCTAssertEqual(settled.projectedRows(expandedRuns: []).map(\.id), ["old-call", "process-r", "final"])
+        XCTAssertEqual(settled.rows.first, model.rows.first)
+    }
+
     func testPureQADoesNotCreateEmptyProcessEntry() {
         let model = TranscriptModel.build(messages: [user("u", "hi"), runMessage("final", [.text("hello")])], midTurn: false, turnClosures: [successClosure])
         XCTAssertTrue(model.processes.isEmpty)

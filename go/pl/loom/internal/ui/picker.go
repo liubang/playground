@@ -19,10 +19,13 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/liubang/playground/go/pl/loom/internal/app"
+	"github.com/liubang/playground/go/pl/loom/internal/client"
+	"github.com/liubang/playground/go/pl/loom/internal/domain"
 )
 
 // This file wires the three picker modes onto the generic Finder
@@ -209,6 +212,50 @@ func (m Model) NewReasoningFinder(effort string, overridden bool) *Finder[Reason
 		CursorAt: cursorAt,
 		Styles:   m.finderStyles(),
 	})
+}
+
+// --- permissions ---
+
+const (
+	approvalModeRequest = "request-approval"
+	approvalModeReview  = "auto-review"
+	approvalModeFull    = "full-access"
+	permissionsUsage    = "/permissions [request-approval|auto-review|full-access]"
+)
+
+var approvalPresets = [...]ChoiceItem{
+	{Label: approvalModeRequest, Desc: "Ask you when approval is required"},
+	{Label: approvalModeReview, Desc: "Send approval requests to an automatic reviewer"},
+	{Label: approvalModeFull, Desc: "Run tools without the sandbox or approval prompts"},
+}
+
+type permissionsDialog struct {
+	sessionID         domain.SessionID
+	menu              *ChoiceList // nil while loading or for the direct full-access command
+	fullAccessAllowed bool
+	confirmFullAccess bool
+}
+
+func newPermissionsMenu(settings client.ApprovalSettings) *ChoiceList {
+	items := slices.Clone(approvalPresets[:])
+	cursor := 0
+	for i := range items {
+		if items[i].Label == settings.Mode {
+			cursor = i
+		}
+		if items[i].Label == approvalModeFull && !settings.FullAccessAllowed {
+			items[i].Desc = "Unavailable for this session"
+		}
+	}
+	menu := NewChoiceList(ChoiceListConfig{
+		Title: "Session permissions: " + settings.Mode,
+		Items: items,
+		Style: ChoiceStyle{
+			Footer: "Up/Down or j/k = move · Enter = select · Esc = cancel",
+		},
+	})
+	menu.cursor = cursor
+	return menu
 }
 
 // formatTokens renders a token count in compact decimal form (200k, 1.0M).

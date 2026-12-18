@@ -97,6 +97,8 @@ export interface ToolCompletedPayload {
   artifacts?: ArtifactRef[]
 }
 
+export type ApprovalDecision = 'allow' | 'deny'
+
 export interface ApprovalRequestedPayload {
   approval_id?: string
   call_id?: string
@@ -106,8 +108,6 @@ export interface ApprovalRequestedPayload {
   target?: string
   description?: string
   risk?: number | string
-  rule_preview?: string
-  trust_preview?: string
   consequence?: string
   // Why this call needs a human decision (the policy verdict's
   // provenance). Distinct from consequence: that one says what the
@@ -117,8 +117,11 @@ export interface ApprovalRequestedPayload {
 
 export interface ApprovalResolvedPayload {
   approval_id?: string
-  decision?: 'allow' | 'deny' | string
+  call_id?: string
+  decision?: ApprovalDecision
   actor?: string
+  reviewer?: 'auto_review' | 'human'
+  reason?: string
 }
 
 export interface QuestionOption {

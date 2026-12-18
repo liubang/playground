@@ -186,9 +186,6 @@ struct SettingsView: View {
                            let sections = spec.sections
                         {
                             SectionsTabView(sections: sections, store: store)
-                            if spec.id == "permission" {
-                                RulePacksView(store: store)
-                            }
                             if spec.id == "system" {
                                 SystemExtrasView(store: store)
                             }

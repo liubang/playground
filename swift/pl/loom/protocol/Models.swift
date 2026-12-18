@@ -83,6 +83,24 @@ enum LoomAPIError: Error, LocalizedError, Sendable {
     }
 }
 
+// MARK: - Session approval mode
+
+enum SessionApprovalMode: String, Codable, CaseIterable, Sendable {
+    case requestApproval = "request-approval"
+    case autoReview = "auto-review"
+    case fullAccess = "full-access"
+}
+
+struct SessionApprovalModeResponse: Decodable, Equatable, Sendable {
+    let mode: SessionApprovalMode
+    let fullAccessAllowed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case fullAccessAllowed = "full_access_allowed"
+    }
+}
+
 // MARK: - Meta
 
 struct MetaVersion: Decodable, Sendable {
@@ -654,6 +672,7 @@ struct Snapshot: Decodable, Sendable {
     let turnSummaries: [TurnSummary]?
     var turnClosures: [TurnClosure]? = nil
     let pendingRequests: [PendingRequest]?
+    var approvalResults: [ApprovalResolvedPayload]? = nil
     let pendingSteers: [String]?
     var pendingFollowups: [String]? = nil
     var pendingPrompts: [QueuedPrompt]? = nil
@@ -689,6 +708,7 @@ struct Snapshot: Decodable, Sendable {
         case turnSummaries = "turn_summaries"
         case turnClosures = "turn_closures"
         case pendingRequests = "pending_requests"
+        case approvalResults = "approval_results"
         case pendingSteers = "pending_steers"
         case pendingFollowups = "pending_followups"
         case pendingPrompts = "pending_prompts"

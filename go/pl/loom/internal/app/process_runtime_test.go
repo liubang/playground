@@ -421,11 +421,8 @@ func TestMemoryBootstrapWithoutModel(t *testing.T) {
 				if prepared.Risk != domain.R2 {
 					t.Fatalf("memory mutation must prepare R2 (no approval): %+v", prepared)
 				}
-				for _, mode := range []permission.ApprovalMode{permission.ModeOnRequest, permission.ModeDangerOnly, permission.ModeNever} {
-					if err := first.SetApprovalMode(ctx, mode); err != nil {
-						t.Fatal(err)
-					}
-					if verdict := first.CurrentPolicy().Evaluate(prepared); verdict.Decision != domain.DecisionAllow {
+				for _, mode := range []permission.ApprovalMode{permission.ModeRequestApproval, permission.ModeAutoReview, permission.ModeUnattended} {
+					if verdict := first.PolicyFor(mode, cfg).Evaluate(prepared); verdict.Decision != domain.DecisionAllow {
 						t.Fatalf("bootstrap memory policy in mode %s: %+v, want allow", mode, verdict)
 					}
 				}

@@ -82,8 +82,13 @@ export function App({ controller }: { controller: AppController }) {
   // are all bound arrow functions)
   const transcriptIO = useMemo<TranscriptViewIO>(
     () => ({
-      onResolveApproval: (approvalId, decision, always, trust) =>
-        void controller.transcript.resolveApproval(approvalId, decision, always, trust),
+      onResolveApproval:
+        sessionId && !queueLocked
+          ? (approvalId, decision) => {
+              if (controller.store.get().sessionId === sessionId)
+                void controller.transcript.resolveApproval(approvalId, decision)
+            }
+          : undefined,
       onAnswerQuestion: (questionId, answer) =>
         void controller.transcript.answerQuestion(questionId, answer, answer.skipped),
       onFeedback: (runId, value) => controller.transcript.sendFeedback(runId, value),

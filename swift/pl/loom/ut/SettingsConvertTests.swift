@@ -227,6 +227,46 @@ final class SettingsConvertTests: XCTestCase {
     }
 
     @MainActor
+    func testPermissionSettingsSaveAndClearIsolationWithoutRestoringTheBaseline() async throws {
+        let requests = SettingsRequests()
+        defer { requests.close() }
+        let store = await loadedStore(requests)
+        XCTAssertEqual(store.draft.globals["approval.mode"], .text("request-approval"))
+        store.setGlobal("approval.mode", .text("auto-review"))
+        store.setGlobal("approval.review_model", .text(" provider/model "))
+        store.setGlobal("sandbox.require_isolation", .flag(true))
+        store.setGlobal("sandbox.network", .text("proxy"))
+        store.setGlobal("sandbox.proxy.unmatched", .text("deny"))
+
+        let firstArrival = requests.expect("PUT")
+        let firstSave = Task { await store.save() }
+        await fulfillment(of: [firstArrival], timeout: 2)
+        let config = try XCTUnwrap(putBody(requests, 1)["config"])
+        XCTAssertEqual(config["approval"], .object([
+            "mode": .string("auto-review"), "review_model": .string("provider/model"),
+        ]))
+        XCTAssertEqual(config["sandbox"], .object([
+            "require_isolation": .bool(true), "network": .string("proxy"),
+            "proxy": .object(["unmatched": .string("deny")]),
+        ]))
+        requests.reply(1, #"{"revision":"r2"}"#)
+        await firstSave.value
+
+        store.setGlobal("approval.review_model", .text(""))
+        store.setGlobal("sandbox.require_isolation", .flag(false))
+        store.setGlobal("sandbox.network", .text(""))
+        store.setGlobal("sandbox.proxy.unmatched", .text(""))
+        let secondArrival = requests.expect("PUT")
+        let secondSave = Task { await store.save() }
+        await fulfillment(of: [secondArrival], timeout: 2)
+        let updated = try XCTUnwrap(putBody(requests, 2)["config"])
+        XCTAssertEqual(updated["approval"], .object(["mode": .string("auto-review")]))
+        XCTAssertNil(updated["sandbox"])
+        requests.reply(2, #"{"revision":"r3"}"#)
+        await secondSave.value
+    }
+
+    @MainActor
     func testSaveWaitingEditsKeepDraftAndSubmittedBaseline() async throws {
         for direct in [false, true] {
             let requests = SettingsRequests()
@@ -664,11 +704,11 @@ final class SettingsConvertTests: XCTestCase {
 
     func testGetSetPath() {
         var obj: [String: JSONValue] = [:]
-        setPath(&obj, "approval.mode", .string("never"))
-        XCTAssertEqual(getPath(obj, "approval.mode"), .string("never"))
+        setPath(&obj, "approval.mode", .string("auto-review"))
+        XCTAssertEqual(getPath(obj, "approval.mode"), .string("auto-review"))
         // Setting a sibling keeps the existing branch.
         setPath(&obj, "approval.extra", .int(1))
-        XCTAssertEqual(getPath(obj, "approval.mode"), .string("never"))
+        XCTAssertEqual(getPath(obj, "approval.mode"), .string("auto-review"))
         XCTAssertEqual(getPath(obj, "approval.extra"), .int(1))
         XCTAssertNil(getPath(obj, "approval.missing"))
         // Overwriting a scalar branch with an object path.
@@ -681,7 +721,8 @@ final class SettingsConvertTests: XCTestCase {
         setPath(&orig, "ui.keymap", .string("vim"))
         setPath(&orig, "skills.disabled", .array([.string("x")]))
         orig["future_section"] = .object(["a": .int(1)])
-        orig["approval"] = .object(["mode": .string("never")])
+        orig["approval"] = .object(["mode": .string("auto-review")])
+        orig["rules"] = .object(["enabled": .bool(true)])
 
         var cfg: [String: JSONValue] = [:]
         preserveUnmanaged(&cfg, orig: orig)
@@ -691,6 +732,7 @@ final class SettingsConvertTests: XCTestCase {
         XCTAssertEqual(getPath(cfg, "skills.disabled"), .array([.string("x")]))
         // Known managed keys are NOT preserved (the form owns them).
         XCTAssertNil(cfg["approval"])
+        XCTAssertNil(cfg["rules"])
     }
 
     // MARK: Provider rename cascade
@@ -835,8 +877,8 @@ final class SettingsConvertTests: XCTestCase {
 
     func testCollectScalars() {
         XCTAssertEqual(
-            collect(FieldSpec("approval.mode", type: .select), .text("never")),
-            ["approval": .object(["mode": .string("never")])],
+            collect(FieldSpec("approval.mode", type: .select), .text("auto-review")),
+            ["approval": .object(["mode": .string("auto-review")])],
         )
         XCTAssertEqual(
             collect(FieldSpec("limits.max_tokens", type: .number), .text("42")),
@@ -847,8 +889,8 @@ final class SettingsConvertTests: XCTestCase {
             ["context": .object(["utilization": .double(0.95)])],
         )
         XCTAssertEqual(
-            collect(FieldSpec("rules.enabled", type: .tristate), .text("false")),
-            ["rules": .object(["enabled": .bool(false)])],
+            collect(FieldSpec("sandbox.proxy.deny_private", type: .tristate), .text("false")),
+            ["sandbox": .object(["proxy": .object(["deny_private": .bool(false)])])],
         )
         // Secrets are not trimmed.
         XCTAssertEqual(
@@ -929,15 +971,20 @@ final class SettingsConvertTests: XCTestCase {
 
     // MARK: Spec coverage
 
-    func testSpecCoversApprovalTrustAndProviderLivenessKeys() {
-        // Regression: approval.trust_user_urls and the provider liveness
-        // timeouts existed in the config schema but in no field spec —
-        // "unprovided key = removed from the file" meant a settings save
-        // silently dropped them.
-        let approvalKeys = (settingsTabs.first { $0.id == "permission" }?.sections ?? [])
-            .flatMap(\.1)
-            .map(\.key)
-        XCTAssertTrue(approvalKeys.contains("approval.trust_user_urls"))
+    func testPermissionSpecOffersOnlySafeDefaultsAndPreservesNetworkControls() throws {
+        let fields = (settingsTabs.first { $0.id == "permission" }?.sections ?? []).flatMap(\.1)
+        XCTAssertEqual(Set(fields.map(\.key)), [
+            "approval.mode", "approval.review_model", "sandbox.require_isolation",
+            "sandbox.network", "sandbox.proxy.unmatched", "sandbox.proxy.deny_private",
+        ])
+        let mode = try XCTUnwrap(fields.first { $0.key == "approval.mode" })
+        XCTAssertEqual(mode.options?.map(\.0), ["request-approval", "auto-review"])
+        XCTAssertEqual(fillValue(mode, nil), .text("request-approval"))
+        XCTAssertEqual(fillValue(mode, .string("auto-review")), .text("auto-review"))
+        XCTAssertNotNil(invalidInput(mode, .text("full-access")))
+    }
+
+    func testSpecCoversProviderLivenessKeys() {
         let providerKeys = providerAllFields.map(\.key)
         for key in ["response_header_timeout", "stream_idle_timeout", "attempt_timeout"] {
             XCTAssertTrue(providerKeys.contains(key), "provider spec missing \(key)")
