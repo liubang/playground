@@ -102,7 +102,7 @@ struct SidebarView: View {
             .padding(.bottom, 8)
 
             MiniSearchField(
-                placeholder: "Filter sessions",
+                placeholder: "筛选会话",
                 text: $filter,
                 width: nil,
                 prominent: true,
@@ -126,7 +126,7 @@ struct SidebarView: View {
         .background {
             // ⌥⌘F focuses the filter; a zero-frame button carries the
             // shortcut (ConfirmDialogView's Esc pattern).
-            Button("Filter") { filterFocused = true }
+            Button("筛选会话") { filterFocused = true }
                 .keyboardShortcut("f", modifiers: [.option, .command])
                 .opacity(0)
                 .frame(width: 0, height: 0)
@@ -155,11 +155,11 @@ struct SidebarView: View {
         let doomed = list.descendantIds(of: target.id)
         let childCount = doomed.count - 1
         postConfirm(ConfirmRequest(
-            title: "Delete this session?",
+            title: "删除此会话？",
             message: childCount > 0
-                ? "Its \(childCount)+ sub-agent session\(childCount == 1 ? "" : "s") and all their history are removed from the store."
-                : "Its history is removed from the store.",
-            confirmTitle: "Delete",
+                ? "将删除此会话及其历史记录，并一并删除至少 \(childCount) 个子代理会话及其历史记录。"
+                : "此会话及其历史记录将被删除。",
+            confirmTitle: "删除",
         ) {
             Task {
                 guard await list.deleteSession(target.id) else { return }
@@ -182,11 +182,11 @@ struct SidebarView: View {
         }
         extra.subtract(markedSessions)
         postConfirm(ConfirmRequest(
-            title: "Delete the selected sessions?",
+            title: "删除选中的会话？",
             message: extra.isEmpty
-                ? "Their history is removed from the store."
-                : "\(extra.count) additional sub-agent session\(extra.count == 1 ? "" : "s") spawned by the selection will be deleted too.",
-            confirmTitle: "Delete \(markedSessions.count) Sessions",
+                ? "选中的会话及其历史记录将被删除。"
+                : "还会删除这些会话生成的至少 \(extra.count) 个未选中的子代理会话及其历史记录。",
+            confirmTitle: "删除 \(markedSessions.count) 个会话",
         ) {
             Task { await batchDelete() }
         })
@@ -194,9 +194,9 @@ struct SidebarView: View {
 
     private func confirmDeleteWorkspace(_ target: Workspace) {
         postConfirm(ConfirmRequest(
-            title: "Delete this workspace and all its sessions?",
-            message: "The directory on disk is left untouched.",
-            confirmTitle: "Delete Workspace",
+            title: "删除此工作区及其全部会话？",
+            message: "磁盘上的目录和文件不会被删除。",
+            confirmTitle: "删除工作区",
         ) {
             let affectedSessionIds = Set(list.sessions(for: target.id).map(\.id))
             Task {
@@ -216,7 +216,7 @@ struct SidebarView: View {
         HStack {
             // The archived view swaps the bar's title so the listing is
             // unmistakably the read-only history, not the live tree.
-            Text(list.showArchived ? "Archived sessions" : "Workspaces")
+            Text(list.showArchived ? "已归档会话" : "工作区")
                 .font(.system(size: Theme.textSm, weight: .semibold))
                 .foregroundStyle(Theme.fg)
                 .accessibilityAddTraits(.isHeader)
@@ -226,8 +226,8 @@ struct SidebarView: View {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 11, weight: .medium))
                 }
-                .help("Add workspace…")
-                .accessibilityLabel("Add workspace")
+                .help("添加工作区…")
+                .accessibilityLabel("添加工作区")
             }
         }
         .padding(.horizontal, 4)
@@ -249,10 +249,10 @@ struct SidebarView: View {
                 }
                 .frame(width: 16, height: 16)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(list.isCreatingSession ? "Creating session…" : "New session")
+                    Text(list.isCreatingSession ? LoomCopy.creatingSession : LoomCopy.newSession)
                         .font(.system(size: Theme.textSm, weight: .semibold))
                         .foregroundStyle(Theme.fg)
-                    Text(destination?.name ?? "Default workspace")
+                    Text(destination?.name ?? LoomCopy.defaultWorkspace)
                         .font(.system(size: Theme.textXs))
                         .foregroundStyle(Theme.muted)
                 }
@@ -281,7 +281,7 @@ struct SidebarView: View {
         .focused($newSessionFocused)
         .onHover { newSessionHovered = $0 }
         .disabled(list.isCreatingSession)
-        .help("New session in \(destination?.name ?? "the default workspace") (⌘N)")
+        .help(LoomCopy.newSessionHint(in: destination?.name))
     }
 
     // MARK: Session tree (.ws-group / .ws-node / .ws-sessions)
@@ -300,7 +300,7 @@ struct SidebarView: View {
                         .padding(8)
                 }
                 if list.isLoading, list.showArchived != list.sessionsAreArchived || list.sessions.isEmpty {
-                    ProgressView("Loading sessions…")
+                    ProgressView(LoomCopy.loadingSessions)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 20)
                 } else if list.showArchived == list.sessionsAreArchived {
@@ -314,7 +314,7 @@ struct SidebarView: View {
                         orphanGroup(group, collapsed: collapsed)
                     }
                     if !anyMatch, filtering || list.showArchived {
-                        Text(filtering ? "No sessions match the filter" : "No archived sessions")
+                        Text(filtering ? "没有匹配的会话" : "暂无已归档会话")
                             .font(.system(size: Theme.textXs))
                             .foregroundStyle(Theme.muted)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -362,7 +362,7 @@ struct SidebarView: View {
         collapsed: Set<String>,
     ) -> some View {
         WorkspaceGroup(
-            name: "Deleted workspace",
+            name: "已删除的工作区",
             sessions: group.sessions,
             selection: $selection,
             isCollapsed: collapsed.contains(group.id) && !filtering,
@@ -478,7 +478,7 @@ struct SidebarView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "Add Workspace"
+        panel.prompt = "添加工作区"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let path = url.path
         let name = url.lastPathComponent
@@ -498,7 +498,7 @@ struct SidebarView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: list.showArchived ? "arrow.left" : "archivebox")
-                    Text(list.showArchived ? "Back" : "Archive")
+                    Text(list.showArchived ? "返回" : "归档记录")
                 }
                 .font(.system(size: Theme.textXs))
                 .foregroundStyle(
@@ -517,7 +517,7 @@ struct SidebarView: View {
                 cornerRadius: Theme.radiusSm,
             ))
             .onHover { archiveToggleHovered = $0 }
-            .help(list.showArchived ? "Back to sessions" : "View archived sessions")
+            .help(list.showArchived ? "返回会话列表" : "查看已归档会话")
 
             Spacer()
 
@@ -529,23 +529,23 @@ struct SidebarView: View {
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
-            .help("Refresh")
-            .accessibilityLabel("Refresh sessions")
+            .help("刷新工作区和会话")
+            .accessibilityLabel("刷新工作区和会话")
             .disabled(list.isLoading)
 
             GhostButton(size: 13, action: onOpenSettings) {
                 Image(systemName: "gear")
             }
-            .help("Settings")
-            .accessibilityLabel("Settings")
+            .help("设置")
+            .accessibilityLabel("设置")
 
             GhostButton(size: 13, action: onDisconnect) {
                 // network.slash: this severs the server connection,
                 // it does not quit the app (power read as "quit").
                 Image(systemName: "network.slash")
             }
-            .help("Disconnect")
-            .accessibilityLabel("Disconnect")
+            .help("断开连接")
+            .accessibilityLabel("断开连接")
         }
         .padding(.horizontal, 10)
         .padding(.top, 8)
@@ -561,25 +561,25 @@ struct SidebarView: View {
     /// archive/delete/clear for the batch.
     private var batchBar: some View {
         HStack(spacing: 10) {
-            Text("\(markedSessions.count) selected")
+            Text("已选 \(markedSessions.count) 个")
                 .font(.system(size: Theme.textXs, weight: .medium))
                 .foregroundStyle(Theme.fg)
 
             Spacer()
 
-            Button(list.showArchived ? "Unarchive" : "Archive") {
+            Button(list.showArchived ? "取消归档" : "归档") {
                 Task { await batchArchive() }
             }
             .buttonStyle(BatchActionStyle())
 
-            Button("Delete") { confirmBatchDelete() }
+            Button("删除") { confirmBatchDelete() }
                 .buttonStyle(BatchActionStyle(danger: true))
 
             GhostButton(size: 11) { markedSessions.removeAll() } label: {
                 Image(systemName: "xmark")
             }
-            .help("Clear selection")
-            .accessibilityLabel("Clear selection")
+            .help("清除选择")
+            .accessibilityLabel("清除选择")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -602,7 +602,7 @@ struct WorkspaceCreationMenu: View {
     var body: some View {
         Menu {
             ForEach(list.workspaces) { workspace in
-                Button(workspace.name + (workspace.isDefault == true ? " (Default)" : "")) {
+                Button(workspace.name + (workspace.isDefault == true ? "（默认）" : "")) {
                     onSelect(workspace)
                 }
             }
@@ -616,8 +616,8 @@ struct WorkspaceCreationMenu: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(list.isCreatingSession)
-        .help("Choose a workspace for a new session")
-        .accessibilityLabel("New session in another workspace")
+        .help("选择新会话的工作区")
+        .accessibilityLabel("选择新会话的工作区")
     }
 }
 
@@ -689,7 +689,7 @@ private struct WorkspaceGroup: View {
 
     private var groupAccessibilityLabel: String {
         let count = sessions.count
-        return "\(name), \(count) sessions"
+        return "\(name)，共 \(count) 个会话"
     }
 
     /// In-group hierarchy (WebUI orderedItems): sub-agent sessions
@@ -742,7 +742,7 @@ private struct WorkspaceGroup: View {
                         .padding(.leading, 11.5)
                     VStack(spacing: 1) {
                         if sessions.isEmpty {
-                            Text("No sessions")
+                            Text(LoomCopy.noSessions)
                                 .font(.system(size: Theme.textXs))
                                 .foregroundStyle(Theme.muted)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -806,10 +806,10 @@ private struct WorkspaceGroup: View {
         .buttonStyle(.plain)
         .focused($headerFocused)
         .accessibilityLabel(groupAccessibilityLabel)
-        .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
-        .accessibilityHint("Toggle workspace group")
-        .accessibilityAction(named: "Select all sessions") { onMarkAll(true) }
-        .accessibilityAction(named: "Deselect all sessions") { onMarkAll(false) }
+        .accessibilityValue(isCollapsed ? LoomCopy.collapsed : LoomCopy.expanded)
+        .accessibilityHint(isCollapsed ? "展开工作区" : "收起工作区")
+        .accessibilityAction(named: "全选会话") { onMarkAll(true) }
+        .accessibilityAction(named: "取消全选") { onMarkAll(false) }
         .contextMenu {
             groupContextMenu
         }
@@ -818,8 +818,8 @@ private struct WorkspaceGroup: View {
     @ViewBuilder
     private var groupContextMenu: some View {
         if !archivedView, !sessions.isEmpty {
-            Button("Select All Sessions") { onMarkAll(true) }
-            Button("Deselect All") { onMarkAll(false) }
+            Button("全选会话") { onMarkAll(true) }
+            Button("取消全选") { onMarkAll(false) }
         }
     }
 
@@ -840,8 +840,8 @@ private struct WorkspaceGroup: View {
                 .font(.system(size: 11, weight: .medium))
         }
         .buttonStyle(GroupActionButtonStyle())
-        .help("New session in \(name)")
-        .accessibilityLabel("New session in \(name)")
+        .help("在「\(name)」新建会话")
+        .accessibilityLabel("在「\(name)」新建会话")
         .disabled(isCreatingSession)
         .focused($focusedAction, equals: .newSession)
     }
@@ -852,8 +852,8 @@ private struct WorkspaceGroup: View {
                 .font(.system(size: 10, weight: .medium))
         }
         .buttonStyle(GroupActionButtonStyle(danger: true))
-        .help("Delete workspace \(name)")
-        .accessibilityLabel("Delete workspace \(name)")
+        .help("删除工作区「\(name)」")
+        .accessibilityLabel("删除工作区「\(name)」")
         .focused($focusedAction, equals: .deleteWorkspace)
     }
 
@@ -940,15 +940,15 @@ private struct SessionRow: View {
     }
 
     private var deleteAccessibilityLabel: String {
-        "Delete \(title)"
+        "删除会话「\(title)」"
     }
 
     private var toggleActionTitle: String {
-        isMarked ? "Deselect" : "Select"
+        isMarked ? "取消选择" : "选择"
     }
 
     private var archiveActionTitle: String {
-        archivedView ? "Unarchive" : "Archive"
+        archivedView ? "取消归档" : "归档"
     }
 
     /// Live status dot: awaiting_approval gets an amber breathing light
@@ -965,12 +965,12 @@ private struct SessionRow: View {
     var body: some View {
         rowButton
             .accessibilityLabel(title)
-            .accessibilityValue(isMarked ? "Marked" : "")
+            .accessibilityValue(isMarked ? "已加入批量选择" : "")
             .accessibilityAddTraits(isActive ? .isSelected : [])
-            .accessibilityHint("Open session; use the actions menu to select, archive or delete")
+            .accessibilityHint("打开会话。可在操作菜单中选择、归档或删除会话。")
             .accessibilityAction(named: toggleActionTitle) { onToggleMark() }
             .accessibilityAction(named: archiveActionTitle) { onArchive() }
-            .accessibilityAction(named: "Delete session") { onDelete() }
+            .accessibilityAction(named: "删除会话") { onDelete() }
             .contextMenu {
                 rowContextMenu
             }
@@ -1008,7 +1008,7 @@ private struct SessionRow: View {
         Divider()
         Button(archiveActionTitle, action: onArchive)
         Divider()
-        Button("Delete Session", role: .destructive, action: onDelete)
+        Button("删除会话", role: .destructive, action: onDelete)
     }
 
     private var rowActionButtons: some View {
@@ -1025,7 +1025,7 @@ private struct SessionRow: View {
         }
         .buttonStyle(RowActionButtonStyle())
         .help(archiveActionTitle)
-        .accessibilityLabel("\(archiveActionTitle) \(title)")
+        .accessibilityLabel("\(archiveActionTitle)会话「\(title)」")
         .focused($focusedAction, equals: .archive)
     }
 
@@ -1035,7 +1035,7 @@ private struct SessionRow: View {
                 .font(.system(size: 11))
         }
         .buttonStyle(RowActionButtonStyle(danger: true))
-        .help("Delete session")
+        .help("删除会话")
         .accessibilityLabel(deleteAccessibilityLabel)
         .focused($focusedAction, equals: .delete)
     }
@@ -1087,9 +1087,10 @@ private struct SessionRow: View {
                 .font(.system(size: 10.5).monospacedDigit())
                 .foregroundStyle(Theme.muted)
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .opacity(showActions ? 0 : 1)
                 .accessibilityHidden(true)
-                .frame(width: 44, alignment: .trailing)
+                .frame(width: 50, alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
@@ -1136,7 +1137,7 @@ private struct SessionRow: View {
     private var tooltip: String {
         var extras: [String] = []
         if isChild {
-            extras.append("subagent")
+            extras.append("子代理会话")
         }
         if let model = session.modelName, !model.isEmpty {
             extras.append(model)

@@ -40,7 +40,7 @@ final class AppState {
     private(set) var status: Status = .disconnected
     private(set) var sessionList: SessionListStore?
 
-    /// What the connecting phase is busy with ("Starting loom serve…").
+    /// Current connection progress, including local server startup.
     private(set) var statusDetail: String?
 
     /// The bundled `loom serve` lifecycle (reuse-or-spawn, kill on quit).
@@ -67,7 +67,7 @@ final class AppState {
         connectionGeneration &+= 1
         let generation = connectionGeneration
         status = .connecting
-        statusDetail = "Starting loom serve…"
+        statusDetail = "正在启动 loom serve…"
         Task {
             do {
                 let endpoint = try await server.ensureRunning()
@@ -95,7 +95,7 @@ final class AppState {
 
     private func beginConnect(generation: UInt64) {
         guard let url = URL(string: serverAddress), url.host != nil else {
-            status = .failed("Invalid server address")
+            status = .failed("服务器地址无效。")
             return
         }
         status = .connecting
@@ -105,7 +105,7 @@ final class AppState {
                 let meta = try await api.metaVersion()
                 guard generation == connectionGeneration else { return }
                 guard meta.protocolField == 1 else {
-                    status = .failed("Unsupported protocol version \(meta.protocolField) (client speaks v1)")
+                    status = .failed("服务器协议版本为 v\(meta.protocolField)，当前客户端仅支持 v1。")
                     return
                 }
                 sessionList?.stop()
@@ -115,7 +115,7 @@ final class AppState {
                 await list.load()
             } catch {
                 guard generation == connectionGeneration else { return }
-                status = .failed(error.localizedDescription)
+                status = .failed("无法连接服务器：\(error.localizedDescription)")
             }
         }
     }

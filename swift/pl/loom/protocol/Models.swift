@@ -329,6 +329,8 @@ struct Message: Decodable, Sendable, Identifiable, Equatable {
     /// `var` (not `let`) so the memberwise init defaults it to nil —
     /// hand-built messages in tests stay source-compatible.
     var metadata: [String: String]?
+    /// Durable message sequence used by Maze nodes, not the event-stream cursor.
+    var sequence: Int64?
 
     /// Synthetic user messages are process instructions, not new user turns.
     /// Metadata is decoded intact, including both run_id and kind.
@@ -345,7 +347,7 @@ struct Message: Decodable, Sendable, Identifiable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, role, status, parts, metadata
+        case id, role, status, parts, metadata, sequence
         case createdAt = "created_at"
     }
 }
@@ -630,7 +632,7 @@ struct PendingRequest: Decodable, Sendable, Identifiable {
         }
     }
 
-    struct Question: Decodable, Sendable {
+    struct Question: Decodable, Sendable, Equatable {
         let id: String
         let text: String
         let options: [QuestionAskedPayload.Option]

@@ -147,7 +147,7 @@ struct ProcessSummary: Equatable {
             firstIssue = firstIssue ?? tool
         }
         self.firstIssue = firstIssue
-        issueLabel = [failed > 0 ? "\(failed) failed" : nil, cancelled > 0 ? "\(cancelled) cancelled" : nil]
+        issueLabel = [failed > 0 ? "\(failed) 次失败" : nil, cancelled > 0 ? "\(cancelled) 次取消" : nil]
             .compactMap(\.self).joined(separator: " · ")
     }
 }
@@ -1059,11 +1059,17 @@ struct ToolRenderModel: Equatable, Sendable {
               let stderr = json["stderr"] as? String
         else { return }
 
-        var lines: [String] = []
+        // Localize the preview without changing the clipboard representation.
+        var lines: [(display: String, clipboard: String)] = []
         for (name, body) in [("stdout", stdout), ("stderr", stderr)] {
             let clipped = json["\(name)_preview_truncated"] as? Bool == true
             if !body.isEmpty {
-                lines.append("\(name)\(clipped ? " (preview truncated)" : ""):\n\(body)")
+                if clipped {
+                    lines.append(("\(name)（预览已截断）:\n\(body)", "\(name) (preview truncated):\n\(body)"))
+                } else {
+                    let stream = "\(name):\n\(body)"
+                    lines.append((stream, stream))
+                }
             }
             if let ref = json["\(name)_artifact"] as? [String: Any],
                let id = ref["id"] as? String,
@@ -1073,39 +1079,38 @@ struct ToolRenderModel: Equatable, Sendable {
                 outputAttachments.append(OutputAttachment(name: name, artifact: artifacts.remove(at: index)))
             }
         }
-        var status: [String] = []
+        var status: [(display: String, clipboard: String)] = []
         if let exitCode = json["exit_code"] as? Int {
             commandExitCode = exitCode
             commandFailed = exitCode != 0
-            status.append("exit code: \(exitCode)")
+            status.append(("退出码：\(exitCode)", "exit code: \(exitCode)"))
         }
         if let signal = json["signal"] as? String, !signal.isEmpty {
             commandFailed = true
-            status.append("signal: \(signal)")
+            status.append(("信号：\(signal)", "signal: \(signal)"))
         }
         if json["timed_out"] as? Bool == true {
             commandFailed = true
-            status.append("timed out")
+            status.append(("已超时", "timed out"))
         }
         if json["cancelled"] as? Bool == true {
             commandFailed = true
-            status.append("cancelled")
+            status.append(("已取消", "cancelled"))
         }
         if !status.isEmpty {
-            lines.append(status.joined(separator: " · "))
+            lines.append((status.map(\.display).joined(separator: " · "), status.map(\.clipboard).joined(separator: " · ")))
         }
         if let note = json["note"] as? String, !note.isEmpty {
-            lines.append("note: \(note)")
+            lines.append(("备注：\(note)", "note: \(note)"))
         }
         commandOutputFormatted = true
-        let formatted = lines.joined(separator: "\n\n")
-        let rendered = formatted.isEmpty ? "(no stdout/stderr)" : formatted
+        let rendered = lines.isEmpty ? "（无 stdout/stderr 输出）" : lines.map(\.display).joined(separator: "\n\n")
         let excerptTruncated = rendered.count > 600
         commandOutputTruncated = excerptTruncated || json["truncated"] as? Bool == true ||
             json["stdout_preview_truncated"] as? Bool == true ||
             json["stderr_preview_truncated"] as? Bool == true
         output = excerptTruncated ? String(rendered.prefix(600)) + "\n…" : rendered
-        self.fullOutput = rendered
+        self.fullOutput = lines.isEmpty ? "(no stdout/stderr)" : lines.map(\.clipboard).joined(separator: "\n\n")
     }
 
     // MARK: Derivation (snapshot history)

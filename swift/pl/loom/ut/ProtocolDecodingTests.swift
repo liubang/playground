@@ -911,7 +911,11 @@ final class ProtocolDecodingTests: XCTestCase {
             case .success: XCTAssertTrue(resolved)
             case let .failure(error):
                 XCTAssertFalse(resolved)
-                XCTAssertTrue(error.localizedDescription.contains("approval was not resolved"))
+                guard case LoomAPIError.decoding = error else {
+                    XCTFail("Expected a decoding error, got \(error)")
+                    continue
+                }
+                XCTAssertTrue(error.localizedDescription.contains(path))
             }
         }
     }
@@ -972,7 +976,7 @@ final class ProtocolDecodingTests: XCTestCase {
     }
 
     @MainActor
-    func testFailedQuestionRestoresPendingAfterConcurrentSnapshot() async throws {
+    func testFailedQuestionDoesNotResurrectAQuestionRemovedBySnapshot() async throws {
         RunStatsURLProtocol.reset()
         defer { RunStatsURLProtocol.reset() }
         let (store, session) = try runStatsStore()
@@ -993,28 +997,29 @@ final class ProtocolDecodingTests: XCTestCase {
         await waitForRunRequest {
             answering = Task { await store.answerQuestion(question, selected: [], customText: nil, skipped: true) }
         }
-        XCTAssertTrue(store.pendingQuestions.isEmpty)
+        XCTAssertEqual(store.pendingQuestions, [question])
+        XCTAssertTrue(store.isAnsweringQuestion(question))
         var concurrent: Task<Void, Never>!
         await waitForRunRequest { concurrent = Task { await store.refresh() } }
         RunStatsURLProtocol.complete(snapshotPath, body: #"{"state":"running","session_id":"s","model_name":"test","turn_count":1,"event_seq":2,"pending_requests":[\#(other)]}"#)
         await concurrent.value
         XCTAssertEqual(store.pendingQuestions.map(\.id), ["other"])
 
-        let retrySnapshot = expectation(description: "question failure triggers refresh")
-        RunStatsURLProtocol.onRequest { retrySnapshot.fulfill() }
+        RunStatsURLProtocol.onRequest {
+            RunStatsURLProtocol.complete(snapshotPath,
+                                         body: #"{"error":{"code":"unavailable","message":"offline"}}"#,
+                                         status: 503)
+        }
         RunStatsURLProtocol.complete(questionPath,
                                      body: #"{"error":{"code":"binding_mismatch","message":"stale question"}}"#,
                                      status: 409)
-        await fulfillment(of: [retrySnapshot], timeout: 5)
-        RunStatsURLProtocol.onRequest(nil)
-        XCTAssertEqual(Set(store.pendingQuestions.map(\.id)), ["original", "other"])
-        RunStatsURLProtocol.complete(snapshotPath,
-                                     body: #"{"error":{"code":"unavailable","message":"offline"}}"#,
-                                     status: 503)
         await answering.value
-        XCTAssertEqual(Set(store.pendingQuestions.map(\.id)), ["original", "other"])
+        RunStatsURLProtocol.onRequest(nil)
+        XCTAssertEqual(store.pendingQuestions.map(\.id), ["other"])
+        XCTAssertFalse(store.isAnsweringQuestion(question))
+        XCTAssertNil(store.questionAnswerErrors[question.id])
         XCTAssertEqual(RunStatsURLProtocol.count(questionPath), 1)
-        XCTAssertEqual(RunStatsURLProtocol.count(snapshotPath), 3)
+        XCTAssertEqual(RunStatsURLProtocol.count(snapshotPath), 2)
     }
 
     @MainActor
@@ -1061,11 +1066,11 @@ final class ProtocolDecodingTests: XCTestCase {
 
         var stale: Task<[RunFileStat]?, Never>!
         await waitForRunRequest { stale = Task { await store.runStats(runId: "a") } }
-        var revert: Task<(note: String, warn: Bool), Never>!
-        await waitForRunRequest { revert = Task { await store.revertRun(runId: "a") } }
-        RunStatsURLProtocol.complete("/runs/a/revert", body: #"{"restored":[],"deleted":[]}"#)
-        let reverted = await revert.value
-        XCTAssertFalse(reverted.warn)
+        var revert: Task<RevertOutcome, Error>!
+        await waitForRunRequest { revert = Task { try await store.revertRun(runId: "a") } }
+        RunStatsURLProtocol.complete("/runs/a/revert", body: #"{"restored":["old"],"deleted":[]}"#)
+        let reverted = try await revert.value
+        XCTAssertEqual(reverted.restored, ["old"])
         RunStatsURLProtocol.complete(a, body: old)
         let staleResult = await stale.value
         XCTAssertNil(staleResult)

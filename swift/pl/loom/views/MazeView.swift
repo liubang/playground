@@ -67,12 +67,12 @@ extension MazeVerdict {
 
     var title: String {
         switch self {
-        case .ok: "OK"
-        case .answer: "Answer"
-        case .error: "Error"
-        case .deadend: "Dead end"
-        case .retry: "No-op retry"
-        case .pending: "Running"
+        case .ok: "已完成"
+        case .answer: "回复"
+        case .error: "错误"
+        case .deadend: "无结果"
+        case .retry: "无效重试"
+        case .pending: LoomCopy.running
         }
     }
 
@@ -262,12 +262,11 @@ private func mazeFitText(_ s: String, budget: CGFloat, size: CGFloat,
 @MainActor
 struct SessionMazeView: View {
     let store: SessionStore
-    let locateInTrace: (Int) -> Void
+    let mazeStore: MazeStore
+    let isActive: Bool
+    let locateInTrace: (TraceTarget) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var mazeStore: MazeStore
-    @State private var mazeSessionId: String
-    @State private var observedActivity: Int
     @State private var selected: MazeNode?
     @State private var failOnly = false
     @State private var query = ""
@@ -286,14 +285,6 @@ struct SessionMazeView: View {
     @State private var firstSeen: [String: Date] = [:]
     @FocusState private var searchFocused: Bool
 
-    init(store: SessionStore, locateInTrace: @escaping (Int) -> Void) {
-        self.store = store
-        self.locateInTrace = locateInTrace
-        _mazeStore = State(initialValue: MazeStore { try await store.maze() })
-        _mazeSessionId = State(initialValue: store.sessionId)
-        _observedActivity = State(initialValue: store.activityGeneration)
-    }
-
     private enum DragMode { case brush, pan }
 
     private struct DragState {
@@ -303,21 +294,45 @@ struct SessionMazeView: View {
     }
 
     var body: some View {
+        Group {
+            if isActive {
+                activeContent
+            }
+        }
+        .task(id: query) {
+            // Filtering joins full tool args/results, so debounce per-keystroke scans.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            debouncedQuery = query
+        }
+        .onChange(of: isActive) { _, active in
+            if !active {
+                searchFocused = false
+                hoverState.current = nil
+                brush = nil
+                dragState = nil
+                pinchLast = 1
+            }
+        }
+        .onChange(of: mazeStore.fetchedAt) { _, _ in applySnapshot() }
+    }
+
+    private var activeContent: some View {
         VStack(spacing: 0) {
             if mazeStore.data == nil, let error = mazeStore.error {
-                ContentUnavailableView("Maze unavailable", systemImage: "exclamationmark.triangle",
+                ContentUnavailableView("无法加载执行图", systemImage: "exclamationmark.triangle",
                                        description: Text(error))
                     .overlay(alignment: .bottom) {
-                        Button("Retry") { refresh() }.padding(20)
+                        Button("重试") { refresh() }.padding(20)
                     }
             } else if let data = mazeStore.data {
                 if data.lanes.isEmpty || data.lanes.allSatisfy({ $0.stats.steps == 0 }) {
                     ContentUnavailableView(
-                        store.isBusy ? "Building execution path…" : "No execution trace yet",
+                        store.isBusy ? "正在生成执行图…" : LoomCopy.noExecution,
                         systemImage: "point.topleft.down.curvedto.point.bottomright.up",
                         description: Text(store.isBusy
-                            ? "New steps will appear here as the run progresses."
-                            : "Start a conversation and the exploration maze appears here."),
+                            ? "新步骤会随执行进度显示在这里。"
+                            : "发送消息后，执行步骤会显示在图中。"),
                     )
                 } else {
                     toolbar(data)
@@ -325,56 +340,12 @@ struct SessionMazeView: View {
                     mazeBody(data)
                 }
             } else {
-                ProgressView("Loading maze…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView("正在加载执行图…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg0)
-        .task(id: query) {
-            // Search debounce (MazeView.tsx 150ms): filtering joins full
-            // tool args/results, so per-keystroke recompute stalls frames.
-            try? await Task.sleep(for: .milliseconds(150))
-            guard !Task.isCancelled else { return }
-            debouncedQuery = query
-        }
-        .task(id: store.sessionId) {
-            guard !Task.isCancelled else { return }
-            if mazeSessionId != store.sessionId {
-                mazeStore.cancel()
-                mazeStore = MazeStore { try await store.maze() }
-                mazeSessionId = store.sessionId
-                observedActivity = store.activityGeneration
-            }
-            let projection = mazeStore
-            let lifecycle = projection.activate()
-            defer { projection.cancel(lifecycle: lifecycle) }
-            window = nil
-            selected = nil
-            hoverState.current = nil
-            scrollY = 0
-            firstSeen = [:]
-            applySnapshot()
-            refresh()
-            // Slow backstop while active; events are the primary signal.
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                guard !Task.isCancelled else { return }
-                if store.isBusy {
-                    refresh()
-                }
-            }
-        }
-        .task(id: store.activityGeneration) {
-            // Skip the initial task value, not activity arriving in flight.
-            let activity = store.activityGeneration
-            guard activity != observedActivity else { return }
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled else { return }
-            observedActivity = activity
-            refresh()
-        }
-        .onChange(of: mazeStore.fetchedAt) { _, _ in applySnapshot() }
-        .onDisappear { mazeStore.cancel() }
+        .onAppear { applySnapshot() }
     }
 
     private func refresh() {
@@ -415,19 +386,20 @@ struct SessionMazeView: View {
         HStack(spacing: 14) {
             legend
             Spacer(minLength: 8)
-            Toggle("Errors/retries only", isOn: $failOnly)
+            Toggle("仅看异常", isOn: $failOnly)
+                .help("突出显示错误、无结果和无效重试的步骤")
                 .toggleStyle(.checkbox)
                 .font(.system(size: Theme.textXs))
                 .foregroundStyle(failOnly ? Theme.primary : Theme.muted)
                 .lineLimit(1)
                 .layoutPriority(1)
-            MiniSearchField(placeholder: "Search commands/results…", text: $query,
+            MiniSearchField(placeholder: "搜索命令或结果…", text: $query,
                             externalFocus: $searchFocused)
                 .layoutPriority(1)
             if filtering {
                 let hits = hitCount(data)
                 if hits >= 0 {
-                    Text("\(hits) hits")
+                    Text(LoomCopy.matchCount(hits))
                         .font(.system(size: Theme.textXs))
                         .foregroundStyle(Theme.primary)
                         .lineLimit(1)
@@ -435,9 +407,9 @@ struct SessionMazeView: View {
                 }
             }
             MazeButton(
-                title: "Full view",
+                title: "显示全图",
                 systemImage: "arrow.up.left.and.arrow.down.right",
-                help: "Reset zoom",
+                help: "重置缩放，显示全图（⌘0）",
             ) { window = nil }
                 .layoutPriority(1)
         }
@@ -447,12 +419,12 @@ struct SessionMazeView: View {
 
     private var legend: some View {
         HStack(spacing: 14) {
-            legendItem(Theme.primary, "Main path")
-            legendItem(Theme.info, "Answer")
-            legendItem(Theme.error, "Error")
-            legendItem(Theme.muted, "Dead end")
-            legendItem(Theme.warning, "Retry")
-            legendItem(Theme.purple, "Subagent")
+            legendItem(Theme.primary, "主路径")
+            legendItem(MazeVerdict.answer.color, MazeVerdict.answer.title)
+            legendItem(MazeVerdict.error.color, MazeVerdict.error.title)
+            legendItem(MazeVerdict.deadend.color, MazeVerdict.deadend.title)
+            legendItem(MazeVerdict.retry.color, MazeVerdict.retry.title)
+            legendItem(Theme.purple, "子代理")
         }
         .font(.system(size: Theme.textXs))
         .foregroundStyle(Theme.muted)
@@ -462,10 +434,10 @@ struct SessionMazeView: View {
         HStack(spacing: 6) {
             RoundedRectangle(cornerRadius: 5).fill(color).frame(width: 10, height: 10)
             Text(label)
-                // Truncate, never wrap mid-word ("Answ\ner") or grow
-                // the toolbar taller on narrow windows.
+                // Keep the toolbar one line on narrow windows.
                 .lineLimit(1)
         }
+        .help(label)
     }
 
     // MARK: Filtering (MazeView.tsx nodeMatches / dimSet)
@@ -590,11 +562,11 @@ struct SessionMazeView: View {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: selected?.step)
             .background {
                 // ⌘0 reset zoom / ⌘F focus search (browser conventions).
-                Button("Reset zoom") { window = nil }
+                Button("显示全图") { window = nil }
                     .keyboardShortcut("0", modifiers: .command)
                     .opacity(0)
                     .frame(width: 0, height: 0)
-                Button("Search") { searchFocused = true }
+                Button("搜索执行图") { searchFocused = true }
                     .keyboardShortcut("f", modifiers: .command)
                     .opacity(0)
                     .frame(width: 0, height: 0)
@@ -722,8 +694,8 @@ struct SessionMazeView: View {
                 Path(CGRect(x: x1, y: 0, width: max(x2 - x1, 2), height: scene.totalH - MazeMetrics.axisH)),
                 with: .color(Theme.bg1),
             )
-            let label = "⏸ \(mazeFormatDur(gap.skipped)) skipped"
-            let w = CGFloat(mazeEstTextWidth(label))
+            let label = "⏸ 跳过空闲 \(formatElapsedTime(gap.skipped))"
+            let w = mazeMeasure(label, size: 10)
             let lo = MazeMetrics.padX + w / 2
             let hi = scene.width - MazeMetrics.padX - w / 2
             let cx = lo <= hi ? min(max((x1 + x2) / 2, lo), hi) : scene.width / 2
@@ -766,17 +738,17 @@ struct SessionMazeView: View {
 
     private func drawLaneHeader(ctx: GraphicsContext, layout: MazeLaneLayout, scene: MazeScene) {
         let lane = layout.lane
-        var title = lane.model ?? "session"
+        var title = lane.model ?? "会话"
         if let laneTitle = lane.title, !laneTitle.isEmpty {
             title += " · \(laneTitle)"
         }
         let st = lane.stats
-        var stats = "\(st.steps) steps · \(st.tools) tools · \(st.detours) branches · \(mazeFormatDur(st.t))"
+        var stats = "\(st.steps) 步 · \(LoomCopy.toolCallCount(st.tools)) · \(st.detours) 个分支 · \(formatElapsedTime(st.t))"
         if st.outTok > 0 {
-            stats += " · \(st.inTok + st.outTok) tok"
+            stats += " · \(st.inTok + st.outTok) Token"
         }
         if let rzMs = st.rzMs, rzMs > 0 {
-            stats += " · reasoning \(formatDuration(rzMs))"
+            stats += " · 推理 \(formatDuration(rzMs))"
         }
         // The title used to paint unbounded from the leading edge and,
         // on narrow canvases, straight over the trailing stats (the two
@@ -834,9 +806,9 @@ struct SessionMazeView: View {
         }
         // Fit the longest label first, fall back to the step id, then
         // nothing (MazeView.tsx MainNode).
-        let full = "S\(node.step)·\(node.turn) \(mazeFormatDur(node.e - node.s))"
+        let full = "S\(node.step)·\(node.turn) \(formatElapsedTime(node.e - node.s))"
         let short = "S\(node.step)"
-        let label = w >= CGFloat(full.count) * 6 + 8 ? full : (w >= CGFloat(short.count) * 6 + 8 ? short : "")
+        let label = w >= CGFloat(mazeEstTextWidth(full)) + 8 ? full : (w >= CGFloat(mazeEstTextWidth(short)) + 8 ? short : "")
         if !label.isEmpty {
             let color = (node.v == .deadend || node.v == .retry) ? Theme.bg0 : Theme.onAccent
             c.draw(
@@ -1136,11 +1108,11 @@ struct SessionMazeView: View {
     private func hoverCard(for node: MazeNode) -> MazeHoverCard {
         var lines: [String] = []
         if node.sub == true {
-            lines.append("Subagent branch · \(node.tools.count) tool calls · \(mazeFormatDur(node.e - node.s))")
+            lines.append("子代理分支 · \(LoomCopy.toolCallCount(node.tools.count)) · \(formatElapsedTime(node.e - node.s))")
         } else {
-            var took = "Took \(mazeFormatDur(node.e - node.s))"
+            var took = "用时 \(formatElapsedTime(node.e - node.s))"
             if let retries = node.retries, retries > 0 {
-                took += " · retry waits ×\(retries)"
+                took += " · 等待重试 \(retries) 次"
             }
             lines.append(took)
         }
@@ -1149,7 +1121,7 @@ struct SessionMazeView: View {
             lines.append(tok)
         }
         if node.sub != true {
-            lines.append(node.tools.isEmpty ? "No tool calls (answer)" : "\(node.tools.count) tool calls")
+            lines.append(node.tools.isEmpty ? LoomCopy.noToolCalls : LoomCopy.toolCallCount(node.tools.count))
         }
         if let why = node.why, !why.isEmpty {
             lines.append(why)
@@ -1162,7 +1134,7 @@ struct SessionMazeView: View {
     private func brushView(_ brush: (x0: CGFloat, x1: CGFloat), scene: MazeScene) -> some View {
         let lo = min(brush.x0, brush.x1)
         let hi = max(brush.x0, brush.x1)
-        let label = mazeFormatDur(scene.domain(atX: hi) - scene.domain(atX: lo))
+        let label = formatElapsedTime(scene.domain(atX: hi) - scene.domain(atX: lo))
         return ZStack(alignment: .top) {
             Rectangle().fill(Theme.highlight.opacity(0.16))
             Rectangle().fill(Theme.highlight).frame(width: 1)
@@ -1197,7 +1169,7 @@ struct SessionMazeView: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     GhostButton { selected = nil } label: { Image(systemName: "xmark") }
-                        .accessibilityLabel("Close step details")
+                        .accessibilityLabel("关闭步骤详情")
                 }
                 detailMeta(node)
                 if let why = node.why, !why.isEmpty {
@@ -1205,21 +1177,25 @@ struct SessionMazeView: View {
                 }
                 if node.sub != true, (node.msgSeq ?? 0) > 0 || !node.tools.isEmpty {
                     MazeButton(
-                        title: "Locate this step in the trace",
+                        title: "在时间线中定位",
                         systemImage: "arrow.turn.down.right",
-                        help: "Switch to the trace tab and scroll to this step",
-                    ) { locateInTrace(node.turn) }
+                        help: "跳转到对应的工具调用或模型回复",
+                    ) {
+                        locateInTrace(TraceTarget(turn: node.turn, messageSequence: node.msgSeq, callIds: node.tools.map(\.callId)))
+                    }
                 }
                 if let rzTxt = node.rzTxt, !rzTxt.isEmpty {
                     reasoningBlock(node, text: rzTxt)
                 }
                 if node.tools.isEmpty {
-                    Text("No tool calls")
+                    Text(LoomCopy.noToolCalls)
                         .font(.system(size: Theme.textXs))
                         .foregroundStyle(Theme.muted)
                 }
                 ForEach(node.tools) { tool in
-                    MazeToolCard(tool: tool)
+                    MazeToolCard(tool: tool, locateInTrace: node.sub == true || tool.callId.isEmpty ? nil : {
+                        locateInTrace(TraceTarget(turn: node.turn, messageSequence: node.msgSeq, callIds: [tool.callId]))
+                    })
                 }
             }
             .padding(.horizontal, 12)
@@ -1240,16 +1216,16 @@ struct SessionMazeView: View {
     }
 
     private func detailMeta(_ node: MazeNode) -> some View {
-        var parts = ["Took \(mazeFormatDur(node.e - node.s))"]
+        var parts = ["用时 \(formatElapsedTime(node.e - node.s))"]
         if let retries = node.retries, retries > 0 {
-            parts.append("Model retries ×\(retries)")
+            parts.append("模型重试 \(retries) 次")
         }
         let tok = tokLabel(node)
         if !tok.isEmpty {
             parts.append(tok)
         }
         if let inTok = node.inTok {
-            parts.append("\(inTok) tok in")
+            parts.append("输入 \(inTok) Token")
         }
         return Text(parts.joined(separator: "  ·  "))
             .font(.system(size: Theme.textXs))
@@ -1257,11 +1233,11 @@ struct SessionMazeView: View {
     }
 
     private func reasoningBlock(_ node: MazeNode, text: String) -> some View {
-        var summary = "Reasoning summary (\(node.rz) segments"
+        var summary = "推理摘要（\(node.rz) 段"
         if let rzMs = node.rzMs, rzMs > 0 {
             summary += " · \(formatDuration(rzMs))"
         }
-        summary += ")"
+        summary += "）"
         return DisclosureGroup {
             ScrollView {
                 Text(text)
@@ -1285,23 +1261,23 @@ struct SessionMazeView: View {
     private func nodeTitle(_ node: MazeNode) -> String {
         if node.sub == true {
             let label = node.label ?? ""
-            return "⤴ \(label.isEmpty ? "Subagent" : label)"
+            return "⤴ \(label.isEmpty ? "子代理" : label)"
         }
-        return "S\(node.step) · Turn \(node.turn)"
+        return "步骤 \(node.step) · 第 \(node.turn) 轮"
     }
 
     private func tokLabel(_ node: MazeNode) -> String {
         var parts: [String] = []
         if let rzMs = node.rzMs, rzMs > 0 {
-            parts.append("Reasoning \(formatDuration(rzMs))")
+            parts.append("推理用时 \(formatDuration(rzMs))")
         }
         if let rzTok = node.rzTok {
-            parts.append("\(rzTok) tok")
+            parts.append("推理 \(rzTok) Token")
         } else if node.rz > 0 {
-            parts.append("\(node.rz) reasoning segments")
+            parts.append("\(node.rz) 段推理")
         }
         if let outTok = node.outTok {
-            parts.append("\(outTok) tok out")
+            parts.append("输出 \(outTok) Token")
         }
         return parts.joined(separator: " · ")
     }
@@ -1458,6 +1434,7 @@ private struct MazeWhyBlock: View {
 /// mono args/result blocks with copy buttons.
 private struct MazeToolCard: View {
     let tool: MazeTool
+    var locateInTrace: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1466,23 +1443,30 @@ private struct MazeToolCard: View {
                     .font(Theme.monoSm)
                     .foregroundStyle(Theme.fg)
                 Spacer(minLength: 4)
-                Text(tool.e == nil ? "Running…" : mazeFormatDur(tool.dur))
+                Text(tool.e == nil ? LoomCopy.running : formatElapsedTime(tool.dur))
                     .font(.system(size: Theme.textXs))
                     .foregroundStyle(Theme.muted)
                 MazeVerdictBadge(verdict: tool.v, small: true)
+                if let locateInTrace {
+                    GhostButton(size: 12, minWidth: 24, minHeight: 24, action: locateInTrace) {
+                        Image(systemName: "scope")
+                    }
+                    .help("在时间线中定位此调用")
+                    .accessibilityLabel("在时间线中定位 \(tool.name)")
+                }
             }
             if let args = tool.argsFull, !args.isEmpty {
-                MazeToolBlock(title: "Args", text: args)
+                MazeToolBlock(title: LoomCopy.toolArguments, text: args)
             }
             let result = tool.resFull ?? tool.res
             if !result.isEmpty {
-                MazeToolBlock(title: "Result", text: result)
+                MazeToolBlock(title: LoomCopy.toolResult, text: result)
             }
             if let why = tool.why, !why.isEmpty {
                 MazeWhyBlock(text: why)
             }
             if let child = tool.childId, !child.isEmpty {
-                Text("⤴ Child session \(child)")
+                Text("⤴ 子代理会话 \(child)")
                     .font(Theme.monoXs)
                     .foregroundStyle(Theme.purple)
             }
@@ -1513,8 +1497,8 @@ private struct MazeToolBlock: View {
                     .foregroundStyle(Theme.muted)
                 Spacer()
                 GhostButton(size: 11, minWidth: 22, minHeight: 22, action: copy) { Image(systemName: "doc.on.doc") }
-                    .help("Copy \(title.lowercased())")
-                    .accessibilityLabel("Copy \(title.lowercased())")
+                    .help("复制\(title)")
+                    .accessibilityLabel("复制\(title)")
             }
             ScrollView {
                 Text(text)

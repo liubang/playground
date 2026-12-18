@@ -34,14 +34,16 @@ struct ChatView: View {
     let onReviewRequests: () -> Void
     @State private var reviewRequest = 0
     @State private var locateRequest: LocateRequest?
-    @State private var traceTurn: Int?
+    @State private var traceTarget: TraceTarget?
+    @State private var lastExecutionMode: SessionViewMode = .trace
+    @State private var openedExecution = false
     @State private var editorFocused = false
 
     var body: some View {
         VStack(spacing: 0) {
             SessionHeaderView(
                 store: store, sessionTitle: sessionTitle, workspaceName: workspaceName,
-                archived: archived, viewMode: $viewMode,
+                archived: archived, viewMode: $viewMode, lastExecutionMode: lastExecutionMode,
                 onReviewRequests: {
                     onReviewRequests()
                     viewMode = .chat
@@ -53,6 +55,12 @@ struct ChatView: View {
             sessionContent
         }
         .background(Theme.bg0)
+        .onChange(of: viewMode, initial: true) { _, mode in
+            if mode != .chat {
+                openedExecution = true
+                lastExecutionMode = mode
+            }
+        }
     }
 
     private var sessionContent: some View {
@@ -67,35 +75,26 @@ struct ChatView: View {
                 .disabled(viewMode != .chat)
                 .allowsHitTesting(viewMode == .chat)
                 .accessibilityHidden(viewMode != .chat)
-                if viewMode == .trace {
-                    SessionTraceView(store: store, locateInChat: { turn, callId in
-                        locateRequest = .trace(turn: turn, callId: callId)
+                if openedExecution || viewMode != .chat {
+                    SessionExecutionView(store: store, mode: $viewMode, traceTarget: $traceTarget) { location in
+                        locateRequest = .trace(location)
                         viewMode = .chat
-                    }, targetTurn: $traceTurn)
-                } else if viewMode == .maze {
-                    SessionMazeView(store: store, locateInTrace: { turn in
-                        traceTurn = turn
-                        viewMode = .trace
-                    })
+                    }
+                    .opacity(viewMode == .chat ? 0 : 1)
+                    .accessibilityHidden(viewMode == .chat)
+                    .allowsHitTesting(viewMode != .chat)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             if viewMode == .chat {
-                ActivityDock(
-                    store: store, gutter: gutter, canReview: !archived && !store.readOnly,
-                    review: {
-                        onReviewRequests()
-                        reviewRequest &+= 1
-                    },
-                    locate: { locateRequest = .live(callId: $0) },
-                )
+                ActivityDock(store: store, gutter: gutter, locate: { locateRequest = .live(callId: $0) })
             }
             // Keep ComposerView mounted when switching Chat ↔ Trace/Maze so
             // PlanPanel state (expanded/retired/elapsed) survives tab switches.
             if archived || store.readOnly {
                 if viewMode == .chat {
                     Label(
-                        archived ? "Archived session · Read-only" : "Sub-agent session · Read-only",
+                        archived ? "已归档会话 · 只读" : "子代理会话 · 只读",
                         systemImage: archived ? "archivebox" : "lock",
                     )
                     .font(.system(size: Theme.textSm))
@@ -122,18 +121,115 @@ struct ChatView: View {
 
 enum SessionViewMode: Hashable {
     case chat, trace, maze
+}
 
-    var activityTitle: String {
-        switch self {
-        case .chat: "Activity"
-        case .trace: "Trace"
-        case .maze: "Maze"
+private struct SessionExecutionView: View {
+    let store: SessionStore
+    @Binding var mode: SessionViewMode
+    @Binding var traceTarget: TraceTarget?
+    let locateInChat: (TraceConversationLocation) -> Void
+
+    @State private var mazeStore: MazeStore
+    @State private var observedActivity: Int
+
+    init(store: SessionStore, mode: Binding<SessionViewMode>, traceTarget: Binding<TraceTarget?>,
+         locateInChat: @escaping (TraceConversationLocation) -> Void)
+    {
+        self.store = store
+        _mode = mode
+        _traceTarget = traceTarget
+        self.locateInChat = locateInChat
+        _mazeStore = State(initialValue: MazeStore { try await store.maze() })
+        _observedActivity = State(initialValue: store.activityGeneration)
+    }
+
+    var body: some View {
+        let isActive = mode != .chat
+        let activity = isActive ? store.activityGeneration : nil
+        VStack(spacing: 0) {
+            if isActive {
+                HStack(spacing: 4) {
+                    SessionNavigationTab(title: "时间线", icon: "list.bullet.rectangle", active: mode == .trace) { mode = .trace }
+                    SessionNavigationTab(title: "执行图", icon: "point.3.connected.trianglepath.dotted", active: mode == .maze) { mode = .maze }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.bg1)
+                Hairline(axis: .horizontal)
+            }
+            ZStack {
+                SessionTraceView(store: store, mazeStore: mazeStore, isActive: mode == .trace,
+                                 locateInChat: locateInChat, target: $traceTarget)
+                SessionMazeView(store: store, mazeStore: mazeStore, isActive: mode == .maze) { target in
+                    traceTarget = target
+                    mode = .trace
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .task(id: isActive) {
+            guard isActive, !Task.isCancelled else { return }
+            let lifecycle = mazeStore.activate()
+            defer { mazeStore.cancel(lifecycle: lifecycle) }
+            observedActivity = store.activityGeneration
+            mazeStore.requestRefresh()
+            // Backstop for an idle event stream during a long-running tool.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                if !Task.isCancelled, store.isBusy {
+                    mazeStore.requestRefresh()
+                }
+            }
+        }
+        .task(id: activity) {
+            guard let activity, activity != observedActivity else { return }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            observedActivity = activity
+            mazeStore.requestRefresh()
         }
     }
 }
 
+private struct SessionNavigationTab: View {
+    let title: String
+    var icon: String?
+    let active: Bool
+    let action: () -> Void
+    @State private var hovered = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let icon {
+                    Image(systemName: icon).accessibilityHidden(true)
+                }
+                Text(title)
+            }
+            .font(.system(size: Theme.textSm, weight: active ? .semibold : .medium))
+            .foregroundStyle(active ? Theme.primaryText : Theme.hint)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(active ? Theme.primary.opacity(0.13) : hovered ? Theme.bg2 : .clear,
+                        in: .rect(cornerRadius: Theme.radiusSm))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusSm)
+                    .strokeBorder(focused ? Theme.primaryText : .clear)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
 private enum LocateRequest: Equatable {
-    case trace(turn: Int, callId: String?)
+    case trace(TraceConversationLocation)
     case tool(runId: String, callId: String)
     case live(callId: String?)
 }
@@ -143,8 +239,6 @@ private enum LocateRequest: Equatable {
 private struct ActivityDock: View {
     let store: SessionStore
     let gutter: CGFloat
-    let canReview: Bool
-    let review: () -> Void
     let locate: (String) -> Void
 
     var body: some View {
@@ -152,22 +246,16 @@ private struct ActivityDock: View {
             HStack(spacing: 8) {
                 activityContent(activity)
                 Spacer(minLength: 4)
-                if canReview, store.pendingRequestCount > 0 {
-                    Button("Review", action: review)
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(Theme.warningText)
-                        .help("Jump to the pending request")
-                }
                 if case let .executing(execution, _) = activity {
                     GhostButton(size: 11, minWidth: 24, minHeight: 26) {
                         locate(execution.callId)
                     } label: {
                         Image(systemName: "scope")
                     }
-                    .help("Jump to the running tool")
-                    .accessibilityLabel("Jump to the running tool")
+                    .help("定位正在运行的工具")
+                    .accessibilityLabel("定位正在运行的工具")
                 }
-                Button(store.showsLiveProcess ? "Hide process" : "Show process") {
+                Button(store.showsLiveProcess ? LoomCopy.collapseProcess : LoomCopy.revealProcess) {
                     store.setLiveProcessVisible(!store.showsLiveProcess)
                 }
                 .buttonStyle(.borderless)
@@ -176,13 +264,7 @@ private struct ActivityDock: View {
             }
             .font(.system(size: Theme.textSm))
             .padding(.horizontal, 12)
-            .frame(height: 32)
-            .background(Theme.bg1, in: .rect(cornerRadius: Theme.radiusMd))
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusMd)
-                    .strokeBorder(Theme.lineSoft)
-                    .allowsHitTesting(false)
-            }
+            .frame(height: 28)
             .conversationColumn(gutter: gutter)
         }
     }
@@ -190,31 +272,31 @@ private struct ActivityDock: View {
     @ViewBuilder private func activityContent(_ activity: LiveTurnActivity) -> some View {
         switch activity {
         case .synchronizing:
-            status("Syncing activity", icon: "arrow.trianglehead.clockwise")
+            status("正在同步执行状态…", icon: "arrow.trianglehead.clockwise")
         case .disconnected:
-            status("Disconnected", icon: "wifi.slash", tint: Theme.warningText)
+            status("连接已断开", icon: "wifi.slash", tint: Theme.warningText)
         case .preparing:
-            status("Preparing turn", icon: "sparkle")
+            status("正在准备本轮请求…", icon: "sparkle")
         case .callingModel:
-            status("Model working", icon: "sparkle")
+            status("正在调用模型…", icon: "sparkle")
         case .compacting:
-            status("Compacting context", icon: "arrow.down.right.and.arrow.up.left")
+            status(LoomCopy.compactingContext, icon: "arrow.down.right.and.arrow.up.left")
         case .coordinatingTools:
-            status("Coordinating tools", icon: "gearshape")
+            status("正在调度工具…", icon: "gearshape")
         case .working:
-            status("Working", icon: "sparkle")
+            status(LoomCopy.running, icon: "sparkle")
         case .stopping:
-            status("Stopping this turn", icon: "stop.circle", tint: Theme.warningText)
+            status(LoomCopy.stopping, icon: "stop.circle", tint: Theme.warningText)
         case let .awaitingApproval(_, target):
-            status("Approval needed", icon: "shield", detail: target, tint: Theme.warningText)
+            status(LoomCopy.awaitingApproval, icon: "shield", detail: target, tint: Theme.warningText)
         case let .awaitingAnswer(_, text):
-            status("Answer needed", icon: "questionmark.circle", detail: text, tint: Theme.warningText)
+            status(LoomCopy.awaitingAnswer, icon: "questionmark.circle", detail: text, tint: Theme.warningText)
         case let .retrying(rateLimited, retryAt):
-            let title = rateLimited ? "Rate limited" : "Retrying model request"
+            let title = rateLimited ? "模型请求受限" : "正在重试模型请求…"
             if let retryAt {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     let seconds = max(0, Int(retryAt.timeIntervalSince(context.date).rounded(.up)))
-                    status(title, icon: "clock", detail: seconds > 0 ? "Retry in \(seconds)s" : "Waiting for the retry",
+                    status(title, icon: "clock", detail: seconds > 0 ? "\(seconds) 秒后重试" : "等待重试",
                            tint: Theme.warningText)
                 }
             } else {
@@ -223,7 +305,7 @@ private struct ActivityDock: View {
         case let .executing(execution, additional):
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let seconds = max(0, Int(context.date.timeIntervalSince(execution.startedAt)))
-                let detail = [execution.target, additional > 0 ? "+\(additional) running" : nil, "\(seconds)s"]
+                let detail = [execution.target, additional > 0 ? "另有 \(additional) 个工具运行中" : nil, "\(seconds) 秒"]
                     .compactMap(\.self).joined(separator: " · ")
                 status(execution.name, icon: ToolMeta.icon(for: execution.name), detail: detail)
             }
@@ -261,11 +343,10 @@ private struct SessionHeaderView: View {
     var workspaceName: String?
     var archived: Bool
     @Binding var viewMode: SessionViewMode
+    let lastExecutionMode: SessionViewMode
     let onReviewRequests: () -> Void
 
     @State private var updatingShareLink = false
-    @State private var conversationHovered = false
-    @FocusState private var conversationFocused: Bool
 
     var body: some View {
         HStack(spacing: 8) {
@@ -302,49 +383,21 @@ private struct SessionHeaderView: View {
 
     private func sessionMetadata(compact: Bool) -> some View {
         HStack(spacing: 7) {
-            Label(workspaceName ?? "Workspace", systemImage: "folder")
+            Label(workspaceName ?? LoomCopy.defaultWorkspace, systemImage: "folder")
                 .font(.system(size: Theme.textXs, weight: .medium))
                 .foregroundStyle(Theme.muted)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help(workspaceName ?? "Workspace")
+                .help(workspaceName ?? LoomCopy.defaultWorkspace)
             statusPills(compact: compact)
         }
     }
 
     private var navigation: some View {
         HStack(spacing: 2) {
-            Button {
-                viewMode = .chat
-            } label: {
-                navigationLabel("Conversation", active: viewMode == .chat, hovered: conversationHovered)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: Theme.radiusSm)
-                            .strokeBorder(conversationFocused ? Theme.primaryText : .clear)
-                            .allowsHitTesting(false)
-                    }
-            }
-            .buttonStyle(.plain)
-            .focused($conversationFocused)
-            .onHover { conversationHovered = $0 }
-            .accessibilityAddTraits(viewMode == .chat ? .isSelected : [])
-
-            Menu {
-                Button { viewMode = .trace } label: {
-                    Label("Execution Trace", systemImage: viewMode == .trace ? "checkmark" : "list.bullet.rectangle")
-                }
-                Button { viewMode = .maze } label: {
-                    Label("Agent Graph (Maze)", systemImage: viewMode == .maze ? "checkmark" : "point.3.connected.trianglepath.dotted")
-                }
-            } label: {
-                navigationLabel(viewMode.activityTitle, active: viewMode != .chat, showsChevron: true)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .help("Explore the execution trace or agent graph")
-            .accessibilityLabel("Activity")
-            .accessibilityValue(viewMode == .chat ? "Choose an activity view" : viewMode.activityTitle)
-            .accessibilityAddTraits(viewMode != .chat ? .isSelected : [])
+            SessionNavigationTab(title: "会话", active: viewMode == .chat) { viewMode = .chat }
+            SessionNavigationTab(title: "执行", active: viewMode != .chat) { viewMode = lastExecutionMode }
+                .help("查看时间线和执行图")
         }
         .padding(3)
         .background(Theme.bg1, in: .rect(cornerRadius: Theme.radiusMd))
@@ -356,25 +409,10 @@ private struct SessionHeaderView: View {
         .fixedSize()
     }
 
-    private func navigationLabel(_ title: String, active: Bool, showsChevron: Bool = false, hovered: Bool = false) -> some View {
-        HStack(spacing: 5) {
-            Text(title)
-            if showsChevron {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-            }
-        }
-        .font(.system(size: Theme.textSm, weight: active ? .semibold : .medium))
-        .foregroundStyle(active ? Theme.primaryText : Theme.muted)
-        .padding(.horizontal, 9)
-        .frame(height: 25)
-        .background(active ? Theme.primary.opacity(0.13) : hovered ? Theme.bg2 : .clear, in: .rect(cornerRadius: Theme.radiusSm))
-        .contentShape(Rectangle())
-    }
-
     private var reviewButton: some View {
         Button(action: onReviewRequests) {
-            Label(store.pendingRequestCount > 1 ? "Review \(store.pendingRequestCount)" : "Review", systemImage: "exclamationmark.bubble")
+            Label(store.pendingRequestCount > 1 ? "处理 \(store.pendingRequestCount) 项" : reviewTitle,
+                  systemImage: "exclamationmark.bubble")
                 .fixedSize()
         }
         .buttonStyle(OutlineButtonStyle(color: Theme.warningText))
@@ -394,29 +432,28 @@ private struct SessionHeaderView: View {
                 }
                 .frame(width: 14, height: 14)
                 .accessibilityHidden(true)
-                Text("Share").fontWeight(.medium)
             }
             .fixedSize()
         }
         .disabled(updatingShareLink)
-        .help(updatingShareLink ? "Updating public link…" : "Copy a public read-only link to this session")
-        .accessibilityLabel("Share session")
-        .accessibilityValue(updatingShareLink ? "Updating public link" : "")
+        .help(updatingShareLink ? "正在更新公开链接…" : "复制此会话的公开只读链接")
+        .accessibilityLabel("分享会话")
+        .accessibilityValue(updatingShareLink ? "正在更新公开链接" : "")
     }
 
     private var sessionMenu: some View {
         Menu {
-            Button("Copy Session ID") {
+            Button("复制会话 ID") {
                 copy(store.sessionId)
-                ToastCenter.shared.post("Session ID copied", info: true)
+                ToastCenter.shared.post("已复制会话 ID", info: true)
             }
-            Button("Compact Context on Next Turn") {
+            Button("下轮压缩上下文") {
                 viewMode = .chat
                 Task { await store.requestCompaction() }
             }
             .disabled(archived || store.readOnly || store.state != .idle)
             Divider()
-            Button("Revoke Public Share Link…", role: .destructive, action: confirmUnshare)
+            Button("撤销公开链接…", role: .destructive, action: confirmUnshare)
                 .disabled(updatingShareLink)
         } label: {
             Image(systemName: "ellipsis")
@@ -427,17 +464,17 @@ private struct SessionHeaderView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("More session actions")
-        .accessibilityLabel("More session actions")
+        .help("更多会话操作")
+        .accessibilityLabel("更多会话操作")
     }
 
     private func statusPills(compact: Bool) -> some View {
         HStack(spacing: 5) {
             if store.readOnly {
-                StatusPill(color: Theme.warningText, text: "Sub-agent · read-only", symbol: "lock", compact: compact)
+                StatusPill(color: Theme.warningText, text: "子代理 · 只读", symbol: "lock", compact: compact)
                     .help(store.readOnlyTitle)
             } else if archived {
-                StatusPill(color: Theme.warningText, text: "Archived · read-only", symbol: "archivebox", compact: compact)
+                StatusPill(color: Theme.warningText, text: "已归档 · 只读", symbol: "archivebox", compact: compact)
             }
             statePill(compact: compact)
             connectionPill(compact: compact)
@@ -449,14 +486,14 @@ private struct SessionHeaderView: View {
         if let sessionTitle, !sessionTitle.isEmpty {
             return sessionTitle
         }
-        return archived ? "Untitled session" : "New session"
+        return archived ? "未命名会话" : LoomCopy.newSession
     }
 
     private var reviewTitle: String {
         if store.pendingRequestCount > 1 {
-            return "Review \(store.pendingRequestCount) requests"
+            return "处理 \(store.pendingRequestCount) 项请求"
         }
-        return store.pendingApprovals.isEmpty ? "Answer question" : "Review approval"
+        return store.pendingApprovals.isEmpty ? "回答问题" : "处理审批"
     }
 
     private func copy(_ text: String) {
@@ -466,18 +503,18 @@ private struct SessionHeaderView: View {
 
     private func confirmShare() {
         ConfirmCenter.shared.ask(ConfirmRequest(
-            title: "Share this session?",
-            message: "Anyone with the link can read this conversation and its tool output.",
-            confirmTitle: "Copy Public Link",
+            title: "分享此会话？",
+            message: "任何获得链接的人都能查看此会话及其工具输出。",
+            confirmTitle: "复制公开链接",
             danger: false,
         ) { updateShareLink(revoke: false) })
     }
 
     private func confirmUnshare() {
         ConfirmCenter.shared.ask(ConfirmRequest(
-            title: "Revoke this link?",
-            message: "The public link will stop working immediately.",
-            confirmTitle: "Revoke Link",
+            title: "撤销公开链接？",
+            message: "撤销后，公开链接会立即失效。",
+            confirmTitle: "撤销链接",
         ) { updateShareLink(revoke: true) })
     }
 
@@ -489,15 +526,15 @@ private struct SessionHeaderView: View {
             do {
                 if revoke {
                     try await store.revokeShare()
-                    ToastCenter.shared.post("Public link revoked", info: true)
+                    ToastCenter.shared.post("已撤销公开链接", info: true)
                 } else {
                     let link = try await store.shareLink()
                     copy(link)
-                    ToastCenter.shared.post("Public read-only link copied", info: true)
+                    ToastCenter.shared.post("已复制公开只读链接", info: true)
                 }
             } catch {
-                let operation = revoke ? "revoke" : "create"
-                ToastCenter.shared.post("Couldn’t \(operation) the public link. \(error.localizedDescription)")
+                let operation = revoke ? "撤销" : "创建"
+                ToastCenter.shared.post("无法\(operation)公开链接：\(error.localizedDescription)")
             }
         }
     }
@@ -507,15 +544,15 @@ private struct SessionHeaderView: View {
     @ViewBuilder private func statePill(compact: Bool) -> some View {
         switch store.state {
         case .running where viewMode != .chat && store.pendingRequestCount == 0:
-            StatusPill(color: Theme.successText, text: "Running", symbol: "bolt", compact: compact, pulses: true)
+            StatusPill(color: Theme.successText, text: LoomCopy.running, symbol: "bolt", compact: compact, pulses: true)
         case .awaitingApproval where viewMode != .chat && store.pendingRequestCount == 0:
-            StatusPill(color: Theme.warningText, text: "Awaiting approval", symbol: "exclamationmark.bubble", compact: compact)
+            StatusPill(color: Theme.warningText, text: LoomCopy.awaitingApproval, symbol: "exclamationmark.bubble", compact: compact)
         case .cancelling where viewMode != .chat:
-            StatusPill(color: Theme.warningText, text: "Stopping…", symbol: "stop.circle", compact: compact, pulses: true)
+            StatusPill(color: Theme.warningText, text: LoomCopy.stopping, symbol: "stop.circle", compact: compact, pulses: true)
         case .closed where !archived:
-            StatusPill(color: Theme.muted, text: "Closed", symbol: "checkmark", compact: compact)
+            StatusPill(color: Theme.muted, text: "已关闭", symbol: "checkmark", compact: compact)
         case .fatal:
-            StatusPill(color: Theme.errorText, text: "Session error", symbol: "exclamationmark.circle", compact: compact)
+            StatusPill(color: Theme.errorText, text: "会话出错", symbol: "exclamationmark.circle", compact: compact)
         default:
             EmptyView()
         }
@@ -529,12 +566,12 @@ private struct SessionHeaderView: View {
         case .live:
             EmptyView()
         case .connecting:
-            StatusPill(color: Theme.muted, text: "Connecting…", symbol: "link", compact: compact)
+            StatusPill(color: Theme.muted, text: LoomCopy.connecting, symbol: "link", compact: compact)
         case let .offline(attempt):
-            StatusPill(color: Theme.warningText, text: "Reconnecting…", symbol: "wifi.exclamationmark", compact: compact)
-                .help("Reconnecting to the server (attempt \(attempt))")
+            StatusPill(color: Theme.warningText, text: "正在重新连接…", symbol: "wifi.exclamationmark", compact: compact)
+                .help("正在尝试第 \(attempt) 次重新连接")
         case .drained:
-            StatusPill(color: Theme.errorText, text: "Server shut down", symbol: "wifi.slash", compact: compact)
+            StatusPill(color: Theme.errorText, text: "服务器已停止", symbol: "wifi.slash", compact: compact)
         }
     }
 }
@@ -731,7 +768,15 @@ private struct TranscriptView: View {
                     // Standalone questions stay at the turn's waiting point.
                     if canInteract {
                         ForEach(store.pendingQuestions, id: \.id) { question in
-                            QuestionCard(question: question) { selected, custom, skipped in
+                            QuestionCard(
+                                question: question,
+                                answer: Binding(
+                                    get: { store.questionDrafts[question.id] ?? QuestionAnswerDraft() },
+                                    set: { store.setQuestionDraft($0, for: question) },
+                                ),
+                                submitting: store.isAnsweringQuestion(question),
+                                error: store.questionAnswerErrors[question.id],
+                            ) { selected, custom, skipped in
                                 Task {
                                     await store.answerQuestion(
                                         question, selected: selected, customText: custom, skipped: skipped,
@@ -834,7 +879,9 @@ private struct TranscriptView: View {
                     // timer hot for the view's whole lifetime.
                     let gated = awayFromBottom && !nearRenderedTop
                     try? await Task.sleep(for: .milliseconds(gated ? 200 : 24))
-                    if tailWindow < count, !gated {
+                    // Scrolling and snapshot updates can occur during the sleep.
+                    guard !Task.isCancelled else { return }
+                    if tailWindow < store.projectedRows.count, !awayFromBottom || nearRenderedTop {
                         tailWindow += Self.backfillBatch
                     }
                 }
@@ -844,7 +891,7 @@ private struct TranscriptView: View {
             }
             .overlay {
                 if !store.hasLoaded, store.transcript.rows.isEmpty, store.lastError == nil {
-                    ProgressView("Loading conversation…")
+                    ProgressView("正在加载会话内容…")
                 } else if store.hasLoaded, store.turnCount == 0, store.transcript.rows.isEmpty,
                           !store.isBusy, store.pendingRequestCount == 0, store.turnFeedback == nil
                 {
@@ -861,8 +908,8 @@ private struct TranscriptView: View {
                         jumpButtonLabel
                     }
                     .buttonStyle(.plain)
-                    .help(pendingCount > 0 ? "Jump to the pending request" : "Jump to the latest message")
-                    .accessibilityLabel(pendingCount > 0 ? "Jump to pending request" : "Jump to bottom")
+                    .help(pendingCount > 0 ? "跳到待处理请求" : "跳到最新消息")
+                    .accessibilityLabel(pendingCount > 0 ? "跳到待处理请求" : "跳到最新消息")
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .conversationColumn(gutter: gutter)
                     .padding(.bottom, 12)
@@ -973,14 +1020,14 @@ private struct TranscriptView: View {
         TurnSummaryView(
             summary: summary,
             statsLoader: { runId, force in await store.runStats(runId: runId, forceRefresh: force) },
-            reverter: canInteract && !store.isBusy ? { runId in await store.revertRun(runId: runId) } : nil,
+            reverter: canInteract && !store.isBusy ? { runId in try await store.revertRun(runId: runId) } : nil,
         )
         .equatable()
     }
 
     @ViewBuilder private var liveTranscriptTail: some View {
         ForEach(store.visibleQuestionReceipts) { receipt in
-            Text(receipt.skipped ? "Question skipped" : (receipt.summary ?? "Question answered"))
+            Text(receipt.skipped ? "已跳过问题" : (receipt.summary ?? "已回答问题"))
                 .font(.system(size: Theme.textMd))
                 .italic()
                 .foregroundStyle(Theme.muted)
@@ -1005,12 +1052,12 @@ private struct TranscriptView: View {
                 .font(.system(size: 24, weight: .medium))
                 .foregroundStyle(Theme.primaryText)
                 .accessibilityHidden(true)
-            Text(canInteract ? "What are we working on?" : "No messages in this session")
+            Text(canInteract ? "想做些什么？" : "此会话暂无消息")
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(Theme.fg)
                 .accessibilityAddTraits(.isHeader)
             if canInteract {
-                Text("Describe a task or ask a question about this workspace.")
+                Text("描述要完成的任务，或就此工作区提问。")
                     .font(.system(size: Theme.textMd))
                     .foregroundStyle(Theme.muted)
             }
@@ -1122,8 +1169,13 @@ private struct TranscriptView: View {
         let runId: String?
         let fallbackTurn: Int?
         switch request {
-        case let .trace(turn, tool):
-            (callId, runId, fallbackTurn) = (tool, nil, turn)
+        case let .trace(location):
+            if let tool = location.callId, location.messageId == nil, store.draft?.tool(callId: tool) != nil {
+                store.setLiveProcessVisible(true)
+                scrollTo(ToolRevealRequest.scrollId(callId: tool), proxy: proxy)
+                return
+            }
+            (callId, runId, fallbackTurn) = (location.callId, location.runId, location.turn)
         case let .tool(run, tool):
             (callId, runId, fallbackTurn) = (tool, run, nil)
         case let .live(tool):
@@ -1139,6 +1191,16 @@ private struct TranscriptView: View {
             locateSequence &+= 1
             toolRevealRequest = ToolRevealRequest(callId: callId, sequence: locateSequence, rowId: location.rowId)
             scrollToRow(location.rowId, targetId: location.scrollId, proxy: proxy)
+        } else if case let .trace(location) = request, let id = location.messageId,
+                  store.transcript.rows.contains(where: { $0.id == id })
+        {
+            if let runId, store.transcript.processes[runId] != nil {
+                store.setProcessExpanded(runId: runId, expanded: true)
+            }
+            if runId == store.activeRunId, store.isBusy {
+                store.setLiveProcessVisible(true)
+            }
+            scrollToRow(id, proxy: proxy)
         } else if let fallbackTurn, let messageId = turnAnchors[fallbackTurn] {
             scrollToRow(messageId, targetId: "chat-turn-\(messageId)", anchor: .top, proxy: proxy)
         } else if case .live = request {
@@ -1291,39 +1353,33 @@ struct ProcessDisclosure: View {
     let onLocate: (String) -> Void
 
     var title: String {
-        guard let ms = summary.durationMs else { return "执行过程" }
-        let seconds = ms / 1000
-        if seconds == 0 {
-            return "用时不到 1 秒"
-        }
-        let hours = seconds / 3600
-        let minutes = seconds / 60 % 60
-        let remainder = seconds % 60
-        let paddedSeconds = remainder.formatted(.number.precision(.integerLength(2)))
-        if hours > 0 {
-            return "用时 \(hours) 小时 \(minutes) 分 \(paddedSeconds) 秒"
-        }
-        if minutes > 0 {
-            return "用时 \(minutes) 分 \(paddedSeconds) 秒"
-        }
-        return "用时 \(seconds) 秒"
+        elapsed.map { "\(LoomCopy.executionProcess) · \($0)" } ?? LoomCopy.executionProcess
+    }
+
+    private var elapsed: String? {
+        summary.durationMs.map(formatDuration)
     }
 
     var body: some View {
         HStack(spacing: 6) {
             GhostButton(size: Theme.textSm, minWidth: 24, minHeight: 24, action: toggle) {
                 HStack(spacing: 6) {
-                    Text(title).monospacedDigit()
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
                         .accessibilityHidden(true)
+                    Text(LoomCopy.executionProcess).fontWeight(.medium)
+                    if let elapsed {
+                        Text("· \(elapsed)")
+                            .monospacedDigit()
+                            .foregroundStyle(Theme.muted)
+                    }
                 }
                 .lineLimit(1)
             }
             .disabled(keepsOpenForApproval)
-            .help(keepsOpenForApproval ? "等待审批，暂不能折叠" : (expanded ? "收起执行过程" : "展开执行过程"))
-            .accessibilityLabel(summary.durationMs == nil ? title : "执行过程，\(title)")
-            .accessibilityValue(expanded ? "已展开" : "已折叠")
+            .help(keepsOpenForApproval ? "等待审批，暂不能折叠" : (expanded ? LoomCopy.collapseProcess : LoomCopy.revealProcess))
+            .accessibilityLabel(title)
+            .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
 
             if let issue = summary.firstIssue {
                 Button { onLocate(issue.id) } label: {
@@ -1335,8 +1391,8 @@ struct ProcessDisclosure: View {
                         .background(Theme.warningText.opacity(0.10), in: .rect(cornerRadius: Theme.radiusSm))
                 }
                 .buttonStyle(.plain)
-                .help("Jump to the first unsuccessful tool call")
-                .accessibilityLabel("\(summary.issueLabel). Jump to the first unsuccessful tool call")
+                .help("定位第一个失败或取消的工具调用")
+                .accessibilityLabel("\(summary.issueLabel)。定位第一个失败或取消的工具调用")
                 .fixedSize()
             }
 
@@ -1347,9 +1403,9 @@ struct ProcessDisclosure: View {
                             let name = tool.target.map { "\(tool.name) · \($0)" } ?? tool.name
                             switch tool.status {
                             case .failed:
-                                Label("Failed: \(name)", systemImage: "exclamationmark.triangle")
+                                Label("失败：\(name)", systemImage: "exclamationmark.triangle")
                             case .cancelled:
-                                Label("Cancelled: \(name)", systemImage: "nosign")
+                                Label("已取消：\(name)", systemImage: "nosign")
                             default:
                                 Label(name, systemImage: ToolMeta.icon(for: tool.name))
                             }
@@ -1363,8 +1419,8 @@ struct ProcessDisclosure: View {
                 .fixedSize()
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
-                .help("Jump to a tool call in this turn")
-                .accessibilityLabel("Jump to tool call")
+                .help("定位本轮的工具调用")
+                .accessibilityLabel("定位工具调用")
             }
         }
     }
@@ -1536,10 +1592,10 @@ private struct TurnStatusView: View {
     var body: some View {
         if let failureDetails {
             VStack(alignment: .leading, spacing: 8) {
-                Label("Response interrupted", systemImage: "exclamationmark.circle")
+                Label(LoomCopy.responseInterrupted, systemImage: "exclamationmark.circle")
                     .font(.system(size: Theme.textMd, weight: .semibold))
                     .foregroundStyle(Theme.warningText)
-                DisclosureGroup("Error details") {
+                DisclosureGroup(LoomCopy.errorDetails) {
                     ScrollView {
                         Text(failureDetails)
                             .textSelection(.enabled)
@@ -1552,13 +1608,13 @@ private struct TurnStatusView: View {
                 .foregroundStyle(Theme.muted)
                 if canContinue {
                     HStack(spacing: 8) {
-                        Button("Draft continuation", action: continueTurn)
+                        Button("起草继续消息", action: continueTurn)
                             .buttonStyle(PrimaryButtonStyle())
-                            .help("Prepare an editable continuation without sending it")
+                            .help("生成一条继续任务的消息草稿，不会自动发送")
                         if canRestore {
-                            Button("Restore last prompt", action: restore)
+                            Button("恢复上一条消息", action: restore)
                                 .buttonStyle(OutlineButtonStyle())
-                                .help("Restore text only. If you send it again, tools may run again.")
+                                .help("只恢复消息文本；再次发送可能会重新运行工具。")
                         }
                     }
                     .padding(.top, 2)
@@ -1568,7 +1624,7 @@ private struct TurnStatusView: View {
             .frame(maxWidth: Theme.proseWidth, alignment: .leading)
             .background(Theme.warning.opacity(0.07), in: .rect(cornerRadius: Theme.radiusMd))
         } else {
-            Label(isCancelled ? "Stopped" : "Response interrupted", systemImage: isCancelled ? "stop.circle" : "exclamationmark.circle")
+            Label(isCancelled ? "已停止" : LoomCopy.responseInterrupted, systemImage: isCancelled ? "stop.circle" : "exclamationmark.circle")
                 .font(.system(size: Theme.textSm))
                 .foregroundStyle(Theme.muted)
         }
@@ -1596,7 +1652,7 @@ private struct StatusBarView: View {
                     .font(Theme.monoXs)
             }
             if store.turnCount > 0 {
-                Text("turn \(store.turnCount)")
+                Text("第 \(store.turnCount) 轮")
             }
             Spacer()
             // No "x / y context" figure here: it duplicated the composer
@@ -1612,19 +1668,19 @@ private struct StatusBarView: View {
         .font(.system(size: Theme.textXs))
         .foregroundStyle(Theme.muted)
         .conversationColumn(gutter: gutter)
-        .frame(minHeight: 28)
+        .frame(minHeight: 24)
         .background(Theme.bg1)
         .contentShape(Rectangle())
         .windowDragSurface()
     }
 
-    /// WebUI StatusBar: "12.3k in / 1.4k out · cache 82%".
+    /// Compact Token usage; detailed context usage is in the composer.
     private var usageText: String? {
         guard let usage = store.usage else { return nil }
-        var text = "\(formatTokenCount(usage.inputTokens)) in / \(formatTokenCount(usage.outputTokens)) out"
+        var text = "输入 \(formatTokenCount(usage.inputTokens)) / 输出 \(formatTokenCount(usage.outputTokens)) Token"
         if let context = usage.contextTokens, context > 0 {
             let pct = min(100, Int(((Double(usage.cachedInputTokens ?? 0) / Double(context)) * 100).rounded()))
-            text += " · cache \(pct)%"
+            text += " · 缓存 \(pct)%"
         }
         return text
     }

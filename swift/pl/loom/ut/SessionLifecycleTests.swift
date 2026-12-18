@@ -1885,6 +1885,7 @@ final class SessionLifecycleTests: XCTestCase {
         // Allow the new layout and any programmatic scroll to settle.
         try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(transcriptBottomGap(scroll), 400, accuracy: 2)
+        XCTAssertFalse(store.processState.followingBottom)
     }
 
     func testSubmittingApprovalKeepsItsToolVisibleUntilTheVerdict() async throws {
@@ -1937,6 +1938,52 @@ final class SessionLifecycleTests: XCTestCase {
         else { return XCTFail("missing tool row") }
         XCTAssertEqual(tool.approvals.results.first?.decision, "deny")
         XCTAssertEqual(tool.approvals.results.first?.actor, "loom-native")
+    }
+
+    func testQuestionSubmissionKeepsDraftAcrossFailureAndWaitsForCanonicalAnswer() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"running","session_id":"s","model_name":"test","turn_count":1,"run_id":"r","event_seq":1,
+        "pending_requests":[{"kind":"question","id":"q","question":{"id":"q","text":"Which approach?",
+        "options":[{"label":"A"},{"label":"B"}]}}]}
+        """#.utf8))
+        let path = "/v1/sessions/s/questions/q"
+        LifecycleURLProtocol.holdPost(to: path)
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        let question = try XCTUnwrap(store.pendingQuestions.first)
+        let draft = QuestionAnswerDraft(selected: ["A"], customText: "With tests")
+        store.setQuestionDraft(draft, for: question)
+
+        let submission = Task { await store.answerQuestion(question, selected: ["A"], customText: "With tests", skipped: false) }
+        try await waitFor { LifecycleURLProtocol.commands.contains("POST \(path)") }
+        await store.answerQuestion(question, selected: [], customText: nil, skipped: true)
+        XCTAssertEqual(LifecycleURLProtocol.commands.filter { $0 == "POST \(path)" }.count, 1)
+        await store.refresh()
+        XCTAssertTrue(store.isAnsweringQuestion(question))
+        XCTAssertEqual(store.pendingQuestions, [question])
+        XCTAssertEqual(store.questionDrafts[question.id], draft)
+
+        LifecycleURLProtocol.replyToPost(to: path, status: 503, json: #"{"error":{"code":"unavailable","message":"Please retry"}}"#)
+        await submission.value
+        XCTAssertFalse(store.isAnsweringQuestion(question))
+        XCTAssertTrue(store.questionAnswerErrors[question.id]?.contains("Please retry") == true)
+        XCTAssertEqual(store.questionDrafts[question.id], draft)
+        XCTAssertEqual(store.pendingQuestions, [question])
+
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"resolved":true}"#)
+        await store.answerQuestion(question, selected: ["A"], customText: draft.customText, skipped: false)
+        XCTAssertTrue(store.isAnsweringQuestion(question))
+        XCTAssertNil(store.questionAnswerErrors[question.id])
+        frames.yield(event(2, "question.answered", #"{"question_id":"q","skipped":false}"#, runId: "r"))
+        try await waitFor { store.pendingQuestions.isEmpty }
+        XCTAssertNil(store.questionDrafts[question.id])
+        XCTAssertFalse(store.isAnsweringQuestion(question))
+        XCTAssertEqual(store.questionReceipts.first?.summary, "已回答：A、With tests")
     }
 
     func testVersionedQueueWithdrawsOnlyMatchingID() async throws {
@@ -2008,7 +2055,7 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertEqual(LifecycleURLProtocol.commands.last { $0.hasPrefix("POST ") }, "POST /v1/sessions/s/stop")
         XCTAssertEqual(store.state, .cancelling)
         XCTAssertTrue(store.pendingPrompts.isEmpty)
-        XCTAssertEqual(store.notices.last, "Cleared 1 queued message.")
+        XCTAssertEqual(store.notices.last, "已清除 1 条待发送消息。")
     }
 
     /// stop() stays terminal: a stopped store must not restart via

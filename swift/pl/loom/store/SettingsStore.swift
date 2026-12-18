@@ -179,7 +179,7 @@ final class SettingsStore {
             origCfg = config
             cfgPath = envelope.exists ? envelope.path : "\(envelope.path)（尚未创建，保存时写入）"
             dirty = false
-            showMsg(envelope.exists ? "" : "首次配置：请先在「模型」标签页添加至少一个 provider")
+            showMsg(envelope.exists ? "" : "首次配置：请先在「模型」页添加至少一个模型提供方")
             // Skip rebuilding the draft when nothing changed: scroll
             // position and expansion state survive a no-op reload.
             if loadState != .loaded || wasDirty || envelope.revision != prevRevision {
@@ -454,7 +454,7 @@ final class SettingsStore {
             guard let name = p["name"]?.stringValue, !name.isEmpty else {
                 if !p.isEmpty || !card.models.isEmpty {
                     return InvalidTarget(
-                        msg: "有一个 provider 缺少名称", tab: "providers",
+                        msg: "有一个模型提供方未填写名称", tab: "providers",
                         fieldId: "\(card.id.uuidString):name", providerCardId: card.id,
                     )
                 }
@@ -463,19 +463,19 @@ final class SettingsStore {
             namedProviders += 1
             if !providerNames.insert(name).inserted {
                 return InvalidTarget(
-                    msg: "Provider \"\(name)\" 名称重复，请修改名称后再保存", tab: "providers",
+                    msg: "模型提供方「\(name)」名称重复，请修改后再保存", tab: "providers",
                     fieldId: "\(card.id.uuidString):name", providerCardId: card.id,
                 )
             }
             if p["base_url"]?.stringValue?.isEmpty != false {
                 return InvalidTarget(
-                    msg: "Provider \"\(name)\" 缺少 Base URL", tab: "providers",
+                    msg: "模型提供方「\(name)」未填写 API 基础地址", tab: "providers",
                     fieldId: "\(card.id.uuidString):base_url", providerCardId: card.id,
                 )
             }
             if p["api_key"] != nil, p["api_key_env"] != nil {
                 return InvalidTarget(
-                    msg: "Provider \"\(name)\"：API 密钥与密钥环境变量互斥", tab: "providers",
+                    msg: "模型提供方「\(name)」：API 密钥与密钥环境变量不能同时设置", tab: "providers",
                     fieldId: "\(card.id.uuidString):api_key_env", providerCardId: card.id,
                 )
             }
@@ -487,7 +487,7 @@ final class SettingsStore {
                     namedModels += 1
                 } else if !m.isEmpty {
                     return InvalidTarget(
-                        msg: "Provider \"\(name)\" 有一个模型缺少名称", tab: "providers",
+                        msg: "模型提供方「\(name)」有一个模型未填写名称", tab: "providers",
                         fieldId: "\(modelCard.id.uuidString):name",
                         providerCardId: card.id, modelCardId: modelCard.id,
                     )
@@ -495,14 +495,14 @@ final class SettingsStore {
             }
             if namedModels == 0 {
                 return InvalidTarget(
-                    msg: "Provider \"\(name)\" 至少需要一个模型", tab: "providers",
+                    msg: "模型提供方「\(name)」至少需要配置一个模型", tab: "providers",
                     fieldId: "\(card.id.uuidString):add-model", providerCardId: card.id,
                 )
             }
         }
         if namedProviders == 0 {
             return InvalidTarget(
-                msg: "请先在「模型」标签页添加至少一个 provider", tab: "providers",
+                msg: "请先在「模型」页添加至少一个模型提供方", tab: "providers",
                 fieldId: "add-provider",
             )
         }
@@ -612,7 +612,7 @@ final class SettingsStore {
            let updated = renames[imageProvider]
         {
             draft.globals["image.provider"] = .text(updated)
-            touched.append("图像 Provider")
+            touched.append("图像凭证提供方")
         }
         return touched
     }
@@ -865,7 +865,7 @@ final class SettingsStore {
                 if status.connected == true {
                     ToastCenter.shared.post("MCP 服务器 \(trimmed) 已连接", info: true)
                 } else {
-                    ToastCenter.shared.post("MCP 服务器 \(trimmed) 连接失败：\(status.error ?? "unknown")")
+                    ToastCenter.shared.post("MCP 服务器 \(trimmed) 连接失败：\(status.error ?? "原因未知")")
                 }
             }
         } catch {

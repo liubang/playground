@@ -45,7 +45,7 @@ struct RootView: View {
                 if let list = appState.sessionList {
                     shell(list: list, version: version)
                 } else {
-                    ProgressView("Loading sessions…")
+                    ProgressView(LoomCopy.loadingSessions)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             default:
@@ -127,8 +127,8 @@ struct RootView: View {
                 selectSession(id, archived: false)
             } catch {
                 guard appState.sessionList === list else { return }
-                let name = workspace?.name ?? "the default workspace"
-                ToastCenter.shared.post("Couldn’t create a session in \(name). \(error.localizedDescription)", sticky: true)
+                let name = workspace?.name ?? LoomCopy.defaultWorkspace
+                ToastCenter.shared.post("无法在「\(name)」新建会话：\(error.localizedDescription)", sticky: true)
             }
         }
     }
@@ -200,8 +200,8 @@ struct RootView: View {
                 }
             }
         }
-        .help(explorerVisible ? "Hide workspace panel (⌥⌘0)" : "Show workspace panel (⌥⌘0)")
-        .accessibilityLabel(explorerVisible ? "Hide workspace panel" : "Show workspace panel")
+        .help(explorerVisible ? "隐藏工作区面板（⌥⌘0）" : "显示工作区面板（⌥⌘0）")
+        .accessibilityLabel(explorerVisible ? "隐藏工作区面板" : "显示工作区面板")
     }
 
     private var sidebarToggle: some View {
@@ -210,8 +210,8 @@ struct RootView: View {
         } label: {
             Image(systemName: "sidebar.left")
         }
-        .help(sidebarVisible ? "Hide sidebar (⌃⌘S)" : "Show sidebar (⌃⌘S)")
-        .accessibilityLabel(sidebarVisible ? "Hide sidebar" : "Show sidebar")
+        .help(sidebarVisible ? "隐藏侧栏（⌃⌘S）" : "显示侧栏（⌃⌘S）")
+        .accessibilityLabel(sidebarVisible ? "隐藏侧栏" : "显示侧栏")
     }
 
     private func shell(list: SessionListStore, version: String) -> some View {
@@ -370,7 +370,7 @@ struct RootView: View {
 
     private var appearanceToggle: some View {
         let isLight = theme == "light"
-        let label = isLight ? "Switch to Dark Appearance" : "Switch to Light Appearance"
+        let label = LoomCopy.appearanceAction(isLight: isLight)
         return GhostButton(size: 14) {
             theme = isLight ? "dark" : "light"
         } label: {
@@ -406,11 +406,11 @@ struct RootView: View {
                 .background(Theme.primary.opacity(0.11), in: RoundedRectangle(cornerRadius: Theme.radiusXl))
                 .accessibilityHidden(true)
                 .padding(.bottom, 4)
-            Text("Start a conversation")
+            Text("开始新会话")
                 .font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(Theme.fg)
                 .accessibilityAddTraits(.isHeader)
-            Text("Ask about your code, work through a task, or review changes with Loom.")
+            Text("让 Loom 解答代码问题、协助完成任务，或帮你审查变更。")
                 .font(.system(size: Theme.textLg))
                 .foregroundStyle(Theme.muted)
                 .multilineTextAlignment(.center)
@@ -420,26 +420,26 @@ struct RootView: View {
                     createSession(in: list, workspace: workspace)
                 } label: {
                     if list.isCreatingSession {
-                        Label("Creating session…", systemImage: "hourglass")
+                        Label(LoomCopy.creatingSession, systemImage: "hourglass")
                     } else {
-                        Label("New Session", systemImage: "plus")
+                        Label(LoomCopy.newSession, systemImage: "plus")
                     }
                 }
                 .buttonStyle(PrimaryButtonStyle())
                 .disabled(list.isCreatingSession)
-                .help("New session in \(workspace?.name ?? "the default workspace") (⌘N)")
+                .help(LoomCopy.newSessionHint(in: workspace?.name))
                 if list.workspaces.count > 1 {
                     WorkspaceCreationMenu(list: list) { createSession(in: list, workspace: $0) }
                 }
             }
             .padding(.top, 10)
-            Label(workspace?.name ?? "Default workspace", systemImage: "folder")
+            Label(workspace?.name ?? LoomCopy.defaultWorkspace, systemImage: "folder")
                 .font(.system(size: Theme.textSm))
                 .foregroundStyle(Theme.muted)
                 .lineLimit(1)
                 .help(workspace?.rootPath ?? "")
             if !sidebarVisible {
-                Button("Show sessions") { sidebarCollapsed = false }
+                Button("显示会话列表") { sidebarCollapsed = false }
                     .buttonStyle(.link)
                     .font(.system(size: Theme.textSm))
                     .padding(.top, 4)

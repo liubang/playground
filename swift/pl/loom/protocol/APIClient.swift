@@ -229,7 +229,7 @@ struct APIClient: Sendable {
             "client": "loom-native",
         ])
         guard response.resolved else {
-            throw LoomAPIError.decoding("POST \(path): approval was not resolved")
+            throw LoomAPIError.decoding("服务器未确认审批结果（POST \(path)）")
         }
     }
 
@@ -237,7 +237,7 @@ struct APIClient: Sendable {
         _ sessionId: String, questionId: String,
         selected: [String], customText: String?, skipped: Bool,
     ) async throws {
-        struct QuestionResponse: Decodable { let resolved: Bool? }
+        struct QuestionResponse: Decodable { let resolved: Bool }
         var body: [String: JSONValue] = [:]
         if !selected.isEmpty {
             body["selected"] = .array(selected.map { .string($0) })
@@ -248,9 +248,11 @@ struct APIClient: Sendable {
         if skipped {
             body["skipped"] = .bool(true)
         }
-        let _: QuestionResponse = try await post(
-            "/v1/sessions/\(sessionId)/questions/\(questionId)", jsonValue: .object(body),
-        )
+        let path = "/v1/sessions/\(sessionId)/questions/\(questionId)"
+        let response: QuestionResponse = try await post(path, jsonValue: .object(body))
+        guard response.resolved else {
+            throw LoomAPIError.decoding("服务器未确认回答结果（POST \(path)）")
+        }
     }
 
     // MARK: - Session model / reasoning (composer pickers)

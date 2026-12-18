@@ -25,18 +25,18 @@ import SwiftUI
 // Badges color by actor (Input=info / Model=purple / Tools=highlight),
 // orthogonal to the maze's verdict coloring.
 
-private enum TraceRowKind {
+enum TraceRowKind {
     case user, assistant, reasoning, tool, notice, error
 
     /// trace.css t-* badge: label + pill colors.
     var badge: (label: String, fg: Color, bg: Color) {
         switch self {
-        case .user: ("USER", Theme.onAccent, Theme.info)
-        case .assistant: ("ASSISTANT", Theme.onAccent, Theme.purple)
-        case .reasoning: ("THINK", Theme.muted, Theme.bg2)
-        case .tool: ("TOOL", Theme.onAccent, Theme.highlight)
-        case .notice: ("SYS", Theme.muted, Theme.bg2)
-        case .error: ("ERROR", Theme.onAccent, Theme.error)
+        case .user: ("用户", Theme.onAccent, Theme.info)
+        case .assistant: ("回复", Theme.onAccent, Theme.purple)
+        case .reasoning: ("推理", Theme.muted, Theme.bg2)
+        case .tool: ("工具", Theme.onAccent, Theme.highlight)
+        case .notice: ("系统", Theme.muted, Theme.bg2)
+        case .error: ("错误", Theme.onAccent, Theme.error)
         }
     }
 
@@ -53,23 +53,32 @@ private enum TraceRowKind {
 }
 
 /// TraceView.tsx TraceRow: one render unit of the event list.
-private struct TraceRow: Identifiable {
+struct TraceRow: Identifiable {
     let id: String
     let kind: TraceRowKind
     let turn: Int
     var text = ""
     /// Seconds since the first prompt (user/assistant); -1 when unknown.
     var ts: Double = -1
-    /// Streaming assistant text (.trace-dur "Generating…") / open
+    /// Streaming assistant text or an open
     /// reasoning segment — the semantic "this row is alive" flag.
     var live = false
     var reasoningMs: Int64?
     var tool: ToolRenderModel?
     /// .trace-row.is-warn (notice rows).
     var warn = false
+    var messageId: String?
+    var messageSequence: Int64?
+    var runId: String?
+
+    var conversationLocation: TraceConversationLocation? {
+        let callId = tool?.callId
+        guard messageId != nil || callId != nil else { return nil }
+        return TraceConversationLocation(turn: turn, messageId: messageId, runId: runId, callId: callId)
+    }
 }
 
-private struct TraceTurnGroup: Identifiable {
+struct TraceTurnGroup: Identifiable {
     let turn: Int
     /// Seconds since the first prompt; -1 when unknown.
     var inputTs: Double
@@ -79,20 +88,52 @@ private struct TraceTurnGroup: Identifiable {
     }
 }
 
+struct TraceConversationLocation: Equatable {
+    let turn: Int
+    let messageId: String?
+    let runId: String?
+    let callId: String?
+}
+
+struct TraceTarget: Equatable {
+    let turn: Int
+    var messageSequence: Int64?
+    var callIds: [String] = []
+
+    func row(in groups: [TraceTurnGroup]) -> TraceRow? {
+        let rows = groups.lazy.flatMap(\.rows)
+        let sameMessage = messageSequence.flatMap { sequence in
+            sequence > 0 ? rows.filter { $0.messageSequence == sequence } : nil
+        } ?? []
+        for callId in callIds where !callId.isEmpty {
+            if let row = sameMessage.first(where: { $0.tool?.callId == callId }) {
+                return row
+            }
+            let matching = rows.filter { $0.tool?.callId == callId }
+            // Call IDs are sometimes reused; use the known turn before accepting a global match.
+            if let row = matching.first(where: { $0.turn == turn }) ?? (matching.count == 1 ? matching.first : nil) {
+                return row
+            }
+        }
+        return sameMessage.first(where: { $0.kind == .assistant }) ?? sameMessage.first
+    }
+}
+
 @MainActor
 struct SessionTraceView: View {
     let store: SessionStore
-    let locateInChat: (Int, String?) -> Void
-    @Binding var targetTurn: Int?
+    let mazeStore: MazeStore
+    let isActive: Bool
+    let locateInChat: (TraceConversationLocation) -> Void
+    @Binding var target: TraceTarget?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var debouncedQuery = ""
     @State private var expanded: Set<String> = []
-    @State private var mazeStore: MazeStore
-    @State private var mazeSessionId: String
-    @State private var observedActivity: Int
     @State private var following = true
+    @State private var locatedRow: String?
+    @State private var seekTask: Task<Void, Never>?
     /// Arbitration for the bottom sentinel leaving the viewport (see its
     /// onDisappear): cancelled when the sentinel reappears in time.
     @State private var detachArbiter: Task<Void, Never>?
@@ -100,17 +141,6 @@ struct SessionTraceView: View {
     @FocusState private var searchFocused: Bool
 
     private static let bottomId = "trace-bottom"
-
-    init(store: SessionStore, locateInChat: @escaping (Int, String?) -> Void,
-         targetTurn: Binding<Int?>)
-    {
-        self.store = store
-        self.locateInChat = locateInChat
-        _targetTurn = targetTurn
-        _mazeStore = State(initialValue: MazeStore { try await store.maze() })
-        _mazeSessionId = State(initialValue: store.sessionId)
-        _observedActivity = State(initialValue: store.activityGeneration)
-    }
 
     var body: some View {
         let rawGroups = groups
@@ -128,26 +158,27 @@ struct SessionTraceView: View {
                     group.inputTs >= 0 ? (turn: group.turn, ts: group.inputTs) : nil
                 }
                 RhythmStrip(data: maze, inputs: stripInputs) { turn in
-                    following = false
-                    scrollToTurn?(turn)
+                    target = TraceTarget(turn: turn)
                 }
                 Hairline(axis: .horizontal)
             }
             if totalRows == 0 {
-                ContentUnavailableView("No trace yet", systemImage: "waveform.path",
-                                       description: Text("Start a conversation and the full execution appears here."))
+                ContentUnavailableView(LoomCopy.noExecution, systemImage: "waveform.path",
+                                       description: Text("发送消息后，执行事件会显示在时间线中。"))
             } else {
-                eventList(visible, totalRows: totalRows)
+                eventList(visible, rawGroups: rawGroups, totalRows: totalRows)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg0)
         .background {
             // ⌘F focuses the trace search (browser convention).
-            Button("Search") { searchFocused = true }
-                .keyboardShortcut("f", modifiers: .command)
-                .opacity(0)
-                .frame(width: 0, height: 0)
+            if isActive {
+                Button("搜索时间线") { searchFocused = true }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+            }
         }
         .task(id: query) {
             // Search debounce (TraceView.tsx 150ms): a tool row's haystack
@@ -156,52 +187,24 @@ struct SessionTraceView: View {
             guard !Task.isCancelled else { return }
             debouncedQuery = query
         }
-        .task(id: store.sessionId) {
-            guard !Task.isCancelled else { return }
-            if mazeSessionId != store.sessionId {
-                mazeStore.cancel()
-                mazeStore = MazeStore { try await store.maze() }
-                mazeSessionId = store.sessionId
-                observedActivity = store.activityGeneration
-            }
-            let projection = mazeStore
-            let lifecycle = projection.activate()
-            defer { projection.cancel(lifecycle: lifecycle) }
-            detachArbiter?.cancel()
-            detachArbiter = nil
-            expanded = []
-            following = true
-            refreshMaze()
-            // Slow backstop poll while the run is active: SSE events are
-            // the primary freshness signal now, but a reconnect gap or a
-            // long tool call emits none (see SessionMazeView).
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                guard !Task.isCancelled else { return }
-                if store.isBusy {
-                    refreshMaze()
-                }
+        .opacity(isActive ? 1 : 0)
+        .allowsHitTesting(isActive)
+        .disabled(!isActive)
+        .accessibilityHidden(!isActive)
+        .onChange(of: isActive) { _, active in
+            if !active {
+                searchFocused = false
+                cancelAutoScroll()
             }
         }
-        .task(id: store.activityGeneration) {
-            // Skip task(id:)'s initial value, not an activity arriving while
-            // the initial load is pending. Debounce only the refresh intent.
-            let activity = store.activityGeneration
-            guard activity != observedActivity else { return }
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled else { return }
-            observedActivity = activity
-            refreshMaze()
-        }
-        .onDisappear {
-            detachArbiter?.cancel()
-            detachArbiter = nil
-            mazeStore.cancel()
-        }
+        .onDisappear { cancelAutoScroll() }
     }
 
-    private func refreshMaze() {
-        mazeStore.requestRefresh()
+    private func cancelAutoScroll() {
+        seekTask?.cancel()
+        seekTask = nil
+        detachArbiter?.cancel()
+        detachArbiter = nil
     }
 
     // MARK: Row model (TraceView.tsx buildGroups)
@@ -221,8 +224,9 @@ struct SessionTraceView: View {
         for row in store.transcript.rows {
             guard case let .message(model) = row else { continue }
             let message = model.message
+            let runId = message.metadata?["run_id"]
             switch message.role {
-            case .user:
+            case .user where message.opensTurn:
                 turn += 1
                 if firstUserDate == nil {
                     firstUserDate = message.createdAt
@@ -234,34 +238,49 @@ struct SessionTraceView: View {
                         id: message.id, kind: .user, turn: turn,
                         text: message.copyText,
                         ts: message.createdAt?.timeIntervalSince1970 ?? -1,
+                        messageId: message.id, messageSequence: message.sequence, runId: runId,
                     )],
                 ))
+            case .user:
+                push(TraceRow(id: message.id, kind: .notice, turn: turn, text: message.copyText,
+                              messageId: message.id, messageSequence: message.sequence, runId: runId))
             case .assistant:
+                func pushMessageRow(_ row: TraceRow) {
+                    var row = row
+                    row.messageId = message.id
+                    row.messageSequence = message.sequence
+                    row.runId = runId
+                    push(row)
+                }
                 for (index, item) in model.items.enumerated() {
                     let id = "\(message.id)-\(index)"
                     switch item {
                     case let .markdown(text):
-                        push(TraceRow(
+                        pushMessageRow(TraceRow(
                             id: id, kind: .assistant, turn: turn, text: text,
                             ts: message.createdAt?.timeIntervalSince1970 ?? -1,
                         ))
                     case let .reasoning(reasoning):
-                        let text = reasoning.redacted == true ? "Reasoning redacted" : (reasoning.text ?? "")
+                        let text = reasoning.redacted == true ? LoomCopy.reasoningRedacted : (reasoning.text ?? "")
                         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            push(TraceRow(
+                            pushMessageRow(TraceRow(
                                 id: id, kind: .reasoning, turn: turn,
                                 text: text, reasoningMs: reasoning.durationMs,
                             ))
                         }
                     case let .tool(tool):
-                        push(TraceRow(id: id, kind: .tool, turn: turn, tool: tool))
+                        pushMessageRow(TraceRow(id: id, kind: .tool, turn: turn, tool: tool))
+                    case let .toolGroup(group):
+                        for (offset, tool) in group.tools.enumerated() {
+                            pushMessageRow(TraceRow(id: "\(id)-\(offset)", kind: .tool, turn: turn, tool: tool))
+                        }
                     default:
                         break // image / artifact: no trace row
                     }
                 }
                 if message.status == .interrupted {
                     push(TraceRow(id: "\(message.id)-interrupted", kind: .error,
-                                  turn: turn, text: "Response interrupted"))
+                                  turn: turn, text: LoomCopy.responseInterrupted))
                 }
             case .system:
                 push(TraceRow(id: message.id, kind: .notice, turn: turn, text: message.copyText))
@@ -272,11 +291,11 @@ struct SessionTraceView: View {
         // Pending gates are live notices (TraceView.tsx approval/question blocks).
         if !store.pendingApprovals.isEmpty {
             push(TraceRow(id: "pending-approval", kind: .notice, turn: turn,
-                          text: "Awaiting approval…", warn: true))
+                          text: LoomCopy.awaitingApproval, warn: true))
         }
         if !store.pendingQuestions.isEmpty {
             push(TraceRow(id: "pending-question", kind: .notice, turn: turn,
-                          text: "Awaiting answer…", warn: true))
+                          text: LoomCopy.awaitingAnswer, warn: true))
         }
         if let draft = store.draft {
             let activeTurn = draft.turnIndex ?? max(1, turn)
@@ -290,7 +309,7 @@ struct SessionTraceView: View {
                                   text: reasoning.text, live: reasoning.live))
                 case let .tool(tool):
                     push(TraceRow(id: segment.id, kind: .tool, turn: activeTurn,
-                                  tool: ToolRenderModel(live: tool)))
+                                  tool: ToolRenderModel(live: tool), runId: store.activeRunId))
                 default:
                     break
                 }
@@ -377,16 +396,16 @@ struct SessionTraceView: View {
             HStack(spacing: 14) {
                 HStack(spacing: 4) {
                     Image(systemName: "clock")
-                    Text(m.duration >= 0 ? mazeFormatDur(m.duration) : "—")
+                    Text(formatElapsedTime(m.duration))
                 }
-                .help("From the first message to the latest activity")
+                .help("从首条消息到最近一次活动的用时")
                 HStack(spacing: 4) {
                     Image(systemName: "bubble.left.and.bubble.right")
-                    Text("\(m.turns) turns")
+                    Text("\(m.turns) 轮")
                 }
                 HStack(spacing: 4) {
                     Image(systemName: "wrench")
-                    Text("\(m.calls) calls")
+                    Text(LoomCopy.toolCallCount(m.calls))
                 }
             }
             .font(.system(size: Theme.textXs))
@@ -394,10 +413,10 @@ struct SessionTraceView: View {
             .lineLimit(1)
             .foregroundStyle(Theme.muted)
             Spacer(minLength: 8)
-            MiniSearchField(placeholder: "Search trace…", text: $query,
+            MiniSearchField(placeholder: "搜索时间线…", text: $query,
                             externalFocus: $searchFocused)
             if hitCount >= 0 {
-                Text("\(hitCount) hits")
+                Text(LoomCopy.matchCount(hitCount))
                     .font(.system(size: Theme.textXs))
                     .foregroundStyle(Theme.primary)
             }
@@ -407,9 +426,9 @@ struct SessionTraceView: View {
                     .frame(width: 15, height: 15)
             } else {
                 MazeButton(
-                    title: "Session log",
+                    title: "导出会话日志",
                     systemImage: "arrow.down.to.line",
-                    help: "Download raw event log (NDJSON)",
+                    help: "导出原始事件日志（NDJSON）",
                 ) { exportLog() }
             }
         }
@@ -431,23 +450,19 @@ struct SessionTraceView: View {
                 guard response == .OK, let url = panel.url else { return }
                 do {
                     try data.write(to: url)
-                    ToastCenter.shared.post("Saved session log to \(url.lastPathComponent)", info: true)
+                    ToastCenter.shared.post("会话日志已保存为 \(url.lastPathComponent)", info: true)
                 } catch {
-                    ToastCenter.shared.post("Failed to save session log: \(error.localizedDescription)")
+                    ToastCenter.shared.post("无法保存会话日志：\(error.localizedDescription)")
                 }
             } catch {
-                ToastCenter.shared.post("Failed to export session log: \(error.localizedDescription)")
+                ToastCenter.shared.post("无法导出会话日志：\(error.localizedDescription)")
             }
         }
     }
 
     // MARK: Event list (.trace-list)
 
-    /// Wired by the ScrollViewReader inside eventList so the rhythm strip
-    /// can seek turns (TraceView.tsx seekTurn).
-    @State private var scrollToTurn: ((Int) -> Void)?
-
-    private func eventList(_ groups: [TraceTurnGroup], totalRows: Int) -> some View {
+    private func eventList(_ groups: [TraceTurnGroup], rawGroups: [TraceTurnGroup], totalRows: Int) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -464,6 +479,7 @@ struct SessionTraceView: View {
                         .frame(height: 17)
                         .id(Self.bottomId)
                         .onAppear {
+                            guard isActive, seekTask == nil else { return }
                             detachArbiter?.cancel()
                             detachArbiter = nil
                             following = true
@@ -473,6 +489,7 @@ struct SessionTraceView: View {
                             // beat before snapToBottom pulls it back — that
                             // is not the user scrolling away. Disengage
                             // follow only if the sentinel stays gone.
+                            guard isActive else { return }
                             detachArbiter?.cancel()
                             detachArbiter = Task { @MainActor in
                                 try? await Task.sleep(for: .milliseconds(100))
@@ -485,9 +502,19 @@ struct SessionTraceView: View {
                 .padding(.top, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .overlay(alignment: .top) {
+                if groups.isEmpty, searching {
+                    Text("没有匹配的事件")
+                        .font(.system(size: Theme.textSm))
+                        .foregroundStyle(Theme.hint)
+                        .padding(20)
+                }
+            }
             .overlay(alignment: .bottom) {
-                if !following {
+                if !following, !searching {
                     Button {
+                        cancelAutoScroll()
+                        locatedRow = nil
                         following = true
                         if reduceMotion {
                             proxy.scrollTo(Self.bottomId, anchor: .bottom)
@@ -499,7 +526,7 @@ struct SessionTraceView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.down")
-                            Text("Back to bottom")
+                            Text("跳到最新事件")
                         }
                         .font(.system(size: Theme.textXs, weight: .medium))
                         .foregroundStyle(Theme.primary)
@@ -515,31 +542,16 @@ struct SessionTraceView: View {
                 }
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: following)
-            .onAppear {
-                scrollToTurn = { turn in
-                    // Turn-group ids ARE the turn numbers (turn 0 = the
-                    // pre-first-prompt group), no lookup needed.
-                    proxy.scrollTo(max(turn, 0), anchor: .top)
-                }
-                if let turn = targetTurn {
-                    following = false
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(turn, anchor: .top)
-                        targetTurn = nil
-                    }
+            .onChange(of: isActive, initial: true) { _, active in
+                guard active else { return }
+                if target != nil {
+                    seek(in: groups, unfiltered: rawGroups, proxy: proxy)
                 } else if store.isBusy, following {
-                    // Opening the tab mid-run starts parked at the tail.
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(Self.bottomId, anchor: .bottom)
-                    }
+                    snapToBottom(proxy)
                 }
             }
-            .onChange(of: targetTurn) { _, turn in
-                if let turn {
-                    following = false
-                    proxy.scrollTo(turn, anchor: .top)
-                    targetTurn = nil
-                }
+            .onChange(of: target) { _, _ in
+                seek(in: groups, unfiltered: rawGroups, proxy: proxy)
             }
             // Continuous follow: every applied stream flush bumps
             // store.streamRevision (~25fps while streaming) — the
@@ -551,8 +563,50 @@ struct SessionTraceView: View {
                 snapToBottom(proxy)
             }
             .onChange(of: totalRows) { _, _ in
-                snapToBottom(proxy)
+                if target != nil {
+                    seek(in: groups, unfiltered: rawGroups, proxy: proxy)
+                } else {
+                    snapToBottom(proxy)
+                }
             }
+        }
+    }
+
+    private func seek(in visible: [TraceTurnGroup], unfiltered: [TraceTurnGroup], proxy: ScrollViewProxy) {
+        guard isActive, let target else { return }
+        self.target = nil
+        let row = target.row(in: unfiltered)
+        // Use the actual containing group: a partial live turn may not have its opener yet.
+        let turn = row.flatMap { row in unfiltered.first { $0.rows.contains { $0.id == row.id } }?.turn }
+            ?? max(target.turn, 0)
+        guard unfiltered.contains(where: { $0.turn == turn }) else {
+            ToastCenter.shared.post("时间线还没有这一步的事件。", info: true)
+            return
+        }
+        let visibleGroup = visible.first { $0.turn == turn }
+        if visibleGroup == nil || row.map({ row in visibleGroup?.rows.contains { $0.id == row.id } != true }) == true {
+            query = ""
+            debouncedQuery = ""
+        }
+        cancelAutoScroll()
+        following = false
+        locatedRow = row?.id
+        if let row {
+            expanded.insert(row.id)
+        }
+        seekTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            proxy.scrollTo(turn, anchor: .top)
+            if let row {
+                // A nested row only becomes addressable after its lazy turn has been laid out.
+                for delay in [16, 80] {
+                    try? await Task.sleep(for: .milliseconds(delay))
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(row.id, anchor: .top)
+                }
+            }
+            seekTask = nil
         }
     }
 
@@ -561,7 +615,7 @@ struct SessionTraceView: View {
         // tail, keep the tail in view". The turn-end snapshot swap flips
         // isBusy false in the same beat it grows the list — gating on it
         // stranded the viewport mid-growth and wedged follow for good.
-        guard following, !searching else { return }
+        guard isActive, following, !searching, target == nil, seekTask == nil else { return }
         proxy.scrollTo(Self.bottomId, anchor: .bottom)
     }
 
@@ -572,9 +626,10 @@ struct SessionTraceView: View {
                 TraceRowView(
                     row: row,
                     expanded: expanded.contains(row.id),
-                    onToggle: { toggle(row.id) },
-                    onLocateInChat: { callId in locateInChat(row.turn, callId) },
+                    highlighted: locatedRow == row.id, isActive: isActive,
+                    onToggle: { toggle(row.id) }, onLocateInChat: locateInChat,
                 )
+                .id(row.id)
             }
         }
         .padding(.top, 4)
@@ -613,15 +668,16 @@ private struct RhythmStrip: View {
     let inputs: [(turn: Int, ts: Double)]
     let onSeek: (Int) -> Void
 
+    private static let laneHeight: CGFloat = 15
+    private static let barHeight: CGFloat = 9
+
     var body: some View {
         HStack(spacing: 8) {
-            // One 13px label row per swimlane (STRIP_ROW_H): Spacers here
-            // used to make the column flexible, stretching the whole strip
-            // to fill the window instead of hugging its 39px canvas.
+            // Keep each label centered on its matching bar, with room for Chinese glyphs.
             VStack(alignment: .leading, spacing: 0) {
-                Text("In").frame(height: 13)
-                Text("Model").frame(height: 13)
-                Text("Tool").frame(height: 13)
+                Text("输入").frame(height: Self.laneHeight)
+                Text("模型").frame(height: Self.laneHeight)
+                Text("工具").frame(height: Self.laneHeight)
             }
             .font(.system(size: 10))
             .foregroundStyle(Theme.muted)
@@ -631,22 +687,20 @@ private struct RhythmStrip: View {
                     func x(_ s: Double) -> CGFloat {
                         CGFloat(s / total) * size.width
                     }
-                    func bar(_ s: Double, _ e: Double) -> CGRect {
+                    func bar(_ s: Double, _ e: Double, lane: CGFloat) -> CGRect {
                         let x0 = x(s)
-                        return CGRect(x: x0, y: 0, width: max(x(e) - x0, 4), height: 9)
+                        let y = lane * Self.laneHeight + (Self.laneHeight - Self.barHeight) / 2
+                        return CGRect(x: x0, y: y, width: max(x(e) - x0, 4), height: Self.barHeight)
                     }
                     for input in inputs {
-                        var rect = bar(input.ts, input.ts + total * 0.004)
-                        rect.origin.y = 2
+                        let rect = bar(input.ts, input.ts + total * 0.004, lane: 0)
                         ctx.fill(Path(rect), with: .color(Theme.info))
                     }
                     for node in data.lanes[0].main + data.lanes[0].detours {
-                        var rect = bar(node.s, node.e)
-                        rect.origin.y = 15
+                        let rect = bar(node.s, node.e, lane: 1)
                         ctx.fill(Path(rect), with: .color(Theme.purple))
                         for tool in node.tools {
-                            var toolRect = bar(tool.s, tool.e ?? node.e)
-                            toolRect.origin.y = 28
+                            let toolRect = bar(tool.s, tool.e ?? node.e, lane: 2)
                             ctx.fill(Path(toolRect), with: .color(Theme.highlight))
                         }
                     }
@@ -656,11 +710,11 @@ private struct RhythmStrip: View {
                     seek(atX: point.x, width: geo.size.width)
                 }
             }
-            .frame(height: 39)
+            .frame(height: Self.laneHeight * 3)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .help("Click to jump to the corresponding turn")
+        .help("点击可跳到对应轮次")
     }
 
     /// Strip click → the turn owning that moment (TraceView.tsx onClick).
@@ -685,8 +739,10 @@ private struct RhythmStrip: View {
 private struct TraceRowView: View {
     let row: TraceRow
     let expanded: Bool
+    let highlighted: Bool
+    let isActive: Bool
     let onToggle: () -> Void
-    let onLocateInChat: (String?) -> Void
+    let onLocateInChat: (TraceConversationLocation) -> Void
 
     @State private var hovered = false
 
@@ -695,7 +751,7 @@ private struct TraceRowView: View {
             Button(action: onToggle) {
                 HStack(spacing: 8) {
                     TraceDot(color: row.kind.dotColor, dim: row.kind == .reasoning,
-                             live: isLive)
+                             live: isActive && isLive)
                         .padding(.leading, 12)
                     badge
                     rowText
@@ -709,7 +765,7 @@ private struct TraceRowView: View {
                 .padding(.trailing, 8)
                 .contentShape(Rectangle())
                 .background(
-                    hovered ? Theme.bg1 : Color.clear,
+                    highlighted ? Theme.primary.opacity(0.15) : hovered ? Theme.bg1 : Color.clear,
                     in: RoundedRectangle(cornerRadius: Theme.radiusSm),
                 )
             }
@@ -735,7 +791,7 @@ private struct TraceRowView: View {
     }
 
     private var accessibilityText: String {
-        "\(row.kind.badge.label): \(row.tool.map { "\($0.name) \($0.target ?? "")" } ?? row.text)"
+        "\(row.kind.badge.label)：\(row.tool.map { "\($0.name) \($0.target ?? "")" } ?? row.text)"
     }
 
     private var badge: some View {
@@ -769,7 +825,7 @@ private struct TraceRowView: View {
                 .truncationMode(.tail)
         } else {
             let text = Self.firstLine(row.text)
-            Text(text.isEmpty ? "(empty)" : text)
+            Text(text.isEmpty ? "（无内容）" : text)
                 .font(.system(size: Theme.textSm))
                 .foregroundStyle(row.kind == .error ? Theme.errorText
                     : (row.kind == .notice && row.warn) ? Theme.warningText : Theme.fg)
@@ -783,12 +839,12 @@ private struct TraceRowView: View {
         let label: String? = switch row.kind {
         case .tool:
             row.tool?.status == .running
-                ? "Running…"
+                ? LoomCopy.running
                 : row.tool?.durationMs.map(Self.fmtMs)
         case .reasoning:
             row.reasoningMs.flatMap { $0 > 0 ? Self.fmtMs($0) : nil }
         case .assistant:
-            row.live ? "Generating…" : nil
+            row.live ? LoomCopy.generatingReply : nil
         default:
             nil
         }
@@ -803,9 +859,8 @@ private struct TraceRowView: View {
         s.firstIndex(of: "\n").map { String(s[..<$0]) } ?? s
     }
 
-    /// TraceView.tsx fmtMs: sub-second in ms, then formatDur.
     static func fmtMs(_ ms: Int64) -> String {
-        ms < 1000 ? "\(ms)ms" : mazeFormatDur(Double(ms) / 1000)
+        formatDuration(ms)
     }
 }
 
@@ -858,7 +913,7 @@ private struct TraceDot: View {
 
 private struct TraceRowDetail: View {
     let row: TraceRow
-    let onLocateInChat: (String?) -> Void
+    let onLocateInChat: (TraceConversationLocation) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -868,14 +923,14 @@ private struct TraceRowDetail: View {
             case .tool:
                 if let tool = row.tool {
                     if let target = tool.target, !target.isEmpty {
-                        block("Args", text: target)
+                        block(LoomCopy.toolArguments, text: target)
                     }
                     if let diff = tool.diff, !diff.isEmpty {
-                        block("Changes", text: diff)
+                        block("文件变更", text: diff)
                     }
                     if tool.status != .running {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Result")
+                            Text(LoomCopy.toolResult)
                                 .font(.system(size: Theme.textXs))
                                 .foregroundStyle(Theme.muted)
                             if let error = tool.errorMessage, !error.isEmpty {
@@ -883,18 +938,15 @@ private struct TraceRowDetail: View {
                                     .font(.system(size: Theme.textXs))
                                     .foregroundStyle(Theme.errorText)
                             }
-                            pre(tool.fullOutput ?? tool.output ?? "(no output)")
+                            pre(tool.fullOutput ?? tool.output ?? "（无输出）")
                         }
-                    }
-                    if tool.callId != nil {
-                        MazeButton(
-                            title: "Locate in conversation",
-                            systemImage: "arrow.turn.down.right",
-                        ) { onLocateInChat(tool.callId) }
                     }
                 }
             case .user, .reasoning, .error, .notice:
                 pre(row.text)
+            }
+            if let location = row.conversationLocation {
+                MazeButton(title: "在会话中定位", systemImage: "arrow.turn.down.right") { onLocateInChat(location) }
             }
         }
         .padding(.horizontal, 10)

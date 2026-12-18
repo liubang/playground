@@ -139,9 +139,9 @@ final class TranscriptModelTests: XCTestCase {
         let thought = ContentPart.Reasoning(text: "thinking", redacted: nil, durationMs: 1000)
         let messages = [runMessage("work", [.reasoning(thought)]), runMessage("final", [.text("answer")])]
         let examples: [(Int64?, String)] = [
-            (nil, "执行过程"), (0, "执行过程"), (-1, "执行过程"), (420, "用时不到 1 秒"),
-            (11000, "用时 11 秒"), (60000, "用时 1 分 00 秒"), (126_000, "用时 2 分 06 秒"),
-            (3_726_000, "用时 1 小时 2 分 06 秒"),
+            (nil, "执行过程"), (0, "执行过程"), (-1, "执行过程"), (420, "执行过程 · 420 毫秒"),
+            (11000, "执行过程 · 11 秒"), (60000, "执行过程 · 1 分 00 秒"), (126_000, "执行过程 · 2 分 06 秒"),
+            (3_726_000, "执行过程 · 1 小时 2 分 06 秒"),
         ]
         for (elapsed, title) in examples {
             var closure = successClosure
@@ -191,7 +191,7 @@ final class TranscriptModelTests: XCTestCase {
         else { return XCTFail("missing detailed report") }
         XCTAssertEqual(reportRow.items, [.markdown(report)])
         XCTAssertEqual(reportRow.message, messages[2])
-        XCTAssertEqual(model.processSummaries["r"]?.issueLabel, "1 failed")
+        XCTAssertEqual(model.processSummaries["r"]?.issueLabel, "1 次失败")
         XCTAssertEqual(model.toolLocation(callId: "close", runId: "r")?.rowId, "report")
 
         let expanded = model.projectedRows(expandedRuns: ["r"]).filter { $0.id != "process-r" }
@@ -312,7 +312,7 @@ final class TranscriptModelTests: XCTestCase {
         let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
         XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["process-r", "final"])
         let summary = model.processSummaries["r"]
-        XCTAssertEqual(summary?.issueLabel, "4 failed · 1 cancelled")
+        XCTAssertEqual(summary?.issueLabel, "4 次失败 · 1 次取消")
         XCTAssertEqual(summary?.tools.map(\.status), [.failed, .failed, .failed, .cancelled, .failed, .success])
         XCTAssertEqual(summary?.firstIssue?.id, "bad")
         XCTAssertEqual(model.toolLocation(callId: "bad", runId: "r")?.processRunId, "r")
@@ -335,7 +335,7 @@ final class TranscriptModelTests: XCTestCase {
         ]
         let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
         XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["process-r", "final"])
-        XCTAssertEqual(model.processSummaries["r"]?.issueLabel, "1 failed")
+        XCTAssertEqual(model.processSummaries["r"]?.issueLabel, "1 次失败")
         XCTAssertEqual(model.processSummaries["r"]?.firstIssue?.id, "cmd")
     }
 
@@ -800,7 +800,7 @@ final class TranscriptModelTests: XCTestCase {
             let recovered = TranscriptModel.build(messages: failed, midTurn: false,
                                                   turnSummaries: [summary("r", ["x"])], turnClosures: [successClosure])
             XCTAssertEqual(recovered.projectedRows(expandedRuns: []).map(\.id), ["u", "process-r", "steer", "final", "tsm-r"])
-            XCTAssertEqual(recovered.processSummaries["r"]?.issueLabel, "1 failed")
+            XCTAssertEqual(recovered.processSummaries["r"]?.issueLabel, "1 次失败")
             XCTAssertEqual(recovered.rows.filter {
                 if case .turnSummary = $0 {
                     return true
@@ -1066,7 +1066,7 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertEqual(grouped.count, 1)
         XCTAssertEqual(group.id, "tool-group-c1")
         XCTAssertEqual(group.tools, [first, second])
-        XCTAssertEqual(group.verbs, ["read", "list"])
+        XCTAssertEqual(group.verbs, ["读取文件", "列出目录"])
         XCTAssertEqual(flatten(grouped), source)
         XCTAssertEqual(grouped, TranscriptModel.groupReadOnlyTools(source))
     }
@@ -1168,7 +1168,7 @@ final class TranscriptModelTests: XCTestCase {
         let second = readTool("c2", name: "search_text", durationMs: 750)
         let group = ToolGroupModel(tools: [first, second])
         XCTAssertEqual(group.combinedDurationMs, 1000)
-        XCTAssertEqual(group.verbs, ["search"])
+        XCTAssertEqual(group.verbs, ["搜索内容"])
         XCTAssertNil(ToolGroupModel(tools: [first, readTool("missing")]).combinedDurationMs)
         var overflowing = first
         overflowing.durationMs = Int64.max
@@ -1471,7 +1471,8 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertEqual(model.outputAttachments.map(\.name), ["stdout"])
         XCTAssertEqual(model.outputAttachments.first?.artifact.id, stdout.id)
         XCTAssertEqual(model.artifacts.map(\.id), [unrelated.id])
-        XCTAssertTrue(model.fullOutput?.contains("exit code: 0") == true)
+        XCTAssertEqual(model.output, "stdout:\nfirst\nsecond\n\n退出码：0")
+        XCTAssertEqual(model.fullOutput, "stdout:\nfirst\nsecond\n\nexit code: 0")
     }
 
     func testRunCmdLiveCompleteJSONMergesBothStreams() {
@@ -1488,7 +1489,8 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertTrue(model.artifacts.isEmpty)
         XCTAssertTrue(model.commandOutputFormatted)
         XCTAssertTrue(model.commandOutputTruncated)
-        XCTAssertTrue(model.output?.contains("warning") == true)
+        XCTAssertEqual(model.output, "stdout（预览已截断）:\nok\n\nstderr:\nwarning")
+        XCTAssertEqual(model.fullOutput, "stdout (preview truncated):\nok\n\nstderr:\nwarning")
     }
 
     func testRunCmdLiveTruncatedJSONPreservesPreviewAndArtifact() {

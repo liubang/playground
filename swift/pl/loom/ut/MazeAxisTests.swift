@@ -402,26 +402,30 @@ final class MazeAxisTests: XCTestCase {
         }
     }
 
-    func testFormats() {
+    func testAxisTickFormatStaysCompact() {
         XCTAssertEqual(mazeFormatTick(34), "34s")
         XCTAssertEqual(mazeFormatTick(94), "1m34s")
         XCTAssertEqual(mazeFormatTick(120), "2m")
         XCTAssertEqual(mazeFormatTick(3660), "1h1m")
         XCTAssertEqual(mazeFormatTick(7200), "2h")
-
-        XCTAssertEqual(mazeFormatDur(0.34), "340ms")
-        XCTAssertEqual(mazeFormatDur(1.54), "1.5s")
-        XCTAssertEqual(mazeFormatDur(1.56), "1.6s")
-        XCTAssertEqual(mazeFormatDur(12), "12s")
-        XCTAssertEqual(mazeFormatDur(94), "1m34s")
-        XCTAssertEqual(mazeFormatDur(3600), "1h")
-        XCTAssertEqual(mazeFormatDur(7500), "2h5m")
-        // Rounding boundary regressions (never emit 1000ms, 1m60s, or 1h60m).
-        XCTAssertEqual(mazeFormatDur(0.9996), "1s")
         XCTAssertEqual(mazeFormatTick(119.6), "2m")
-        XCTAssertEqual(mazeFormatDur(119.6), "2m")
         XCTAssertEqual(mazeFormatTick(7190), "2h")
-        XCTAssertEqual(mazeFormatDur(7190), "2h")
+    }
+
+    func testElapsedTimeUsesChineseUnitsAndCarriesRoundedBoundaries() {
+        XCTAssertEqual(formatElapsedTime(0.34), "340 毫秒")
+        XCTAssertEqual(formatDuration(340), "340 毫秒")
+        XCTAssertEqual(formatElapsedTime(0.9996), "1 秒")
+        XCTAssertEqual(formatElapsedTime(1.54), "1.5 秒")
+        XCTAssertEqual(formatElapsedTime(1.56), "1.6 秒")
+        XCTAssertEqual(formatElapsedTime(12), "12 秒")
+        XCTAssertEqual(formatElapsedTime(59.97), "1 分 00 秒")
+        XCTAssertEqual(formatElapsedTime(94), "1 分 34 秒")
+        XCTAssertEqual(formatElapsedTime(119.6), "2 分 00 秒")
+        XCTAssertEqual(formatElapsedTime(3599.6), "1 小时 0 分 00 秒")
+        XCTAssertEqual(formatElapsedTime(7500), "2 小时 5 分 00 秒")
+        XCTAssertEqual(formatElapsedTime(-1), "—")
+        XCTAssertEqual(formatElapsedTime(.infinity), "—")
     }
 
     /// Regression test: unfolded gaps (<= 20s) must map continuously and

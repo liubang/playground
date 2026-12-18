@@ -110,7 +110,7 @@ struct ComposerTextView: NSViewRepresentable {
         scrollView.scrollerStyle = .overlay
         // The SwiftUI accessibility modifiers land on the scroll view;
         // VoiceOver's text area is the text view.
-        textView.setAccessibilityLabel("Message")
+        textView.setAccessibilityLabel(LoomCopy.messageInput)
         textView.setAccessibilityPlaceholderValue(placeholder)
         return scrollView
     }

@@ -52,7 +52,7 @@ struct LoomApp: App {
         .defaultSize(width: 1200, height: 780)
         .commands {
             CommandGroup(after: .newItem) {
-                Button("New Session") {
+                Button(LoomCopy.newSession) {
                     NotificationCenter.default.post(name: .loomNewSession, object: nil)
                 }
                 .keyboardShortcut("n", modifiers: .command)
@@ -61,7 +61,7 @@ struct LoomApp: App {
             // The stock Settings… entry (⌘,) — opens the same config
             // sheet as the sidebar gear.
             CommandGroup(replacing: .appSettings) {
-                Button("Settings…") {
+                Button("设置…") {
                     NotificationCenter.default.post(name: .loomOpenSettings, object: nil)
                 }
                 .keyboardShortcut(",", modifiers: .command)
@@ -71,27 +71,27 @@ struct LoomApp: App {
             // idiom) plus keyboard session switching (⌘[ / ⌘]) — the
             // sidebar list itself has no focus/arrow-key navigation.
             CommandGroup(after: .sidebar) {
-                Button(sidebarCollapsed ? "Show Sidebar" : "Hide Sidebar") {
+                Button(sidebarCollapsed ? "显示侧栏" : "隐藏侧栏") {
                     sidebarCollapsed.toggle()
                 }
                 .keyboardShortcut("s", modifiers: [.control, .command])
                 .disabled(appState.sessionList == nil)
                 // Right workspace explorer (Xcode's ⌥⌘0 inspector idiom).
-                Button(explorerCollapsed ? "Show Workspace Panel" : "Hide Workspace Panel") {
+                Button(explorerCollapsed ? "显示工作区面板" : "隐藏工作区面板") {
                     explorerCollapsed.toggle()
                 }
                 .keyboardShortcut("0", modifiers: [.option, .command])
                 .disabled(appState.sessionList == nil)
-                Button(theme == "dark" ? "Switch to Light Appearance" : "Switch to Dark Appearance") {
+                Button(LoomCopy.appearanceAction(isLight: theme == "light")) {
                     theme = theme == "dark" ? "light" : "dark"
                 }
                 Divider()
-                Button("Previous Session") {
+                Button("上一个会话") {
                     NotificationCenter.default.post(name: .loomPrevSession, object: nil)
                 }
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(appState.sessionList == nil)
-                Button("Next Session") {
+                Button("下一个会话") {
                     NotificationCenter.default.post(name: .loomNextSession, object: nil)
                 }
                 .keyboardShortcut("]", modifiers: .command)

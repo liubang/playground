@@ -44,9 +44,9 @@ final class ServerManager {
         var errorDescription: String? {
             switch self {
             case .bundledCLIMissing:
-                "The bundled loom CLI is missing from this app bundle — start `loom serve` manually and connect below."
+                "应用缺少随附的 loom 命令行程序。请手动启动 loom serve，再在下方连接。"
             case let .startFailed(status):
-                "The bundled loom serve exited before becoming ready (status \(status)). Another loom process may hold the data dir — stop it, or connect manually. Logs: ~/Library/Logs/Loom/server.log"
+                "loom serve 在启动完成前退出（退出状态：\(status)）。数据目录可能已被另一个 Loom 进程占用，请停止该进程后重试，或手动连接。\n日志：~/Library/Logs/Loom/server.log"
             }
         }
     }

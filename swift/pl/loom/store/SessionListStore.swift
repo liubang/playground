@@ -139,7 +139,7 @@ final class SessionListStore {
         case repeatedCursor
 
         var errorDescription: String? {
-            "Session pagination returned a repeated cursor"
+            "会话列表返回了重复的分页游标，无法继续加载。"
         }
     }
 

@@ -116,7 +116,7 @@ struct MessageRow: View {
                         ArtifactBlockView(artifact: artifact, loader: artifactLoader)
                     } else {
                         Label(
-                            "Artifact \(artifact.id) (\(formatTokenCount(artifact.size))B)",
+                            "附件 \(artifact.id)（\(formatTokenCount(artifact.size)) B）",
                             systemImage: "paperclip",
                         )
                         .font(.system(size: Theme.textXs))
@@ -126,7 +126,7 @@ struct MessageRow: View {
             }
 
             if message.status == .interrupted, !hidesInterruptedStatus {
-                Label("Response interrupted", systemImage: "exclamationmark.circle")
+                Label(LoomCopy.responseInterrupted, systemImage: "exclamationmark.circle")
                     .font(.system(size: Theme.textSm))
                     .foregroundStyle(Theme.muted)
             }
@@ -209,7 +209,7 @@ struct DeliveryRow: View {
         if let artifactLoader {
             ArtifactBlockView(artifact: artifact, loader: artifactLoader)
         } else {
-            Label("Artifact \(artifact.id) (\(formatTokenCount(artifact.size))B)", systemImage: "paperclip")
+            Label("附件 \(artifact.id)（\(formatTokenCount(artifact.size)) B）", systemImage: "paperclip")
                 .font(.system(size: Theme.textXs))
                 .foregroundStyle(Theme.muted)
         }
@@ -223,12 +223,12 @@ struct DeliveryRow: View {
             Button {
                 onShowProcess(tool.callId)
             } label: {
-                Label("Review changes\(tool.target.map { " · \($0)" } ?? "")", systemImage: "square.and.pencil")
+                Label("查看改动\(tool.target.map { " · \($0)" } ?? "")", systemImage: "square.and.pencil")
                     .font(.system(size: Theme.textXs))
                     .foregroundStyle(Theme.muted)
             }
             .buttonStyle(.plain)
-            .help("View the original tool and changes in processing details")
+            .help("在执行过程中查看工具调用及其改动")
         }
     }
 }
@@ -246,7 +246,7 @@ private struct ToolDeliveryMedia: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("From \(tool.name)\(tool.target.map { " · \($0)" } ?? "")")
+            Text("来源：\(tool.name)\(tool.target.map { " · \($0)" } ?? "")")
                 .font(.system(size: Theme.textXs))
                 .foregroundStyle(Theme.muted)
                 .lineLimit(1)
@@ -258,7 +258,7 @@ private struct ToolDeliveryMedia: View {
                 if let artifactLoader {
                     ArtifactBlockView(artifact: artifact, loader: artifactLoader)
                 } else {
-                    Label("Artifact \(artifact.id) (\(formatTokenCount(artifact.size))B)", systemImage: "paperclip")
+                    Label("附件 \(artifact.id)（\(formatTokenCount(artifact.size)) B）", systemImage: "paperclip")
                         .font(.system(size: Theme.textXs))
                         .foregroundStyle(Theme.muted)
                 }
@@ -311,8 +311,8 @@ struct MessageActionsView: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .help("Copy this message")
-        .accessibilityLabel("Copy this message")
+        .help(copied ? LoomCopy.copied : "复制消息")
+        .accessibilityLabel(copied ? LoomCopy.copied : "复制消息")
     }
 
     @ViewBuilder private var timeTip: some View {
@@ -388,6 +388,7 @@ struct ReasoningBlock: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
 
             if expanded {
                 let reasoningText = Text(text)
@@ -417,12 +418,12 @@ struct ReasoningBlock: View {
 
     private var head: String {
         if active {
-            return "Model reasoning…"
+            return LoomCopy.reasoningInProgress
         }
         if let durationMs {
-            return "Model reasoning · \(formatDuration(durationMs))"
+            return "\(LoomCopy.reasoning) · \(formatDuration(durationMs))"
         }
-        return "Model reasoning"
+        return LoomCopy.reasoning
     }
 }
 
@@ -441,12 +442,12 @@ struct ToolGroupView: View {
                 HStack(spacing: 8) {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: Theme.textXs))
-                    Text("\(group.tools.count) tools · \(group.verbs.joined(separator: " · "))")
+                    Text("\(LoomCopy.toolCallCount(group.tools.count)) · \(group.verbs.joined(separator: " · "))")
                         .font(.system(size: Theme.textSm))
                         .foregroundStyle(Theme.fg)
                     Spacer(minLength: 4)
                     if let duration = group.combinedDurationMs {
-                        Text("Combined tool time · \(formatDuration(duration))")
+                        Text("累计用时 · \(formatDuration(duration))")
                             .font(.system(size: Theme.textXs))
                     }
                 }
@@ -455,9 +456,9 @@ struct ToolGroupView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(group.tools.count) successful read-only tools: \(group.verbs.joined(separator: ", "))")
-            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-            .accessibilityHint("Toggle tool details")
+            .accessibilityLabel("已完成 \(group.tools.count) 次只读工具调用：\(group.verbs.joined(separator: "、"))")
+            .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
+            .accessibilityHint(expanded ? "收起工具详情" : "展开工具详情")
             if expanded {
                 ForEach(Array(group.tools.enumerated()), id: \.offset) { index, tool in
                     ToolBlock(model: tool, artifactLoader: artifactLoader)
@@ -573,14 +574,14 @@ struct ToolBlock: View {
                     HStack(spacing: 6) {
                         Image(systemName: reviewExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9, weight: .medium))
-                        Text(model.approvals.results.count > 1 ? "Approval results" :
-                            (first.decision == "allow" ? "Approval allowed" : "Approval denied"))
+                        Text(model.approvals.results.count > 1 ? "审批结果" :
+                            (first.decision == "allow" ? LoomCopy.approvalAllowed : LoomCopy.approvalDenied))
                     }
                     .foregroundStyle(first.decision == "deny" ? Theme.warningText : Theme.muted)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityValue(reviewExpanded ? "Expanded" : "Collapsed")
+                .accessibilityValue(reviewExpanded ? LoomCopy.expanded : LoomCopy.collapsed)
                 if reviewExpanded {
                     ForEach(model.approvals.results) { result in
                         ToolApprovalReceipt(result: result)
@@ -605,6 +606,7 @@ struct ToolBlock: View {
                 .font(.system(size: Theme.textSm, weight: .medium))
                 .foregroundStyle(Theme.fg)
                 .fixedSize()
+                .help(model.name)
 
             if let target = model.target, !target.isEmpty {
                 Text(target)
@@ -619,7 +621,7 @@ struct ToolBlock: View {
             if model.approvals.pending.isEmpty || approvalActions == nil {
                 statusView.fixedSize()
             } else {
-                Text("Awaiting approval")
+                Text(LoomCopy.awaitingApproval)
                     .foregroundStyle(Theme.warningText)
                     .fixedSize()
             }
@@ -641,15 +643,15 @@ struct ToolBlock: View {
     @ViewBuilder private var statusView: some View {
         switch model.displayStatus {
         case .pending:
-            Text("Pending").foregroundStyle(Theme.muted)
+            Text("待执行").foregroundStyle(Theme.muted)
         case .awaitingResult:
-            Text("Awaiting result").foregroundStyle(Theme.muted)
+            Text("等待结果").foregroundStyle(Theme.muted)
         case .unknown:
-            Label("Result unknown", systemImage: "questionmark.circle").foregroundStyle(Theme.warningText)
+            Label("结果未知", systemImage: "questionmark.circle").foregroundStyle(Theme.warningText)
         case .running:
             HStack(spacing: 4) {
                 PulsingDot(color: Theme.success, period: 1.2)
-                Text("Running")
+                Text(LoomCopy.running)
             }
             .font(.system(size: Theme.textSm, weight: .semibold))
             .foregroundStyle(Theme.successText)
@@ -657,18 +659,19 @@ struct ToolBlock: View {
             Image(systemName: "checkmark")
                 .font(.system(size: Theme.textXs, weight: .semibold))
                 .foregroundStyle(Theme.successText)
-                .help("Succeeded")
+                .help("执行成功")
+                .accessibilityLabel("执行成功")
         case .failed:
             HStack(spacing: 4) {
                 Image(systemName: "xmark")
-                Text("Failed")
+                Text("失败")
             }
             .font(.system(size: Theme.textSm, weight: .semibold))
             .foregroundStyle(Theme.errorText)
         case .cancelled:
             HStack(spacing: 4) {
                 Image(systemName: "nosign")
-                Text("Cancelled")
+                Text("已取消")
             }
             .font(.system(size: Theme.textSm, weight: .semibold))
             .foregroundStyle(Theme.muted)
@@ -687,8 +690,8 @@ struct ToolBlock: View {
                         Image(systemName: outputExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9))
                         Text(model.commandOutputFormatted
-                            ? "Output · preview\(model.commandOutputTruncated ? " · truncated" : "")"
-                            : "Output · \(output.count) chars\(output.hasSuffix("\n…") ? " · truncated" : "")")
+                            ? "输出预览\(model.commandOutputTruncated ? " · 已截断" : "")"
+                            : "输出 · \(output.count) 个字符\(output.hasSuffix("\n…") ? " · 已截断" : "")")
                             .font(.system(size: Theme.textSm))
                         Spacer()
                     }
@@ -696,9 +699,10 @@ struct ToolBlock: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityValue(outputExpanded ? LoomCopy.expanded : LoomCopy.collapsed)
 
                 Button(action: copyOutput) {
-                    Text(copied ? "✓ Copied" : (model.commandOutputFormatted ? "Copy preview" : "Copy"))
+                    Text(copied ? LoomCopy.copied : (model.commandOutputFormatted ? "复制预览" : LoomCopy.copy))
                         .font(.system(size: Theme.textXs))
                         .foregroundStyle(copied ? Theme.successText : Theme.muted)
                         .padding(.horizontal, 10)
@@ -710,7 +714,7 @@ struct ToolBlock: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help(model.commandOutputFormatted ? "Copy command preview; use the attachment to copy the original stream" : "Copy full output")
+                .help(model.commandOutputFormatted ? "复制命令输出预览；完整输出可在附件中复制" : "复制完整输出")
             }
 
             if outputExpanded {
@@ -775,13 +779,13 @@ private struct RunCmdAttachmentView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        Text("\(name) · full output · \(artifact.size.map(String.init) ?? "?")B")
+                        Text("\(name) · 完整输出 · \(artifact.size.map(String.init) ?? "?") B")
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 Spacer()
-                Button(copied ? "Copied" : "Copy full") {
+                Button(copied ? LoomCopy.copied : "复制完整输出") {
                     load { bytes in
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(String(decoding: bytes, as: UTF8.self), forType: .string)
@@ -793,7 +797,7 @@ private struct RunCmdAttachmentView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                Button("Download") {
+                Button("下载") {
                     load { bytes in
                         let panel = NSSavePanel()
                         panel.nameFieldStringValue = "\(name).txt"
@@ -807,7 +811,7 @@ private struct RunCmdAttachmentView: View {
             .font(.system(size: Theme.textXs))
             .foregroundStyle(Theme.muted)
             if failed {
-                Text("Output attachment failed to load").foregroundStyle(Theme.warningText)
+                Text("无法加载输出附件").foregroundStyle(Theme.warningText)
             }
             if expanded, let data {
                 let attachmentText = Text(String(decoding: data, as: UTF8.self).prefix(8000))
@@ -873,33 +877,34 @@ enum ToolMeta {
         }
     }
 
+    /// Display-only action; the protocol name remains available as a tooltip.
     static func verb(for toolName: String) -> String {
         if toolName.hasPrefix("mcp__") {
             let stripped = String(toolName.dropFirst(5))
             return stripped.isEmpty ? "mcp" : stripped
         }
         switch toolName {
-        case "read_file": return "read"
-        case "list_dir": return "list"
-        case "glob": return "glob"
-        case "grep", "search", "search_text": return "search"
-        case "edit": return "edit"
-        case "write": return "write"
-        case "run_cmd": return "run"
-        case "exec_session": return "exec"
-        case "write_stdin": return "stdin"
-        case "delegate_task": return "delegate"
-        case "update_plan": return "plan"
-        case "update_goal": return "goal"
-        case "view_image": return "view image"
-        case "present_image": return "image"
-        case "generate_image": return "generate image"
-        case "web_fetch": return "fetch"
-        case "web_search": return "web search"
-        case "kb_search": return "kb search"
-        case "kb_read": return "kb read"
-        case "read_skill": return "skill"
-        default: return toolName.isEmpty ? "tool" : toolName
+        case "read_file": return "读取文件"
+        case "list_dir": return "列出目录"
+        case "glob": return "匹配文件"
+        case "grep", "search", "search_text": return "搜索内容"
+        case "edit": return "编辑文件"
+        case "write": return "写入文件"
+        case "run_cmd": return "运行命令"
+        case "exec_session": return "执行命令"
+        case "write_stdin": return "写入标准输入"
+        case "delegate_task": return "委派任务"
+        case "update_plan": return "更新计划"
+        case "update_goal": return "更新目标"
+        case "view_image": return "查看图片"
+        case "present_image": return "展示图片"
+        case "generate_image": return "生成图片"
+        case "web_fetch": return "获取网页"
+        case "web_search": return "搜索网页"
+        case "kb_search": return "搜索知识库"
+        case "kb_read": return "读取知识库"
+        case "read_skill": return "读取技能"
+        default: return toolName.isEmpty ? "工具" : toolName
         }
     }
 }
@@ -961,7 +966,7 @@ struct ArtifactBlockView: View {
 
     @ViewBuilder private var imageContent: some View {
         if failed || (entry != nil && decodedImage == nil) {
-            ArtifactNotice(text: "Image failed to load")
+            ArtifactNotice(text: "无法加载图片")
         } else if let image = decodedImage {
             Button {
                 NotificationCenter.default.post(name: .loomZoomImage, object: image)
@@ -977,7 +982,8 @@ struct ArtifactBlockView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help("Click to enlarge")
+            .help("点击放大图片")
+            .accessibilityLabel("放大图片")
         } else {
             // Loading: an empty block, like the WebUI's placeholder.
             RoundedRectangle(cornerRadius: Theme.radiusMd)
@@ -1001,12 +1007,12 @@ struct ArtifactBlockView: View {
                         .foregroundStyle(Theme.muted)
                         .frame(width: 12)
                 }
-                Text("\(isText ? "output attachment" : "attachment") · \(mediaType.isEmpty ? "binary" : mediaType) · \(Self.formatBytes(artifact.size ?? Int64(entry?.data.count ?? 0)))")
+                Text("\(isText ? "输出附件" : "附件") · \(mediaType.isEmpty ? "二进制" : mediaType) · \(Self.formatBytes(artifact.size ?? Int64(entry?.data.count ?? 0)))")
                     .font(.system(size: Theme.textSm))
                     .foregroundStyle(Theme.fg)
                 Spacer()
                 if let data = entry?.data {
-                    Button("Download") { save(data: data) }
+                    Button("下载") { save(data: data) }
                         .font(.system(size: Theme.textXs))
                         .buttonStyle(.plain)
                         .foregroundStyle(Theme.primary)
@@ -1022,7 +1028,7 @@ struct ArtifactBlockView: View {
             }
 
             if failed {
-                ArtifactNotice(text: "Attachment failed to load")
+                ArtifactNotice(text: "无法加载附件")
             } else if isText, expanded, let data = entry?.data {
                 Text(String(decoding: data, as: UTF8.self).prefix(8000))
                     .font(Theme.monoSm)
@@ -1210,8 +1216,8 @@ struct ImageLightboxView: View {
                             .padding(8)
                             .contentShape(Rectangle())
                     }
-                    .help("Copy image (⌘C)")
-                    .accessibilityLabel("Copy image")
+                    .help("复制图片（⌘C）")
+                    .accessibilityLabel(copied ? LoomCopy.copied : "复制图片")
 
                     Button(action: close) {
                         Image(systemName: "xmark")
@@ -1219,8 +1225,8 @@ struct ImageLightboxView: View {
                             .padding(8)
                             .contentShape(Rectangle())
                     }
-                    .help("Close (Esc)")
-                    .accessibilityLabel("Close image preview")
+                    .help("关闭图片预览（Esc）")
+                    .accessibilityLabel("关闭图片预览")
                 }
                 .font(.system(size: Theme.textMd))
                 .buttonStyle(.plain)
@@ -1284,9 +1290,10 @@ struct InlineImageView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help("Click to enlarge")
+            .help("点击放大图片")
+            .accessibilityLabel("放大图片")
         } else {
-            Label("Image attachment", systemImage: "photo")
+            Label("图片附件", systemImage: "photo")
                 .font(.system(size: Theme.textXs))
                 .foregroundStyle(Theme.muted)
         }
@@ -1348,12 +1355,12 @@ struct DiffView: View {
                 Image(systemName: expanded ? "chevron.down" : "chevron.right")
                     .font(.system(size: 9))
             }
-            Text(parsed.file.isEmpty ? "diff" : parsed.file)
+            Text(parsed.file.isEmpty ? "文件差异" : parsed.file)
                 .lineLimit(1)
                 .truncationMode(.middle)
             if collapsible {
                 Spacer(minLength: 8)
-                Text("\(parsed.lines.count) lines · +\(parsed.adds) −\(parsed.dels)")
+                Text("\(parsed.lines.count) 行 · +\(parsed.adds) −\(parsed.dels)")
                     .fixedSize()
             }
         }
@@ -1498,8 +1505,8 @@ struct TurnSummaryView: View {
     /// Per-run review stats loader (SessionStore.runStats); nil →
     /// static rows, no chevron (share-view parity).
     var statsLoader: ((_ runId: String, _ forceRefresh: Bool) async -> [RunFileStat]?)?
-    /// Revert action (SessionStore.revertRun) → (note, warn).
-    var reverter: ((_ runId: String) async -> (note: String, warn: Bool))?
+    /// Revert action (SessionStore.revertRun).
+    var reverter: ((_ runId: String) async throws -> RevertOutcome)?
 
     @State private var open = false
     @State private var openFiles: Set<String> = []
@@ -1508,8 +1515,7 @@ struct TurnSummaryView: View {
     @State private var stats: [RunFileStat]?
     @State private var statsReady = false
     @State private var reverting = false
-    @State private var revertNote: String?
-    @State private var revertWarn = false
+    @State private var revertFeedback: RevertFeedback?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var changes: [TurnFileChange] {
@@ -1531,10 +1537,42 @@ struct TurnSummaryView: View {
         runId != nil && reverter != nil
     }
 
-    /// SessionStore.revertRun prefixes only request failures this way;
-    /// warn also covers successful reverts with conflicts or skipped files.
-    private var revertFailed: Bool {
-        revertNote?.hasPrefix("Revert failed:") == true
+    private enum RevertFeedback {
+        case completed(RevertOutcome)
+        case failed(String)
+
+        var isFailure: Bool {
+            if case .failed = self {
+                return true
+            }
+            return false
+        }
+
+        var warning: Bool {
+            switch self {
+            case let .completed(outcome):
+                (outcome.conflicts?.isEmpty == false) || (outcome.skipped?.isEmpty == false)
+            case .failed:
+                true
+            }
+        }
+
+        var text: String {
+            switch self {
+            case let .failed(details):
+                return "无法撤销本轮改动：\(details)"
+            case let .completed(outcome):
+                let restored = (outcome.restored ?? []).count + (outcome.deleted ?? []).count
+                var parts = ["已撤销 \(restored) 个文件的改动"]
+                if let conflicts = outcome.conflicts, !conflicts.isEmpty {
+                    parts.append("覆盖了 \(conflicts.count) 个文件在本轮之后的修改")
+                }
+                if let skipped = outcome.skipped, !skipped.isEmpty {
+                    parts.append("\(skipped.count) 个文件没有改动前的记录，已保留原样")
+                }
+                return parts.joined(separator: "；")
+            }
+        }
     }
 
     private var statByPath: [String: RunFileStat] {
@@ -1620,7 +1658,7 @@ struct TurnSummaryView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityValue(open ? "Expanded" : "Collapsed")
+        .accessibilityValue(open ? LoomCopy.expanded : LoomCopy.collapsed)
         .help("查看本轮写入工具改动的文件")
     }
 
@@ -1673,19 +1711,18 @@ struct TurnSummaryView: View {
 
     @ViewBuilder
     private var foot: some View {
-        if let revertNote {
-            // A successful result replaces the footer; failed requests
-            // retain the action so the user can retry.
-            Label(revertNote, systemImage: revertWarn ? "exclamationmark.triangle" : "checkmark")
+        if let revertFeedback {
+            Label(revertFeedback.text, systemImage: revertFeedback.warning ? "exclamationmark.triangle" : "checkmark")
                 .font(.system(size: Theme.textSm))
-                .foregroundStyle(revertWarn ? Theme.warningText : Theme.successText)
+                .foregroundStyle(revertFeedback.warning ? Theme.warningText : Theme.successText)
         }
-        if revertNote == nil || revertFailed {
+        // A failed request retains the action so the user can retry.
+        if revertFeedback == nil || revertFeedback?.isFailure == true {
             HStack(alignment: .top, spacing: 12) {
                 if canRevert {
                     revertButton
                 }
-                if revertNote == nil {
+                if revertFeedback == nil {
                     // .tsm-footnote — one notch brighter than muted: this
                     // note carries a real limitation (run_cmd edits aren't
                     // revertable), it must stay readable at 11px.
@@ -1703,13 +1740,13 @@ struct TurnSummaryView: View {
     }
 
     private var footnote: String {
-        var text = "仅统计 loom 写入工具的改动；run_cmd 内写出的文件（如 sed）不计入。"
+        var text = "仅统计 Loom 写入工具的改动；通过 run_cmd 执行 sed 等命令写入的文件不计入。"
         if !statsReady, statsLoader != nil {
-            text += " 正在读取工作区 diff…"
+            text += "正在加载工作区文件差异…"
         } else {
             text += expandable
-                ? " 点击文件行可展开对应的工作区 diff。"
-                : " 本轮改动无法展开内联 diff。"
+                ? "点击文件可展开差异。"
+                : "本轮改动无法展开查看差异。"
         }
         return text
     }
@@ -1717,7 +1754,7 @@ struct TurnSummaryView: View {
     /// .tsm-btn.danger: bg2 chip with hover feedback owned by a dedicated View.
     private var revertButton: some View {
         TurnSummaryRevertButton(reverting: reverting, action: confirmRevert)
-            .help("将本轮写入的文件恢复到改动前的内容（本轮之后的外部修改会被覆盖并报告）")
+            .help("将本轮写入的文件恢复到改动前的状态")
     }
 
     /// The WebUI confirms each externally-modified file one by one;
@@ -1727,18 +1764,18 @@ struct TurnSummaryView: View {
         guard !reverting, let runId, let reverter else { return }
         ConfirmCenter.shared.ask(ConfirmRequest(
             title: "撤销本轮改动",
-            message: "将本轮写入的文件恢复到改动前的内容。本轮之后产生的外部修改将被覆盖并报告。",
+            message: "将本轮写入的文件恢复到改动前的内容。本轮之后的外部修改会被覆盖，并在结果中提示。",
             confirmTitle: "撤销",
             cancelTitle: "取消",
             action: {
                 reverting = true
                 Task {
-                    let result = await reverter(runId)
-                    reverting = false
-                    revertNote = result.note
-                    revertWarn = result.warn
-                    if !revertFailed {
+                    defer { reverting = false }
+                    do {
+                        revertFeedback = try await .completed(reverter(runId))
                         await loadStats(forceRefresh: true)
+                    } catch {
+                        revertFeedback = .failed(error.localizedDescription)
                     }
                 }
             },
@@ -1921,14 +1958,14 @@ private struct TurnSummaryFileRow: View {
         } else if let diff = stat?.diff, !diff.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 if stat?.diffTruncated == true {
-                    note("diff 已截断，统计仅覆盖文件开头部分")
+                    note("差异已截断，统计仅覆盖文件开头部分")
                 }
                 TurnSummaryInlineDiff(path: change.path, diffText: diff)
             }
         } else if stat != nil {
             note("当前内容与改动前一致（改动可能已被后续操作还原）")
         } else {
-            note("本轮没有该文件的修改记录，无法展示 diff")
+            note("本轮没有该文件的修改记录，无法查看差异")
         }
     }
 
@@ -1980,7 +2017,7 @@ private struct TurnSummaryInlineDiff: View {
                     row(line)
                 }
                 if lines.count > shown.count {
-                    Text("⋯ \(lines.count - shown.count) more lines folded")
+                    Text("另有 \(lines.count - shown.count) 行未显示")
                         .foregroundStyle(Theme.muted)
                         .font(.system(size: Theme.textXs))
                         .padding(.horizontal, 12)

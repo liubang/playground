@@ -326,7 +326,12 @@ enum LiveTurnActivity: Equatable {
     case executing(Execution, additional: Int)
 }
 
-// MARK: - Question receipt
+// MARK: - Question answers
+
+struct QuestionAnswerDraft: Equatable {
+    var selected: Set<String> = []
+    var customText = ""
+}
 
 struct QuestionReceipt: Equatable, Identifiable, Sendable {
     let id: String
@@ -549,6 +554,9 @@ final class SessionStore {
         Set(approvalSubmissions.keys)
     }
 
+    private(set) var questionDrafts: [String: QuestionAnswerDraft] = [:]
+    private(set) var questionAnswerErrors: [String: String] = [:]
+    private var questionSubmissions: [String: UUID] = [:]
     private var localAnswerSummaries: [String: String] = [:]
     private(set) var plan: PlanPayload?
     /// Distinguishes a newly created plan from a previous one with identical goals.
@@ -802,6 +810,7 @@ final class SessionStore {
         deltaBuffer.removeAll()
         onTurnActivity = nil
         onFileActivity = nil
+        clearPendingQuestions()
     }
 
     // MARK: Commands
@@ -876,8 +885,8 @@ final class SessionStore {
                 if !rejected {
                     uncertainPrompt = (trimmed, key)
                 }
-                let summary = rejected ? "Message not sent. Your draft was restored."
-                    : "Delivery not confirmed. Your draft was restored."
+                let summary = rejected ? "消息未发送，已恢复草稿。"
+                    : "未能确认消息是否发送成功，已恢复草稿。"
                 lastError = "\(summary)\n\(error.localizedDescription)"
                 let draft = composerDraft
                 composerDraft = draft.isEmpty ? text : text + "\n" + draft
@@ -898,7 +907,7 @@ final class SessionStore {
     func stopTurn(expectedTurnId: String?, clearQueue: Bool) async {
         guard !stopped, !readOnly, !requestingStop, connection != .drained else { return }
         guard expectedTurnId == turnId else {
-            addNotice("The turn changed. No stop or queue clear was sent.")
+            addNotice("当前轮次已变化，未发送停止或清空队列的请求。")
             return
         }
         if clearQueue {
@@ -921,22 +930,18 @@ final class SessionStore {
             let cleared = result.clearedIds ?? []
             acknowledgeRemoval(cleared)
             if clearQueue {
-                switch cleared.count {
-                case 0: addNotice("No queued messages remained to clear.")
-                case 1: addNotice("Cleared 1 queued message.")
-                default: addNotice("Cleared \(cleared.count) queued messages.")
-                }
+                addNotice(cleared.isEmpty ? "没有待发送消息可清除。" : "已清除 \(cleared.count) 条待发送消息。")
             } else if !pendingPrompts.isEmpty {
-                addNotice("Queued messages were kept and can start another turn.")
+                addNotice("已保留待发送消息，消息可能会开启新一轮会话。")
             }
             if connection != .live {
                 await refresh()
             }
         } catch LoomAPIError.http(_, "turn_changed", _) {
-            addNotice("The turn changed before the request arrived. No stop or queue clear was applied.")
+            addNotice("请求到达时轮次已变化，未停止执行或清空队列。")
             await refresh()
         } catch {
-            lastError = "Stop not confirmed.\n\(error.localizedDescription)"
+            lastError = "未能确认是否已停止执行。\n\(error.localizedDescription)"
             await refresh()
         }
     }
@@ -952,10 +957,10 @@ final class SessionStore {
             // It was claimed or removed elsewhere. Do not imply that this
             // client withdrew it or put a copy back into the composer.
             acknowledgeRemoval([prompt.id])
-            addNotice("This message is no longer queued. It may already have been sent.")
+            addNotice("这条消息已不在待发送队列中，可能已经发送。")
             await refresh()
         } catch {
-            lastError = "Withdrawal not confirmed.\n\(error.localizedDescription)"
+            lastError = "未能确认是否已撤回消息。\n\(error.localizedDescription)"
             await refresh()
         }
     }
@@ -972,7 +977,7 @@ final class SessionStore {
     func requestCompaction() async {
         do {
             try await api.requestCompaction(sessionId)
-            addNotice("Context compaction scheduled — it runs at the start of the next turn.")
+            addNotice("将于下一轮开始时压缩上下文。")
         } catch {
             lastError = error.localizedDescription
         }
@@ -1028,33 +1033,13 @@ final class SessionStore {
     /// Revert one turn's file mutations (WebUI revertRun): restores
     /// the recorded before-content, conflicts are overwritten and
     /// reported. Invalidates all run stats so cards refetch against
-    /// the current workspace. Returns the
-    /// note text + warn flag for the card's .tsm-note line.
-    func revertRun(runId: String) async -> (note: String, warn: Bool) {
-        do {
-            let outcome = try await api.revertRun(sessionId, runId: runId)
-            runStatsEpoch += 1
-            runStatsCache.removeAll()
-            runStatsRequests.removeAll()
-            let restored = (outcome.restored ?? []).count + (outcome.deleted ?? []).count
-            let conflicts = (outcome.conflicts ?? []).count
-            let skipped = (outcome.skipped ?? []).count
-            if conflicts > 0 {
-                return (
-                    "Reverted \(restored) file(s); \(conflicts) external change(s) made after the turn were overwritten",
-                    true,
-                )
-            }
-            if skipped > 0 {
-                return (
-                    "Reverted \(restored) file(s); \(skipped) had no recorded content and were left as-is",
-                    true,
-                )
-            }
-            return ("Reverted \(restored) file(s) to their pre-turn state", false)
-        } catch {
-            return ("Revert failed: \(error.localizedDescription)", true)
-        }
+    /// the current workspace.
+    func revertRun(runId: String) async throws -> RevertOutcome {
+        let outcome = try await api.revertRun(sessionId, runId: runId)
+        runStatsEpoch += 1
+        runStatsCache.removeAll()
+        runStatsRequests.removeAll()
+        return outcome
     }
 
     // MARK: Share link (WebUI shareSession)
@@ -1127,11 +1112,11 @@ final class SessionStore {
             guard generation == approvalModeGeneration else { return }
             approvalModeStatus = status
             if status.mode != mode {
-                lastError = "The server did not switch to the requested approval mode."
+                lastError = "服务器未切换到所选审批模式。"
             }
         } catch {
             guard generation == approvalModeGeneration else { return }
-            lastError = "Couldn’t change approval mode. \(error.localizedDescription)"
+            lastError = "无法切换审批模式：\(error.localizedDescription)"
             // Capabilities may have changed, or a failed response may have followed a committed write.
             invalidateApprovalMode()
         }
@@ -1193,35 +1178,54 @@ final class SessionStore {
         }
     }
 
+    func isAnsweringQuestion(_ question: PendingRequest.Question) -> Bool {
+        questionSubmissions[question.id] != nil
+    }
+
+    func setQuestionDraft(_ answer: QuestionAnswerDraft, for question: PendingRequest.Question) {
+        guard !stopped, !isAnsweringQuestion(question), pendingQuestions.contains(question) else { return }
+        questionDrafts[question.id] = answer
+    }
+
     func answerQuestion(
         _ question: PendingRequest.Question,
         selected: [String], customText: String?, skipped: Bool,
     ) async {
-        pendingQuestions.removeAll { $0.id == question.id }
-        // The question.answered echo writes the receipt; the event
-        // carries only the skip flag, so the answer's summary rides
-        // along locally.
-        if let summary = Self.answerSummary(selected: selected, customText: customText, skipped: skipped) {
-            localAnswerSummaries[question.id] = summary
-        }
+        guard !stopped, !readOnly, !isAnsweringQuestion(question), pendingQuestions.contains(question) else { return }
+        let id = question.id
+        let submission = UUID()
+        questionSubmissions[id] = submission
+        questionAnswerErrors.removeValue(forKey: id)
+        // Keep the visible card and its draft until the server resolves it.
+        // The echo only carries the skip flag, so retain the local summary.
+        localAnswerSummaries[id] = Self.answerSummary(selected: selected, customText: customText, skipped: skipped)
         do {
             try await api.answerQuestion(
-                sessionId, questionId: question.id,
+                sessionId, questionId: id,
                 selected: selected, customText: customText, skipped: skipped,
             )
         } catch {
-            localAnswerSummaries.removeValue(forKey: question.id)
-            lastError = error.localizedDescription
-            if isBusy, !pendingQuestions.contains(where: { $0.id == question.id }) {
-                pendingQuestions.append(question)
+            guard questionSubmissions[id] == submission else { return }
+            if case LoomAPIError.http(409, "binding_mismatch", _) = error {
+                // Another client may have resolved it. Reconcile before enabling Retry.
+                await refresh()
             }
-            await refresh()
+            guard questionSubmissions[id] == submission else { return }
+            questionSubmissions.removeValue(forKey: id)
+            localAnswerSummaries.removeValue(forKey: id)
+            questionAnswerErrors[id] = error.localizedDescription
         }
     }
 
-    /// The receipt's answer text ("Answered: A, B") — richer than the
-    /// bare "Question answered" notice a cross-client resolution can
-    /// offer, possible only because this client supplied the answer.
+    private func clearPendingQuestions() {
+        pendingQuestions = []
+        questionDrafts = [:]
+        questionAnswerErrors = [:]
+        questionSubmissions = [:]
+        localAnswerSummaries = [:]
+    }
+
+    /// A local receipt can show the answer because this client submitted it.
     private static func answerSummary(selected: [String], customText: String?, skipped: Bool) -> String? {
         guard !skipped else { return nil }
         var parts = selected
@@ -1229,7 +1233,7 @@ final class SessionStore {
             parts.append(custom)
         }
         guard !parts.isEmpty else { return nil }
-        var text = "Answered: " + parts.joined(separator: ", ")
+        var text = "已回答：" + parts.joined(separator: "、")
         if text.count > 120 {
             text = String(text.prefix(120)) + "…"
         }
@@ -1482,7 +1486,7 @@ final class SessionStore {
             turnFeedback = nil
         }
         readOnly = snap.delegated ?? false
-        readOnlyTitle = snap.parentSessionId.map { "parent: \($0)" } ?? ""
+        readOnlyTitle = snap.parentSessionId.map { "父会话：\($0)" } ?? ""
 
         approvalResults = snap.approvalResults ?? []
         let settledApprovals = Set(approvalResults.filter { $0.reviewer != .autoReview }.map(\.approvalId))
@@ -1511,6 +1515,11 @@ final class SessionStore {
             return pendingApprovals.contains { $0.hasSameBinding(as: next) }
         }
         pendingApprovals = approvals
+        let survivingQuestions = resetCursorOnSnapshot ? Set<String>() : Set(questions.filter { pendingQuestions.contains($0) }.map(\.id))
+        questionDrafts = questionDrafts.filter { survivingQuestions.contains($0.key) }
+        questionAnswerErrors = questionAnswerErrors.filter { survivingQuestions.contains($0.key) }
+        questionSubmissions = questionSubmissions.filter { survivingQuestions.contains($0.key) }
+        localAnswerSummaries = localAnswerSummaries.filter { survivingQuestions.contains($0.key) }
         pendingQuestions = questions
         applyingSnapshot = false
         rebuildTranscript()
@@ -1982,7 +1991,7 @@ final class SessionStore {
             questionReceipts = []
             pendingApprovals = []
             approvalSubmissions = [:]
-            localAnswerSummaries = [:]
+            clearPendingQuestions()
             if let prompt = payload?.prompt, !prompt.isEmpty {
                 messages.append(Message(
                     id: "local-\(event.sequence)", role: .user,
@@ -2148,6 +2157,9 @@ final class SessionStore {
         case .questionAnswered:
             if let payload = tryDecode(QuestionAnsweredPayload.self, from: event) {
                 pendingQuestions.removeAll { $0.id == payload.questionId }
+                questionDrafts.removeValue(forKey: payload.questionId)
+                questionAnswerErrors.removeValue(forKey: payload.questionId)
+                questionSubmissions.removeValue(forKey: payload.questionId)
                 // WebUI collapseQuestion: the card folds into a notice;
                 // a locally supplied answer's summary rides along.
                 let summary = localAnswerSummaries.removeValue(forKey: payload.questionId)
@@ -2190,7 +2202,7 @@ final class SessionStore {
                 if let after = payload.estTokensAfter {
                     occupancy = after
                 }
-                addNotice("Context compacted (\(formatTokens(payload.estTokensBefore)) → \(formatTokens(payload.estTokensAfter)))")
+                addNotice("上下文已压缩（\(formatTokens(payload.estTokensBefore)) → \(formatTokens(payload.estTokensAfter)) Token）")
             }
 
         case .budgetNotice:
@@ -2321,6 +2333,7 @@ final class SessionStore {
             activeRunId = nil
             pendingApprovals = []
             approvalSubmissions = [:]
+            clearPendingQuestions()
             state = .idle
             turnRefreshRequested = true
             reconcileNeeded = true
@@ -2338,6 +2351,7 @@ final class SessionStore {
             resetLiveActivity()
             pendingApprovals = []
             approvalSubmissions = [:]
+            clearPendingQuestions()
             state = .closed
 
         case .sessionTitled:

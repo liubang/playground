@@ -43,11 +43,11 @@ struct ProvidersTabView: View {
                 .id(defaultModelField.key)
             }
 
-            SettingsSection("模型 Provider（至少一个）") {
+            SettingsSection("模型提供方（至少一个）") {
                 ForEach(store.draft.providers) { card in
                     providerCard(card)
                 }
-                SettingsAddButton(title: "添加 Provider") { store.addProvider() }
+                SettingsAddButton(title: "添加模型提供方") { store.addProvider() }
                     .id("add-provider")
             }
         }
@@ -81,7 +81,7 @@ struct ProvidersTabView: View {
             ? "保存后生效；保存前重新加载可恢复。"
             : "将同时删除其 \(card.models.count) 个模型的配置；保存后生效，保存前重新加载可恢复。"
         ConfirmCenter.shared.ask(ConfirmRequest(
-            title: "删除 provider \"\(label)\"？",
+            title: "删除模型提供方「\(label)」？",
             message: message,
             confirmTitle: "删除",
             cancelTitle: "取消",
@@ -133,11 +133,11 @@ struct ProvidersTabView: View {
                 Image(systemName: "trash")
                     .font(.system(size: 11))
             }
-            .help("删除该 provider")
+            .help("删除此模型提供方")
         } content: {
             FieldRow(
                 spec: FieldSpec(
-                    "name", label: "名称", ph: "provider 名称（全局唯一，必填）", required: true,
+                    "name", label: "名称", ph: "提供方名称（全局唯一，必填）", required: true,
                 ),
                 value: card.fields["name"] ?? .text(""),
                 invalid: store.invalid == "\(card.id.uuidString):name",
@@ -590,7 +590,7 @@ struct SystemExtrasView: View {
                 }
                 if let dirs = env.dirs, !dirs.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("PATH 组装")
+                        Text("PATH 来源")
                             .font(.system(size: Theme.textSm, weight: .semibold))
                             .foregroundStyle(Theme.fg)
                         ForEach(dirs) { dir in
@@ -691,10 +691,10 @@ private func providerSummary(_ card: ProviderDraft) -> (name: String, meta: Stri
     let name = p["name"]?.stringValue
     let meta = [
         p["type"]?.stringValue ?? "openai",
-        p["base_url"]?.stringValue ?? "未配置 Base URL",
+        p["base_url"]?.stringValue ?? "未配置 API 基础地址",
         "\(card.models.count) 个模型",
     ].joined(separator: " · ")
-    return (name ?? "（未命名 provider）", meta, name != nil)
+    return (name ?? "（未命名的提供方）", meta, name != nil)
 }
 
 private func modelSummary(_ card: CardDraft) -> (name: String, meta: String, named: Bool) {
@@ -713,7 +713,7 @@ private func modelSummary(_ card: CardDraft) -> (name: String, meta: String, nam
     let name = m["name"]?.stringValue
     return (
         name ?? "（未命名模型）",
-        parts.isEmpty ? "跟随 provider / 全局默认" : parts.joined(separator: " · "),
+        parts.isEmpty ? "沿用提供方或全局默认设置" : parts.joined(separator: " · "),
         name != nil,
     )
 }

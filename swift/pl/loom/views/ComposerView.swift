@@ -67,8 +67,8 @@ struct ComposerView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Dismiss notices")
-                    .accessibilityLabel("Dismiss notices")
+                    .help("关闭提示")
+                    .accessibilityLabel("关闭提示")
                 }
                 .font(.system(size: Theme.textXs))
                 .foregroundStyle(Theme.muted)
@@ -114,10 +114,8 @@ struct ComposerView: View {
                 .padding(.horizontal, 15)
                 .padding(.vertical, 4)
                 .padding(.top, 6)
-                .accessibilityLabel("Message")
-                .accessibilityHint(store.isBusy
-                    ? "Return to queue a follow-up, Shift-Return for a new line"
-                    : "Return to send, Shift-Return for a new line")
+                .accessibilityLabel(LoomCopy.messageInput)
+                .accessibilityHint(store.isBusy ? "回车加入队列，Shift 加回车换行" : "回车发送，Shift 加回车换行")
 
                 Hairline(axis: .horizontal)
                     .padding(.horizontal, 12)
@@ -141,8 +139,8 @@ struct ComposerView: View {
                 radius: editorFocused ? 10 : 0,
             )
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: editorFocused)
-            if editorActive {
-                keyboardHint
+            if editorActive, store.changingApprovalMode || (!store.acceptsPrompt && store.state != .cancelling) {
+                composerStatus
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -187,15 +185,12 @@ struct ComposerView: View {
     // MARK: Composer controls
 
     private var controlBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                modelPicker
-                // Compress the model name first; keep the approval mode legible longest.
-                reasoningPicker.layoutPriority(1)
-                approvalPicker.layoutPriority(2)
-            }
-
-            Spacer(minLength: 0)
+        HStack(spacing: 6) {
+            modelPicker
+            reasoningPicker.layoutPriority(1)
+            // Do not turn permission scope into an unlabeled glyph as the panels narrow.
+            approvalPicker.layoutPriority(2)
+            Spacer(minLength: 4)
 
             HStack(spacing: 6) {
                 if let fraction = store.occupancyFraction {
@@ -215,8 +210,8 @@ struct ComposerView: View {
     private func contextGauge(fraction: Double) -> some View {
         CtxGauge(fraction: fraction, hotThreshold: store.compactTriggerRatio)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Context occupancy")
-            .accessibilityValue(gaugeFacts.joined(separator: ". "))
+            .accessibilityLabel(LoomCopy.contextUsage)
+            .accessibilityValue(gaugeFacts.joined(separator: "。"))
             .overlay(alignment: .topTrailing) {
                 if gaugeCardShown {
                     GaugeDetailCard(facts: gaugeFacts)
@@ -260,7 +255,7 @@ struct ComposerView: View {
                         .foregroundStyle(Theme.primary)
                         .frame(width: 16)
 
-                    Text("Queued · \(store.pendingPrompts.count)")
+                    Text("待发送 · \(store.pendingPrompts.count) 条")
                         .font(.system(size: Theme.textXs, weight: .semibold))
                         .foregroundStyle(Theme.muted)
                         .fixedSize()
@@ -284,10 +279,10 @@ struct ComposerView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(steerQueueExpanded ? "Hide queued messages" : "Show and manage queued messages")
-            .accessibilityLabel("Queued messages: \(store.pendingPrompts.count)")
-            .accessibilityValue(steerQueueExpanded ? "Expanded" : "Collapsed. \(steerPreview)")
-            .accessibilityHint(steerQueueExpanded ? "Collapse queue" : "Show queued messages and withdrawal controls")
+            .help(steerQueueExpanded ? "收起待发送消息" : "展开待发送消息")
+            .accessibilityLabel("待发送消息 \(store.pendingPrompts.count) 条")
+            .accessibilityValue(steerQueueExpanded ? LoomCopy.expanded : "\(LoomCopy.collapsed)。\(steerPreview)")
+            .accessibilityHint(steerQueueExpanded ? "收起待发送消息" : "查看或撤回待发送消息")
 
             if steerQueueExpanded {
                 ScrollView {
@@ -320,7 +315,7 @@ struct ComposerView: View {
                     .font(.system(size: Theme.textSm))
                     .foregroundStyle(Theme.fg)
                     .textSelection(.enabled)
-                Text(prompt.waitsForNextTurn ? "A later turn" : "Next model step or a later turn")
+                Text(prompt.waitsForNextTurn ? "在后续轮次发送" : "在下一次模型调用或后续轮次发送")
                     .font(.system(size: Theme.textXs))
                     .foregroundStyle(Theme.muted)
             }
@@ -338,13 +333,13 @@ struct ComposerView: View {
                         }
                     }
                     .frame(width: 12, height: 12)
-                    Text("Withdraw")
+                    Text("撤回")
                 }
                 .padding(.horizontal, 5)
             }
             .disabled(!editorActive || !store.canWithdraw(prompt))
-            .help("Remove this message before it is sent")
-            .accessibilityLabel(withdrawing ? "Withdrawing queued message \(position)" : "Withdraw queued message \(position)")
+            .help("撤回这条待发送消息")
+            .accessibilityLabel(withdrawing ? "正在撤回第 \(position) 条待发送消息" : "撤回第 \(position) 条待发送消息")
         }
         .padding(.vertical, 7)
     }
@@ -371,7 +366,7 @@ struct ComposerView: View {
                     .font(.system(size: Theme.textSm, weight: .medium))
                     .foregroundStyle(Theme.fg)
                     .lineLimit(2)
-                DisclosureGroup("Error details") {
+                DisclosureGroup(LoomCopy.errorDetails) {
                     ScrollView {
                         Text(message)
                             .textSelection(.enabled)
@@ -387,8 +382,8 @@ struct ComposerView: View {
             GhostButton(size: 10, minWidth: 22, minHeight: 22, action: store.dismissError) {
                 Image(systemName: "xmark")
             }
-            .help("Dismiss error")
-            .accessibilityLabel("Dismiss error")
+            .help("关闭错误提示")
+            .accessibilityLabel("关闭错误提示")
         }
         .padding(10)
         .background(Theme.warning.opacity(0.07), in: .rect(cornerRadius: Theme.radiusMd))
@@ -413,9 +408,9 @@ struct ComposerView: View {
         let stopping = store.requestingStop || store.state == .cancelling
         let showsOptions = store.needsStopChoice && (store.canStopTurn || store.canStopAndClearQueue)
         let title = if showsOptions {
-            store.canStopTurn ? "Stop options" : "Queue options"
+            store.canStopTurn ? "停止选项" : "消息队列选项"
         } else {
-            stopping ? "Stopping the current turn" : "Stop the current turn"
+            stopping ? LoomCopy.stopping : "停止本轮"
         }
         return GhostButton(size: 11, hoverColor: Theme.errorText, minWidth: 28, minHeight: 30) {
             _ = stop()
@@ -438,7 +433,7 @@ struct ComposerView: View {
         }
         .disabled(!editorActive || !(store.canStopTurn || store.canStopAndClearQueue))
         .keyboardShortcut(windowShortcutsEnabled ? KeyboardShortcut(.escape, modifiers: []) : nil)
-        .help(stopping && !showsOptions ? "\(title)…" : "\(title) (⎋)")
+        .help(stopping && !showsOptions ? title : "\(title)（⎋）")
         .accessibilityLabel(title)
         .popover(item: $stopSelection, arrowEdge: .top) { selection in
             stopOptions(for: selection)
@@ -448,20 +443,20 @@ struct ComposerView: View {
     private func stopOptions(for selection: StopSelection) -> some View {
         let active = store.canStopTurn
         return VStack(alignment: .leading, spacing: 4) {
-            Text(active ? "Stop this turn?" : "Pending messages")
+            Text(active ? "停止本轮？" : "待发送消息")
                 .font(.system(size: Theme.textSm, weight: .semibold))
                 .foregroundStyle(Theme.fg)
                 .padding(.horizontal, 8)
                 .padding(.top, 4)
             if active {
                 PickerMenuItem(
-                    title: "Stop current turn",
-                    desc: "Keep the queue. A follow-up may start another turn.",
+                    title: "仅停止本轮",
+                    desc: "保留待发送消息。队列中的消息可能会开启新一轮。",
                     isCurrent: false,
                 ) { performStop(selection, clearQueue: false) }
             }
             PickerMenuItem(
-                title: active ? "Stop and clear queue" : "Clear queue",
+                title: active ? "停止并清空队列" : "清空队列",
                 desc: clearQueueExplanation(for: selection),
                 isCurrent: false,
                 role: .destructive,
@@ -475,15 +470,15 @@ struct ComposerView: View {
 
     private func clearQueueExplanation(for selection: StopSelection) -> String {
         if selection.turnId == nil {
-            return "This server does not support clearing the queue."
+            return "此服务器不支持清空队列。"
         }
         if store.sendingPrompt {
-            return "Wait for the message being sent, then clear the queue."
+            return "请等当前消息发送完成后再清空队列。"
         }
         if !store.needsStopChoice {
-            return "No queued messages remain."
+            return "没有待发送的消息。"
         }
-        return "Discard only messages still waiting to be sent. This does not undo work already done."
+        return "只移除尚未发送的消息，不会撤销已经完成的操作。"
     }
 
     private func performStop(_ selection: StopSelection, clearQueue: Bool) {
@@ -501,7 +496,7 @@ struct ComposerView: View {
                     Image(systemName: store.isBusy ? "arrow.turn.down.right" : "arrow.up")
                         .font(.system(size: 11, weight: .semibold))
                 }
-                Text(store.sendingPrompt ? "Sending…" : store.isBusy ? "Queue" : "Send")
+                Text(store.sendingPrompt ? "发送中…" : store.isBusy ? "加入队列" : "发送")
                     .font(.system(size: Theme.textSm, weight: .semibold))
             }
             .fixedSize()
@@ -524,29 +519,22 @@ struct ComposerView: View {
         .disabled(!canSend)
         // When the editor is focused it handles the shortcuts itself, including IME preedit.
         .keyboardShortcut(windowShortcutsEnabled ? KeyboardShortcut(.return, modifiers: .command) : nil)
-        .help(store.isBusy ? "Queue a follow-up (Return)" : "Send message (Return)")
-        .accessibilityLabel(store.sendingPrompt ? "Sending message" : store.isBusy ? "Queue follow-up" : "Send message")
+        .help(store.isBusy ? "加入队列（↩）· 换行（⇧↩）" : "发送消息（↩）· 换行（⇧↩）")
+        .accessibilityLabel(store.sendingPrompt ? "正在发送消息" : store.isBusy ? "将消息加入队列" : "发送消息")
     }
 
-    private var keyboardHint: some View {
-        HStack(spacing: 4) {
+    private var composerStatus: some View {
+        Group {
             if store.changingApprovalMode {
-                Text("Updating approval mode…")
-            } else if store.acceptsPrompt {
-                Text(store.isBusy ? "↵ Queue follow-up" : "↵ Send")
-                Text("·")
-                Text("⇧↵ New line")
-            } else if store.state == .cancelling {
-                Text("Stopping the current turn…")
+                Text(LoomCopy.updatingApprovalMode)
             } else if store.hasLoaded {
-                Text("Sending is unavailable. Your draft is kept.")
+                Text("暂时无法发送，草稿已保留。")
             } else {
-                Text("Getting this session ready…")
+                Text("正在准备会话…")
             }
         }
         .font(.system(size: Theme.textXs))
-        .foregroundStyle(Theme.muted)
-        .accessibilityHidden(true)
+        .foregroundStyle(Theme.hint)
     }
 
     // MARK: Pickers (.picker-btn)
@@ -561,10 +549,12 @@ struct ComposerView: View {
     @ViewBuilder private var modelPicker: some View {
         if !models.isEmpty {
             PickerCapsule(
-                title: "Model",
+                title: "模型",
                 icon: "square.3.layers.3d",
-                label: currentModelRef.isEmpty ? "Select model" : currentModelRef,
-                help: currentModelRef.isEmpty ? "Switch model" : "Switch model (current: \(currentModelRef))",
+                label: currentModelRef.isEmpty ? "选择模型" : currentModelRef,
+                shortLabel: currentModelRef.split(separator: "/", maxSplits: 1).last.map(String.init),
+                allowsIconOnly: true,
+                help: currentModelRef.isEmpty ? "切换模型" : "切换模型（当前：\(currentModelRef)）",
             ) { close in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
@@ -590,22 +580,24 @@ struct ComposerView: View {
     }
 
     private var reasoningPicker: some View {
-        let effort = store.reasoningEffort.capitalized
+        let effort = LoomCopy.reasoningEffort(store.reasoningEffort)
         return PickerCapsule(
-            title: "Reasoning effort",
+            title: "推理强度",
             icon: "lightbulb",
             label: effort,
-            labelPrefix: "Reasoning",
+            labelPrefix: "推理",
+            allowsIconOnly: true,
             isOn: store.reasoningEffort != "default",
-            help: "Reasoning: \(effort)",
+            help: "推理强度：\(effort)",
         ) { close in
-            ForEach(ReasoningOption.all, id: \.value) { option in
+            ForEach(ReasoningOption.values, id: \.self) { option in
                 PickerMenuItem(
-                    title: option.label,
-                    isCurrent: store.reasoningEffort == option.value,
+                    title: LoomCopy.reasoningEffort(option),
+                    desc: ReasoningOption.hint(for: option),
+                    isCurrent: store.reasoningEffort == option,
                 ) {
                     close()
-                    Task { await store.pickReasoning(option.value) }
+                    Task { await store.pickReasoning(option) }
                 }
             }
         }
@@ -616,31 +608,30 @@ struct ComposerView: View {
         let mode = status?.mode
         let generation = store.approvalModeGeneration
         let unavailable = store.approvalModeLoadError != nil || store.connection == .drained
-        let label = mode?.label ?? (unavailable ? "Unavailable" : "Loading…")
+        let label = mode?.label ?? (unavailable ? "不可用" : "加载中…")
         return PickerCapsule(
-            title: "Approval mode",
+            title: "审批模式",
             icon: mode?.icon ?? "shield",
             label: label,
-            labelPrefix: "Approval",
+            labelPrefix: "审批",
             isWarn: mode == .fullAccess,
             maxPopoverWidth: 320,
-            help: "Approval: \(label) (applies to this session only)",
+            help: "审批模式：\(label)（仅限此会话）",
         ) { close in
             if store.changingApprovalMode {
-                approvalPickerNotice("Updating approval mode…")
+                approvalPickerNotice(LoomCopy.updatingApprovalMode)
             } else if let error = store.approvalModeLoadError {
-                approvalPickerNotice("Couldn’t load approval mode. \(error)")
-                PickerMenuItem(title: "Retry", isCurrent: false) { store.reloadApprovalMode() }
+                approvalPickerNotice("无法加载审批模式：\(error)")
+                PickerMenuItem(title: "重试", isCurrent: false) { store.reloadApprovalMode() }
             } else if store.isBusy {
-                approvalPickerNotice("Wait for the current turn to finish before changing approval mode.")
+                approvalPickerNotice("本轮结束后才能切换审批模式。")
             }
             ForEach(SessionApprovalMode.allCases, id: \.self) { option in
                 let disallowed = option == .fullAccess && status?.fullAccessAllowed == false
                 PickerMenuItem(
                     title: option.label,
-                    desc: disallowed ? "Full access is disabled by the server’s sandbox policy." : option.hint,
+                    desc: disallowed ? "服务器的沙箱策略不允许使用完全访问。" : option.hint,
                     isCurrent: mode == option,
-                    help: option.rawValue,
                     role: option == .fullAccess ? .destructive : nil,
                 ) {
                     close()
@@ -667,9 +658,9 @@ struct ComposerView: View {
             return
         }
         let request = ConfirmRequest(
-            title: "Enable full access for this session?",
-            message: "Loom can run tools without sandbox isolation or approval prompts. Tools may use your account’s permissions to access files and services outside the workspace. This does not affect other sessions.",
-            confirmTitle: "Enable Full Access",
+            title: "为此会话启用完全访问？",
+            message: "启用后，Loom 运行工具时不受沙箱隔离，也不会请求审批。工具可使用你的账户权限访问工作区之外的文件和服务。此设置不影响其他会话。",
+            confirmTitle: "启用完全访问",
         ) {
             Task { await store.pickApprovalMode(.fullAccess, expectedGeneration: generation, confirmFullAccess: true) }
         }
@@ -687,7 +678,7 @@ struct ComposerView: View {
     // MARK: Submit
 
     private var placeholder: String {
-        store.isBusy ? "Add a follow-up…" : "Message Loom…"
+        store.isBusy ? "输入后续消息…" : "给 Loom 发消息…"
     }
 
     private var editorActive: Bool {
@@ -740,13 +731,13 @@ struct ComposerView: View {
     private var gaugeFacts: [String] {
         guard let occupancy = store.occupancy,
               let effective = store.contextWindow, effective > 0
-        else { return ["Context occupancy"] }
+        else { return [LoomCopy.contextUsage] }
         let pct = Int((Double(occupancy) / Double(effective)) * 100)
         var facts = [
-            "Context \(formatTokenCount(occupancy)) / \(formatTokenCount(Int64(effective))) (\(pct)%)",
+            "上下文占用：\(formatTokenCount(occupancy)) / \(formatTokenCount(Int64(effective))) Token（\(pct)%）",
         ]
         if let trigger = store.window?.compactTrigger, trigger > 0 {
-            facts.append("Compacts at ~\(formatTokenCount(Int64(trigger)))")
+            facts.append("约 \(formatTokenCount(Int64(trigger))) Token 时压缩")
         }
         return facts
     }
@@ -754,26 +745,24 @@ struct ComposerView: View {
 
 // MARK: - Picker options
 
-private struct ReasoningOption {
-    let value: String
-    let label: String
+private enum ReasoningOption {
+    static let values = ["default", "auto", "off", "low", "medium", "high"]
 
-    static let all = [
-        ReasoningOption(value: "default", label: "Default (follow model)"),
-        ReasoningOption(value: "auto", label: "Auto (plan high, act low)"),
-        ReasoningOption(value: "off", label: "Off"),
-        ReasoningOption(value: "low", label: "Low"),
-        ReasoningOption(value: "medium", label: "Medium"),
-        ReasoningOption(value: "high", label: "High"),
-    ]
+    static func hint(for value: String) -> String? {
+        switch value {
+        case "default": "跟随模型设置。"
+        case "auto": "规划时使用高强度，执行时使用低强度。"
+        default: nil
+        }
+    }
 }
 
-private extension SessionApprovalMode {
+extension SessionApprovalMode {
     var label: String {
         switch self {
-        case .requestApproval: "Request Approval"
-        case .autoReview: "Auto Review"
-        case .fullAccess: "Full Access"
+        case .requestApproval: "请求审批"
+        case .autoReview: LoomCopy.autoReview
+        case .fullAccess: "完全访问"
         }
     }
 
@@ -787,9 +776,9 @@ private extension SessionApprovalMode {
 
     var hint: String {
         switch self {
-        case .requestApproval: "Ask you when a tool needs approval."
-        case .autoReview: "Let a review model decide eligible requests. MCP tools need explicit opt-in in Settings."
-        case .fullAccess: "Run without sandbox isolation or approval prompts in this session."
+        case .requestApproval: "需要审批的工具调用会询问你。"
+        case .autoReview: "符合条件的调用由模型审批。MCP 工具需要在设置中单独允许自动审批。"
+        case .fullAccess: "此会话运行工具时不受沙箱隔离，也不会请求审批。"
         }
     }
 }
@@ -802,6 +791,8 @@ private struct PickerCapsule<Content: View>: View {
     let icon: String
     let label: String
     var labelPrefix: String?
+    var shortLabel: String?
+    var allowsIconOnly = false
     var isOn = false
     var isWarn = false
     var maxPopoverWidth: CGFloat?
@@ -855,30 +846,27 @@ private struct PickerCapsule<Content: View>: View {
         }
     }
 
-    @ViewBuilder private var settingLabel: some View {
-        if let labelPrefix {
-            let qualifiedLabel = "\(labelPrefix): \(label)"
-            // Preserve the setting name at smaller widths by dropping the icon first.
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 5) {
-                    settingIcon
-                    Text(qualifiedLabel)
-                }
-                Text(qualifiedLabel)
-                compactLabel
+    private var settingLabel: some View {
+        ViewThatFits(in: .horizontal) {
+            if let labelPrefix {
+                namedLabel("\(labelPrefix)：\(label)")
             }
-            .lineLimit(1)
-        } else {
-            compactLabel
+            if allowsIconOnly {
+                namedLabel(label)
+                if let shortLabel, shortLabel != label {
+                    namedLabel(shortLabel)
+                }
+                settingIcon
+            } else {
+                namedLabel(label)
+            }
         }
     }
 
-    private var compactLabel: some View {
+    private func namedLabel(_ text: String) -> some View {
         HStack(spacing: 5) {
             settingIcon
-            Text(label)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            Text(text).lineLimit(1)
         }
     }
 
@@ -1101,15 +1089,15 @@ struct PlanPanel: View {
     private var headerText: String {
         if expanded {
             let title = plan.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return title.isEmpty ? "Plan" : title
+            return title.isEmpty ? "执行计划" : title
         }
         if allDone {
-            return "All done · \(items.count) steps"
+            return "已完成全部 \(items.count) 步"
         }
         if let currentIndex {
             return items[currentIndex].goal
         }
-        return items.first?.goal ?? "Plan"
+        return items.first?.goal ?? "执行计划"
     }
 
     private var headerTint: Color {
@@ -1143,8 +1131,9 @@ struct PlanPanel: View {
                     PlanElapsedText(since: currentSince)
                 }
                 if !expanded, allDone, let finishedAt {
-                    Text("Total \(mazeFormatDur(max(0, finishedAt.timeIntervalSince(startedAt))))")
-                        .font(.system(size: Theme.textXs, design: .monospaced))
+                    Text("总用时 \(formatElapsedTime(max(0, finishedAt.timeIntervalSince(startedAt))))")
+                        .font(.system(size: Theme.textXs))
+                        .monospacedDigit()
                         .foregroundStyle(Theme.muted)
                         .monospacedDigit()
                 }
@@ -1169,8 +1158,8 @@ struct PlanPanel: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: currentIndex)
-        .accessibilityLabel("\(headerText), \(doneCount) of \(items.count) steps complete")
-        .accessibilityHint(expanded ? "Collapse plan" : "Show plan steps")
+        .accessibilityLabel("\(headerText)，共 \(items.count) 步，已完成 \(doneCount) 步")
+        .accessibilityHint(expanded ? "收起执行计划" : "展开执行计划")
     }
 
     // MARK: Expanded timeline (rail = progress bar)
@@ -1377,8 +1366,8 @@ private struct PlanElapsedText: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            Text(mazeFormatDur(max(0, context.date.timeIntervalSince(since))))
-                .font(.system(size: Theme.textXs, design: .monospaced))
+            Text(formatElapsedTime(max(0, context.date.timeIntervalSince(since))))
+                .font(.system(size: Theme.textXs))
                 .foregroundStyle(Theme.muted)
                 .monospacedDigit()
         }

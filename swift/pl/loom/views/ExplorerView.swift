@@ -41,7 +41,7 @@ private struct ExplorerTabStrip: View {
                     store.tab = tab
                 } label: {
                     HStack(spacing: 4) {
-                        Text(tab.rawValue)
+                        Text(tab == .changes ? "变更" : "文件")
                         if tab == .changes, store.changeCount > 0 {
                             Text("\(store.changeCount)")
                                 .font(.system(size: 9, weight: .bold, design: .rounded))
@@ -72,8 +72,8 @@ private struct ExplorerTabStrip: View {
             GhostButton(size: 11, minWidth: 22, minHeight: 22, action: onClose) {
                 Image(systemName: "xmark")
             }
-            .help("Close workspace panel (⌥⌘0)")
-            .accessibilityLabel("Close workspace panel")
+            .help("隐藏工作区面板（⌥⌘0）")
+            .accessibilityLabel("隐藏工作区面板")
             .padding(.trailing, 6)
         }
         .padding(.leading, 6)
@@ -127,26 +127,26 @@ private struct ChangesListView: View {
         Group {
             if store.workspaceId == nil {
                 ExplorerPlaceholder(
-                    systemImage: "folder", title: "No workspace",
-                    detail: "Select a session to inspect its workspace.",
+                    systemImage: "folder", title: "未选择工作区",
+                    detail: "选择会话以查看其工作区的变更。",
                 )
             } else if let git = store.git, !git.isGit {
                 ExplorerPlaceholder(
-                    systemImage: "arrow.triangle.branch", title: "Not a git repository",
-                    detail: "Changes tracks the git working tree; this workspace has none.",
+                    systemImage: "arrow.triangle.branch", title: "不是 Git 仓库",
+                    detail: "只有 Git 工作区会显示文件变更。",
                 )
             } else if let git = store.git {
                 if git.files?.isEmpty ?? true {
                     ExplorerPlaceholder(
-                        systemImage: "checkmark.circle", title: "Working tree clean",
-                        detail: git.branch.map { "on \($0)" },
+                        systemImage: "checkmark.circle", title: "暂无未提交的变更",
+                        detail: git.branch.map { "当前分支：\($0)" },
                     )
                 } else {
                     changesList(git)
                 }
             } else if let error = store.gitError {
                 ExplorerPlaceholder(
-                    systemImage: "exclamationmark.triangle", title: "Could not load changes",
+                    systemImage: "exclamationmark.triangle", title: "无法加载变更",
                     detail: error,
                 )
             } else {
@@ -178,8 +178,8 @@ private struct ChangesListView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .help("Refresh")
-                .accessibilityLabel("Refresh changes")
+                .help("刷新变更")
+                .accessibilityLabel("刷新变更")
             }
             .font(Theme.monoXs)
             .padding(.leading, 12)
@@ -247,7 +247,7 @@ private struct ChangeRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .accessibilityLabel("\(file.path), \(file.status)")
+        .accessibilityLabel("\(file.path)，Git 状态：\(file.status)")
     }
 
     private var fileName: String {
@@ -270,7 +270,7 @@ private struct FilesListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            MiniSearchField(placeholder: "Search files", text: $store.searchQuery, width: nil)
+            MiniSearchField(placeholder: "搜索文件", text: $store.searchQuery, width: nil)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
             Hairline(axis: .horizontal)
@@ -293,12 +293,12 @@ private struct FilesListView: View {
     private var treeList: some View {
         if store.workspaceId == nil {
             ExplorerPlaceholder(
-                systemImage: "folder", title: "No workspace",
-                detail: "Select a session to browse its workspace.",
+                systemImage: "folder", title: "未选择工作区",
+                detail: "选择会话以浏览其工作区的文件。",
             )
         } else if let root = store.entries(for: "") {
             if root.entries.isEmpty {
-                ExplorerPlaceholder(systemImage: "folder", title: "Empty workspace")
+                ExplorerPlaceholder(systemImage: "folder", title: "工作区为空")
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -313,7 +313,7 @@ private struct FilesListView: View {
         } else if let error = store.rootError {
             ExplorerPlaceholder(
                 systemImage: "exclamationmark.triangle",
-                title: "Could not load files",
+                title: "无法加载文件列表",
                 detail: error,
                 retryAction: { store.loadDir("") },
             )
@@ -334,7 +334,7 @@ private struct FilesListView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if store.searchResults.isEmpty {
             ExplorerPlaceholder(
-                systemImage: "magnifyingglass", title: "No matches",
+                systemImage: "magnifyingglass", title: "没有匹配的文件",
                 detail: store.searchQuery,
             )
         } else {
@@ -344,7 +344,7 @@ private struct FilesListView: View {
                         SearchResultRow(store: store, match: match)
                     }
                     if store.searchTruncated {
-                        Text("Showing the first 50 matches")
+                        Text("仅显示前 50 项匹配结果")
                             .font(.system(size: Theme.textXs))
                             .foregroundStyle(Theme.muted)
                             .frame(maxWidth: .infinity, alignment: .center)
@@ -485,10 +485,10 @@ private struct ExplorerDiffDetail: View {
             ) {
                 if let diff = store.diff {
                     if diff.untracked == true {
-                        ExplorerPill(text: "untracked", color: Theme.successText)
+                        ExplorerPill(text: "未跟踪", color: Theme.successText)
                     }
                     if diff.truncated == true {
-                        ExplorerPill(text: "truncated", color: Theme.warningText)
+                        ExplorerPill(text: "已截断", color: Theme.warningText)
                     }
                 }
             }
@@ -505,17 +505,17 @@ private struct ExplorerDiffDetail: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let error = store.diffError {
             ExplorerPlaceholder(
-                systemImage: "exclamationmark.triangle", title: "Could not load diff",
+                systemImage: "exclamationmark.triangle", title: "无法加载文件差异",
                 detail: error,
             )
         } else if let diff = store.diff {
             if diff.isDir == true {
                 ExplorerPlaceholder(
-                    systemImage: "folder", title: "Untracked directory",
-                    detail: "Expand it in the Files tab to see what's inside.",
+                    systemImage: "folder", title: "未跟踪的目录",
+                    detail: "在「文件」中展开此目录可查看内容。",
                 )
             } else if (diff.diff ?? "").isEmpty {
-                ExplorerPlaceholder(systemImage: "doc.text", title: "No textual diff")
+                ExplorerPlaceholder(systemImage: "doc.text", title: "没有可显示的文本差异")
             } else {
                 diffBody(DiffParseCache.parse(diff.diff ?? ""))
             }
@@ -525,7 +525,7 @@ private struct ExplorerDiffDetail: View {
     private func diffBody(_ parsed: ParsedDiff) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Text("\(parsed.lines.count) lines")
+                Text("\(parsed.lines.count) 行")
                     .foregroundStyle(Theme.muted)
                 Spacer(minLength: 6)
                 Text("+\(parsed.adds)").foregroundStyle(Theme.successText)
@@ -587,12 +587,12 @@ private struct ExplorerPreviewDetail: View {
                 GhostButton(size: 11, minWidth: 22, minHeight: 22) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(path, forType: .string)
-                    ToastCenter.shared.post("Path copied", info: true)
+                    ToastCenter.shared.post("已复制路径", info: true)
                 } label: {
                     Image(systemName: "doc.on.doc")
                 }
-                .help("Copy workspace-relative path")
-                .accessibilityLabel("Copy path")
+                .help("复制相对于工作区的路径")
+                .accessibilityLabel("复制路径")
             }
             Hairline(axis: .horizontal)
             content
@@ -607,7 +607,7 @@ private struct ExplorerPreviewDetail: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let error = store.previewError {
             ExplorerPlaceholder(
-                systemImage: "exclamationmark.triangle", title: "Could not read file",
+                systemImage: "exclamationmark.triangle", title: "无法读取文件",
                 detail: error,
             )
         } else if let preview = store.preview {
@@ -616,7 +616,7 @@ private struct ExplorerPreviewDetail: View {
                     imageBody(preview)
                 } else {
                     ExplorerPlaceholder(
-                        systemImage: "doc.questionmark", title: "Binary file",
+                        systemImage: "doc.questionmark", title: "二进制文件",
                         detail: explorerFormatBytes(preview.size),
                     )
                 }
@@ -642,11 +642,11 @@ private struct ExplorerPreviewDetail: View {
                     .padding(12)
             }
             .buttonStyle(.plain)
-            .help("Click to enlarge")
-            .accessibilityLabel("\(preview.path), click to enlarge")
+            .help("点击放大")
+            .accessibilityLabel("\(preview.path)，点击放大")
         } else if store.previewImageFailed {
             ExplorerPlaceholder(
-                systemImage: "photo", title: "Could not load image",
+                systemImage: "photo", title: "无法加载图片",
                 detail: explorerFormatBytes(preview.size),
             )
         } else {
@@ -660,7 +660,7 @@ private struct ExplorerPreviewDetail: View {
     private func textBody(_ preview: WorkspaceFileContent) -> some View {
         VStack(spacing: 0) {
             if preview.truncated == true {
-                Text("Showing the first 256 KB — the file is \(explorerFormatBytes(preview.size))")
+                Text("仅预览前 256 KB，文件共 \(explorerFormatBytes(preview.size))")
                     .font(.system(size: Theme.textXs))
                     .foregroundStyle(Theme.warningText)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -700,10 +700,10 @@ private struct PreviewModeToggle: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            segment(isRendered: true, systemImage: "eye", help: "Rendered")
+            segment(isRendered: true, systemImage: "eye", help: "渲染预览")
             segment(
                 isRendered: false,
-                systemImage: "chevron.left.forwardslash.chevron.right", help: "Source",
+                systemImage: "chevron.left.forwardslash.chevron.right", help: "查看源文本",
             )
         }
         .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
@@ -745,8 +745,8 @@ private struct ExplorerDetailHeader<Trailing: View>: View {
             GhostButton(size: 12, minWidth: 22, minHeight: 22, action: onBack) {
                 Image(systemName: "chevron.left")
             }
-            .help("Back")
-            .accessibilityLabel("Back")
+            .help("返回")
+            .accessibilityLabel("返回")
             VStack(alignment: .leading, spacing: 0) {
                 Text(title)
                     .font(.system(size: Theme.textSm, weight: .semibold))
@@ -821,7 +821,7 @@ private struct ExplorerPlaceholder: View {
                     .lineLimit(3)
             }
             if let retryAction {
-                MazeButton(title: "Retry", systemImage: "arrow.clockwise", action: retryAction)
+                MazeButton(title: "重试", systemImage: "arrow.clockwise", action: retryAction)
                     .padding(.top, 4)
             }
         }

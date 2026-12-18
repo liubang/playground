@@ -118,16 +118,20 @@ let skillsEmptyHint =
     "未发现任何技能。目录约定：工作区 .loom/skills/ 和 .agents/skills/；用户级 ~/.loom/skills/ 和 ~/.agents/skills/。"
 
 private let effortOptions: [(String, String)] = [
-    ("", "默认（auto：规划 high / 执行 low）"),
-    ("auto", "auto（规划 high / 执行 low，连败自动升级）"),
-    ("off", "off"),
-    ("low", "low（固定）"),
-    ("medium", "medium（固定）"),
-    ("high", "high（固定）"),
+    ("", "默认（自动）"),
+    ("auto", LoomCopy.reasoningEffort("auto")),
+    ("off", LoomCopy.reasoningEffort("off")),
+    ("low", LoomCopy.reasoningEffort("low")),
+    ("medium", LoomCopy.reasoningEffort("medium")),
+    ("high", LoomCopy.reasoningEffort("high")),
 ]
 
 let reasoningFields: [FieldSpec] = [
-    FieldSpec("reasoning.effort", label: "推理强度", type: .select, options: effortOptions),
+    FieldSpec(
+        "reasoning.effort", label: "推理强度",
+        hint: "自动模式在规划时使用高强度、执行时使用低强度，连续失败会自动提高强度。",
+        type: .select, options: effortOptions,
+    ),
     FieldSpec(
         "reasoning.budget_tokens", label: "推理 Token 预算",
         hint: "显式预算；大于 0 时优先于按推理强度推导的值",
@@ -140,7 +144,7 @@ let providerBaseFields: [FieldSpec] = [
         "type", label: "协议类型", type: .select,
         options: [("openai", "openai（兼容网关）"), ("anthropic", "anthropic（Messages API）")],
     ),
-    FieldSpec("base_url", label: "Base URL", ph: "https://api.deepseek.com/v1", required: true),
+    FieldSpec("base_url", label: "API 基础地址", ph: "https://api.deepseek.com/v1", required: true),
     FieldSpec(
         "api_key", label: "API 密钥",
         hint: "与「密钥环境变量」互斥，同时设置会报错",
@@ -155,7 +159,7 @@ let providerBaseFields: [FieldSpec] = [
 
 let providerAdvFields: [FieldSpec] = [
     FieldSpec(
-        "wire_api", label: "Wire API", type: .select,
+        "wire_api", label: "API 接口类型", type: .select,
         options: [
             ("", "默认"),
             ("chat", "chat (Chat Completions)"),
@@ -173,17 +177,17 @@ let providerAdvFields: [FieldSpec] = [
     FieldSpec("max_retries", label: "最大重试次数", ph: "2", type: .number),
     FieldSpec(
         "response_header_timeout", label: "响应头超时",
-        hint: "Go duration 语法；等待响应头的上限，0 = 关闭",
+        hint: "使用 Go 时长格式；等待响应头的上限，0 = 关闭",
         ph: "60s",
     ),
     FieldSpec(
         "stream_idle_timeout", label: "流式静默超时",
-        hint: "Go duration 语法；流中沉默上限（任何字节都会重置），0 = 关闭",
+        hint: "使用 Go 时长格式；流中沉默上限（任何字节都会重置），0 = 关闭",
         ph: "120s",
     ),
     FieldSpec(
         "attempt_timeout", label: "单次尝试总超时",
-        hint: "Go duration 语法；单次模型调用的总时长上限，默认关闭",
+        hint: "使用 Go 时长格式；单次模型调用的总时长上限，默认关闭",
         ph: "0",
     ),
 ] + reasoningFields
@@ -203,8 +207,8 @@ let modelFields: [FieldSpec] = [
         flagValue: ["text", "image"],
     ),
     FieldSpec(
-        "wire_api", label: "Wire API 覆盖", type: .select,
-        options: [("", "跟随 provider"), ("chat", "chat"), ("responses", "responses")],
+        "wire_api", label: "API 接口类型覆盖", type: .select,
+        options: [("", "沿用提供方设置"), ("chat", "chat"), ("responses", "responses")],
     ),
     FieldSpec("window_utilization", label: "窗口利用率覆盖", ph: "跟随全局", type: .number),
 ] + reasoningFields
@@ -231,8 +235,8 @@ let mcpCommonFields: [FieldSpec] = [
     FieldSpec("enabled_tools", label: "工具允许列表", hint: "留空 = 注册全部工具", type: .listText),
     FieldSpec("disabled_tools", label: "工具拒绝列表", type: .listText),
     FieldSpec(
-        "auto_review_tools", label: "自动审查工具",
-        hint: "每行一个服务端工具名，如 date_resolve。留空 = MCP 需人工审批。只填写可信且参数可发送给审查模型的工具。",
+        "auto_review_tools", label: "允许自动审批的工具",
+        hint: "每行填写一个服务器端工具名，如 date_resolve。留空时，MCP 工具仍需人工审批。只填写可信且允许将参数发送给审批模型的工具。",
         type: .listText,
     ),
 ]
@@ -248,7 +252,7 @@ let skillsConfigFields: [FieldSpec] = [
 
 let defaultModelField = FieldSpec(
     "default", label: "默认模型",
-    hint: "留空 = 第一个 provider 的第一个模型",
+    hint: "留空时，使用首个提供方的第一个模型。",
     ph: "provider/model",
 )
 
@@ -257,18 +261,18 @@ private let approvalModeField = FieldSpec(
     hint: "会话未单独指定审批模式时使用。",
     type: .select,
     options: [
-        (SessionApprovalMode.requestApproval.rawValue, "请求审批（默认）"),
-        (SessionApprovalMode.autoReview.rawValue, "自动审查"),
+        (SessionApprovalMode.requestApproval.rawValue, "\(SessionApprovalMode.requestApproval.label)（默认）"),
+        (SessionApprovalMode.autoReview.rawValue, SessionApprovalMode.autoReview.label),
     ],
     optionHints: [
-        SessionApprovalMode.requestApproval.rawValue: "需要审批的工具调用会询问你。",
-        SessionApprovalMode.autoReview.rawValue: "符合条件的调用由模型审查；MCP 工具需单独加入自动审查列表。",
+        SessionApprovalMode.requestApproval.rawValue: SessionApprovalMode.requestApproval.hint,
+        SessionApprovalMode.autoReview.rawValue: SessionApprovalMode.autoReview.hint,
     ],
 )
 
 let reviewModelField = FieldSpec(
-    "approval.review_model", label: "自动审查模型",
-    hint: "可选；留空时由服务端选择审查模型。",
+    "approval.review_model", label: "自动审批模型",
+    hint: "留空时，由服务器选择用于自动审批的模型。",
     ph: "provider/model",
 )
 
@@ -319,7 +323,7 @@ let settingsTabs: [TabSpec] = [
             ),
             FieldSpec(
                 "runaway.stall_timeout", label: "停滞看门狗",
-                hint: "Go duration 语法；0 = 关闭",
+                hint: "使用 Go 时长格式；0 = 关闭",
                 ph: "15m",
             ),
         ]),
@@ -418,16 +422,16 @@ let settingsTabs: [TabSpec] = [
         ("文生图", [
             FieldSpec(
                 "image.enabled", label: "启用文生图",
-                hint: "默认：provider 和模型都设置时启用",
+                hint: "默认在同时设置提供方和模型后启用。",
                 type: .tristate,
                 def: "自动",
             ),
-            FieldSpec("image.provider", label: "凭证 Provider", hint: "复用其 base_url/api_key（必须是 openai 类型的 provider）"),
+            FieldSpec("image.provider", label: "凭证提供方", hint: "复用该提供方的 base_url 和 api_key；仅支持 openai 类型。"),
             FieldSpec("image.model", label: "图像模型"),
             FieldSpec("image.size", label: "默认尺寸", ph: "如 1024x1024"),
             FieldSpec(
                 "image.quality", label: "默认质量", type: .select,
-                options: [("", "自动"), ("low", "low"), ("medium", "medium"), ("high", "high")],
+                options: [("", "自动"), ("low", "低"), ("medium", "中"), ("high", "高")],
             ),
         ]),
     ]),
@@ -489,15 +493,15 @@ let settingsTabs: [TabSpec] = [
         ("Langfuse 追踪", [
             FieldSpec("tracing.host", label: "服务地址", ph: "https://langfuse.internal"),
             FieldSpec(
-                "tracing.public_key", label: "Public Key", type: .password,
+                "tracing.public_key", label: "公钥", type: .password,
                 revealRef: SecretRef(kind: "tracing", field: "public_key"),
             ),
-            FieldSpec("tracing.public_key_env", label: "Public Key 环境变量"),
+            FieldSpec("tracing.public_key_env", label: "公钥环境变量"),
             FieldSpec(
-                "tracing.secret_key", label: "Secret Key", type: .password,
+                "tracing.secret_key", label: "密钥", type: .password,
                 revealRef: SecretRef(kind: "tracing", field: "secret_key"),
             ),
-            FieldSpec("tracing.secret_key_env", label: "Secret Key 环境变量"),
+            FieldSpec("tracing.secret_key_env", label: "密钥环境变量"),
             FieldSpec("tracing.environment", label: "环境标签", ph: "dev"),
             FieldSpec("tracing.include_content", label: "发送对话内容", type: .tristate),
             FieldSpec("tracing.user", label: "归属用户", hint: "留空 = 依次尝试 git user.email、$USER"),
@@ -505,11 +509,11 @@ let settingsTabs: [TabSpec] = [
             FieldSpec("tracing.cost_output_usd_per_mtok", label: "输出费率（USD/Mtok）", ph: "0", type: .number),
             FieldSpec(
                 "tracing.cost_cache_read_usd_per_mtok", label: "缓存读费率（USD/Mtok）",
-                hint: "留空 = 按 provider 默认折算（Anthropic 0.1x 输入价）", ph: "0", type: .number,
+                hint: "留空 = 按提供方的默认比例折算（Anthropic 0.1x 输入价）", ph: "0", type: .number,
             ),
             FieldSpec(
                 "tracing.cost_cache_write_usd_per_mtok", label: "缓存写费率（USD/Mtok）",
-                hint: "留空 = 按 provider 默认折算（Anthropic 1.25x 输入价）", ph: "0", type: .number,
+                hint: "留空 = 按提供方的默认比例折算（Anthropic 1.25x 输入价）", ph: "0", type: .number,
             ),
         ]),
         ("局域网分享", [
@@ -556,7 +560,7 @@ let settingsTabs: [TabSpec] = [
             ),
             FieldSpec(
                 "browser.idle_ttl", label: "空闲 TTL",
-                hint: "空闲超过该时长的浏览器实例会自动关闭（Go duration 语法）",
+                hint: "空闲超过该时长的浏览器实例会自动关闭（使用 Go 时长格式）",
                 ph: "5m",
             ),
             FieldSpec(
@@ -704,7 +708,7 @@ func invalidInput(_ spec: FieldSpec, _ state: ControlState) -> String? {
     switch spec.type {
     case .select where spec.key == approvalModeField.key:
         if !state.textValue.isEmpty, spec.options?.contains(where: { $0.0 == state.textValue }) != true {
-            return "请选择请求审批或自动审查"
+            return "请选择「请求审批」或「自动审批」"
         }
     case .number:
         let numberText = state.textValue.trimmingCharacters(in: .whitespacesAndNewlines)

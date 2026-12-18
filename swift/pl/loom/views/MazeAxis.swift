@@ -289,31 +289,6 @@ func mazeFormatTick(_ t: Double) -> String {
     return m != 0 ? "\(h)h\(m)m" : "\(h)h"
 }
 
-/// axis.ts formatDur (nodes and stats): "340ms" / "1.5s" / "1m34s" / "2h5m".
-func mazeFormatDur(_ t: Double) -> String {
-    if t < 1 {
-        let ms = Int((t * 1000).rounded())
-        return ms < 1000 ? "\(ms)ms" : "1s"
-    }
-    if t < 60 {
-        let v = (t * 10).rounded() / 10
-        if v < 60 {
-            return v == v.rounded() ? "\(Int(v))s" : String(format: "%.1fs", v)
-        }
-        return "1m"
-    }
-    let totalS = Int(t.rounded())
-    if totalS < 3600 {
-        let m = totalS / 60
-        let s = totalS % 60
-        return s != 0 ? "\(m)m\(s)s" : "\(m)m"
-    }
-    let totalM = Int((t / 60).rounded())
-    let h = totalM / 60
-    let m = totalM % 60
-    return m != 0 ? "\(h)h\(m)m" : "\(h)h"
-}
-
 /// MazeView.tsx estTextWidth: estimated rendered width of a 10px label —
 /// CJK glyphs ~10px, ASCII ~6px.
 func mazeEstTextWidth(_ s: String) -> Double {

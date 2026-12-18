@@ -34,12 +34,12 @@ struct ApprovalCard: View {
     /// R1 read-only, R2 write, R3 destructive, R4 critical.
     private var riskLabel: String {
         switch approval.risk {
-        case 0: "none"
-        case 1: "read-only"
-        case 2: "write"
-        case 3: "destructive"
-        case 4: "critical"
-        default: "unknown"
+        case 0: "无风险"
+        case 1: "只读"
+        case 2: "写入"
+        case 3: "破坏性操作"
+        case 4: "极高风险"
+        default: LoomCopy.unknown
         }
     }
 
@@ -79,27 +79,17 @@ struct ApprovalCard: View {
             // selectable, never reflowed as body text.
             let target = displayTarget
 
-            if !displayDescription.isEmpty, displayDescription != target {
-                Text(displayDescription)
-                    // With the mono cmd block present, the description
-                    // demotes to supplementary exec context (env / cwd /
-                    // timeout / network / note).
-                    .font(.system(size: target != nil ? Theme.textSm : Theme.textMd))
-                    .foregroundStyle(target != nil ? Theme.muted : Theme.fg)
-                    .textSelection(.enabled)
-                    .padding(.top, 6)
-            }
-
-            // Consequence row: what this operation "will do" (the
-            // derived effect), not the command text itself. Muted and
-            // one size down — it's the analysis, secondary to the
-            // command being approved.
             if let consequence = approval.consequence, !consequence.isEmpty {
-                Text(consequence)
-                    .font(.system(size: Theme.textSm))
-                    .foregroundStyle(Theme.muted)
-                    .textSelection(.enabled)
-                    .padding(.top, 6)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("可能的影响")
+                        .font(.system(size: Theme.textXs, weight: .semibold))
+                        .foregroundStyle(riskColor)
+                    Text(consequence)
+                        .font(.system(size: Theme.textMd))
+                        .foregroundStyle(Theme.fg)
+                        .textSelection(.enabled)
+                }
+                .padding(.top, 10)
             }
 
             // Why this specific call needs a human decision.
@@ -116,7 +106,7 @@ struct ApprovalCard: View {
                 .foregroundStyle(Theme.warningText)
                 .textSelection(.enabled)
                 .padding(.top, 6)
-                .help("Why this call requires approval")
+                .help("此工具调用需要审批的原因")
             }
 
             if let target {
@@ -131,6 +121,16 @@ struct ApprovalCard: View {
                     .padding(.vertical, 10)
             }
 
+            if !displayDescription.isEmpty, displayDescription != target,
+               displayDescription != approval.consequence
+            {
+                Text(displayDescription)
+                    .font(.system(size: target == nil ? Theme.textMd : Theme.textSm))
+                    .foregroundStyle(target == nil ? Theme.fg : Theme.muted)
+                    .textSelection(.enabled)
+                    .padding(.top, target == nil ? 6 : 0)
+            }
+
             pathsView
 
             actionsRow
@@ -138,11 +138,12 @@ struct ApprovalCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.warningText.opacity(0.06), in: .rect(cornerRadius: Theme.radiusSm))
+        .background(riskColor.opacity(0.07), in: .rect(cornerRadius: Theme.radiusSm))
         .overlay(alignment: .leading) {
             UnevenRoundedRectangle(topLeadingRadius: 2, bottomLeadingRadius: 2)
-                .fill(Theme.warningText.opacity(0.65))
+                .fill(riskColor.opacity(0.7))
                 .frame(width: 2)
+                .allowsHitTesting(false)
         }
     }
 
@@ -150,11 +151,11 @@ struct ApprovalCard: View {
 
     private var titleRow: some View {
         HStack(spacing: 8) {
-            Label("Approval required", systemImage: "exclamationmark.shield")
+            Label(LoomCopy.awaitingApproval, systemImage: "exclamationmark.shield")
                 .font(.system(size: Theme.textMd, weight: .bold))
 
             // .risk pill: text-xs 600, 1px border, full radius. The
-            // label spells out the level ("R2 · write") so the pill is
+            // label spells out the level so the pill is
             // self-explanatory; >= R3 escalates to error red.
             Text("R\(approval.risk) · \(riskLabel)")
                 .font(.system(size: Theme.textXs, weight: .semibold))
@@ -162,11 +163,11 @@ struct ApprovalCard: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
                 .overlay(Capsule().strokeBorder(riskColor, lineWidth: 1))
-                .help("Risk level R\(approval.risk): \(riskLabel)")
+                .help("风险等级 R\(approval.risk)：\(riskLabel)")
 
             Spacer(minLength: 0)
         }
-        .foregroundStyle(Theme.warningText)
+        .foregroundStyle(riskColor)
     }
 
     // MARK: Paths (read/write)
@@ -198,7 +199,7 @@ struct ApprovalCard: View {
             allowButton
             denyButton
             if resolving {
-                Text("Submitting…")
+                Text(LoomCopy.submitting)
                     .font(.system(size: Theme.textSm))
                     .foregroundStyle(Theme.muted)
             }
@@ -212,19 +213,25 @@ struct ApprovalCard: View {
         // ⌘Return window-wide, and a ⌘Return here would shadow
         // (or be shadowed by) it whenever the card and the
         // composer are both visible.
-        Button("Allow Once") { onResolve(.allow) }
+        let button = Button("仅允许这次") { onResolve(.allow) }
             .lineLimit(1)
-            .buttonStyle(PrimaryButtonStyle())
             .keyboardShortcut(shortcutsEnabled && !resolving ? KeyboardShortcut(.return, modifiers: .option) : nil)
-            .help("Allow once (⌥Return)")
+            .help("仅允许这次（⌥↩）")
+        return Group {
+            if approval.risk >= 3 {
+                button.buttonStyle(OutlineButtonStyle())
+            } else {
+                button.buttonStyle(PrimaryButtonStyle())
+            }
+        }
     }
 
     private var denyButton: some View {
-        Button("Deny") { onResolve(.deny) }
+        Button("拒绝") { onResolve(.deny) }
             .lineLimit(1)
             .buttonStyle(OutlineButtonStyle(color: Theme.errorText))
             .keyboardShortcut(shortcutsEnabled && !resolving ? KeyboardShortcut(.delete, modifiers: .option) : nil)
-            .help("Deny (⌥⌫)")
+            .help("拒绝（⌥⌫）")
     }
 }
 
@@ -238,18 +245,18 @@ struct ToolApprovalReceipt: View {
 
     private var reviewer: String {
         if result.reviewer == .autoReview {
-            return "Auto review"
+            return LoomCopy.autoReview
         }
         if let actor = result.actor?.trimmingCharacters(in: .whitespacesAndNewlines), !actor.isEmpty {
             return actor
         }
-        return result.reviewer == .human ? "Human review" : "Reviewer not recorded"
+        return result.reviewer == .human ? "人工审批" : "未记录审批人"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Label(allowed ? "Approved" : "Denied", systemImage: allowed ? "checkmark.shield" : "xmark.shield")
+                Label(allowed ? LoomCopy.approvalAllowed : LoomCopy.approvalDenied, systemImage: allowed ? "checkmark.shield" : "xmark.shield")
                     .fontWeight(.semibold)
                     .foregroundStyle(allowed ? Theme.successText : Theme.errorText)
                 Text("· \(reviewer)")

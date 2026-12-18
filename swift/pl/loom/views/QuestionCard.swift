@@ -14,17 +14,13 @@
 
 import SwiftUI
 
-/// ask_user question card — pixel-faithful port of the WebUI's
-/// `.card-question` (blocks/cards.tsx): 2px primary border, "? Loom
-/// asks" title, radio/checkbox options with inline " — desc", a
-/// custom-answer input with the focus halo, Submit / Skip actions.
+/// The ask_user card supports radio/checkbox options and an optional free-text answer.
 struct QuestionCard: View {
     let question: PendingRequest.Question
+    @Binding var answer: QuestionAnswerDraft
+    let submitting: Bool
+    let error: String?
     let onAnswer: (_ selected: [String], _ customText: String?, _ skipped: Bool) -> Void
-
-    @State private var selected: Set<String> = []
-    @State private var customText = ""
-    @State private var submitting = false
     @State private var hoveredOption: String?
     @FocusState private var customFocused: Bool
     @ScaledMetric(relativeTo: .body) private var inputFontSize: CGFloat = Theme.textMd
@@ -34,18 +30,18 @@ struct QuestionCard: View {
     }
 
     private var canSubmit: Bool {
-        !selected.isEmpty || !customText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !answer.selected.isEmpty || !answer.customText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // .card-title
             HStack(spacing: 6) {
-                Label("Loom asks", systemImage: "questionmark.circle")
+                Label("Loom 提问", systemImage: "questionmark.circle")
                     .font(.system(size: Theme.textMd, weight: .bold))
                     .foregroundStyle(Theme.primary)
                 if allowMultiple {
-                    Text("(multi-select)")
+                    Text("（可多选）")
                         .font(.system(size: Theme.textSm))
                         .foregroundStyle(Theme.muted)
                 }
@@ -88,18 +84,18 @@ struct QuestionCard: View {
                         hoveredOption = hovering ? option.label : (hoveredOption == option.label ? nil : hoveredOption)
                     }
                     .accessibilityLabel(option.label)
-                    .accessibilityValue(isSelected(option.label) ? "Selected" : "Not selected")
-                    .accessibilityHint(option.description ?? (allowMultiple ? "Toggle option" : "Select option"))
+                    .accessibilityValue(isSelected(option.label) ? "已选中" : "未选中")
+                    .accessibilityHint(option.description ?? (allowMultiple ? "选中或取消此项" : "选择此项"))
                 }
             }
+            .disabled(submitting)
 
-            // input[type='text'] with the gate-style focus halo
-            TextField("Custom answer… (optional)", text: $customText)
+            TextField("自定义回答（选填）", text: $answer.customText)
                 .textFieldStyle(.plain)
                 .font(.system(size: inputFontSize))
                 .foregroundStyle(Theme.fg)
                 .focused($customFocused)
-                .accessibilityLabel("Custom answer")
+                .accessibilityLabel("自定义回答")
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
@@ -111,23 +107,33 @@ struct QuestionCard: View {
                 .padding(.top, 8)
                 .padding(.bottom, 4)
                 .onSubmit(submit)
+                .disabled(submitting)
 
-            // .actions
+            if let error {
+                Label("回答提交失败：\(error)", systemImage: "exclamationmark.circle")
+                    .font(.system(size: Theme.textSm))
+                    .foregroundStyle(Theme.errorText)
+                    .textSelection(.enabled)
+                    .padding(.top, 6)
+            }
+
             HStack(spacing: 10) {
-                Button("Submit", action: submit)
+                Button(error == nil ? "提交回答" : "重新提交", action: submit)
                     .buttonStyle(PrimaryButtonStyle())
                     .disabled(!canSubmit || submitting)
                 // Multiple pending cards can be enabled at once; Return belongs
                 // only to the focused custom-answer field above.
 
-                Button("Skip") {
-                    guard !submitting else { return }
-                    submitting = true
-                    onAnswer([], nil, true)
-                }
-                .buttonStyle(OutlineButtonStyle())
-                .disabled(submitting)
+                Button("跳过") { onAnswer([], nil, true) }
+                    .buttonStyle(OutlineButtonStyle())
+                    .disabled(submitting)
 
+                if submitting {
+                    ProgressView().controlSize(.small)
+                    Text(LoomCopy.submitting)
+                        .font(.system(size: Theme.textSm))
+                        .foregroundStyle(Theme.muted)
+                }
                 Spacer(minLength: 0)
             }
             .padding(.top, 12)
@@ -158,27 +164,26 @@ struct QuestionCard: View {
     }
 
     private func isSelected(_ label: String) -> Bool {
-        selected.contains(label)
+        answer.selected.contains(label)
     }
 
     private func toggle(_ label: String) {
         if allowMultiple {
-            if selected.contains(label) {
-                selected.remove(label)
+            if isSelected(label) {
+                answer.selected.remove(label)
             } else {
-                selected.insert(label)
+                answer.selected.insert(label)
             }
         } else {
             // Clearing a radio selection is local only; Skip is the explicit skipped answer.
-            selected = selected.contains(label) ? [] : [label]
+            answer.selected = isSelected(label) ? [] : [label]
         }
     }
 
     private func submit() {
         guard canSubmit, !submitting else { return }
-        submitting = true
-        let custom = customText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let orderedSelection = question.options.map(\.label).filter { selected.contains($0) }
+        let custom = answer.customText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let orderedSelection = question.options.map(\.label).filter(isSelected)
         onAnswer(orderedSelection, custom.isEmpty ? nil : custom, false)
     }
 }

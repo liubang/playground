@@ -236,7 +236,7 @@ struct MarkdownText: View {
 
     var body: some View {
         let blocks = resolvedBlocks
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
                 switch block {
                 case let .prose(markdown):
@@ -269,6 +269,7 @@ struct MarkdownText: View {
                 StreamCursorGlyph()
             }
         }
+        .tint(Theme.primaryText)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -888,10 +889,17 @@ private func parseInlineMarkdown(_ source: String, size: CGFloat) -> AttributedS
         return AttributedString(source)
     }
     for run in parsed.runs {
-        // Inline `code`: orange on a --bg2 chip (blocks.css .md code).
+        // A link stays recognizable without letting system blue dominate the response.
+        if run.link != nil {
+            parsed[run.range][SwiftUIAttrs.ForegroundColorAttribute.self] = Theme.primaryText
+            parsed[run.range][SwiftUIAttrs.UnderlineStyleAttribute.self] = .single
+        }
+        // Inline code keeps its mono type, including inside link labels.
         if run.inlinePresentationIntent?.contains(.code) == true {
             parsed[run.range][SwiftUIAttrs.BackgroundColorAttribute.self] = Theme.bg2
-            parsed[run.range][SwiftUIAttrs.ForegroundColorAttribute.self] = Theme.highlight
+            if run.link == nil {
+                parsed[run.range][SwiftUIAttrs.ForegroundColorAttribute.self] = Theme.highlightText
+            }
             parsed[run.range][SwiftUIAttrs.FontAttribute.self] = Theme.monoSm
             continue
         }
@@ -1000,7 +1008,7 @@ private struct MarkdownListView: View {
             Image(systemName: checked ? "checkmark.square.fill" : "square")
                 .font(.system(size: 12))
                 .foregroundStyle(checked ? Theme.successText : Theme.muted)
-                .accessibilityLabel(checked ? "Checked" : "Unchecked")
+                .accessibilityLabel(checked ? "已勾选" : "未勾选")
         } else if let ordinal = item.ordinal {
             Text(verbatim: "\(ordinal).")
                 .font(.system(size: Theme.textSm, weight: .medium).monospacedDigit())
@@ -1064,45 +1072,56 @@ private struct MarkdownTableView: View {
     var body: some View {
         let numeric = numericColumns
         return HScrollFade(color: Theme.bg0) {
-            Grid(alignment: .leading, horizontalSpacing: -1, verticalSpacing: -1) {
-                GridRow {
-                    ForEach(0 ..< columnCount, id: \.self) { col in
-                        cell(text: col < header.count ? header[col] : "", isHeader: true,
-                             numeric: numeric[col])
-                    }
-                }
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                tableRow(header, numeric: numeric, row: nil)
                 ForEach(rows.indices, id: \.self) { row in
-                    GridRow {
-                        ForEach(0 ..< columnCount, id: \.self) { col in
-                            cell(text: col < rows[row].count ? rows[row][col] : "", isHeader: false,
-                                 numeric: numeric[col])
-                        }
-                    }
+                    tableRow(rows[row], numeric: numeric, row: row)
                 }
             }
+            .clipShape(.rect(cornerRadius: Theme.radiusMd))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusMd)
+                    .strokeBorder(Theme.lineSoft)
+                    .allowsHitTesting(false)
+            }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
     }
 
-    private func cell(text: String, isHeader: Bool, numeric: Bool) -> some View {
-        // Empty cells render a space: Text("") has zero height, which
-        // would collapse the cell to a short bordered strip floating
-        // inside the row — reading as a doubled border.
+    private func tableRow(_ cells: [String], numeric: [Bool], row: Int?) -> some View {
+        let isHeader = row == nil
+        let surface = isHeader ? Theme.bg2 : (row ?? 0).isMultiple(of: 2) ? Theme.bg1.opacity(0.42) : .clear
+        return GridRow {
+            ForEach(0 ..< columnCount, id: \.self) { col in
+                cell(
+                    text: col < cells.count ? cells[col] : "", numeric: numeric[col],
+                    weight: isHeader ? .semibold : col == 0 ? .medium : .regular,
+                )
+                .background(surface)
+                .overlay(alignment: .bottom) {
+                    if isHeader || row != rows.indices.last {
+                        Rectangle()
+                            .fill(isHeader ? Theme.line : Theme.lineSoft)
+                            .frame(height: 1)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .accessibilityAddTraits(isHeader ? .isHeader : [])
+            }
+        }
+    }
+
+    private func cell(text: String, numeric: Bool, weight: Font.Weight) -> some View {
         Text(renderInlineMarkdown(text.isEmpty ? " " : text, size: Theme.textMd))
-            .font(.system(size: Theme.textMd, weight: isHeader ? .semibold : .regular)
-                .monospacedDigit())
+            .font(.system(size: Theme.textMd, weight: weight).monospacedDigit())
             .foregroundStyle(Theme.fg)
-            .lineSpacing(5.5) // .md table inherits the body's 1.65 line-height at 13px
+            .lineSpacing(5.5)
             .multilineTextAlignment(numeric ? .trailing : .leading)
             .textSelection(.enabled)
             .padding(.horizontal, 12)
-            .padding(.vertical, 5)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: numeric ? .trailing : .leading)
-            .background(isHeader ? Theme.bg1 : Color.clear)
-            // Cell borders double up between neighbours, reading as a
-            // single 1px line (border-collapse).
-            .overlay(Rectangle().strokeBorder(Theme.bg3, lineWidth: 1))
     }
 }
 
@@ -1144,7 +1163,7 @@ struct CodeBlockView: View {
         // VoiceOver/keyboard access; brighten on hover or copy confirmation.
         .overlay(alignment: .topTrailing) {
             Button(action: copy) {
-                Label(copied ? "Copied" : (language ?? "Copy"),
+                Label(copied ? LoomCopy.copied : (language ?? LoomCopy.copy),
                       systemImage: copied ? "checkmark" : "doc.on.doc")
                     .font(.system(size: Theme.textXs))
                     .padding(.horizontal, 8)
@@ -1155,7 +1174,7 @@ struct CodeBlockView: View {
             .foregroundStyle(copied ? Theme.successText : Theme.muted)
             .opacity(hovering || copied ? 1 : 0.55)
             .padding(6)
-            .accessibilityLabel(copied ? "Copied" : "Copy \(language ?? "code")")
+            .accessibilityLabel(copied ? LoomCopy.copied : language.map { "复制 \($0) 代码" } ?? "复制代码")
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: hovering || copied)
         }
         .onHover { hovering = $0 }

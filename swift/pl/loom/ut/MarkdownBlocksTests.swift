@@ -696,16 +696,29 @@ final class MarkdownBlocksTests: XCTestCase {
         XCTAssertEqual(cache.render(source), renderInlineMarkdown(source))
     }
 
+    func testInlineLinkKeepsDestinationAndVisibleLinkStyle() throws {
+        for label in ["file.swift", "`file.swift`"] {
+            let source = "Before [\(label)](https://example.com/file.swift) after"
+            let rendered = renderInlineMarkdown(source)
+            let link = try XCTUnwrap(rendered.runs.first { $0.link != nil })
+            XCTAssertEqual(link.link?.absoluteString, "https://example.com/file.swift")
+            XCTAssertEqual(String(rendered[link.range].characters), "file.swift")
+            XCTAssertNotNil(link[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self])
+            XCTAssertNotNil(link[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self])
+            XCTAssertEqual(rendered, LiveInlineCache().render(source))
+        }
+    }
+
     /// Regression test: MarkdownCache.inline must preserve SwiftUIAttributes
     /// (especially SwiftUI.Font on inline code and bold text) on cache hits.
-    func testInlineMarkdownCachePreservesSwiftUIFontAttributes() {
+    func testInlineMarkdownCachePreservesSwiftUIFontAttributes() throws {
         let source = "Check `inline_code` and **strong** text."
         let first = renderInlineMarkdown(source)
         let second = renderInlineMarkdown(source)
         XCTAssertEqual(first, second)
-        let hasFontOnSecond = second.runs.contains { run in
-            run[AttributeScopes.SwiftUIAttributes.FontAttribute.self] != nil
+        for label in ["inline_code", "strong"] {
+            let run = try XCTUnwrap(second.runs.first { String(second[$0.range].characters) == label })
+            XCTAssertNotNil(run[AttributeScopes.SwiftUIAttributes.FontAttribute.self], "cache hit dropped font on \(label)")
         }
-        XCTAssertTrue(hasFontOnSecond, "cache hit dropped SwiftUI.Font attributes")
     }
 }

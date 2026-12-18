@@ -37,13 +37,13 @@ struct ConnectView: View {
 
             VStack(spacing: 0) {
                 // .brand
-                Text("◆ loom")
+                Text("◆ Loom")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(Theme.primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.bottom, 4)
 
-                Text("Enter the serve token to connect.")
+                Text("输入服务器地址和连接令牌。")
                     .font(.system(size: Theme.textMd))
                     .foregroundStyle(Theme.muted)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -61,7 +61,7 @@ struct ConnectView: View {
                     HStack(spacing: 8) {
                         gateField(
                             text: $appState.token,
-                            prompt: "token",
+                            prompt: "连接令牌",
                             field: .token,
                             secure: true,
                         )
@@ -70,8 +70,8 @@ struct ConnectView: View {
                         } label: {
                             Image(systemName: "arrow.clockwise")
                         }
-                        .help("Re-read serve.token from the loom data directory")
-                        .accessibilityLabel("Re-read token from disk")
+                        .help("重新读取 Loom 数据目录中的 serve.token")
+                        .accessibilityLabel("重新读取本地连接令牌")
                     }
                 }
 
@@ -97,7 +97,7 @@ struct ConnectView: View {
                     if case .connecting = appState.status {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text(appState.statusDetail ?? "Connecting…")
+                            Text(appState.statusDetail ?? LoomCopy.connecting)
                                 .font(.system(size: Theme.textSm))
                                 .foregroundStyle(Theme.muted)
                         }
@@ -107,7 +107,7 @@ struct ConnectView: View {
                         Button {
                             appState.connect()
                         } label: {
-                            Text("Connect")
+                            Text("连接")
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 4)
                                 .contentShape(Rectangle())
@@ -123,7 +123,7 @@ struct ConnectView: View {
                 .padding(.top, 14)
 
                 // .hint
-                Text("The token is printed when `loom serve` first starts; you can also find `serve.token` in the loom data directory. The form above is only needed to attach to a remote or manually managed instance.")
+                Text("首次启动 `loom serve` 时会输出令牌，也可在 Loom 数据目录的 `serve.token` 中找到。仅在连接远程或手动启动的服务器时需要填写此表单。")
                     .font(.system(size: Theme.textXs))
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(3.6) // line-height 1.55 at textXs
@@ -162,6 +162,7 @@ struct ConnectView: View {
             }
         }
         .textFieldStyle(.plain)
+        .accessibilityLabel(field == .server ? "服务器地址" : "连接令牌")
         .font(.system(size: Theme.textMd))
         .foregroundStyle(Theme.fg)
         .focused($focusedField, equals: field)

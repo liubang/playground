@@ -734,7 +734,7 @@ struct SettingsCard<Header: View, Trailing: View, Content: View>: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
+                .accessibilityValue(isOpen ? LoomCopy.expanded : LoomCopy.collapsed)
                 trailing
             }
             .padding(.horizontal, 14)

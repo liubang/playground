@@ -196,28 +196,94 @@ extension Theme {
     }
 }
 
-/// Compact relative timestamps for the sidebar meta line ("now" /
-/// "3m" / "5h" / "2d" / "3w" / "4mo") — short and fixed-shape so the
-/// muted second line stays quiet and never looks ragged.
+/// Wording shared by multiple Loom surfaces. Wire values and user content stay separate.
+enum LoomCopy {
+    static let defaultWorkspace = "默认工作区"
+    static let newSession = "新建会话"
+    static let creatingSession = "正在创建会话…"
+    static let loadingSessions = "正在加载会话…"
+    static let noSessions = "暂无会话"
+    static let noExecution = "暂无执行记录"
+    static let executionProcess = "执行过程"
+    static let revealProcess = "展开执行过程"
+    static let collapseProcess = "收起执行过程"
+    static let expanded = "已展开"
+    static let collapsed = "已折叠"
+    static let running = "运行中"
+    static let stopping = "正在停止…"
+    static let connecting = "正在连接…"
+    static let awaitingApproval = "等待审批"
+    static let awaitingAnswer = "等待回答"
+    static let submitting = "正在提交…"
+    static let generatingReply = "正在生成回复…"
+    static let reasoning = "推理"
+    static let reasoningInProgress = "正在推理…"
+    static let copy = "复制"
+    static let copied = "已复制"
+    static let compactingContext = "正在压缩上下文…"
+    static let responseInterrupted = "回复已中断"
+    static let reasoningRedacted = "推理内容未公开"
+    static let toolArguments = "参数"
+    static let toolResult = "结果"
+    static let noToolCalls = "未调用工具"
+    static let approvalAllowed = "已允许"
+    static let approvalDenied = "已拒绝"
+    static let unknown = "未知"
+    static let messageInput = "消息输入框"
+    static let contextUsage = "上下文占用"
+    static let updatingApprovalMode = "正在切换审批模式…"
+    static let autoReview = "自动审批"
+    static let errorDetails = "错误详情"
+
+    static func matchCount(_ count: Int) -> String {
+        "\(count) 项匹配"
+    }
+
+    static func toolCallCount(_ count: Int) -> String {
+        "调用工具 \(count) 次"
+    }
+
+    static func newSessionHint(in workspace: String?) -> String {
+        "在\(workspace.map { "「\($0)」" } ?? defaultWorkspace)新建会话（⌘N）"
+    }
+
+    static func reasoningEffort(_ value: String) -> String {
+        switch value {
+        case "", "default": "默认"
+        case "auto": "自动"
+        case "off": "关闭"
+        case "low": "低"
+        case "medium": "中"
+        case "high": "高"
+        default: value
+        }
+    }
+
+    static func appearanceAction(isLight: Bool) -> String {
+        isLight ? "切换到深色外观" : "切换到浅色外观"
+    }
+}
+
+/// Compact Chinese relative timestamps for the sidebar metadata.
 func relativeTime(_ date: Date?) -> String {
     guard let date else { return "" }
     let seconds = Int(-date.timeIntervalSinceNow)
     if seconds < 60 {
-        return "now"
+        return "刚刚"
     }
     if seconds < 3600 {
-        return "\(seconds / 60)m"
+        return "\(seconds / 60) 分钟前"
     }
     if seconds < 86400 {
-        return "\(seconds / 3600)h"
+        return "\(seconds / 3600) 小时前"
     }
     if seconds < 7 * 86400 {
-        return "\(seconds / 86400)d"
+        return "\(seconds / 86400) 天前"
     }
     if seconds < 30 * 86400 {
-        return "\(seconds / (7 * 86400))w"
+        return "\(seconds / (7 * 86400)) 周前"
     }
-    return "\(seconds / (30 * 86400))mo"
+    return "\(seconds / (30 * 86400)) 个月前"
 }
 
 func formatTokenCount(_ value: Int64?) -> String {
@@ -231,18 +297,29 @@ func formatTokenCount(_ value: Int64?) -> String {
     return "\(value)"
 }
 
-/// WebUI fmtDuration: 340ms / 1.2s / 1m 05s.
 func formatDuration(_ ms: Int64) -> String {
-    if ms < 1000 {
-        return "\(ms)ms"
+    formatElapsedTime(Double(ms) / 1000)
+}
+
+/// Elapsed time for UI text; the graph axis keeps compact technical units.
+func formatElapsedTime(_ seconds: TimeInterval) -> String {
+    guard seconds.isFinite, seconds >= 0 else { return "—" }
+    if seconds < 1 {
+        let milliseconds = Int((seconds * 1000).rounded())
+        return milliseconds < 1000 ? "\(milliseconds) 毫秒" : "1 秒"
     }
-    let seconds = Double(ms) / 1000
     if seconds < 60 {
-        return String(format: "%.1fs", seconds)
+        let tenths = Int((seconds * 10).rounded())
+        if tenths < 600 {
+            return tenths % 10 == 0 ? "\(tenths / 10) 秒" : "\(tenths / 10).\(tenths % 10) 秒"
+        }
     }
-    let minutes = Int(seconds) / 60
-    let rest = Int(seconds) % 60
-    return String(format: "%dm %02ds", minutes, rest)
+    guard let totalSeconds = Int64(exactly: seconds.rounded()) else { return "—" }
+    let hours = totalSeconds / 3600
+    let minutes = totalSeconds / 60 % 60
+    let remainder = String(format: "%02lld", totalSeconds % 60)
+    let minuteSecond = "\(minutes) 分 \(remainder) 秒"
+    return hours > 0 ? "\(hours) 小时 \(minuteSecond)" : minuteSecond
 }
 
 /// Message-row timestamp: "10月3日 21:50" — the shell's message
@@ -381,7 +458,7 @@ struct ThinkingDots: View {
             WaveDot(delay: 0.4)
         }
         .padding(.vertical, 6)
-        .accessibilityLabel("Working")
+        .accessibilityLabel(LoomCopy.running)
     }
 
     private struct WaveDot: View {
@@ -483,7 +560,8 @@ struct MiniSearchField: View {
                         .foregroundStyle(Theme.muted)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
+                .help("清空搜索")
+                .accessibilityLabel("清空搜索")
             } else if let trailingHint {
                 Text(trailingHint)
                     .font(.system(size: 10))
@@ -512,7 +590,7 @@ struct ConfirmRequest {
     let title: String
     let message: String
     let confirmTitle: String
-    var cancelTitle = "Cancel"
+    var cancelTitle = "取消"
     var danger = true
     let action: @MainActor () -> Void
 }
@@ -665,7 +743,7 @@ struct ConfirmDialogView: View {
             .shadow(color: .black.opacity(0.4), radius: 16, y: 6)
             .background {
                 // Esc cancels; the destructive action stays pointer-only.
-                Button("Cancel") { dismiss() }
+                Button("取消") { dismiss() }
                     .keyboardShortcut(.escape, modifiers: [])
                     .opacity(0)
                     .frame(width: 0, height: 0)
@@ -914,7 +992,7 @@ struct ToastHost: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss notification")
+                    .accessibilityLabel("关闭通知")
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
