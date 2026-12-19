@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -923,17 +924,24 @@ func resolveProviderList(in []Provider, lookup EnvLookup, auths map[string]provi
 			if m.WindowUtilization != nil && (*m.WindowUtilization <= 0 || *m.WindowUtilization > 1) {
 				return nil, fmt.Errorf("config: %s: window_utilization must be in (0, 1], got %v", mctx, *m.WindowUtilization)
 			}
-			if _, _, err := resolveProviderWireAPI(mctx, pType, m.WireAPI); err != nil {
-				return nil, err
-			}
-			// Expand inheritance so consumers never re-implement the fallback:
-			// a model without an explicit wire_api speaks the provider's.
+			// Store the canonical name so inherited and explicit wire APIs
+			// select the same adapter and expose the same capabilities.
 			if strings.TrimSpace(m.WireAPI) == "" {
 				m.WireAPI = wireAPIName
+			} else {
+				_, modelWireAPIName, err := resolveProviderWireAPI(mctx, pType, m.WireAPI)
+				if err != nil {
+					return nil, err
+				}
+				m.WireAPI = modelWireAPIName
 			}
 			if err := resolveReasoning(mctx, m.Reasoning); err != nil {
 				return nil, err
 			}
+			if err := validateReasoningLevels(mctx, *m); err != nil {
+				return nil, err
+			}
+			m.ReasoningLevels = slices.Clone(m.ReasoningLevels)
 			// Same expansion for reasoning: a model without an opinion
 			// inherits the provider-level default.
 			if strings.TrimSpace(m.Reasoning.Effort) == "" && m.Reasoning.BudgetTokens == 0 {
@@ -1262,6 +1270,26 @@ func resolveReasoning(ctx string, r Reasoning) error {
 	}
 	if r.BudgetTokens < 0 {
 		return fmt.Errorf("config: %s: reasoning.budget_tokens must be >= 0", ctx)
+	}
+	return nil
+}
+
+func validateReasoningLevels(ctx string, m Model) error {
+	seen := make(map[domain.ReasoningEffort]bool, len(m.ReasoningLevels))
+	for _, effort := range m.ReasoningLevels {
+		if !slices.Contains(fixedReasoningLevels[:], effort) {
+			return fmt.Errorf("config: %s: reasoning_levels only accepts off, low, medium, and high; got %q", ctx, effort)
+		}
+		if seen[effort] {
+			return fmt.Errorf("config: %s: reasoning_levels contains duplicate %q", ctx, effort)
+		}
+		seen[effort] = true
+	}
+	if effort := m.Reasoning.DomainSpec().Effort; effort != "" && !m.AllowsReasoning(effort) {
+		if effort == domain.ReasoningEffortAuto {
+			return fmt.Errorf("config: %s: reasoning.effort auto requires both low and high in reasoning_levels", ctx)
+		}
+		return fmt.Errorf("config: %s: reasoning.effort %q is not supported by reasoning_levels", ctx, effort)
 	}
 	return nil
 }

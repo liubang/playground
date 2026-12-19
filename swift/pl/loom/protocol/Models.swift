@@ -118,14 +118,31 @@ struct MetaModels: Decodable, Sendable {
     let models: [ModelInfo]
     let `default`: String?
 
-    struct ModelInfo: Decodable, Sendable, Hashable {
+    struct ModelInfo: Decodable, Sendable, Hashable, Identifiable {
         let provider: String
         let name: String
         let contextWindow: Int?
+        let reasoning: ReasoningOptions?
+
+        var id: String {
+            "\(provider)/\(name)"
+        }
 
         enum CodingKeys: String, CodingKey {
-            case provider, name
+            case provider, name, reasoning
             case contextWindow = "context_window"
+        }
+    }
+
+    struct ReasoningOptions: Decodable, Sendable, Hashable {
+        let levels: [String]
+        let defaultEffort: String?
+        let disablesThinking: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case levels
+            case defaultEffort = "default_effort"
+            case disablesThinking = "disables_thinking"
         }
     }
 }
@@ -678,6 +695,9 @@ struct Snapshot: Decodable, Sendable {
     /// back to the "default" label while the session runs the seeded dial.
     let reasoningEffort: String?
     let reasoningOverridden: Bool?
+    let reasoningFallbackFrom: String?
+    var reasoningOptions: MetaModels.ReasoningOptions? = nil
+    var modelSettingsSeq: UInt64? = nil
     let contextWindow: Int?
     let window: ContextWindow?
     let occupancy: Int64?
@@ -719,6 +739,9 @@ struct Snapshot: Decodable, Sendable {
         case providerName = "provider_name"
         case reasoningEffort = "reasoning_effort"
         case reasoningOverridden = "reasoning_overridden"
+        case reasoningFallbackFrom = "reasoning_fallback_from"
+        case reasoningOptions = "reasoning_options"
+        case modelSettingsSeq = "model_settings_seq"
         case contextWindow = "context_window"
         case window, occupancy
         case workspaceRoot = "workspace_root"
@@ -741,10 +764,23 @@ struct Snapshot: Decodable, Sendable {
     }
 }
 
-/// Context window projection (snapshot.window) — the same accounting
-/// as the backend compaction trigger; `effective` is the gauge's
-/// denominator (WebUI CtxGauge: occupancy / window.effective).
-struct ContextWindow: Decodable, Sendable {
+/// The session's next-turn model, context thresholds, and available reasoning levels.
+struct ModelSelection: Decodable, Sendable, Equatable {
+    let provider: String
+    let name: String
+    let contextWindow: Int?
+    let window: ContextWindow?
+    var reasoning: MetaModels.ReasoningOptions? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case provider, name, window, reasoning
+        case contextWindow = "context_window"
+    }
+}
+
+/// Context window projection — the same accounting as the backend compaction
+/// trigger; `effective` is the gauge's denominator (occupancy / window.effective).
+struct ContextWindow: Decodable, Sendable, Equatable {
     let nominal: Int?
     let effective: Int?
     let compactTrigger: Int?

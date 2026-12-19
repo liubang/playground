@@ -1504,8 +1504,11 @@ func TestSlashCommandReasoning(t *testing.T) {
 	if got := m.textArea.Value(); got != "" {
 		t.Fatalf("bare /reasoning should clear the draft, got %q", got)
 	}
-	if m.reasoningFinder == nil || m.reasoningFinder.Selected().Arg != "default" {
-		t.Fatalf("picker cursor = %+v, want default", m.reasoningFinder.Selected())
+	if m.reasoningFinder == nil {
+		t.Fatal("missing reasoning picker")
+	}
+	if selected := m.reasoningFinder.Selected(); selected == nil || selected.Arg != "default" {
+		t.Fatalf("picker cursor = %+v, want default", selected)
 	}
 
 	// Set an override: the ack arrives as a reasoningChangedMsg and the
@@ -1535,18 +1538,24 @@ func TestSlashCommandReasoning(t *testing.T) {
 		t.Fatal("reasoningOverridden = false, want true after /reasoning high")
 	}
 
-	// Back to the model's configured default.
+	// Clearing the override follows the model's implicit auto policy.
 	m.textArea.SetValue("/reasoning default")
 	updated, cmd = m.handleSlashCommand("/reasoning default")
 	m = updated.(Model)
+	if cmd == nil {
+		t.Fatal("/reasoning default should spawn a command")
+	}
 	msg, ok = cmd().(reasoningChangedMsg)
 	if !ok || msg.err != nil {
 		t.Fatalf("default cmd = %+v (ok=%v, err=%v)", msg, ok, msg.err)
 	}
 	updatedModel, _ = m.Update(msg)
 	m = updatedModel.(Model)
-	if m.reasoningEffort != "" || m.reasoningOverridden {
-		t.Fatalf("dial = %q (overridden=%v), want provider default", m.reasoningEffort, m.reasoningOverridden)
+	if m.reasoningEffort != "auto" || m.reasoningOverridden || m.reasoningFallbackFrom != "" {
+		t.Fatalf("dial = %q (overridden=%v, fallback=%q), want auto/config", m.reasoningEffort, m.reasoningOverridden, m.reasoningFallbackFrom)
+	}
+	if got := m.currentReasoningArg(); got != "default" {
+		t.Errorf("active picker arg = %q, want default (not a pinned auto override)", got)
 	}
 
 	// Unknown level: the controller rejects and the draft is restored.
@@ -1568,6 +1577,10 @@ func TestSlashCommandReasoning(t *testing.T) {
 	if !m.statusIsError {
 		t.Fatal("rejected command should be flagged as an error status")
 	}
+	if m.reasoningEffort != "auto" || m.reasoningOverridden || m.reasoningFallbackFrom != "" || m.modelSettingPending {
+		t.Fatalf("rejected command changed the dial: effort=%q overridden=%v fallback=%q pending=%v",
+			m.reasoningEffort, m.reasoningOverridden, m.reasoningFallbackFrom, m.modelSettingPending)
+	}
 
 	// Extra arguments: usage error, no command spawned.
 	m.textArea.SetValue("/reasoning high low")
@@ -1578,6 +1591,53 @@ func TestSlashCommandReasoning(t *testing.T) {
 	}
 	if got := m.textArea.Value(); got != "/reasoning high low" {
 		t.Fatalf("usage error should keep the draft, got %q", got)
+	}
+}
+
+func TestReasoningChangedEventKeepsNewerModelSetting(t *testing.T) {
+	ctrl := newTestController(t)
+	m := NewModel(ctrl, "test/model-a", "/ws")
+	m.SetModels([]ModelOption{
+		{Provider: "test", Name: "model-a"},
+		{Provider: "test", Name: "model-b", ReasoningLevels: []domain.ReasoningEffort{"off"}},
+	})
+	updateUI(&m, runtimeEventMsg{event: runtimeevent.RuntimeEvent{
+		SessionID: ctrl.SessionID(), Sequence: 2, Kind: runtimeevent.KindReasoningChanged,
+		Payload: mustPayload(t, runtimeevent.ReasoningChangedPayload{
+			Effective:    domain.ReasoningSpec{Effort: "off"},
+			FallbackFrom: "high",
+			Model:        &runtimeevent.ModelSelection{Provider: "test", Name: "model-b", ContextWindow: 64000},
+		}),
+	}})
+	assertFallback := func() {
+		t.Helper()
+		if m.modelName != "test/model-b" || m.contextWindow != 64000 || m.reasoningEffort != "off" ||
+			m.reasoningOverridden || m.reasoningFallbackFrom != "high" {
+			t.Fatalf("model=%q window=%d dial=%q overridden=%v fallback=%q; want test/model-b/64000 with off/config falling back from high",
+				m.modelName, m.contextWindow, m.reasoningEffort, m.reasoningOverridden, m.reasoningFallbackFrom)
+		}
+	}
+	assertFallback()
+
+	// A delayed acknowledgement from the previous selection cannot restore
+	// that model or override after the newer event was applied.
+	updateUI(&m, reasoningChangedMsg{result: app.SetReasoningResult{
+		Effective: domain.ReasoningSpec{Effort: "high"}, Overridden: true, EventSeq: 1,
+		Model: &runtimeevent.ModelSelection{Provider: "test", Name: "model-a", ContextWindow: 128000},
+	}})
+	assertFallback()
+
+	updated, _ := m.handleSlashCommand("/reasoning")
+	picker := updated.(Model).reasoningFinder
+	if picker == nil || picker.Selected() == nil || picker.Selected().Arg != "default" {
+		t.Fatal("the fallback should select default, not a pinned off")
+	}
+	var choices []string
+	for _, item := range picker.items {
+		choices = append(choices, item.Value.Arg)
+	}
+	if !slices.Equal(choices, []string{"default", "off"}) {
+		t.Fatalf("off-only model choices = %v, want [default off]", choices)
 	}
 }
 
@@ -1722,7 +1782,7 @@ func TestReasoningPickerFlow(t *testing.T) {
 	// (default → auto → off → low → medium → high).
 	updated, _ := m.handleSlashCommand("/reasoning")
 	m = updated.(Model)
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		updatedModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
 		m = updatedModel.(Model)
 	}

@@ -193,6 +193,13 @@ export const MODEL_FIELDS: FieldSpec[] = [
     step: 0.01,
     ph: '跟随全局',
   },
+  {
+    key: 'reasoning_levels',
+    label: '可用推理档位',
+    type: 'list-text',
+    rows: 2,
+    hint: '每行一个：off、low、medium、high。留空沿用适配器默认；只填 off 表示不指定推理。自动需要同时支持 low 与 high。',
+  },
   ...REASONING_FIELDS,
 ]
 

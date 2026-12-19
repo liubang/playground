@@ -37,6 +37,7 @@ struct ComposerView: View {
     @ScaledMetric(relativeTo: .body) private var inputFontSize: CGFloat = Theme.textLg
     @State private var steerQueueExpanded = false
     @State private var stopSelection: StopSelection?
+    @State private var modelControlsOpen = false
     @State private var approvalConfirmationID: UUID?
     @State private var sendHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -120,7 +121,9 @@ struct ComposerView: View {
                     .allowsHitTesting(false)
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: editorFocused)
-            if editorActive, store.changingApprovalMode || (!store.acceptsPrompt && store.state != .cancelling) {
+            if editorActive, store.changingApprovalMode || store.changingModelSetting != nil
+                || (!store.acceptsPrompt && store.state != .cancelling)
+            {
                 composerStatus
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -138,6 +141,7 @@ struct ComposerView: View {
             if !active {
                 editorFocused = false
                 stopSelection = nil
+                modelControlsOpen = false
                 dismissApprovalConfirmation()
             }
         }
@@ -164,11 +168,10 @@ struct ComposerView: View {
     // MARK: Composer controls
 
     private var controlBar: some View {
-        HStack(spacing: 6) {
-            modelPicker
-            // Keep the mode readable even when a long model name needs to truncate.
+        HStack(spacing: 8) {
             approvalPicker.fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 4)
+            modelPicker
 
             HStack(spacing: 6) {
                 if store.isBusy || store.requestingStop || store.canStopAndClearQueue {
@@ -475,6 +478,8 @@ struct ComposerView: View {
         Group {
             if store.changingApprovalMode {
                 Text(LoomCopy.updatingApprovalMode)
+            } else if let change = store.changingModelSetting {
+                Text(change == .model ? "正在切换模型…" : "正在调整推理强度…")
             } else if store.hasLoaded {
                 Text("暂时无法发送，草稿已保留。")
             } else {
@@ -485,125 +490,14 @@ struct ComposerView: View {
         .foregroundStyle(Theme.hint)
     }
 
-    // MARK: Pickers (.picker-btn)
-
-    private var currentModelRef: String {
-        currentModelReference(
-            provider: store.providerName, model: store.modelName,
-            defaultRef: store.defaultModelRef,
-        )
-    }
+    // MARK: Model and permissions
 
     private var modelPicker: some View {
-        let ref = currentModelRef
-        // A bare session model may itself contain a slash (e.g. a routed model).
-        let name = store.modelName.isEmpty
-            ? ref.split(separator: "/", maxSplits: 1).last.map(String.init) ?? ""
-            : store.modelName
-        let effort = store.reasoningOverride ?? "default"
-        let effortLabel = LoomCopy.reasoningEffort(effort)
-        let hasNamesake = models.contains { $0.name == name && ref != "\($0.provider)/\($0.name)" }
-        let label = if name.isEmpty {
-            models.isEmpty ? "推理设置" : "选择模型"
-        } else {
-            hasNamesake ? ref : name
+        ModelReasoningControl(store: store, models: models, isOpen: $modelControlsOpen) {
+            guard editorActive, ConfirmCenter.shared.current == nil else { return }
+            focusToken += 1
         }
-        let modelDefault = store.effectiveReasoningEffort.map(LoomCopy.reasoningEffort)
-        let shownEffort = if effort == "default", let modelDefault {
-            "默认（\(modelDefault)）"
-        } else {
-            effortLabel
-        }
-        let detail = ref.isEmpty ? "推理强度：\(shownEffort)" : "\(ref) · 推理强度：\(shownEffort)"
-        return PickerCapsule(
-            title: "模型与推理",
-            icon: "square.3.layers.3d",
-            label: label,
-            badge: effort == "default" ? nil : "推理：\(effortLabel)",
-            spokenValue: detail,
-            popoverWidth: 344,
-            help: detail,
-        ) { close in
-            VStack(alignment: .leading, spacing: 8) {
-                if !ref.isEmpty || !models.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        pickerHeading("模型")
-                        if !ref.isEmpty {
-                            Text(ref)
-                                .font(.system(size: Theme.textSm))
-                                .foregroundStyle(Theme.fg)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                }
-                if !models.isEmpty {
-                    modelOptions(current: ref, close: close)
-                    Hairline(axis: .horizontal)
-                        .padding(.horizontal, 8)
-                }
-                reasoningOptions(current: effort, close: close)
-            }
-            .padding(.vertical, 4)
-        }
-    }
-
-    private func modelOptions(current: String, close: @escaping () -> Void) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(models, id: \.self) { model in
-                    let ref = "\(model.provider)/\(model.name)"
-                    PickerMenuItem(
-                        title: "\(model.provider) / \(model.name)",
-                        detail: model.contextWindow.map { formatTokenCount(Int64($0)) },
-                        isCurrent: ref == current,
-                    ) {
-                        close()
-                        Task { await store.pickModel(ref) }
-                    }
-                }
-            }
-        }
-        .frame(maxHeight: 220)
-    }
-
-    private func reasoningOptions(current: String, close: @escaping () -> Void) -> some View {
-        let selection = Binding(get: { current }, set: { option in
-            guard option != current else { return }
-            close()
-            Task { await store.pickReasoning(option) }
-        })
-        return VStack(alignment: .leading, spacing: 6) {
-            pickerHeading("推理强度")
-                .accessibilityHidden(true)
-            Picker("推理强度", selection: selection) {
-                if !ReasoningOption.values.contains(current) {
-                    Text(LoomCopy.reasoningEffort(current)).tag(current)
-                }
-                ForEach(ReasoningOption.values, id: \.self) { option in
-                    Text(LoomCopy.reasoningEffort(option)).tag(option)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            let hint = if current == "default", let effective = store.effectiveReasoningEffort {
-                "跟随模型配置，当前为「\(LoomCopy.reasoningEffort(effective))」。"
-            } else {
-                ReasoningOption.hint(for: current)
-            }
-            Text(hint)
-                .font(.system(size: Theme.textXs))
-                .foregroundStyle(Theme.hint)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 8)
-    }
-
-    private func pickerHeading(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: Theme.textXs, weight: .semibold))
-            .foregroundStyle(Theme.muted)
+        .disabled(!editorActive || stopSelection != nil)
     }
 
     private var approvalPicker: some View {
@@ -692,17 +586,20 @@ struct ComposerView: View {
     }
 
     private var windowShortcutsEnabled: Bool {
-        editorActive && !editorFocused && stopSelection == nil && ConfirmCenter.shared.current == nil
+        editorActive && !editorFocused && !modelControlsOpen && stopSelection == nil && ConfirmCenter.shared.current == nil
     }
 
     private var canHandleComposerAction: Bool {
-        guard editorActive, ConfirmCenter.shared.current == nil else { return false }
+        guard editorActive, !modelControlsOpen, ConfirmCenter.shared.current == nil else { return false }
         let editor = NSApp.keyWindow?.firstResponder as? ComposerNSTextView
         return editor?.hasMarkedText() != true
     }
 
     private func send() -> Bool {
         guard canHandleComposerAction, stopSelection == nil else { return false }
+        if store.changingModelSetting != nil {
+            return true
+        }
         return store.sendComposerDraft() != nil
     }
 
@@ -724,18 +621,6 @@ struct ComposerView: View {
 }
 
 // MARK: - Picker options
-
-private enum ReasoningOption {
-    static let values = ["default", "auto", "off", "low", "medium", "high"]
-
-    static func hint(for value: String) -> String {
-        switch value {
-        case "default": "跟随模型设置。自动模式在规划时使用高强度，执行时使用低强度。"
-        case "auto": "规划时使用高强度，执行时使用低强度。"
-        default: "从下一轮开始使用所选强度。"
-        }
-    }
-}
 
 extension SessionApprovalMode {
     var label: String {
@@ -763,15 +648,647 @@ extension SessionApprovalMode {
     }
 }
 
-// MARK: - Composer settings popovers
+// MARK: - Model and reasoning popover
+
+/// Keep the source of the setting separate from its effective level. Clicking
+/// the highlighted default tier still pins it explicitly for this session.
+struct ReasoningDialState: Equatable {
+    static let orderedLevels = ["low", "medium", "high"]
+
+    let options: MetaModels.ReasoningOptions?
+    let override: String?
+    let effective: String?
+    let fallbackFrom: String?
+
+    var levels: [String] {
+        guard let options else { return Self.orderedLevels }
+        return Self.orderedLevels.filter { options.levels.contains($0) }
+    }
+
+    var policies: [String] {
+        var values = ["default"]
+        if levels.contains("low"), levels.contains("high") {
+            values.append("auto")
+        }
+        if options?.levels.contains("off") != false || override == "off" {
+            values.append("off")
+        }
+        return values
+    }
+
+    /// A fallback follows the model for now, but "跟随模型" still clears a saved choice.
+    var currentChoice: String? {
+        override ?? (fallbackFrom == nil ? "default" : nil)
+    }
+
+    var shownEffort: String {
+        effective ?? override ?? options?.defaultEffort ?? "default"
+    }
+
+    var shownLevel: String? {
+        levels.contains(shownEffort) ? shownEffort : nil
+    }
+
+    var fallbackNote: String? {
+        guard let fallbackFrom else { return nil }
+        let preference = LoomCopy.reasoningEffort(fallbackFrom)
+        return "当前模型不支持「\(preference)」，暂用模型默认。切回兼容模型后会恢复。"
+    }
+
+    func label(for effort: String) -> String {
+        if effort == "off", options?.disablesThinking != true {
+            return "不指定"
+        }
+        if effort.hasPrefix("budget:"), let budget = Int64(effort.dropFirst("budget:".count)) {
+            return "\(formatTokenCount(budget)) 预算"
+        }
+        return LoomCopy.reasoningEffort(effort)
+    }
+
+    func policyLabel(for effort: String) -> String {
+        effort == "default" ? "跟随模型" : label(for: effort)
+    }
+
+    func description(for effort: String) -> String {
+        switch effort {
+        case "default": fallbackFrom == nil ? "跟随模型的推理设置。" : "清除已保存的推理偏好，跟随模型。"
+        case "auto": "规划时多想，执行时少想，连续失败后加深推理。"
+        case "off": options?.disablesThinking == true ? "不启用扩展思考。" : "不向模型指定推理强度。"
+        case "low": "适合简单问答和小改动。"
+        case "medium": "在响应速度和推理深度之间取平衡。"
+        case "high": "给复杂分析和难题留出更多推理空间。"
+        default: "由模型配置决定。"
+        }
+    }
+}
+
+@MainActor
+private struct ComposerModelSelection {
+    let store: SessionStore
+    let models: [MetaModels.ModelInfo]
+
+    var ref: String {
+        currentModelReference(provider: store.providerName, model: store.modelName, defaultRef: store.defaultModelRef)
+    }
+
+    var model: MetaModels.ModelInfo? {
+        if !store.modelName.isEmpty, store.providerName.isEmpty {
+            let matches = models.filter { $0.name == store.modelName }
+            return matches.count == 1 ? matches.first : nil
+        }
+        let currentRef = ref
+        return models.first { $0.id == currentRef }
+    }
+
+    var label: String {
+        let currentRef = ref
+        let name = if !store.modelName.isEmpty {
+            store.modelName
+        } else {
+            String(currentRef.split(separator: "/", maxSplits: 1).last ?? "")
+        }
+        guard !name.isEmpty else { return "选择模型" }
+        return models.contains { $0.name == name && $0.id != currentRef } ? currentRef : name
+    }
+
+    var dial: ReasoningDialState {
+        ReasoningDialState(
+            options: store.reasoningOptions ?? model?.reasoning, override: store.reasoningOverride,
+            effective: store.effectiveReasoningEffort, fallbackFrom: store.reasoningFallbackFrom,
+        )
+    }
+}
+
+private struct ModelReasoningControl: View {
+    let store: SessionStore
+    let models: [MetaModels.ModelInfo]
+    @Binding var isOpen: Bool
+    let returnToComposer: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovered = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let selection = ComposerModelSelection(store: store, models: models)
+        let modelLabel = selection.label
+        let dial = selection.dial
+        let effortLabel = dial.label(for: dial.shownEffort)
+        let source = dial.override == nil ? "（跟随模型）" : ""
+        let detail = "\(selection.ref.isEmpty ? modelLabel : selection.ref) · 推理：\(effortLabel)\(source)"
+        return Button {
+            isOpen.toggle()
+        } label: {
+            HStack(spacing: 7) {
+                Text(modelLabel)
+                    .font(.system(size: Theme.textSm, weight: .medium))
+                    .foregroundStyle(Theme.fg)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Capsule()
+                    .fill(Theme.muted.opacity(0.65))
+                    .frame(width: 2, height: 2)
+                Text(effortLabel)
+                    .font(.system(size: Theme.textXs, weight: .semibold))
+                    .foregroundStyle(dial.override == nil ? Theme.muted : Theme.primaryText)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 11)
+            .frame(minHeight: 30)
+            .background(Theme.bg3.opacity(hovered || isOpen ? 0.92 : 0.56), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(focused ? Theme.primaryText : Theme.line, lineWidth: focused || contrast == .increased ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled {
+                isOpen = false
+            }
+        }
+        .help("\(detail) · 点击调整")
+        .accessibilityLabel("调整推理强度或切换模型")
+        .accessibilityValue(detail)
+        .popover(isPresented: $isOpen, arrowEdge: .top) {
+            ModelReasoningPopover(store: store, models: models) {
+                isOpen = false
+                returnToComposer()
+            }
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+}
+
+private struct ModelReasoningPopover: View {
+    let store: SessionStore
+    let models: [MetaModels.ModelInfo]
+    let closeAndResumeTyping: () -> Void
+
+    @FocusState private var dialFocused: Bool
+    @State private var showingModels = false
+    @State private var previewLevel: String?
+
+    var body: some View {
+        // Read the store in the hosted view so remote changes update open controls too.
+        let selection = ComposerModelSelection(store: store, models: models)
+        let dial = selection.dial
+        let currentID = selection.model?.id
+        return Group {
+            if showingModels {
+                ComposerModelBrowser(
+                    models: models, currentID: currentID, canPick: store.canChangeModelSettings,
+                    goBack: { showingModels = false }, pick: { pickModel($0, currentID: currentID) },
+                )
+            } else {
+                reasoningPanel(dial, modelLabel: selection.label, modelRef: selection.ref)
+                    .onAppear { dialFocused = !dial.levels.isEmpty }
+            }
+        }
+        .frame(width: 318)
+        .background(Theme.bg1)
+        .onChange(of: selection.ref) { _, _ in previewLevel = nil }
+        .onChange(of: dial) { _, _ in previewLevel = nil }
+        .onExitCommand {
+            if showingModels {
+                showingModels = false
+            } else {
+                closeAndResumeTyping()
+            }
+        }
+    }
+
+    private func reasoningPanel(_ dial: ReasoningDialState, modelLabel: String, modelRef: String) -> some View {
+        VStack(spacing: 12) {
+            VStack(spacing: 3) {
+                Text("推理强度")
+                    .font(.system(size: Theme.textXs, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                Text(dial.label(for: previewLevel ?? dial.shownEffort))
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(Theme.heading)
+                    .accessibilityAddTraits(.isHeader)
+                modelButton(label: modelLabel, ref: modelRef)
+            }
+
+            if !dial.levels.isEmpty {
+                EffortTrack(
+                    levels: dial.levels, selected: dial.shownLevel, preview: $previewLevel,
+                    pick: { pickEffort($0, dial: dial) },
+                )
+                .disabled(!store.canChangeModelSettings)
+                .focusable(store.canChangeModelSettings)
+                .focusEffectDisabled()
+                .focused($dialFocused)
+                .padding(3)
+                .overlay {
+                    RoundedRectangle(cornerRadius: Theme.radiusLg)
+                        .strokeBorder(dialFocused ? Theme.ring : .clear)
+                        .allowsHitTesting(false)
+                }
+                .onKeyPress(.leftArrow) { moveLevel(-1, dial: dial) }
+                .onKeyPress(.rightArrow) { moveLevel(1, dial: dial) }
+                .onKeyPress(.return) { confirmLevel(dial) }
+                .onKeyPress(.space) { confirmLevel(dial) }
+            }
+
+            Text(dial.fallbackNote ?? dial.description(for: previewLevel ?? dial.shownEffort))
+                .font(.system(size: Theme.textXs))
+                .foregroundStyle(Theme.hint)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Hairline(axis: .horizontal)
+
+            HStack(spacing: 6) {
+                ForEach(dial.policies, id: \.self) { effort in
+                    let selected = dial.currentChoice == effort
+                    Button { pickEffort(effort, dial: dial) } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: policyIcon(effort))
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(dial.policyLabel(for: effort))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(selected ? Theme.primaryText : Theme.hint)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 26)
+                        .background(selected ? Theme.primary.opacity(0.15) : Theme.bg2, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(dial.description(for: effort))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .font(.system(size: Theme.textXs, weight: .medium))
+            .disabled(!store.canChangeModelSettings)
+
+            timingNote
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+    }
+
+    private func modelButton(label: String, ref: String) -> some View {
+        GhostButton(size: Theme.textSm, minHeight: 24) {
+            previewLevel = nil
+            showingModels = true
+        } label: {
+            HStack(spacing: 5) {
+                Text(label)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+                    .fixedSize()
+            }
+        }
+        .help("切换模型 · \(ref.isEmpty ? label : ref)")
+        .accessibilityLabel("切换模型")
+        .accessibilityValue(label)
+    }
+
+    private var timingNote: some View {
+        let text = if let change = store.changingModelSetting {
+            change == .model ? "正在切换模型…" : "正在调整推理强度…"
+        } else if !store.canChangeModelSettings {
+            "会话就绪后可调整"
+        } else if store.isBusy || store.state == .cancelling {
+            "下一轮生效，不打断当前回复"
+        } else {
+            "从下一轮开始生效"
+        }
+        return Text(text)
+            .font(.system(size: Theme.textXs))
+            .foregroundStyle(Theme.muted)
+    }
+
+    private func policyIcon(_ effort: String) -> String {
+        switch effort {
+        case "auto": "sparkles"
+        case "off": "minus.circle"
+        default: "arrow.turn.down.right"
+        }
+    }
+
+    private func pickEffort(_ effort: String, dial: ReasoningDialState) {
+        guard store.canChangeModelSettings else { return }
+        if effort == dial.currentChoice || store.pickReasoning(effort) != nil {
+            closeAndResumeTyping()
+        }
+    }
+
+    private func pickModel(_ model: MetaModels.ModelInfo, currentID: String?) {
+        guard store.canChangeModelSettings else { return }
+        if model.id == currentID || store.pickModel(model) != nil {
+            closeAndResumeTyping()
+        }
+    }
+
+    private func moveLevel(_ delta: Int, dial: ReasoningDialState) -> KeyPress.Result {
+        guard store.canChangeModelSettings, !dial.levels.isEmpty else { return .ignored }
+        let position = (previewLevel ?? dial.shownLevel).flatMap { dial.levels.firstIndex(of: $0) }
+        let next = position.map { min(max($0 + delta, 0), dial.levels.count - 1) }
+            ?? (delta > 0 ? 0 : dial.levels.count - 1)
+        previewLevel = dial.levels[next]
+        return .handled
+    }
+
+    private func confirmLevel(_ dial: ReasoningDialState) -> KeyPress.Result {
+        guard store.canChangeModelSettings,
+              let level = previewLevel ?? dial.shownLevel ?? dial.levels.first else { return .ignored }
+        pickEffort(level, dial: dial)
+        return .handled
+    }
+}
+
+/// The track is discrete: a drag previews the nearest tick and commits only
+/// when released. Named button alternatives expose the same choices to VoiceOver.
+private struct EffortTrack: View {
+    let levels: [String]
+    let selected: String?
+    @Binding var preview: String?
+    let pick: (String) -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var draggingLevel: String?
+
+    private var displayed: String? {
+        draggingLevel ?? preview ?? selected
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            GeometryReader { geometry in
+                let size = geometry.size
+                let start = size.width / CGFloat(levels.count) / 2
+                let end = size.width - start
+                let active = displayed.flatMap { levels.firstIndex(of: $0) }
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Theme.bg3)
+                        .frame(width: max(22, end - start + 22), height: 10)
+                        .position(x: size.width / 2, y: size.height / 2)
+                    if let active {
+                        let x = position(active, width: size.width)
+                        Capsule()
+                            .fill(Theme.primary.opacity(0.84))
+                            .frame(width: max(10, x - start + 10), height: 10)
+                            .position(x: (start + x) / 2, y: size.height / 2)
+                        Circle()
+                            .fill(Theme.primary)
+                            .overlay { Circle().strokeBorder(Theme.onAccent.opacity(0.55), lineWidth: 2) }
+                            .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
+                            .frame(width: 20, height: 20)
+                            .position(x: x, y: size.height / 2)
+                    }
+                    ForEach(levels.indices, id: \.self) { index in
+                        if index != active {
+                            Circle()
+                                .fill(Theme.hint.opacity(0.85))
+                                .frame(width: 4, height: 4)
+                                .position(x: position(index, width: size.width), y: size.height / 2)
+                        }
+                    }
+                }
+                .frame(width: size.width, height: size.height)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($draggingLevel) { value, state, _ in
+                            guard isEnabled else { return }
+                            state = level(at: value.location.x, width: size.width)
+                        }
+                        .onEnded { value in
+                            guard isEnabled else { return }
+                            pick(level(at: value.location.x, width: size.width))
+                        },
+                )
+                .onChange(of: draggingLevel) { _, level in
+                    if let level {
+                        preview = level
+                    }
+                }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: displayed)
+                .accessibilityHidden(true)
+            }
+            .frame(height: 27)
+
+            HStack(spacing: 0) {
+                ForEach(levels, id: \.self) { level in
+                    let active = displayed == level
+                    Button { pick(level) } label: {
+                        Text(LoomCopy.reasoningEffort(level))
+                            .font(.system(size: Theme.textSm, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? Theme.primaryText : Theme.hint)
+                            .frame(maxWidth: .infinity, minHeight: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(LoomCopy.reasoningEffort(level))推理强度")
+                    .accessibilityAddTraits(selected == level ? .isSelected : [])
+                }
+            }
+        }
+    }
+
+    private func position(_ index: Int, width: CGFloat) -> CGFloat {
+        width * (CGFloat(index) + 0.5) / CGFloat(levels.count)
+    }
+
+    private func level(at x: CGFloat, width: CGFloat) -> String {
+        let fraction = min(max(x / max(width, 1), 0), 1)
+        return levels[min(Int(fraction * CGFloat(levels.count)), levels.count - 1)]
+    }
+}
+
+private struct ComposerModelBrowser: View {
+    let models: [MetaModels.ModelInfo]
+    let currentID: String?
+    let canPick: Bool
+    let goBack: () -> Void
+    let pick: (MetaModels.ModelInfo) -> Void
+
+    @State private var query = ""
+    @State private var highlightedID: String?
+    @FocusState private var searchFocused: Bool
+
+    private var visibleModels: [MetaModels.ModelInfo] {
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        let matches = models.filter { model in
+            let searchText = "\(model.id) \(model.provider) \(model.name)"
+            return terms.allSatisfy { searchText.localizedStandardContains($0) }
+        }
+        // Pin the current model without changing the rest of the configured order.
+        return matches.filter { $0.id == currentID } + matches.filter { $0.id != currentID }
+    }
+
+    var body: some View {
+        let results = visibleModels
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                GhostButton(size: 12, minWidth: 26, minHeight: 26, action: goBack) {
+                    Image(systemName: "chevron.left")
+                }
+                .help("返回推理设置")
+                .accessibilityLabel("返回推理设置")
+                Text("切换模型")
+                    .font(.system(size: Theme.textLg, weight: .semibold))
+                    .foregroundStyle(Theme.heading)
+                    .accessibilityAddTraits(.isHeader)
+            }
+
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
+                TextField("搜索模型或提供方", text: $query)
+                    .textFieldStyle(.plain)
+                    .foregroundStyle(Theme.fg)
+                    .focused($searchFocused)
+                    .onKeyPress(.upArrow) { moveHighlight(-1, in: results) }
+                    .onKeyPress(.downArrow) { moveHighlight(1, in: results) }
+                    .onSubmit {
+                        if canPick, let model = results.first(where: { $0.id == highlightedID }) ?? results.first {
+                            pick(model)
+                        }
+                    }
+                if !query.isEmpty {
+                    GhostButton(size: 10, minWidth: 21, minHeight: 21) {
+                        query = ""
+                        searchFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .accessibilityLabel("清空搜索")
+                }
+            }
+            .font(.system(size: Theme.textSm))
+            .padding(.horizontal, 9)
+            .frame(height: 31)
+            .background(Theme.bg2, in: .rect(cornerRadius: Theme.radiusMd))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusMd)
+                    .strokeBorder(searchFocused ? Theme.ring : Theme.line)
+                    .allowsHitTesting(false)
+            }
+
+            if results.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: models.isEmpty ? "square.stack" : "magnifyingglass")
+                        .font(.system(size: 17))
+                        .accessibilityHidden(true)
+                    Text(models.isEmpty ? "暂无可选模型" : "没有匹配的模型")
+                        .font(.system(size: Theme.textSm))
+                }
+                .foregroundStyle(Theme.hint)
+                .frame(maxWidth: .infinity, minHeight: 92)
+            } else {
+                modelRows(results)
+            }
+
+            Text(canPick ? "↑ ↓ 选择 · ↩ 切换 · ⎋ 返回" : "会话就绪后可切换模型")
+                .font(.system(size: Theme.textXs))
+                .foregroundStyle(Theme.muted)
+                .frame(maxWidth: .infinity)
+        }
+        .padding(12)
+        .onAppear { searchFocused = true }
+        .onChange(of: query) { _, _ in highlightedID = visibleModels.first?.id }
+    }
+
+    private func modelRows(_ results: [MetaModels.ModelInfo]) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 3) {
+                    ForEach(results) { model in
+                        modelRow(model, highlighted: model.id == (highlightedID ?? results.first?.id))
+                            .id(model.id)
+                    }
+                }
+            }
+            .frame(height: min(250, CGFloat(results.count) * 43 - 3))
+            .onChange(of: highlightedID) { _, id in
+                if let id {
+                    proxy.scrollTo(id)
+                }
+            }
+        }
+    }
+
+    private func modelRow(_ model: MetaModels.ModelInfo, highlighted: Bool) -> some View {
+        let current = model.id == currentID
+        return Button { pick(model) } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(model.name)
+                        .font(.system(size: Theme.textSm, weight: current ? .semibold : .medium))
+                        .foregroundStyle(current ? Theme.primaryText : Theme.fg)
+                    Text(model.provider)
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.hint)
+                }
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if let window = model.contextWindow, window > 0 {
+                    Text(formatTokenCount(Int64(window)))
+                        .font(Theme.monoXs)
+                        .foregroundStyle(Theme.hint)
+                        .fixedSize()
+                        .accessibilityLabel("上下文 \(window) 个 Token")
+                }
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.primaryText)
+                    .opacity(current ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 40)
+            .background(highlighted ? Theme.bg3 : .clear, in: .rect(cornerRadius: Theme.radiusMd))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canPick)
+        .onHover {
+            hovering in if hovering {
+                highlightedID = model.id
+            }
+        }
+        .help(model.id)
+        .accessibilityAddTraits(current ? .isSelected : [])
+    }
+
+    private func moveHighlight(_ delta: Int, in results: [MetaModels.ModelInfo]) -> KeyPress.Result {
+        guard !results.isEmpty else { return .handled }
+        let current = results.firstIndex { $0.id == highlightedID } ?? 0
+        highlightedID = results[min(max(current + delta, 0), results.count - 1)].id
+        return .handled
+    }
+}
+
+// MARK: - Permissions popover
 
 /// Quiet until hovered or open; a permission warning stays visible in either state.
 private struct PickerCapsule<Content: View>: View {
     let title: String
     let icon: String
     let label: String
-    var badge: String?
-    var spokenValue: String?
     var isWarn = false
     var popoverWidth: CGFloat
     var help: String
@@ -793,13 +1310,6 @@ private struct PickerCapsule<Content: View>: View {
                 Text(label)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if let badge {
-                    Text(badge)
-                        .font(.system(size: Theme.textXs, weight: .medium))
-                        .lineLimit(1)
-                        .foregroundStyle(Theme.primaryText)
-                        .layoutPriority(1)
-                }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(isWarn ? Theme.warningText : Theme.muted)
@@ -830,7 +1340,7 @@ private struct PickerCapsule<Content: View>: View {
         }
         .help(help)
         .accessibilityLabel(title)
-        .accessibilityValue(spokenValue ?? label)
+        .accessibilityValue(label)
         .popover(isPresented: $open, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
                 content { open = false }

@@ -993,6 +993,10 @@ func (m Model) queueFollowup() (tea.Model, tea.Cmd) {
 		m.setStatus("Wait for the permissions change before submitting a prompt", true)
 		return m, nil
 	}
+	if m.modelSettingPending {
+		m.setStatus("Wait for the model or reasoning change before submitting a prompt", true)
+		return m, nil
+	}
 	m.textArea.Reset()
 	m.quitConfirm = false
 	// An idle followup starts its turn immediately: echo the user block
@@ -1212,8 +1216,7 @@ func (m Model) handleModelFinderKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m2.setStatus(fmt.Sprintf("Model unchanged: %s", opt.Ref()), false)
 		return m2, nil
 	}
-	m2.setStatus("Switching model...", false)
-	return m2, m2.setModelCmd(opt.Ref(), "/model "+opt.Ref())
+	return m2.startModelChange(opt.Ref(), "/model "+opt.Ref())
 }
 
 // currentReasoningArg reports the dial the /reasoning picker marks as
@@ -1239,12 +1242,11 @@ func (m Model) handleReasoningFinderKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m2, nil
 	}
 	m2.mode = ModeChat
-	if level.Arg == m2.currentReasoningArg() {
+	if level.Arg == m2.currentReasoningArg() && m2.reasoningFallbackFrom == "" {
 		m2.setStatus(fmt.Sprintf("Reasoning unchanged: %s", reasoningStatusText(m2.reasoningEffort, m2.reasoningOverridden)), false)
 		return m2, nil
 	}
-	m2.setStatus("Updating reasoning...", false)
-	return m2, m2.setReasoningCmd(level.Arg, "/reasoning "+level.Arg)
+	return m2.startReasoningChange(level.Arg, "/reasoning "+level.Arg)
 }
 
 // --- follow-tail helpers ---
@@ -1294,6 +1296,10 @@ func (m Model) submitUserInput(raw string) (tea.Model, tea.Cmd) {
 	}
 	if m.permissionsWritePending {
 		m.setStatus("Wait for the permissions change before submitting a prompt", true)
+		return m, nil
+	}
+	if m.modelSettingPending {
+		m.setStatus("Wait for the model or reasoning change before submitting a prompt", true)
 		return m, nil
 	}
 	// A previous submission is still waiting on image loads. Submitting
@@ -1607,9 +1613,7 @@ func (m Model) handleSlashCommand(cmd string) (tea.Model, tea.Cmd) {
 			m.setStatus(fmt.Sprintf("Current model: %s", m.modelName), false)
 			return m, nil
 		}
-		m.textArea.Reset()
-		m.setStatus("Switching model...", false)
-		return m, m.setModelCmd(fields[1], cmd)
+		return m.startModelChange(fields[1], cmd)
 	case "/reasoning":
 		if len(fields) > 2 {
 			m.setStatus("Usage: /reasoning [auto|off|low|medium|high|default]", true)
@@ -1623,9 +1627,7 @@ func (m Model) handleSlashCommand(cmd string) (tea.Model, tea.Cmd) {
 			m.mode = ModeReasoningPicker
 			return m, nil
 		}
-		m.textArea.Reset()
-		m.setStatus("Updating reasoning...", false)
-		return m, m.setReasoningCmd(fields[1], cmd)
+		return m.startReasoningChange(fields[1], cmd)
 	case "/permissions":
 		return m.handlePermissionsCommand(fields[1:])
 	case "/exit":
@@ -1719,6 +1721,10 @@ func (m Model) handleSessionSwitched(msg sessionSwitchedMsg) (tea.Model, tea.Cmd
 	// synchronously, before the snapshot or any stale event lands — keeps
 	// the first frame of the new session calm and pinned to the tail.
 	m.turnID, m.turnEventSeq = domain.TurnID{}, m.lastEventSeq
+	m.modelSettingSeq = 0
+	m.modelReasoning = nil
+	m.reasoningEffort, m.reasoningFallbackFrom = "", ""
+	m.reasoningOverridden = false
 	m.controllerState = app.ControllerStateIdle
 	m.quitConfirm = false
 	m.phase = "idle"
@@ -1756,19 +1762,36 @@ func (m Model) handleSessionSwitched(msg sessionSwitchedMsg) (tea.Model, tea.Cmd
 // success the header picks up the new dial immediately; on failure the
 // draft is restored so the user can fix a mistyped level.
 func (m Model) handleReasoningChanged(msg reasoningChangedMsg) tea.Model {
+	m.modelSettingPending = false
 	if msg.err != nil {
-		m.textArea.SetValue(msg.command)
+		if m.textArea.Value() == "" {
+			m.textArea.SetValue(msg.command)
+		}
 		m.setStatus(fmt.Sprintf("Set reasoning failed: %v", msg.err), true)
 		return m
 	}
-	m.reasoningOverridden = msg.result.Overridden
-	m.reasoningEffort = msg.result.Effective.Label()
+	result := msg.result
+	m.applyModelSetting(result.EventSeq, result.Model, result.Effective.Label(), result.Overridden, result.FallbackFrom)
 	m.setStatus(fmt.Sprintf("Reasoning: %s", reasoningStatusText(m.reasoningEffort, m.reasoningOverridden)), false)
 	return m
 }
 
-func (m Model) setReasoningCmd(arg, command string) tea.Cmd {
-	return func() tea.Msg {
+func (m *Model) beginModelChange() bool {
+	if m.modelSettingPending || m.sessionSwitchPending || m.pendingSubmitID != "" || m.pendingSubmitAttachTotal > 0 {
+		m.setStatus("Wait for the pending request before changing the model or reasoning", true)
+		return false
+	}
+	m.modelSettingPending = true
+	m.textArea.Reset()
+	return true
+}
+
+func (m Model) startReasoningChange(arg, command string) (tea.Model, tea.Cmd) {
+	if !m.beginModelChange() {
+		return m, nil
+	}
+	m.setStatus("Updating reasoning...", false)
+	return m, func() tea.Msg {
 		result, err := m.controller.SetReasoning(context.Background(), arg)
 		return reasoningChangedMsg{command: command, result: result, err: err}
 	}
@@ -2232,23 +2255,33 @@ func reasoningStatusText(effort string, overridden bool) string {
 // the model's metadata immediately; on failure the draft is restored so
 // the user can fix a mistyped reference.
 func (m Model) handleModelChanged(msg modelChangedMsg) tea.Model {
+	m.modelSettingPending = false
 	if msg.err != nil {
-		m.textArea.SetValue(msg.command)
+		if m.textArea.Value() == "" {
+			m.textArea.SetValue(msg.command)
+		}
 		m.setStatus(fmt.Sprintf("Switch model failed: %v", msg.err), true)
 		return m
 	}
-	m.modelName = msg.result.Cur.String()
-	// Re-base the ctx denominator on the server-derived effective window
-	// (nil = the model declares no usable window → hide the denominator).
-	m.contextWindow = 0
-	if msg.result.Window != nil {
-		m.contextWindow = int(msg.result.Window.Effective)
+	result := msg.result.Reasoning
+	if result.Model == nil { // Older server: model and window are only on the outer response.
+		result.Model = &runtimeevent.ModelSelection{
+			Provider: msg.result.Cur.Provider, Name: msg.result.Cur.Model, Window: msg.result.Window,
+		}
+		result.Effective.Effort = domain.ReasoningEffort(m.reasoningEffort)
+		result.Overridden = m.reasoningOverridden
+	}
+	if !m.applyModelSetting(result.EventSeq, result.Model, result.Effective.Label(), result.Overridden, result.FallbackFrom) {
+		return m
 	}
 	// A turn already in flight keeps the model it started on; make that
 	// visible instead of letting the user expect an immediate swap.
 	note := ""
 	if m.isBusy() {
 		note = " (applies from next turn)"
+	}
+	if m.reasoningFallbackFrom != "" {
+		note += fmt.Sprintf(" · %s unavailable; using %s", m.reasoningFallbackFrom, m.reasoningEffort)
 	}
 	if msg.result.Prev.Provider == "" || msg.result.Prev == msg.result.Cur {
 		m.setStatus(fmt.Sprintf("Model set to %s%s", msg.result.Cur.String(), note), false)
@@ -2258,8 +2291,43 @@ func (m Model) handleModelChanged(msg modelChangedMsg) tea.Model {
 	return m
 }
 
-func (m Model) setModelCmd(ref, command string) tea.Cmd {
-	return func() tea.Msg {
+func (m *Model) applyModelSetting(seq uint64, model *runtimeevent.ModelSelection, effort string, overridden bool, fallbackFrom domain.ReasoningEffort) bool {
+	if seq != 0 && seq < m.modelSettingSeq {
+		return false
+	}
+	m.modelSettingSeq = max(seq, m.modelSettingSeq)
+	changed := m.reasoningEffort != effort || m.reasoningOverridden != overridden || m.reasoningFallbackFrom != fallbackFrom
+	m.reasoningEffort, m.reasoningOverridden, m.reasoningFallbackFrom = effort, overridden, fallbackFrom
+	if model != nil {
+		ref := displayModelRef(model.Provider, model.Name)
+		if ref != m.modelName {
+			changed = true
+			m.contextOccupancy = 0
+		}
+		prev, next := m.modelReasoning, model.Reasoning
+		if (prev == nil) != (next == nil) || (prev != nil && next != nil &&
+			(!slices.Equal(prev.Levels, next.Levels) || prev.DisablesThinking != next.DisablesThinking)) {
+			changed = true
+		}
+		m.modelName = ref
+		m.modelReasoning = next
+		m.contextWindow = int(model.ContextWindow)
+		if model.Window != nil {
+			m.contextWindow = int(model.Window.Effective)
+		}
+	}
+	if changed && m.mode == ModeReasoningPicker {
+		m.reasoningFinder = m.NewReasoningFinder(effort, overridden)
+	}
+	return true
+}
+
+func (m Model) startModelChange(ref, command string) (tea.Model, tea.Cmd) {
+	if !m.beginModelChange() {
+		return m, nil
+	}
+	m.setStatus("Switching model...", false)
+	return m, func() tea.Msg {
 		result, err := m.controller.SetModel(context.Background(), ref)
 		return modelChangedMsg{command: command, result: result, err: err}
 	}
@@ -2532,6 +2600,7 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 		m.closePermissionsDialog()
 		m.queueRevision, m.queueGapRevision = 0, 0
 		m.turnID, m.turnEventSeq = domain.TurnID{}, 0
+		m.modelSettingSeq = 0
 	}
 
 	var retry tea.Cmd
@@ -2550,11 +2619,15 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 	}
 
 	m.sessionID = msg.snapshot.SessionID
-	m.modelName = displayModelRef(msg.snapshot.ProviderName, msg.snapshot.ModelName)
-	m.reasoningEffort = msg.snapshot.ReasoningEffort
-	m.reasoningOverridden = msg.snapshot.ReasoningOverridden
-	if msg.snapshot.ContextWindow > 0 {
-		m.contextWindow = int(msg.snapshot.ContextWindow)
+	settingsSeq := msg.snapshot.EventSeq
+	if msg.snapshot.ModelSettingsSeq != nil {
+		settingsSeq = *msg.snapshot.ModelSettingsSeq
+	}
+	if settingsSeq >= m.modelSettingSeq {
+		m.applyModelSetting(settingsSeq, &runtimeevent.ModelSelection{
+			Provider: msg.snapshot.ProviderName, Name: msg.snapshot.ModelName,
+			ContextWindow: msg.snapshot.ContextWindow, Window: msg.snapshot.Window, Reasoning: msg.snapshot.ReasoningOptions,
+		}, msg.snapshot.ReasoningEffort, msg.snapshot.ReasoningOverridden, msg.snapshot.ReasoningFallbackFrom)
 	}
 	m.workspace = msg.snapshot.WorkspaceRoot
 	m.usage = msg.snapshot.Usage
@@ -2917,7 +2990,10 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 	case runtimeevent.KindSessionOpened:
 		var payload runtimeevent.SessionOpenedPayload
 		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
-			m.modelName = payload.Model
+			// This describes the first turn, not an intervening next-turn pick.
+			if m.modelSettingSeq == 0 {
+				m.modelName = payload.Model
+			}
 			m.workspace = payload.Workspace
 		}
 		// A new session view starts its compaction tally fresh.
@@ -3042,6 +3118,11 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 		var payload runtimeevent.ContextUsagePayload
 		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
 			m.contextOccupancy = payload.OccupancyTokens
+		}
+	case runtimeevent.KindReasoningChanged:
+		var payload runtimeevent.ReasoningChangedPayload
+		if err := json.Unmarshal(evt.Payload, &payload); err == nil {
+			m.applyModelSetting(evt.Sequence, payload.Model, payload.Effective.Label(), payload.Overridden, payload.FallbackFrom)
 		}
 	case runtimeevent.KindPlanUpdated:
 		var plan domain.Plan
@@ -3177,6 +3258,10 @@ func (m Model) startSessionSwitch(action sessionAction) (tea.Model, tea.Cmd) {
 	// rebind this client until the setter's acknowledgement arrives.
 	if m.permissionsWritePending {
 		m.setStatus("Wait for the permissions change before switching sessions", true)
+		return m, nil
+	}
+	if m.modelSettingPending {
+		m.setStatus("Wait for the model or reasoning change before switching sessions", true)
 		return m, nil
 	}
 	if m.sessionSwitchPending {

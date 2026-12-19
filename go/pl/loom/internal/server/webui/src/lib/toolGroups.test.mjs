@@ -2346,16 +2346,263 @@ test('a draft prompt cannot be delivered to a session opened during creation', a
   assert.equal(controller.store.get().sessionApprovalMode.mode, 'auto-review')
 })
 
-test('the first draft prompt goes to the newly created session under its default permissions', async (t) => {
+test('the first draft prompt retains its write lock and uses the new session permissions', async (t) => {
   const { controller, mode, request } = permissionController(t)
-  t.mock.method(controller.api, 'createSession', async () => ({ session_id: 'a' }))
+  controller.store.set({ curModelRef: 'p/full' })
+  const create = t.mock.method(controller.api, 'createSession', async () => ({ session_id: 'a' }))
   const change = t.mock.method(controller.api, 'setSessionApprovalMode', async () => request)
-  const send = t.mock.method(controller.api, 'submitPrompt', async () => ({}))
-  await controller.submitPrompt('draft')
+  const setReasoning = t.mock.method(controller.api, 'setReasoning', async () => ({}))
+  const started = Promise.withResolvers()
+  const receipt = Promise.withResolvers()
+  const send = t.mock.method(controller.api, 'submitPrompt', (id) => {
+    started.resolve(id)
+    return receipt.promise
+  })
+  const accepted = t.mock.fn()
+  const sending = controller.submitPrompt('draft', [], false, accepted)
+  assert.equal(controller.store.get().promptSubmitting, true)
+  await controller.pickReasoning(null, 'high')
+  assert.equal(await started.promise, 'a')
   assert.equal(controller.store.get().sessionId, 'a')
+  assert.equal(controller.store.get().promptSubmitting, true)
   assert.deepEqual(mode(), request)
   assert.equal(change.mock.callCount(), 0)
-  assert.equal(send.mock.calls[0].arguments[0], 'a')
+  await controller.pickReasoning('a', 'high')
+  await controller.submitPrompt('duplicate')
+  assert.equal(create.mock.callCount(), 1)
+  assert.equal(setReasoning.mock.callCount(), 0)
+  assert.equal(send.mock.callCount(), 1)
+  assert.equal(accepted.mock.callCount(), 0)
+  receipt.resolve({})
+  await sending
+  assert.equal(accepted.mock.callCount(), 1)
+  assert.equal(controller.store.get().promptSubmitting, false)
+})
+
+const modelSettingsModels = [
+  { provider: 'p', name: 'full', modalities: ['text', 'image'] },
+  { provider: 'p', name: 'fixed', modalities: ['text'] },
+]
+
+function modelSettingsProjection(controller) {
+  const {
+    curModelRef,
+    curReasoning,
+    reasoningOverridden,
+    reasoningFallbackFrom,
+    window,
+    imagesEnabled,
+  } = controller.store.get()
+  return {
+    curModelRef,
+    curReasoning,
+    reasoningOverridden,
+    reasoningFallbackFrom,
+    window,
+    imagesEnabled,
+  }
+}
+
+test('a model settings write blocks other changes and sending without losing the draft', async (t) => {
+  const { controller } = permissionController(t)
+  controller.store.set({
+    defaultModelRef: 'p/full',
+    curModelRef: 'p/full',
+    models: modelSettingsModels,
+  })
+  controller.composerText = 'still editing'
+  const restore = t.mock.fn()
+  controller.onComposerRestore = restore
+  const creation = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const receipt = Promise.withResolvers()
+  const create = t.mock.method(controller.api, 'createSession', () => creation.promise)
+  const send = t.mock.method(controller.api, 'submitPrompt', async () => ({}))
+  const model = t.mock.method(controller.api, 'setModel', async () => ({}))
+  const reasoning = t.mock.method(controller.api, 'setReasoning', (...args) => {
+    started.resolve(args)
+    return receipt.promise
+  })
+
+  await controller.pickModel(null, 'p/full')
+  await controller.pickReasoning(null, 'default')
+  assert.equal(create.mock.callCount(), 0, 'keeping the draft defaults does not create a session')
+  const applying = controller.pickReasoning(null, 'high')
+  assert.equal(controller.store.get().modelSettingPending, 'reasoning')
+  await controller.pickModel(null, 'p/fixed')
+  await controller.submitPrompt('draft')
+  assert.equal(create.mock.callCount(), 1)
+  assert.equal(model.mock.callCount(), 0)
+  assert.equal(send.mock.callCount(), 0)
+
+  creation.resolve({ session_id: 'a' })
+  assert.deepEqual(await started.promise, ['a', 'high'])
+  assert.equal(controller.store.get().sessionId, 'a')
+  assert.equal(controller.store.get().modelSettingPending, 'reasoning')
+  assert.equal(controller.composerText, 'still editing')
+  assert.equal(
+    restore.mock.callCount(),
+    0,
+    'adopting the session must not clear the input or attachments',
+  )
+  await controller.pickReasoning('a', 'low')
+  await controller.submitPrompt('draft')
+  assert.equal(reasoning.mock.callCount(), 1)
+  assert.equal(send.mock.callCount(), 0)
+
+  receipt.resolve({ Effective: { effort: 'high' }, Overridden: true, event_seq: 1 })
+  await applying
+  assert.equal(controller.store.get().modelSettingPending, null)
+  assert.equal(controller.store.get().curReasoning, 'high')
+  await controller.submitPrompt('draft')
+  assert.deepEqual(send.mock.calls[0].arguments.slice(0, 2), ['a', 'draft'])
+})
+
+test('a draft model choice cannot change a session opened while creating it', async (t) => {
+  const { controller } = permissionController(t)
+  controller.store.set({ curModelRef: 'p/full', defaultModelRef: 'p/full' })
+  const creation = Promise.withResolvers()
+  t.mock.method(controller.api, 'createSession', () => creation.promise)
+  const setModel = t.mock.method(controller.api, 'setModel', async () => ({}))
+  const choosing = controller.pickModel(null, 'p/fixed')
+  await controller.openSession('b')
+  creation.resolve({ session_id: 'a' })
+  await choosing
+  assert.equal(controller.store.get().sessionId, 'b')
+  assert.equal(controller.store.get().modelSettingPending, null)
+  assert.equal(controller.store.get().curModelRef, 'p/full')
+  assert.equal(setModel.mock.callCount(), 0)
+})
+
+test('remote model fallback is atomic and an older reply cannot overwrite it', async (t) => {
+  const { controller, flush, attached } = permissionController(t)
+  controller.store.set({ models: modelSettingsModels })
+  const fullWindow = { effective: 100_000 }
+  const fixedWindow = { effective: 32_000 }
+  let snapshot = {
+    state: 'idle',
+    event_seq: 20,
+    model_name: 'full', // legacy snapshots do not carry the provider
+    reasoning_effort: 'medium',
+    window: fullWindow,
+  }
+  t.mock.method(controller.api, 'snapshot', async () => snapshot)
+  await controller.openSession('a')
+  assert.equal(controller.store.get().curModelRef, 'p/full')
+  const before = modelSettingsProjection(controller)
+
+  const receipt = Promise.withResolvers()
+  t.mock.method(controller.api, 'setReasoning', () => receipt.promise)
+  const choosing = controller.pickReasoning('a', 'high')
+  const observed = []
+  const unsubscribe = controller.store.subscribe(() =>
+    observed.push(modelSettingsProjection(controller)),
+  )
+  const emit = (kind, sequence, payload) => {
+    controller.onRuntimeEvent({ session_id: 'a', kind, sequence, payload })
+    flush()
+  }
+  const fallback = {
+    effective: { effort: 'off' },
+    overridden: false,
+    fallback_from: 'high',
+    model: { provider: 'p', name: 'fixed', window: fixedWindow },
+  }
+  const pinned = {
+    effective: { effort: 'high' },
+    overridden: true,
+    model: { provider: 'p', name: 'full', window: fullWindow },
+  }
+  const restricted = {
+    curModelRef: 'p/fixed',
+    curReasoning: 'off',
+    reasoningOverridden: false,
+    reasoningFallbackFrom: 'high',
+    window: fixedWindow,
+    imagesEnabled: false,
+  }
+  emit('reasoning.changed', 23, fallback)
+  unsubscribe()
+  assert.deepEqual(observed, [restricted])
+  receipt.resolve({
+    Effective: pinned.effective,
+    Overridden: true,
+    model: pinned.model,
+    event_seq: 22,
+  })
+  await choosing
+  assert.deepEqual(modelSettingsProjection(controller), restricted)
+
+  emit('context.usage', 21, { occupancy_tokens: 123 })
+  assert.equal(
+    controller.store.get().occupancy,
+    123,
+    'settings sequences do not advance the stream cursor',
+  )
+  await controller.openSession('a') // same-session snapshot captured before the model switch
+  assert.deepEqual(modelSettingsProjection(controller), restricted)
+  assert.deepEqual(attached.mock.calls.at(-1).arguments, ['a', 20])
+
+  emit('reasoning.changed', 24, pinned)
+  assert.deepEqual(modelSettingsProjection(controller), {
+    ...before,
+    curReasoning: 'high',
+    reasoningOverridden: true,
+  })
+  snapshot = { ...snapshot, event_seq: 1 }
+  // Use the real resync implementation for an invalidated broker cursor.
+  controller.resync.mock.restore()
+  await controller.resync('server.resync')
+  assert.deepEqual(modelSettingsProjection(controller), before)
+  emit('reasoning.changed', 2, { ...pinned, model: { provider: 'p', name: 'full' } })
+  assert.equal(controller.store.get().curReasoning, 'high')
+  assert.equal(
+    controller.store.get().window,
+    null,
+    'an event without a window clears the previous model window',
+  )
+})
+
+test('the snapshot reasoning dial can lead the transcript cursor and replace stale catalog options', async (t) => {
+  const { controller, attached, flush } = permissionController(t)
+  const oldOptions = { levels: ['off', 'medium', 'high'], default_effort: 'medium' }
+  const newOptions = { levels: ['off', 'medium'], default_effort: 'medium' }
+  controller.store.set({ models: [{ provider: 'p', name: 'full', reasoning: oldOptions }] })
+  t.mock.method(controller.api, 'snapshot', async () => ({
+    state: 'idle',
+    provider_name: 'p',
+    model_name: 'full',
+    event_seq: 20,
+    model_settings_seq: 22,
+    reasoning_effort: 'medium',
+    reasoning_fallback_from: 'high',
+    reasoning_options: newOptions,
+  }))
+  await controller.openSession('a')
+  assert.deepEqual(attached.mock.calls.at(-1).arguments, ['a', 20])
+  const current = () => controller.store.get()
+  assert.deepEqual(current().modelReasoning, newOptions)
+  assert.equal(current().reasoningFallbackFrom, 'high')
+
+  const emit = (kind, sequence, payload) => {
+    controller.onRuntimeEvent({ session_id: 'a', kind, sequence, payload })
+    flush()
+  }
+  const restored = {
+    effective: { effort: 'high' },
+    overridden: true,
+    model: { provider: 'p', name: 'full', reasoning: oldOptions },
+  }
+  emit('reasoning.changed', 21, restored)
+  emit('context.usage', 22, { occupancy_tokens: 123 })
+  assert.equal(current().occupancy, 123)
+  assert.equal(current().curReasoning, 'medium')
+  assert.deepEqual(current().modelReasoning, newOptions)
+
+  emit('reasoning.changed', 23, restored)
+  assert.equal(current().curReasoning, 'high')
+  assert.equal(current().reasoningFallbackFrom, '')
+  assert.deepEqual(current().modelReasoning, oldOptions)
 })
 
 test('live reviews stay in their tool step; automatic reviews never settle a human waiter', async (t) => {

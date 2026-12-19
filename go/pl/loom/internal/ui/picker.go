@@ -97,10 +97,11 @@ func sessionPreview(s app.SessionSummary) string {
 // The catalog is static for the process lifetime (the config file loads
 // once at startup), so it is handed to the TUI via InitOptions.
 type ModelOption struct {
-	Provider      string
-	Name          string
-	ContextWindow int64
-	WireAPI       string
+	Provider        string
+	Name            string
+	ContextWindow   int64
+	WireAPI         string
+	ReasoningLevels []domain.ReasoningEffort
 }
 
 // Ref returns the canonical "provider/model" reference accepted by /model.
@@ -176,7 +177,7 @@ type ReasoningLevel struct {
 var ReasoningLevels = []ReasoningLevel{
 	{Arg: "default", Label: "default", Desc: "follow the model's configured reasoning"},
 	{Arg: "auto", Label: "auto", Desc: "plan at high, act at low; failure streaks escalate"},
-	{Arg: "off", Label: "off", Desc: "no thinking; fastest and cheapest"},
+	{Arg: "off", Label: "off", Desc: "do not request a reasoning effort"},
 	{Arg: "low", Label: "low", Desc: "pinned light thinking (≈1/8 of the output budget on Anthropic)"},
 	{Arg: "medium", Label: "medium", Desc: "pinned moderate thinking (≈1/3 of the output budget)"},
 	{Arg: "high", Label: "high", Desc: "pinned deep thinking (≈2/3 of the output budget)"},
@@ -190,13 +191,31 @@ func (m Model) NewReasoningFinder(effort string, overridden bool) *Finder[Reason
 	if overridden && effort != "" {
 		current = effort
 	}
+	var model ModelOption
+	if i := slices.IndexFunc(m.models, func(option ModelOption) bool { return option.Ref() == m.modelName }); i >= 0 {
+		model = m.models[i]
+	}
+	disablesThinking := model.WireAPI == "messages"
+	if m.modelReasoning != nil {
+		model.ReasoningLevels = m.modelReasoning.Levels
+		disablesThinking = m.modelReasoning.DisablesThinking
+	}
 	items := make([]FinderItem[ReasoningLevel], 0, len(ReasoningLevels))
 	cursorAt := 0
-	for i, l := range ReasoningLevels {
+	for _, l := range ReasoningLevels {
+		if !model.allowsReasoning(l.Arg) {
+			continue
+		}
+		switch {
+		case l.Arg == "off" && disablesThinking:
+			l.Desc = "do not enable extended thinking"
+		case l.Arg == "default" && m.reasoningFallbackFrom != "":
+			l.Desc = fmt.Sprintf("%s is unavailable here; confirm to clear the saved override", m.reasoningFallbackFrom)
+		}
 		badge := ""
 		if l.Arg == current {
 			badge = "●"
-			cursorAt = i
+			cursorAt = len(items)
 		}
 		items = append(items, FinderItem[ReasoningLevel]{
 			Value: l,
@@ -212,6 +231,17 @@ func (m Model) NewReasoningFinder(effort string, overridden bool) *Finder[Reason
 		CursorAt: cursorAt,
 		Styles:   m.finderStyles(),
 	})
+}
+
+func (o ModelOption) allowsReasoning(arg string) bool {
+	if arg == "default" || len(o.ReasoningLevels) == 0 {
+		return true
+	}
+	if arg == "auto" {
+		return slices.Contains(o.ReasoningLevels, domain.ReasoningEffortLow) &&
+			slices.Contains(o.ReasoningLevels, domain.ReasoningEffortHigh)
+	}
+	return slices.Contains(o.ReasoningLevels, domain.ReasoningEffort(arg))
 }
 
 // --- permissions ---

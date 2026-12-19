@@ -93,6 +93,13 @@ struct RuntimeEvent: Decodable, Sendable {
 struct ReasoningChangedPayload: Decodable, Sendable {
     let effective: Effective?
     let overridden: Bool?
+    let fallbackFrom: String?
+    let model: ModelSelection?
+
+    enum CodingKeys: String, CodingKey {
+        case effective, overridden, model
+        case fallbackFrom = "fallback_from"
+    }
 
     struct Effective: Decodable, Sendable {
         let effort: String?

@@ -211,6 +211,11 @@ let modelFields: [FieldSpec] = [
         options: [("", "沿用提供方设置"), ("chat", "chat"), ("responses", "responses")],
     ),
     FieldSpec("window_utilization", label: "窗口利用率覆盖", ph: "跟随全局", type: .number),
+    FieldSpec(
+        "reasoning_levels", label: "可用推理档位",
+        hint: "每行一个：off、low、medium、high。留空沿用适配器默认；只填 off 表示不指定推理。自动需要同时支持 low 与 high。",
+        type: .listText, rows: 2,
+    ),
 ] + reasoningFields
 
 let mcpStdioFields: [FieldSpec] = [

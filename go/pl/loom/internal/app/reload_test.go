@@ -339,6 +339,63 @@ func TestApplyConfigHotSwap(t *testing.T) {
 	}
 }
 
+func TestApplyConfigRefreshesReasoningLevelsOnLiveSession(t *testing.T) {
+	ctx := t.Context()
+	svc, _ := newTestService(t, fakes.NewFakeModel())
+	h, err := svc.CreateSession(ctx, domain.WorkspaceID{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := svc.SetReasoning(ctx, h.ID, "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := svc.SubscribeEvents(ctx, h.ID, pinned.EventSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := svc.proc.Resolved()
+	next := *original
+	next.Providers = slices.Clone(original.Providers)
+	next.Providers[0].Models = slices.Clone(original.Providers[0].Models)
+	next.Providers[0].Models[0].ReasoningLevels = []domain.ReasoningEffort{"off", "medium"}
+
+	assertDial := func(wantLevels []domain.ReasoningEffort, effort domain.ReasoningEffort, overridden bool, fallback domain.ReasoningEffort) {
+		t.Helper()
+		evt := nextEvent(t, events)
+		if evt.Kind != runtimeevent.KindReasoningChanged || !evt.Durable {
+			t.Fatalf("config reload event = %+v, want durable reasoning.changed", evt)
+		}
+		var payload runtimeevent.ReasoningChangedPayload
+		if err := json.Unmarshal(evt.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Effective.Effort != effort || payload.Overridden != overridden || payload.FallbackFrom != fallback ||
+			payload.Model == nil || payload.Model.Reasoning == nil || !slices.Equal(payload.Model.Reasoning.Levels, wantLevels) {
+			t.Fatalf("live reasoning projection = %s; want %s/%v/%s with %v", evt.Payload, effort, overridden, fallback, wantLevels)
+		}
+		snap, err := svc.Snapshot(ctx, h.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertReasoningSnapshot(t, snap, "test/test-model", string(effort), overridden, fallback)
+		if snap.ModelSettingsSeq == nil || *snap.ModelSettingsSeq != evt.Sequence ||
+			snap.ReasoningOptions == nil || !slices.Equal(snap.ReasoningOptions.Levels, wantLevels) {
+			t.Fatalf("snapshot settings do not match the live model: %+v", snap)
+		}
+		cat := svc.ModelCatalog()
+		if cat.Default != "test/test-model" || cat.ReasoningEffort != string(effort) ||
+			cat.ReasoningOverridden != overridden || cat.ReasoningFallbackFrom != fallback {
+			t.Fatalf("new-session catalog chose different reasoning: %+v", cat)
+		}
+	}
+
+	svc.ApplyConfig(ctx, &next)
+	assertDial([]domain.ReasoningEffort{"off", "medium"}, "medium", false, "high")
+	svc.ApplyConfig(ctx, original)
+	assertDial([]domain.ReasoningEffort{"off", "low", "medium", "high"}, "high", true, "")
+}
+
 // TestSyncMCPToolsRemovesStaleTools locks the registry diff: with no MCP
 // manager (or no live servers), stale mcp__ tools disappear while
 // built-ins stay untouched.

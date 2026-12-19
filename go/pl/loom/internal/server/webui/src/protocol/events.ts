@@ -179,9 +179,24 @@ export interface BudgetNoticePayload {
   text?: string
 }
 
+export interface ReasoningSpec {
+  effort?: string
+  budget_tokens?: number
+}
+
+export interface ModelSelection {
+  provider: string
+  name: string
+  context_window?: number
+  window?: import('./types').ContextWindow
+  reasoning?: import('./types').ModelReasoningOptions
+}
+
 export interface ReasoningChangedPayload {
-  effective?: { effort?: string }
+  effective?: ReasoningSpec
   overridden?: boolean
+  fallback_from?: string
+  model?: ModelSelection
 }
 
 export interface PlanItem {

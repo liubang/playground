@@ -97,7 +97,7 @@ func runAgent(ctx context.Context, userPrompt string, resumeSessionID *domain.Se
 		CreatedAt: time.Now().UTC(),
 	})
 
-	current := resolved.Default
+	current := proc.CurrentModel()
 	provider := resolved.ProviderByName(current.Provider)
 	if provider == nil {
 		// Mirror the controller's runTurn guard: fail loudly instead of
@@ -105,13 +105,14 @@ func runAgent(ctx context.Context, userPrompt string, resumeSessionID *domain.Se
 		return fmt.Errorf("provider %q is not configured", current.Provider)
 	}
 	meta, _ := resolved.ModelMeta(current)
+	reasoning, _ := meta.ResolveReasoning(domain.ReasoningEffort(proc.ReasoningPreference()))
 	contextCfg := resolved.Context
 	if meta.WindowUtilization != nil {
 		contextCfg.Utilization = *meta.WindowUtilization
 	}
 	// Publish the model selection for delegate_task's child loops — the
 	// same mailbox the controller uses on the interactive path.
-	app.PublishSubagentSnapshot(bootstrap.SubagentModels, resolved, current, meta.Reasoning.DomainSpec(), run.SessionID)
+	app.PublishSubagentSnapshot(bootstrap.SubagentModels, resolved, current, reasoning, run.SessionID)
 	policy, approver, reviewer := runApprovals(bootstrap, resolved, current, hasApprovalTerminal(os.Stdin, os.Stderr))
 	loop := agent.Loop{
 		Run: run, Model: provider.ModelFor(current.Model), ModelName: current.Model, Store: bootstrap.Store,
@@ -119,7 +120,7 @@ func runAgent(ctx context.Context, userPrompt string, resumeSessionID *domain.Se
 		Logger: slog.Default(), SystemPrompt: bootstrap.CurrentPrompt(), Artifacts: bootstrap.Artifact,
 		Recorder: bootstrap.Recorder, Prompt: userPrompt, Workspace: root,
 		Window:  agent.NewWindowModel(meta.ContextWindow, resolved.Limits.MaxInputTokens, contextCfg),
-		Runaway: resolved.Runaway, Reasoning: meta.Reasoning.DomainSpec(),
+		Runaway: resolved.Runaway, Reasoning: reasoning,
 		GoalCell: bootstrap.GoalCell, PlanCell: bootstrap.PlanCell,
 		CostInputUSDPerMTok:      resolved.Tracing.CostInputPerMTok,
 		CostOutputUSDPerMTok:     resolved.Tracing.CostOutputPerMTok,

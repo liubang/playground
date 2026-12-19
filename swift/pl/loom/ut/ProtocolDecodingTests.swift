@@ -294,6 +294,13 @@ final class ProtocolDecodingTests: XCTestCase {
         """)
         XCTAssertEqual(snapshot.reasoningEffort, "auto")
         XCTAssertEqual(snapshot.reasoningOverridden, true)
+        XCTAssertNil(snapshot.reasoningFallbackFrom)
+        let fallback = try decode(Snapshot.self, #"""
+        {"state":"idle","session_id":"s","model_name":"m","turn_count":0,"event_seq":3,
+         "reasoning_effort":"medium","reasoning_fallback_from":"auto"}
+        """#)
+        XCTAssertEqual(fallback.reasoningEffort, "medium")
+        XCTAssertEqual(fallback.reasoningFallbackFrom, "auto")
     }
 
     func testReasoningChangedPayload() throws {
@@ -304,12 +311,48 @@ final class ProtocolDecodingTests: XCTestCase {
         """)
         XCTAssertEqual(payload.effective?.effort, "high")
         XCTAssertEqual(payload.overridden, true)
+        XCTAssertNil(payload.fallbackFrom)
+        XCTAssertNil(payload.model)
+
+        let fallback = try decode(ReasoningChangedPayload.self, #"""
+        {"effective":{"budget_tokens":8192},"overridden":false,"fallback_from":"high",
+         "model":{"provider":"p","name":"m","context_window":128000,
+                  "window":{"nominal":128000,"effective":100000,"compact_trigger":80000,"compact_target":60000}}}
+        """#)
+        XCTAssertEqual(fallback.effective?.label, "budget:8192")
+        XCTAssertEqual(fallback.overridden, false)
+        XCTAssertEqual(fallback.fallbackFrom, "high")
+        XCTAssertEqual(fallback.model?.provider, "p")
+        XCTAssertEqual(fallback.model?.name, "m")
+        XCTAssertEqual(fallback.model?.contextWindow, 128_000)
+        XCTAssertEqual(fallback.model?.window, ContextWindow(nominal: 128_000, effective: 100_000, compactTrigger: 80000, compactTarget: 60000))
+
         // An empty effective (dial cleared to the model default) decodes too.
         let cleared = try decode(ReasoningChangedPayload.self, """
         {"effective": {}, "overridden": false}
         """)
         XCTAssertNil(cleared.effective?.effort)
         XCTAssertEqual(cleared.overridden, false)
+    }
+
+    func testSettingsReceiptDecodesGoFieldNamesAndLegacyModelMetadata() throws {
+        let reasoning = try decode(APIClient.SetReasoningResponse.self, #"""
+        {"Effective":{"effort":"off"},"Overridden":false,"fallback_from":"high","event_seq":42,
+         "model":{"provider":"p","name":"m"}}
+        """#)
+        XCTAssertEqual(reasoning.effective?.label, "off")
+        XCTAssertEqual(reasoning.overridden, false)
+        XCTAssertEqual(reasoning.fallbackFrom, "high")
+        XCTAssertEqual(reasoning.eventSeq, 42)
+        XCTAssertEqual(reasoning.model, ModelSelection(provider: "p", name: "m", contextWindow: nil, window: nil))
+
+        let legacy = try decode(APIClient.SetModelResponse.self, #"""
+        {"Meta":{"Reasoning":{"BudgetTokens":8000},"ContextWindow":16000},"Window":null}
+        """#)
+        XCTAssertNil(legacy.reasoning)
+        XCTAssertNil(legacy.window)
+        XCTAssertEqual(legacy.meta?.reasoning?.label, "budget:8000")
+        XCTAssertEqual(legacy.meta?.contextWindow, 16000)
     }
 
     func testSnapshotCursorAfterTerminalEventAndRejectedReplay() {

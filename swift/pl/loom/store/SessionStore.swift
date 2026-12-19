@@ -363,12 +363,39 @@ final class SessionStore {
         }
     }
 
-    private(set) var modelName = ""
-    private(set) var providerName = ""
-    /// A session override, not the model's effective default effort. Choosing
-    /// the same effort explicitly must still persist across model changes.
-    private(set) var reasoningOverride: String?
-    private(set) var effectiveReasoningEffort: String?
+    var modelName: String {
+        modelSettings.model.name
+    }
+
+    var providerName: String {
+        modelSettings.model.provider
+    }
+
+    /// The override applied to the current model, not its effective default.
+    var reasoningOverride: String? {
+        modelSettings.override
+    }
+
+    var effectiveReasoningEffort: String? {
+        modelSettings.effective
+    }
+
+    var reasoningOptions: MetaModels.ReasoningOptions? {
+        modelSettings.model.reasoning
+    }
+
+    /// A saved override that will apply again on a compatible model.
+    var reasoningFallbackFrom: String? {
+        modelSettings.fallbackFrom
+    }
+
+    private(set) var changingModelSetting: ModelSettingChange?
+    private var modelSettings = ModelSettings()
+    /// REST can confirm a setting ahead of stream delivery without covering any intervening frames.
+    private var modelSettingsSequence: UInt64 = 0
+    private var modelSettingsRevision = 0
+    /// Unlike loopEpoch, this stays valid across pause and reattach of the same broker.
+    private var modelSettingsGeneration = 0
     private(set) var approvalModeStatus: SessionApprovalModeResponse?
     private(set) var approvalModeLoadError: String?
     private(set) var changingApprovalMode = false
@@ -569,9 +596,15 @@ final class SessionStore {
     private(set) var planIdentity = UUID()
     private(set) var usage: Usage?
     private(set) var occupancy: Int64?
-    /// Effective context capacity, falling back to the legacy context_window field.
-    private(set) var contextWindow: Int?
-    private(set) var window: ContextWindow?
+    /// Effective context capacity, falling back to the declared context_window field.
+    var contextWindow: Int? {
+        window?.effective ?? modelSettings.model.contextWindow.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    var window: ContextWindow? {
+        modelSettings.model.window
+    }
+
     private(set) var turnCount = 0
     private(set) var turnId: String?
     private(set) var pendingPrompts: [QueuedPrompt] = []
@@ -807,6 +840,7 @@ final class SessionStore {
 
     func stop() {
         stopped = true
+        invalidateModelSettingWrite()
         loopEpoch += 1
         loopTask?.cancel()
         loopTask = nil
@@ -839,7 +873,8 @@ final class SessionStore {
     }
 
     var canSendDraft: Bool {
-        acceptsPrompt && !sendingPrompt && !requestingStop && !changingApprovalMode
+        acceptsPrompt && !resetCursorOnSnapshot && !sendingPrompt && !requestingStop
+            && !changingApprovalMode && changingModelSetting == nil
             && !composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -1088,40 +1123,134 @@ final class SessionStore {
 
     // MARK: Composer pickers
 
-    /// ref: "provider/model" (same shape as the WebUI's curModelRef).
-    func pickModel(_ ref: String) async {
-        let parts = ref.split(separator: "/", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { return }
-        do {
-            let response = try await api.setModel(sessionId, provider: parts[0], model: parts[1])
-            providerName = parts[0]
-            modelName = parts[1]
-            if reasoningOverride == nil {
-                effectiveReasoningEffort = response.meta?.reasoning?.label
-            }
-            if let newWindow = response.window {
-                window = newWindow
-                contextWindow = newWindow.effective
-            }
-        } catch {
-            lastError = error.localizedDescription
+    enum ModelSettingChange {
+        case model, reasoning
+    }
+
+    private struct ModelSettings: Equatable {
+        var model = ModelSelection(provider: "", name: "", contextWindow: nil, window: nil)
+        var effective: String?
+        var override: String?
+        var fallbackFrom: String?
+
+        mutating func setReasoning(_ effort: String?, overridden: Bool, fallbackFrom: String?) {
+            effective = Self.normalized(effort)
+            override = overridden ? effective : nil
+            self.fallbackFrom = overridden ? nil : Self.normalized(fallbackFrom)
+        }
+
+        private static func normalized(_ effort: String?) -> String? {
+            effort.flatMap { $0.isEmpty || $0 == "default" ? nil : $0 }
         }
     }
 
-    func pickReasoning(_ effort: String) async {
-        do {
-            let response = try await api.setReasoning(sessionId, effort: effort)
+    var canChangeModelSettings: Bool {
+        hasLoaded && !reconcileNeeded && !resetCursorOnSnapshot && acceptsPrompt
+            && !sendingPrompt && changingModelSetting == nil
+    }
+
+    @discardableResult
+    func pickModel(_ model: MetaModels.ModelInfo) -> Task<Bool, Never>? {
+        guard model.provider != providerName || model.name != modelName else { return nil }
+        return changeModelSetting(.model, sequence: \.reasoning?.eventSeq) { [self] in
+            try await api.setModel(sessionId, provider: model.provider, model: model.name)
+        } apply: { response, settings in
+            settings.model = response.reasoning?.model ?? ModelSelection(
+                provider: model.provider, name: model.name,
+                contextWindow: response.meta?.contextWindow, window: response.window,
+            )
+            if let reasoning = response.reasoning {
+                settings.setReasoning(
+                    reasoning.effective?.label, overridden: reasoning.overridden == true, fallbackFrom: reasoning.fallbackFrom,
+                )
+            } else if settings.override == nil, settings.fallbackFrom == nil {
+                // Older servers return only the model's configured default, not the session override.
+                settings.setReasoning(response.meta?.reasoning?.label, overridden: false, fallbackFrom: nil)
+            }
+        }
+    }
+
+    @discardableResult
+    func pickReasoning(_ effort: String) -> Task<Bool, Never>? {
+        if effort == "default" {
+            guard reasoningOverride != nil || reasoningFallbackFrom != nil else { return nil }
+        } else {
+            guard effort != reasoningOverride else { return nil }
+        }
+        return changeModelSetting(.reasoning, sequence: \.eventSeq) { [self] in
+            try await api.setReasoning(sessionId, effort: effort)
+        } apply: { response, settings in
+            if let model = response.model {
+                settings.model = model
+            }
             let overridden = response.overridden ?? (effort != "default")
-            applyReasoning(response.effective?.label ?? (overridden ? effort : nil), overridden: overridden)
-        } catch {
-            lastError = error.localizedDescription
+            let effective = if let spec = response.effective {
+                spec.label
+            } else {
+                overridden ? effort : nil
+            }
+            settings.setReasoning(effective, overridden: overridden, fallbackFrom: response.fallbackFrom)
         }
     }
 
-    private func applyReasoning(_ effort: String?, overridden: Bool) {
-        let effective = effort.flatMap { $0.isEmpty || $0 == "default" ? nil : $0 }
-        effectiveReasoningEffort = effective
-        reasoningOverride = overridden ? effective : nil
+    /// Claims the change synchronously so a click followed by Return cannot
+    /// submit with the previously acknowledged model or effort.
+    private func changeModelSetting<Response: Sendable>(
+        _ change: ModelSettingChange, sequence: KeyPath<Response, UInt64?>,
+        request: @escaping @MainActor () async throws -> Response,
+        apply: @escaping @MainActor (Response, inout ModelSettings) -> Void,
+    ) -> Task<Bool, Never>? {
+        guard canChangeModelSettings else { return nil }
+        let generation = modelSettingsGeneration
+        let initialRevision = modelSettingsRevision
+        changingModelSetting = change
+        lastError = nil
+        return Task { [self] in
+            guard generation == modelSettingsGeneration else { return false }
+            defer {
+                if generation == modelSettingsGeneration {
+                    changingModelSetting = nil
+                }
+            }
+            do {
+                let response = try await request()
+                guard generation == modelSettingsGeneration else { return false }
+                let eventSeq = response[keyPath: sequence].flatMap { $0 > 0 ? $0 : nil }
+                // A legacy receipt must not overwrite an observed settings
+                // change. A transcript-only snapshot is not such a change.
+                if eventSeq != nil || initialRevision == modelSettingsRevision {
+                    mergeModelSettings(at: eventSeq) { settings in apply(response, &settings) }
+                }
+                return true
+            } catch {
+                guard generation == modelSettingsGeneration else { return false }
+                let summary = change == .model ? "未能切换模型。" : "未能调整推理强度。"
+                lastError = "\(summary)\n\(error.localizedDescription)"
+                return false
+            }
+        }
+    }
+
+    private func invalidateModelSettingWrite() {
+        modelSettingsGeneration += 1
+        changingModelSetting = nil
+    }
+
+    private func mergeModelSettings(
+        at sequence: UInt64?, fromSnapshot: Bool = false, _ update: (inout ModelSettings) -> Void,
+    ) {
+        if let sequence {
+            guard sequence > modelSettingsSequence || (fromSnapshot && sequence == modelSettingsSequence) else { return }
+            modelSettingsSequence = sequence
+        }
+        var next = modelSettings
+        update(&next)
+        if !fromSnapshot || next != modelSettings {
+            modelSettingsRevision += 1
+        }
+        if next != modelSettings {
+            modelSettings = next
+        }
     }
 
     var canChangeApprovalMode: Bool {
@@ -1385,15 +1514,12 @@ final class SessionStore {
                 if let result = invalidation() {
                     return result
                 }
+                resetReplayCursorOnNextSnapshot()
                 try await api.createSession(resume: sessionId)
                 if let result = invalidation() {
                     return result
                 }
                 snap = try await api.snapshot(sessionId)
-                if let result = invalidation() {
-                    return result
-                }
-                resetCursorOnSnapshot = true
             }
             if let result = invalidation() {
                 return result
@@ -1414,6 +1540,9 @@ final class SessionStore {
         // A snapshot may trail the terminal frame (the server projects idle before
         // publishing turn.finished), so preserve the larger observed cursor.
         let previousCursor = cursor
+        if resetCursorOnSnapshot {
+            modelSettingsSequence = 0
+        }
         applySnapshot(snap)
         cursor = Self.reconciledCursor(
             previous: previousCursor, snapshot: snap.eventSeq, reset: resetCursorOnSnapshot,
@@ -1449,9 +1578,15 @@ final class SessionStore {
             showsLiveProcess = false
         }
         state = snap.state
-        modelName = snap.modelName
-        providerName = snap.providerName ?? ""
-        applyReasoning(snap.reasoningEffort, overridden: snap.reasoningOverridden == true)
+        mergeModelSettings(at: snap.modelSettingsSeq ?? snap.eventSeq, fromSnapshot: true) { settings in
+            settings.model = ModelSelection(
+                provider: snap.providerName ?? "", name: snap.modelName,
+                contextWindow: snap.contextWindow, window: snap.window, reasoning: snap.reasoningOptions,
+            )
+            settings.setReasoning(
+                snap.reasoningEffort, overridden: snap.reasoningOverridden == true, fallbackFrom: snap.reasoningFallbackFrom,
+            )
+        }
         closingReview = nil
         turnSummaries = snap.turnSummaries ?? []
         // Some older terminal frames/snapshots omit timing. Keep the already
@@ -1496,8 +1631,6 @@ final class SessionStore {
         setPlan(snap.plan)
         usage = snap.usage
         occupancy = snap.occupancy
-        window = snap.window
-        contextWindow = snap.window?.effective ?? snap.contextWindow
         turnCount = snap.turnCount
         turnId = snap.turnId.flatMap { $0.isEmpty ? nil : $0 }
         if resetCursorOnSnapshot || snap.queueRevision == nil {
@@ -1664,7 +1797,7 @@ final class SessionStore {
                 } catch is CancellationError {
                     return .interrupted
                 } catch SSEClient.StreamError.sessionNotAlive {
-                    await self.requestResync(epoch: epoch)
+                    await self.requestResync(epoch: epoch, resetsCursor: true)
                     _ = await self.takeResyncRequest(epoch: epoch)
                     return .resync // refresh() resumes dead sessions
                 } catch SSEClient.StreamError.rateLimited {
@@ -1748,8 +1881,7 @@ final class SessionStore {
             if let existing = instance, existing != newInstance {
                 // Server restarted: sequence space reset — full resync.
                 instance = newInstance
-                resetCursorOnSnapshot = true
-                requestResync(epoch: epoch)
+                requestResync(epoch: epoch, resetsCursor: true)
             } else {
                 instance = newInstance
                 reconnectAttempt = 0
@@ -1765,8 +1897,7 @@ final class SessionStore {
                 // Keeping the old cursor after the snapshot would immediately
                 // request the same invalid replay again. Invalidate snapshots
                 // already in flight from before the rejection, too.
-                resetCursorOnSnapshot = true
-                requestResync(epoch: epoch)
+                requestResync(epoch: epoch, resetsCursor: true)
             case "server.draining":
                 drainRequested = true
             default:
@@ -1818,8 +1949,18 @@ final class SessionStore {
         return drainRequested
     }
 
-    private func requestResync(epoch: Int) {
+    private func resetReplayCursorOnNextSnapshot() {
+        guard !resetCursorOnSnapshot else { return }
+        resetCursorOnSnapshot = true
+        reconcileNeeded = true
+        invalidateModelSettingWrite()
+    }
+
+    private func requestResync(epoch: Int, resetsCursor: Bool = false) {
         guard isCurrentLoop(epoch) else { return }
+        if resetsCursor {
+            resetReplayCursorOnNextSnapshot()
+        }
         projectionRevision += 1
         resyncRequested = true
         reconcileNeeded = true
@@ -2056,10 +2197,8 @@ final class SessionStore {
             if draft == nil {
                 draft = DraftTurn()
             }
+            // A request uses the current turn's captured model, not necessarily the next-turn selection.
             draft?.beginRequest(payload?.requestId)
-            if let name = payload?.modelName, !name.isEmpty {
-                modelName = name
-            }
 
         case .modelTextDelta:
             if let payload = tryDecode(ModelDeltaPayload.self, from: event) {
@@ -2251,9 +2390,15 @@ final class SessionStore {
             setPlan(tryDecode(PlanPayload.self, from: event))
 
         case .reasoningChanged:
-            // Mirror the effective dial and whether another client set an override.
             if let payload = tryDecode(ReasoningChangedPayload.self, from: event) {
-                applyReasoning(payload.effective?.label, overridden: payload.overridden == true)
+                mergeModelSettings(at: event.sequence) { settings in
+                    if let model = payload.model {
+                        settings.model = model
+                    }
+                    settings.setReasoning(
+                        payload.effective?.label, overridden: payload.overridden == true, fallbackFrom: payload.fallbackFrom,
+                    )
+                }
             }
 
         case .steerQueued:

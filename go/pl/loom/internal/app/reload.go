@@ -214,6 +214,17 @@ func (s *SessionService) ApplyConfig(ctx context.Context, next *config.ResolvedC
 		revoked.Wait()
 	}
 	s.proc.SetConfiguredDefault(ctx, next.Default)
+	if slices.Contains(report.NextTurn, "providers") || slices.Contains(report.NextTurn, "default") ||
+		slices.Contains(report.NextTurn, "context") || (prev != nil && prev.Limits.MaxInputTokens != next.Limits.MaxInputTokens) {
+		// Recompute the next-turn dial as well as model/window metadata. A
+		// config edit can invalidate an override without changing the model.
+		s.mu.Lock()
+		handles := slices.Collect(maps.Values(s.sessions))
+		s.mu.Unlock()
+		for _, h := range handles {
+			h.Controller.refreshModelSettings()
+		}
+	}
 
 	// MCP: reconcile the process-level manager, then re-sync every
 	// assembled workspace's tool registry.

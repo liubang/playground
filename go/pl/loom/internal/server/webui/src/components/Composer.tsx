@@ -6,15 +6,16 @@
 // MAX_DIM) and submitted as base64 with the prompt; GIFs/small images keep their
 // original bytes. Mirrors the old components/composer.js.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  canChangeModelSettings,
   captureQueueClearTarget,
   captureStopTarget,
   type AppController,
   type StopTarget,
 } from '../app/controller'
-import type { ApprovalMode } from '../protocol/types'
+import type { ApprovalMode, ModelEntry } from '../protocol/types'
 import { useStore } from '../store/store'
 import { Icon, type IconName } from '../lib/icons'
 import { CtxGauge } from './CtxGauge'
@@ -50,14 +51,18 @@ interface Attachment {
   previewUrl: string
 }
 
-const REASONING_OPTIONS = [
-  { value: 'default', label: 'Default (follow model)' },
-  { value: 'auto', label: 'Auto (plan high, act low)' },
-  { value: 'off', label: 'Off' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
+const EFFORT_LEVELS = [
+  { value: 'low', label: 'Low', hint: 'For straightforward questions and small changes.' },
+  { value: 'medium', label: 'Medium', hint: 'Balances response speed and reasoning depth.' },
+  { value: 'high', label: 'High', hint: 'More room for reasoning through complex problems.' },
 ]
+
+function effortLabel(effort: string, disablesThinking?: boolean): string {
+  if (effort.startsWith('budget:')) return `${fmtCtx(Number(effort.slice(7)))} token budget`
+  if (effort === 'off') return disablesThinking ? 'Off' : 'Unspecified'
+  if (effort === 'auto') return 'Auto'
+  return EFFORT_LEVELS.find((level) => level.value === effort)?.label || 'Model default'
+}
 
 const APPROVAL_OPTIONS: { value: ApprovalMode; label: string; hint: string }[] = [
   {
@@ -136,8 +141,10 @@ export function Composer({ controller }: { controller: AppController }) {
   const readOnlyLabel = useStore(controller.store, (s) => s.readOnlyLabel)
   const imagesEnabled = useStore(controller.store, (s) => s.imagesEnabled)
   const imagesDisabledReason = useStore(controller.store, (s) => s.imagesDisabledReason)
-  const curModelRef = useStore(controller.store, (s) => s.curModelRef)
-  const curReasoning = useStore(controller.store, (s) => s.curReasoning)
+  const modelSettingPending = useStore(controller.store, (s) => s.modelSettingPending)
+  const promptSubmitting = useStore(controller.store, (s) => s.promptSubmitting)
+  const creatingDraftSession = useStore(controller.store, (s) => !s.sessionId && s.sessionCreating)
+  const canEditModelSettings = useStore(controller.store, canChangeModelSettings)
   const permissions = useStore(controller.store, (s) => s.sessionApprovalMode)
   const approvalModePending = useStore(
     controller.store,
@@ -157,16 +164,31 @@ export function Composer({ controller }: { controller: AppController }) {
   else if (approvalModeError) {
     approvalTitle = `Could not load session permissions: ${approvalModeError}. Click to retry.`
   } else if (!permissions) approvalTitle = 'Loading session permissions…'
-  const models = useStore(controller.store, (s) => s.models)
   const plan = useStore(controller.store, (s) => s.plan)
 
   const [text, setText] = useState('')
+  const textRevision = useRef(0)
+  const setDraftText = useCallback(
+    (value: string) => {
+      textRevision.current++
+      controller.composerText = value
+      setText(value)
+    },
+    [controller],
+  )
   const [attachments, setAttachments] = useState<Attachment[]>([])
+  const attachmentsRef = useRef<Attachment[]>([])
+  const attachmentDraft = useRef(0)
   const [focused, setFocused] = useState(false)
-  const [picker, setPicker] = useState<'' | 'model' | 'reasoning' | 'approval'>('')
+  const [picker, setPicker] = useState<'' | 'reasoning' | 'approval'>('')
+  const closePicker = useCallback(() => setPicker(''), [])
+  useEffect(closePicker, [closePicker, sessionId])
   useEffect(() => {
     setPicker((current) => (current === 'approval' ? '' : current))
-  }, [sessionId, approvalLocked])
+  }, [approvalLocked])
+  useEffect(() => {
+    if (!canEditModelSettings) setPicker((current) => (current === 'reasoning' ? '' : current))
+  }, [canEditModelSettings])
   const [stopChoice, setStopChoice] = useState<StopTarget | null>(null)
   const closeStopChoice = useCallback(() => setStopChoice(null), [])
   // Keep an open choice bound to its original turn even across a relay;
@@ -189,23 +211,23 @@ export function Composer({ controller }: { controller: AppController }) {
   const acTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const acSeq = useRef(0)
 
-  // Draft sync: the controller stashes/restores text per session
+  // The controller stashes/restores text per session.
   useEffect(() => {
-    controller.composerText = text
-  }, [text, controller])
-  useEffect(() => {
-    controller.onComposerRestore = (t: string) => {
-      // Before switching sessions, revoke all preview URLs of attachments in the current draft first (otherwise they
-      // become orphan blob URLs that aren't reclaimed until the page unloads).
+    const releaseAttachments = () => {
+      attachmentDraft.current++
       for (const a of attachmentsRef.current) URL.revokeObjectURL(a.previewUrl)
       attachmentsRef.current = []
+    }
+    controller.onComposerRestore = (t: string) => {
+      releaseAttachments()
       setAttachments([])
-      setText(t)
+      setDraftText(t)
     }
     return () => {
       controller.onComposerRestore = null
+      releaseAttachments()
     }
-  }, [controller])
+  }, [controller, setDraftText])
   // Clear the pending autocomplete timer on unmount to avoid setState on an unmounted component.
   useEffect(() => {
     return () => {
@@ -312,7 +334,7 @@ export function Composer({ controller }: { controller: AppController }) {
     if (!ac) return
     const ta = taRef.current
     const pos = Math.max(ac.start, ta ? (ta.selectionStart ?? text.length) : text.length)
-    setText(text.slice(0, ac.start) + item.insert + text.slice(pos))
+    setDraftText(text.slice(0, ac.start) + item.insert + text.slice(pos))
     setAc(null)
     const caret = ac.start + item.insert.length
     requestAnimationFrame(() => {
@@ -325,10 +347,6 @@ export function Composer({ controller }: { controller: AppController }) {
   }
 
   const onError = useCallback((msg: string) => toast(msg), [])
-  const attachmentsRef = useRef<Attachment[]>([])
-  useEffect(() => {
-    attachmentsRef.current = attachments
-  }, [attachments])
 
   const addFiles = useCallback(
     async (files: File[]) => {
@@ -337,7 +355,9 @@ export function Composer({ controller }: { controller: AppController }) {
           onError(imagesDisabledReason || 'The current model does not support image input')
         return
       }
+      const draft = attachmentDraft.current
       for (const f of files) {
+        if (draft !== attachmentDraft.current) return
         if (attachmentsRef.current.length >= MAX_ATTACHMENTS) {
           onError(`At most ${MAX_ATTACHMENTS} images`)
           return
@@ -371,6 +391,11 @@ export function Composer({ controller }: { controller: AppController }) {
           }
           bitmap.close?.()
           const data = await blobToBase64(blob)
+          if (draft !== attachmentDraft.current) return
+          if (attachmentsRef.current.length >= MAX_ATTACHMENTS) {
+            onError(`At most ${MAX_ATTACHMENTS} images`)
+            return
+          }
           const att: Attachment = {
             name: f.name || 'clipboard',
             mediaType,
@@ -380,6 +405,7 @@ export function Composer({ controller }: { controller: AppController }) {
           attachmentsRef.current = [...attachmentsRef.current, att]
           setAttachments(attachmentsRef.current)
         } catch (err) {
+          if (draft !== attachmentDraft.current) return
           onError('Failed to read image: ' + (err as Error).message)
         }
       }
@@ -390,13 +416,35 @@ export function Composer({ controller }: { controller: AppController }) {
   // followup=true: queue for the next turn (becomes the next turn's prompt once
   // this turn ends) instead of steering the current turn.
   const submit = (followup = false) => {
-    if (locked || sessionLoading || permissionsUnready) return
-    const t = text.trim()
-    if (!t && attachments.length === 0) return
+    if (
+      locked ||
+      sessionLoading ||
+      permissionsUnready ||
+      modelSettingPending ||
+      promptSubmitting ||
+      creatingDraftSession
+    )
+      return
+    const t = controller.composerText.trim()
+    const sentAttachments = attachmentsRef.current
+    if (!t && sentAttachments.length === 0) return
+    const submittedRevision = textRevision.current
     void controller.submitPrompt(
       t,
-      attachments.map((a) => ({ media_type: a.mediaType, data: a.data })),
+      sentAttachments.map((a) => ({ media_type: a.mediaType, data: a.data })),
       followup,
+      () => {
+        if (textRevision.current === submittedRevision) setDraftText('')
+        // A text-only follow-up never consumes images. A regular send consumes
+        // only its own attachments, not files pasted in while it was pending.
+        if (followup || !sentAttachments.length) return
+        attachmentsRef.current = attachmentsRef.current.filter((attachment) => {
+          if (!sentAttachments.includes(attachment)) return true
+          URL.revokeObjectURL(attachment.previewUrl)
+          return false
+        })
+        setAttachments(attachmentsRef.current)
+      },
     )
   }
 
@@ -413,11 +461,6 @@ export function Composer({ controller }: { controller: AppController }) {
   } else {
     placeholder = busy ? 'Steer this turn…' : 'Message loom…'
   }
-
-  // Reasoning capsule: default state shows the entry name; non-default shows
-  // only the level value (prefix/asterisk would be noise). Non-default tint
-  // (is-on) makes "not on the default level" scannable.
-  const reasoningLabel = curReasoning && curReasoning !== 'default' ? curReasoning : 'reasoning'
 
   return (
     <div className="composer">
@@ -448,7 +491,7 @@ export function Composer({ controller }: { controller: AppController }) {
         }}
       >
         <div id="attach-strip" className="attach-strip" hidden={attachments.length === 0}>
-          {attachments.map((att, i) => (
+          {attachments.map((att) => (
             <div className="attach-item" key={att.previewUrl}>
               <img src={att.previewUrl} alt={att.name} />
               <button
@@ -457,7 +500,7 @@ export function Composer({ controller }: { controller: AppController }) {
                 title="Remove"
                 onClick={() => {
                   URL.revokeObjectURL(att.previewUrl)
-                  attachmentsRef.current = attachmentsRef.current.filter((_, j) => j !== i)
+                  attachmentsRef.current = attachmentsRef.current.filter((a) => a !== att)
                   setAttachments(attachmentsRef.current)
                 }}
               >
@@ -473,7 +516,7 @@ export function Composer({ controller }: { controller: AppController }) {
           placeholder={placeholder}
           value={text}
           disabled={locked}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => setDraftText(e.target.value)}
           onCompositionStart={() => {
             composingRef.current = true
           }}
@@ -515,8 +558,9 @@ export function Composer({ controller }: { controller: AppController }) {
               !e.nativeEvent.isComposing
             ) {
               e.preventDefault()
-              // Ctrl/Cmd+Enter: queue for next turn; plain Enter: steer current turn / send
-              submit(e.ctrlKey || e.metaKey)
+              // A key held while confirming a picker can repeat in the editor.
+              // Ctrl/Cmd+Enter queues; plain Enter steers the current turn or sends.
+              if (!e.repeat) submit(e.ctrlKey || e.metaKey)
             }
           }}
           onPaste={(e) => {
@@ -566,36 +610,13 @@ export function Composer({ controller }: { controller: AppController }) {
                 e.target.value = '' // allow re-selecting the same file
               }}
             />
-            <button
-              id="model-btn"
-              className={'picker-btn' + (picker === 'model' ? ' is-active' : '')}
-              title="Switch model"
-              disabled={locked}
-              onClick={() => setPicker(picker === 'model' ? '' : 'model')}
-            >
-              <Icon name="layer-group" />
-              <span className="picker-label">{controller.modelLabel(curModelRef)}</span>
-              <span className="picker-caret">
-                <Icon name="caret-down" />
-              </span>
-            </button>
-            <button
-              id="reasoning-btn"
-              className={
-                'picker-btn' +
-                (picker === 'reasoning' ? ' is-active' : '') +
-                (curReasoning && curReasoning !== 'default' ? ' is-on' : '')
-              }
-              title={`Set reasoning (current: ${curReasoning || 'default'})`}
-              disabled={locked}
-              onClick={() => setPicker(picker === 'reasoning' ? '' : 'reasoning')}
-            >
-              <Icon name="lightbulb" />
-              <span className="picker-label">{reasoningLabel}</span>
-              <span className="picker-caret">
-                <Icon name="caret-down" />
-              </span>
-            </button>
+            <ModelReasoningControl
+              controller={controller}
+              open={picker === 'reasoning' && canEditModelSettings}
+              toggle={() => setPicker(picker === 'reasoning' ? '' : 'reasoning')}
+              close={closePicker}
+              resumeTyping={() => taRef.current?.focus()}
+            />
             <button
               id="approval-btn"
               type="button"
@@ -669,11 +690,24 @@ export function Composer({ controller }: { controller: AppController }) {
                     ? stopTarget
                       ? 'Stop and keep queue (Esc)'
                       : 'Waiting for the current turn to sync'
-                    : permissionsUnready
-                      ? 'Wait for session permissions to sync before sending'
-                      : 'Send (Enter) · Ctrl+Enter to queue · Shift+Enter for newline'
+                    : modelSettingPending
+                      ? 'Wait for model settings to sync before sending'
+                      : permissionsUnready
+                        ? 'Wait for session permissions to sync before sending'
+                        : promptSubmitting
+                          ? 'Sending…'
+                          : 'Send (Enter) · Ctrl+Enter to queue · Shift+Enter for newline'
               }
-              disabled={locked || sessionLoading || (busy ? !stopTarget : permissionsUnready)}
+              disabled={
+                locked ||
+                sessionLoading ||
+                (busy
+                  ? !stopTarget
+                  : permissionsUnready ||
+                    !!modelSettingPending ||
+                    promptSubmitting ||
+                    creatingDraftSession)
+              }
               onClick={() => {
                 if (stopTarget) void controller.stopTurn(stopTarget)
                 else if (!busy) submit()
@@ -712,31 +746,8 @@ export function Composer({ controller }: { controller: AppController }) {
           </button>
         </PickerMenu>
       )}
-      {picker === 'model' && (
-        <PickerMenu anchorId="model-btn" navKeys onClose={() => setPicker('')}>
-          <ModelMenu
-            models={models}
-            currentRef={curModelRef}
-            onPick={(ref) => {
-              setPicker('')
-              if (ref !== curModelRef) void controller.pickModel(ref)
-            }}
-          />
-        </PickerMenu>
-      )}
-      {picker === 'reasoning' && (
-        <PickerMenu anchorId="reasoning-btn" navKeys onClose={() => setPicker('')}>
-          <ReasoningMenu
-            current={curReasoning}
-            onPick={(effort) => {
-              setPicker('')
-              if (effort !== (curReasoning || 'default')) void controller.pickReasoning(effort)
-            }}
-          />
-        </PickerMenu>
-      )}
       {picker === 'approval' && sessionId && permissions && !approvalLocked && (
-        <PickerMenu anchorId="approval-btn" navKeys autoFocus onClose={() => setPicker('')}>
+        <PickerMenu anchorId="approval-btn" navKeys autoFocus onClose={closePicker}>
           <ApprovalMenu
             current={permissions.mode}
             fullAccessAllowed={permissions.full_access_allowed === true}
@@ -783,44 +794,54 @@ export function Composer({ controller }: { controller: AppController }) {
 function PickerMenu({
   anchorId,
   onClose,
+  onEscape,
   navKeys,
   autoFocus,
+  dialog,
   children,
 }: {
   anchorId: string
   onClose: () => void
+  onEscape?: () => void
   navKeys?: boolean
   autoFocus?: boolean
+  dialog?: { id: string; label: string }
   children: React.ReactNode
 }) {
   const popRef = useRef<HTMLDivElement>(null)
   const [style, setStyle] = useState<React.CSSProperties>({})
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const place = () => {
       const anchor = document.getElementById(anchorId)
       const pop = popRef.current
       if (!anchor || !pop) return
       const r = anchor.getBoundingClientRect()
       setStyle({
-        left: Math.max(8, Math.min(r.left, innerWidth - pop.offsetWidth - 8)) + 'px',
-        bottom: innerHeight - r.top + 6 + 'px',
+        left: Math.max(8, Math.min(r.left, innerWidth - pop.offsetWidth - 8)),
+        bottom: innerHeight - r.top + 6,
+        maxHeight: `min(420px, ${Math.max(r.top - 14, 0)}px)`,
       })
     }
     place()
     if (autoFocus) popRef.current?.querySelector<HTMLElement>('.menu-item')?.focus()
     const onDocClick = (e: MouseEvent) => {
-      const t = e.target as Node
-      if (popRef.current?.contains(t)) return
+      // The click can swap the dialog contents before it reaches document.
+      // Its original path still identifies a click inside the dialog.
+      const path = e.composedPath()
+      if (popRef.current && path.includes(popRef.current)) return
       const a = document.getElementById(anchorId)
-      if (a && (a === t || a.contains(t))) return
+      if (a && path.includes(a)) return
       onClose()
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
         e.preventDefault()
-        onClose()
-        if (autoFocus) document.getElementById(anchorId)?.focus()
+        if (onEscape) onEscape()
+        else {
+          onClose()
+          if (autoFocus) document.getElementById(anchorId)?.focus()
+        }
         return
       }
       if (!navKeys || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return
@@ -850,16 +871,17 @@ function PickerMenu({
       window.removeEventListener('blur', onBlur)
       window.removeEventListener('resize', place)
     }
-  }, [anchorId, onClose, navKeys, autoFocus])
+  }, [anchorId, onClose, onEscape, navKeys, autoFocus])
 
   return createPortal(
     <div
-      id="menu"
-      className="menu"
+      id={dialog?.id ?? 'menu'}
+      className={dialog ? 'menu reasoning-popover' : 'menu'}
       ref={popRef}
       style={style}
-      role="menu"
-      aria-orientation="vertical"
+      role={dialog ? 'dialog' : 'menu'}
+      aria-label={dialog?.label}
+      aria-orientation={dialog ? undefined : 'vertical'}
     >
       {children}
     </div>,
@@ -867,71 +889,392 @@ function PickerMenu({
   )
 }
 
-function ModelMenu({
-  models,
-  currentRef,
-  onPick,
+function ModelReasoningControl({
+  controller,
+  open,
+  toggle,
+  close,
+  resumeTyping,
 }: {
-  models: { provider: string; name: string; context_window?: number; modalities?: string[] }[]
-  currentRef: string
-  onPick: (ref: string) => void
+  controller: AppController
+  open: boolean
+  toggle: () => void
+  close: () => void
+  resumeTyping: () => void
 }) {
-  const groups = new Map<string, typeof models>()
-  for (const mo of models) {
-    if (!groups.has(mo.provider)) groups.set(mo.provider, [])
-    groups.get(mo.provider)!.push(mo)
-  }
+  const sessionId = useStore(controller.store, (s) => s.sessionId)
+  const models = useStore(controller.store, (s) => s.models)
+  const ref = useStore(controller.store, (s) => s.curModelRef)
+  const modelReasoning = useStore(controller.store, (s) => s.modelReasoning)
+  const effective = useStore(controller.store, (s) => s.curReasoning)
+  const overridden = useStore(controller.store, (s) => s.reasoningOverridden)
+  const fallback = useStore(controller.store, (s) => s.reasoningFallbackFrom)
+  const pending = useStore(controller.store, (s) => s.modelSettingPending)
+  const canEdit = useStore(controller.store, canChangeModelSettings)
+  const busy = useStore(controller.store, (s) => s.busy)
+  const model = models.find((m) => `${m.provider}/${m.name}` === ref)
+  const name = model?.name ?? (ref || 'Model')
+  const modelLabel =
+    model && models.some((m) => m.name === name && m.provider !== model.provider) ? ref : name
+  const reasoning = modelReasoning ?? model?.reasoning
+  const effort = effective || reasoning?.default_effort || 'default'
+  const label = effortLabel(effort, reasoning?.disables_thinking)
+  const updating = pending === 'model' ? 'Switching model…' : 'Updating reasoning…'
+  const description = pending
+    ? updating
+    : !ref
+      ? 'No model selected'
+      : `Adjust reasoning or switch model: ${ref} · ${label}${overridden ? '' : ' (following model)'}`
   return (
     <>
-      {[...groups.entries()].map(([provider, list]) => (
+      <button
+        id="reasoning-btn"
+        type="button"
+        className={'picker-btn reasoning-capsule' + (open ? ' is-active' : '')}
+        title={description}
+        aria-label={description}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? 'reasoning-popover' : undefined}
+        aria-busy={!!pending}
+        disabled={!canEdit}
+        onClick={toggle}
+      >
+        <span className="reasoning-capsule-model">{modelLabel}</span>
+        <span className="reasoning-capsule-dot" aria-hidden="true" />
+        <span className={'reasoning-capsule-value' + (overridden ? ' is-pinned' : '')}>
+          {pending ? (pending === 'model' ? 'Switching…' : 'Updating…') : label}
+        </span>
+        <span className="picker-caret">
+          <Icon name="caret-down" />
+        </span>
+      </button>
+      {open && (
+        <ModelReasoningPopover
+          key={sessionId ?? 'draft'}
+          models={models}
+          currentRef={ref}
+          modelLabel={modelLabel}
+          reasoning={reasoning}
+          effort={effort}
+          overridden={overridden}
+          fallback={fallback}
+          busy={busy}
+          close={close}
+          pickModel={(modelRef) => {
+            close()
+            resumeTyping()
+            void controller.pickModel(sessionId, modelRef)
+          }}
+          pickEffort={(choice) => {
+            close()
+            resumeTyping()
+            void controller.pickReasoning(sessionId, choice)
+          }}
+        />
+      )}
+    </>
+  )
+}
+
+function ModelReasoningPopover({
+  models,
+  currentRef,
+  modelLabel,
+  reasoning,
+  effort,
+  overridden,
+  fallback,
+  busy,
+  close,
+  pickModel,
+  pickEffort,
+}: {
+  models: ModelEntry[]
+  currentRef: string
+  modelLabel: string
+  reasoning?: ModelEntry['reasoning']
+  effort: string
+  overridden: boolean
+  fallback: string
+  busy: boolean
+  close: () => void
+  pickModel: (ref: string) => void
+  pickEffort: (effort: string) => void
+}) {
+  const [browsing, setBrowsing] = useState(false)
+  const [preview, setPreview] = useState<string | null>(null)
+  const focusTarget = useRef<HTMLButtonElement>(null)
+  const onEscape = useCallback(() => {
+    if (browsing) setBrowsing(false)
+    else {
+      close()
+      document.getElementById('reasoning-btn')?.focus()
+    }
+  }, [browsing, close])
+  useEffect(() => {
+    if (!browsing) focusTarget.current?.focus({ preventScroll: true })
+  }, [browsing])
+  useEffect(() => setPreview(null), [currentRef, effort])
+  const levels = EFFORT_LEVELS.filter(
+    (level) => !reasoning || reasoning.levels.includes(level.value),
+  )
+  const allowAuto =
+    levels.some((level) => level.value === 'low') && levels.some((level) => level.value === 'high')
+  const display = levels.find((level) => level.value === preview)?.value ?? effort
+  const offLabel = effortLabel('off', reasoning?.disables_thinking)
+  const offHint = reasoning?.disables_thinking
+    ? 'Disable extended thinking.'
+    : 'Do not request a reasoning level.'
+  const autoHint =
+    'Thinks more when planning, less while executing, and increases effort after repeated failures.'
+  const hint =
+    EFFORT_LEVELS.find((level) => level.value === display)?.hint ??
+    (display === 'off'
+      ? offHint
+      : display === 'auto'
+        ? autoHint
+        : 'Uses the model’s configured reasoning.')
+  const focusLevel = levels.find((level) => level.value === effort)?.value ?? levels[0]?.value
+  const choice = overridden ? effort : fallback ? null : 'default'
+  return (
+    <PickerMenu
+      anchorId="reasoning-btn"
+      onClose={close}
+      onEscape={onEscape}
+      dialog={{ id: 'reasoning-popover', label: browsing ? 'Switch model' : 'Reasoning strength' }}
+    >
+      {browsing ? (
+        <ModelBrowser
+          models={models}
+          currentRef={currentRef}
+          back={() => setBrowsing(false)}
+          onPick={pickModel}
+        />
+      ) : (
+        <div className="reasoning-panel">
+          <header className="reasoning-hero">
+            <span className="reasoning-eyebrow">Reasoning strength</span>
+            <h2>{effortLabel(display, reasoning?.disables_thinking)}</h2>
+            <button
+              type="button"
+              className="reasoning-model-link"
+              ref={focusLevel ? undefined : focusTarget}
+              aria-label={`Switch model: ${modelLabel}`}
+              title={currentRef || 'Switch model'}
+              onClick={() => {
+                setPreview(null)
+                setBrowsing(true)
+              }}
+            >
+              <span>{modelLabel}</span>
+              <Icon name="caret-right" />
+            </button>
+          </header>
+          {levels.length > 0 && (
+            <div
+              className="effort-track"
+              role="group"
+              aria-label="Fixed reasoning levels"
+              onPointerLeave={() => setPreview(null)}
+            >
+              {levels.map(({ value, label, hint }, index) => (
+                <button
+                  key={value}
+                  ref={value === focusLevel ? focusTarget : undefined}
+                  type="button"
+                  className="effort-step"
+                  aria-label={label}
+                  aria-pressed={effort === value}
+                  title={hint}
+                  onPointerEnter={(event) => {
+                    if (event.pointerType === 'mouse') setPreview(value)
+                  }}
+                  onBlur={() => setPreview(null)}
+                  onKeyDown={(event) => {
+                    const last = levels.length - 1
+                    const next =
+                      event.key === 'ArrowRight'
+                        ? Math.min(last, index + 1)
+                        : event.key === 'ArrowLeft'
+                          ? Math.max(0, index - 1)
+                          : event.key === 'Home'
+                            ? 0
+                            : event.key === 'End'
+                              ? last
+                              : undefined
+                    if (next === undefined) return
+                    event.preventDefault()
+                    event.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus()
+                    setPreview(levels[next].value)
+                  }}
+                  onClick={() => pickEffort(value)}
+                >
+                  <span className="effort-tick" aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          <p className="reasoning-hint">{hint}</p>
+          <div className="reasoning-policies" role="group" aria-label="Reasoning policy">
+            <button
+              type="button"
+              aria-pressed={choice === 'default'}
+              title={
+                fallback
+                  ? 'Clear saved reasoning preference'
+                  : 'Use the model’s configured reasoning'
+              }
+              onClick={() => pickEffort('default')}
+            >
+              Follow model
+            </button>
+            {allowAuto && (
+              <button
+                type="button"
+                aria-pressed={choice === 'auto'}
+                title={autoHint}
+                onClick={() => pickEffort('auto')}
+              >
+                Auto
+              </button>
+            )}
+            {(reasoning?.levels.includes('off') !== false || choice === 'off') && (
+              <button
+                type="button"
+                aria-pressed={choice === 'off'}
+                title={offHint}
+                onClick={() => pickEffort('off')}
+              >
+                {offLabel}
+              </button>
+            )}
+          </div>
+          {fallback && (
+            <p className="reasoning-fallback" role="status">
+              {effortLabel(fallback)} isn’t available on this model. Your preference is kept for
+              compatible models.
+            </p>
+          )}
+          <footer className="reasoning-timing">
+            {busy
+              ? 'Applies next turn, without interrupting this reply.'
+              : 'Applies from the next turn.'}
+          </footer>
+        </div>
+      )}
+    </PickerMenu>
+  )
+}
+
+function ModelBrowser({
+  models,
+  currentRef,
+  back,
+  onPick,
+}: {
+  models: ModelEntry[]
+  currentRef: string
+  back: () => void
+  onPick: (ref: string) => void
+}) {
+  const [query, setQuery] = useState('')
+  const search = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    search.current?.focus({ preventScroll: true })
+  }, [])
+  const needle = query.trim().toLowerCase()
+  const groups = new Map<string, ModelEntry[]>()
+  for (const model of models) {
+    if (!`${model.provider}/${model.name}`.toLowerCase().includes(needle)) continue
+    if (!groups.has(model.provider)) groups.set(model.provider, [])
+    groups.get(model.provider)!.push(model)
+  }
+  return (
+    <div
+      className="reasoning-model-browser"
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return
+        const fromSearch = event.target === search.current
+        const { key } = event
+        if (key !== 'ArrowDown' && key !== 'ArrowUp' && !(fromSearch && key === 'Enter')) return
+        const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('.menu-item')]
+        if (!rows.length) return
+        const index = rows.indexOf(event.target as HTMLButtonElement)
+        if (!fromSearch && index === -1) return
+        event.preventDefault()
+        if (key === 'Enter') {
+          const selected = rows.find((row) => row.getAttribute('aria-current') === 'true')
+          const choice = selected ?? rows[0]
+          choice.click()
+          return
+        }
+        const next = index + (key === 'ArrowDown' ? 1 : -1)
+        if (next < 0) search.current?.focus()
+        else rows[Math.min(next, rows.length - 1)].focus()
+      }}
+    >
+      <header>
+        <button
+          className="icon-btn"
+          type="button"
+          onClick={back}
+          aria-label="Back to reasoning"
+          title="Back to reasoning"
+        >
+          <Icon name="arrow-left" />
+        </button>
+        <h2>Switch model</h2>
+      </header>
+      <div className="reasoning-model-search">
+        <Icon name="magnifying-glass" />
+        <input
+          ref={search}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="Find a model…"
+          aria-label="Find a model"
+        />
+      </div>
+      {groups.size === 0 && (
+        <p className="reasoning-hint">
+          {models.length ? 'No matching models.' : 'No models configured.'}
+        </p>
+      )}
+      {[...groups].map(([provider, list]) => (
         <div key={provider}>
           <div className="menu-group">{provider}</div>
-          {list.map((mo) => {
-            const ref = provider + '/' + mo.name
+          {list.map((model) => {
+            const ref = `${provider}/${model.name}`
+            const active = ref === currentRef
             return (
               <button
                 key={ref}
                 type="button"
-                className={'menu-item' + (ref === currentRef ? ' is-active' : '')}
+                className={'menu-item' + (active ? ' is-active' : '')}
+                aria-current={active || undefined}
+                title={ref}
                 onClick={() => onPick(ref)}
               >
-                {mo.name}
-                {(mo.modalities || []).includes('image') && (
+                <span className="reasoning-model-name">{model.name}</span>
+                {model.modalities?.includes('image') && (
                   <span className="mod" title="Supports image input">
                     <Icon name="image" />
                   </span>
                 )}
-                {mo.context_window ? (
-                  <span className="ctx">{fmtCtx(mo.context_window)}</span>
-                ) : null}
-                {/* The ✓ slot always occupies space (empty when unselected) so all
-                    rows stay right-aligned */}
-                <span className="check">{ref === currentRef && <Icon name="check" />}</span>
+                {!!model.context_window && (
+                  <span className="ctx">{fmtCtx(model.context_window)}</span>
+                )}
+                <span className="check" aria-hidden="true">
+                  {active && <Icon name="check" />}
+                </span>
               </button>
             )
           })}
         </div>
       ))}
-    </>
-  )
-}
-
-function ReasoningMenu({ current, onPick }: { current: string; onPick: (effort: string) => void }) {
-  const eff = current || 'default'
-  return (
-    <>
-      {REASONING_OPTIONS.map((opt) => (
-        <button
-          key={opt.value}
-          type="button"
-          className={'menu-item' + (opt.value === eff ? ' is-active' : '')}
-          onClick={() => onPick(opt.value)}
-        >
-          {opt.label}
-          <span className="check">{opt.value === eff && <Icon name="check" />}</span>
-        </button>
-      ))}
-    </>
+    </div>
   )
 }
 

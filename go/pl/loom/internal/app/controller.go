@@ -77,14 +77,19 @@ type Snapshot struct {
 	// "low"/... or "budget:N"); empty follows the model's configuration.
 	// ReasoningOverridden marks that it comes from the session override
 	// rather than the model's configuration.
-	ReasoningEffort     string           `json:"reasoning_effort,omitempty"`
-	ReasoningOverridden bool             `json:"reasoning_overridden,omitempty"`
-	WorkspaceRoot       string           `json:"workspace_root"`
-	TurnCount           int              `json:"turn_count"`
-	TurnID              domain.TurnID    `json:"turn_id,omitzero"`
-	Usage               domain.Usage     `json:"usage"`
-	Messages            []domain.Message `json:"messages,omitempty"`
-	PendingApprovals    []domain.EventID `json:"pending_approvals,omitempty"`
+	ReasoningEffort       string                              `json:"reasoning_effort,omitempty"`
+	ReasoningOverridden   bool                                `json:"reasoning_overridden,omitempty"`
+	ReasoningFallbackFrom domain.ReasoningEffort              `json:"reasoning_fallback_from,omitempty"`
+	ReasoningOptions      *runtimeevent.ModelReasoningOptions `json:"reasoning_options,omitempty"`
+	// ModelSettingsSeq covers these settings without advancing the transcript's
+	// replay cursor. It can be ahead of EventSeq during a streaming response.
+	ModelSettingsSeq *uint64          `json:"model_settings_seq,omitempty"`
+	WorkspaceRoot    string           `json:"workspace_root"`
+	TurnCount        int              `json:"turn_count"`
+	TurnID           domain.TurnID    `json:"turn_id,omitzero"`
+	Usage            domain.Usage     `json:"usage"`
+	Messages         []domain.Message `json:"messages,omitempty"`
+	PendingApprovals []domain.EventID `json:"pending_approvals,omitempty"`
 	// PendingRequests projects in-flight approvals and ask_user questions
 	// with their full card payloads, so a (re)connecting client can rebuild
 	// its UI from the snapshot alone (docs/SERVE_DESIGN.md §4.4).
@@ -146,12 +151,7 @@ const snapshotErrorMaxRunes = 300
 
 // WindowInfo is the wire projection of agent.WindowModel: every threshold a
 // frontend needs to render context occupancy against the compaction trigger.
-type WindowInfo struct {
-	Nominal        int64 `json:"nominal"`
-	Effective      int64 `json:"effective"`
-	CompactTrigger int64 `json:"compact_trigger"`
-	CompactTarget  int64 `json:"compact_target"`
-}
+type WindowInfo = runtimeevent.WindowInfo
 
 // PendingRequestKind identifies a resolvable request surfaced to frontends.
 type PendingRequestKind string
@@ -262,7 +262,8 @@ type Controller struct {
 	titlePending   bool
 	// appliedSeq is the broker-sequence watermark sampled inside the
 	// projection-update critical section (docs/SERVE_DESIGN.md §4.4).
-	appliedSeq uint64
+	appliedSeq       uint64
+	modelSettingsSeq uint64
 	// pendingCards/pendingQuestions project in-flight approval requests
 	// and ask_user questions with full payloads for Snapshot.PendingRequests.
 	pendingCards     map[domain.EventID]runtimeevent.ApprovalRequestedPayload
@@ -280,10 +281,9 @@ type Controller struct {
 	// Empty follows the configured default; this override is never persisted.
 	approvalMode permission.ApprovalMode
 	// reasoningOverride holds the session-scoped reasoning dial set via
-	// /reasoning; nil means the selected model's configured reasoning
-	// applies. Independent of model switches by design — it is the user's
-	// per-task intent, cleared only by "/reasoning default".
-	reasoningOverride *domain.ReasoningSpec
+	// /reasoning. It applies only on compatible models; on other models
+	// we use their configured reasoning without discarding the user's choice.
+	reasoningOverride domain.ReasoningEffort
 	// forceCompact is the one-shot manual compaction request (/compact):
 	// consumed by the next turn's loop construction.
 	forceCompact bool
@@ -419,12 +419,9 @@ func (c *Controller) seedPrefsLocked() {
 	if ref := c.bootstrap.CurrentModel(); ref != (config.ProviderModelRef{}) {
 		c.current = ref
 	}
-	switch effort := c.bootstrap.ReasoningPreference(); effort {
-	case "", "default":
-		// no override: the selected model's configured reasoning applies
-		c.reasoningOverride = nil
-	default:
-		c.reasoningOverride = &domain.ReasoningSpec{Effort: domain.ReasoningEffort(effort)}
+	c.reasoningOverride = ""
+	if effort := domain.ReasoningEffort(c.bootstrap.ReasoningPreference()); (config.Model{}).AllowsReasoning(effort) {
+		c.reasoningOverride = effort
 	}
 }
 
@@ -744,8 +741,13 @@ func (c *Controller) RequestCompaction(ctx context.Context) (RequestCompactionRe
 // reasoning spec now in effect and whether it comes from the session
 // override (true) or the model's configured default (false).
 type SetReasoningResult struct {
-	Effective  domain.ReasoningSpec
-	Overridden bool
+	Effective    domain.ReasoningSpec
+	Overridden   bool
+	FallbackFrom domain.ReasoningEffort `json:"fallback_from,omitempty"`
+	// Model and EventSeq let clients merge the acknowledgement with a
+	// newer model/reasoning event without reverting either setting.
+	Model    *runtimeevent.ModelSelection `json:"model,omitempty"`
+	EventSeq uint64                       `json:"event_seq,omitzero"`
 }
 
 // SetReasoning sets or clears the session-scoped reasoning override. The
@@ -789,6 +791,9 @@ type SetModelResult struct {
 	// re-base occupancy rendering on the same derivation the turn runner
 	// will use; nil when the model declares no usable window.
 	Window *WindowInfo
+	// Reasoning is the effective dial for Cur. An incompatible session
+	// override is ignored while using this model, not sent to its gateway.
+	Reasoning SetReasoningResult
 }
 
 // SetModel switches the model used by subsequent turns. ref accepts the
@@ -1039,33 +1044,33 @@ func (c *Controller) Done() <-chan struct{} {
 
 // --- internal ---
 
-// currentLocked returns the effective provider/model selection. The
-// caller must hold c.mu. A nil bootstrap (UI tests) degrades to the zero
-// reference.
-func (c *Controller) currentLocked() config.ProviderModelRef {
-	if c.current != (config.ProviderModelRef{}) {
-		return c.current
+// currentLocked returns the selection for this configuration. If a
+// hot reload removed the selected model, use the new configured default.
+func (c *Controller) currentLocked(resolved *config.ResolvedConfig) config.ProviderModelRef {
+	if resolved != nil {
+		if _, ok := resolved.ModelMeta(c.current); ok {
+			return c.current
+		}
+		return resolved.Default
 	}
-	if c.bootstrap != nil {
-		return c.bootstrap.CurrentDefault()
-	}
-	return config.ProviderModelRef{}
+	return c.current
 }
 
-// reasoningLocked returns the effective reasoning spec for the current
-// model — the session override when set, otherwise the model's configured
-// default — plus whether the override is the source. The caller must hold
-// c.mu.
-func (c *Controller) reasoningLocked(current config.ProviderModelRef) (domain.ReasoningSpec, bool) {
-	if c.reasoningOverride != nil {
-		return *c.reasoningOverride, true
+func (c *Controller) resolvedConfig() *config.ResolvedConfig {
+	if c.bootstrap != nil {
+		return c.bootstrap.Resolved()
 	}
-	if c.bootstrap != nil && c.bootstrap.Resolved() != nil {
-		if meta, ok := c.bootstrap.Resolved().ModelMeta(current); ok {
-			return meta.Reasoning.DomainSpec(), false
-		}
+	return nil
+}
+
+// reasoningForModelLocked distinguishes an applied override from a preference
+// that this model can't currently use. The caller must hold c.mu.
+func (c *Controller) reasoningForModelLocked(meta config.Model) (spec domain.ReasoningSpec, overridden bool, fallbackFrom domain.ReasoningEffort) {
+	spec, overridden = meta.ResolveReasoning(c.reasoningOverride)
+	if !overridden {
+		fallbackFrom = c.reasoningOverride
 	}
-	return domain.ReasoningSpec{}, false
+	return spec, overridden, fallbackFrom
 }
 
 // workspaceLocked returns the workspace root; nil-bootstrap safe.
@@ -1149,6 +1154,20 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("cannot submit prompt in state %q", state)}
 		return
 	}
+	// Capture model and reasoning in the prompt's dispatch, not in the
+	// worker: a picker change queued behind this prompt affects the next turn.
+	resolved := c.resolvedConfig()
+	if resolved == nil {
+		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("cannot submit prompt: no providers configured")}
+		return
+	}
+	c.mu.Lock()
+	current := c.currentLocked(resolved)
+	meta, _ := resolved.ModelMeta(current)
+	reasoning, _, _ := c.reasoningForModelLocked(meta)
+	selection := turnModelSelection{resolved: resolved, ref: current, meta: meta, reasoning: reasoning}
+	c.mu.Unlock()
+
 	// Image attachments: gate on the active model's declared modalities and
 	// persist the raw bytes as artifacts BEFORE the turn starts — a bad
 	// image must fail the submission, not the turn. The user message then
@@ -1157,10 +1176,7 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	// steer path above keeps its text-only semantics: images submitted
 	// while busy are dropped before this point.
 	if len(cmd.Images) > 0 {
-		c.mu.Lock()
-		current := c.currentLocked()
-		c.mu.Unlock()
-		if meta, _ := c.bootstrap.Resolved().ModelMeta(current); !meta.SupportsImages() {
+		if !meta.SupportsImages() {
 			cmd.ResultCh <- controllerResult{Err: domain.NewError(domain.ErrInvalidInput,
 				fmt.Sprintf("model %q does not support image input (config modalities); switch models or remove the attachments", current.String()))}
 			return
@@ -1243,7 +1259,7 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	go func() {
 		defer cancelTurn()
 		defer close(turnDone)
-		err := c.runTurn(turnCtx, cmd.Prompt, cmd.ImageRefs, turnCounter, rawPrompt, hadHistory)
+		err := c.runTurn(turnCtx, cmd.Prompt, cmd.ImageRefs, turnCounter, rawPrompt, hadHistory, selection)
 		// Retry the title trigger if its early attempt lost the race with
 		// session creation. Do this before handing off the turn identity.
 		c.maybeGenerateSessionTitle(turnCounter, rawPrompt, hadHistory)
@@ -1413,19 +1429,24 @@ func (c *Controller) SubagentView(ctx context.Context, sessionID domain.SessionI
 	}, nil
 }
 
-func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []domain.ArtifactRef, turnCounter int, titlePrompt string, hadHistory bool) error {
+type turnModelSelection struct {
+	resolved  *config.ResolvedConfig
+	ref       config.ProviderModelRef
+	meta      config.Model
+	reasoning domain.ReasoningSpec
+}
+
+func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []domain.ArtifactRef, turnCounter int, titlePrompt string, hadHistory bool, selection turnModelSelection) error {
 	store := c.bootstrap.Store
 	clock := c.clock
+	resolved, current, modelMeta, reasoning := selection.resolved, selection.ref, selection.meta, selection.reasoning
 
 	c.mu.Lock()
 	run := c.resumedRun
 	c.resumedRun = nil
 	resumed := c.resumed
 	c.resumed = false
-	current := c.currentLocked()
-	reasoning, _ := c.reasoningLocked(current)
-	resolved := c.bootstrap.Resolved()
-	mode := permission.ApprovalMode(c.approvalSettingsForConfigLocked(resolved).Mode)
+	mode := permission.ApprovalMode(c.approvalSettingsForConfigLocked(c.bootstrap.Resolved()).Mode)
 	// A manual /compact request is one-shot: the flag moves onto this turn's
 	// loop and is cleared here so later turns compact on pressure only.
 	forceCompact := c.forceCompact
@@ -1443,7 +1464,6 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 		// loudly instead of panicking on provider.Model.
 		return fmt.Errorf("provider %q is not configured", current.Provider)
 	}
-	modelMeta, _ := c.bootstrap.Resolved().ModelMeta(current)
 	if run == nil && turnCounter > 1 {
 		var err error
 		run, err = c.continueRun(ctx)
@@ -1517,7 +1537,7 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 	// Derive the model's context thresholds: the declared window (or the
 	// limits fallback) scaled by the configured ratios, with an optional
 	// per-model utilization override.
-	window := c.windowModelFor(modelMeta)
+	window := windowModelFor(resolved, modelMeta)
 	// Capture the per-request overhead estimate for snapshot occupancy
 	// projections; refreshed per turn as the plan and tool set evolve.
 	overheadTokens := int64(agent.EstimateOverheadTokens(ctx, c.bootstrap.CurrentPrompt(), current.Model, clock, run.Plan, c.runtime.Registry.List()))
@@ -1538,7 +1558,7 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 
 	// Publish this turn's model selection for delegate_task's child
 	// loops (subagent.ModelSource mailbox; docs/SUBAGENT_DESIGN.md D7).
-	PublishSubagentSnapshot(c.subagentModelSource(), c.bootstrap.Resolved(), current, reasoning, c.sessionID)
+	PublishSubagentSnapshot(c.subagentModelSource(), resolved, current, reasoning, c.sessionID)
 
 	var approver domain.Approver
 	if c.approver != nil {
@@ -1959,6 +1979,7 @@ func (c *Controller) handleNewSession(cmd controllerCommand) {
 	// A new session starts from the CURRENT global preference, not whatever
 	// the previous session on this controller diverged to.
 	c.seedPrefsLocked()
+	c.noteModelSettingsBaselineLocked()
 	sessionID := c.sessionID
 	c.state = ControllerStateIdle
 	c.mu.Unlock()
@@ -2006,68 +2027,115 @@ func (c *Controller) handleRequestCompaction(cmd controllerCommand) {
 }
 
 func (c *Controller) handleSetReasoning(cmd controllerCommand) {
-	var override *domain.ReasoningSpec
-	switch strings.TrimSpace(cmd.Reasoning) {
-	case "default":
-		// nil: clear the override, fall back to the model's configuration.
-	case "auto", "off", "low", "medium", "high":
-		effort := domain.ReasoningEffort(strings.TrimSpace(cmd.Reasoning))
-		override = &domain.ReasoningSpec{Effort: effort}
-	default:
-		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("reasoning must be auto, off, low, medium, high, or default, got %q", cmd.Reasoning)}
+	effort := domain.ReasoningEffort(strings.TrimSpace(cmd.Reasoning))
+	c.mu.Lock()
+	resolved := c.resolvedConfig()
+	current := c.currentLocked(resolved)
+	var meta config.Model
+	if resolved != nil {
+		meta, _ = resolved.ModelMeta(current)
+	}
+	if effort != "default" && !meta.AllowsReasoning(effort) {
+		c.mu.Unlock()
+		cmd.ResultCh <- controllerResult{Err: domain.NewError(domain.ErrInvalidInput,
+			fmt.Sprintf("reasoning %q is not available for %s", effort, current))}
 		return
 	}
-	c.mu.Lock()
-	c.reasoningOverride = override
-	current := c.currentLocked()
-	effective, overridden := c.reasoningLocked(current)
+	c.reasoningOverride = ""
+	if effort != "default" {
+		c.reasoningOverride = effort
+	}
+	result := c.publishReasoningLocked(current, meta, windowInfoFor(resolved, meta))
 	c.mu.Unlock()
-	c.logger.Info("reasoning updated", "override", cmd.Reasoning, "effective", effective.Label())
-	// Mirror the new dial to every attached frontend, so a pick in one
-	// client shows up in the others without waiting for a snapshot.
-	c.publishEphemeral(c.sessionID, c.runID, c.turnCounter, runtimeevent.KindReasoningChanged, runtimeevent.ReasoningChangedPayload{
-		Effective:  effective,
-		Overridden: overridden,
-	})
-	cmd.ResultCh <- controllerResult{Value: SetReasoningResult{Effective: effective, Overridden: overridden}}
+	c.logger.Info("reasoning updated", "override", cmd.Reasoning, "effective", result.Effective.Label())
+	cmd.ResultCh <- controllerResult{Value: result}
 }
 
 func (c *Controller) handleSetModel(cmd controllerCommand) {
-	if c.bootstrap == nil || c.bootstrap.Resolved() == nil {
+	c.mu.Lock()
+	resolved := c.resolvedConfig()
+	if resolved == nil {
+		c.mu.Unlock()
 		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("model switching is unavailable: no providers configured")}
 		return
 	}
-	ref, err := c.bootstrap.Resolved().ResolveRef(cmd.ModelName)
+	ref, err := resolved.ResolveRef(cmd.ModelName)
 	if err != nil {
+		c.mu.Unlock()
 		cmd.ResultCh <- controllerResult{Err: err}
 		return
 	}
-	meta, _ := c.bootstrap.Resolved().ModelMeta(ref)
-	windowInfo := c.windowInfoFor(meta)
-	c.mu.Lock()
-	prev := c.currentLocked()
+	meta, _ := resolved.ModelMeta(ref)
+	windowInfo := windowInfoFor(resolved, meta)
+	prev := c.currentLocked(resolved)
 	c.current = ref
+	reasoning := c.publishReasoningLocked(ref, meta, windowInfo)
 	c.mu.Unlock()
 	c.logger.Info("model switched", "previous", prev.String(), "current", ref.String())
-	cmd.ResultCh <- controllerResult{Value: SetModelResult{Prev: prev, Cur: ref, Meta: meta, Window: windowInfo}}
+	cmd.ResultCh <- controllerResult{Value: SetModelResult{
+		Prev: prev, Cur: ref, Meta: meta, Window: windowInfo, Reasoning: reasoning,
+	}}
+}
+
+func (c *Controller) publishReasoningLocked(ref config.ProviderModelRef, meta config.Model, window *WindowInfo) SetReasoningResult {
+	effective, overridden, fallbackFrom := c.reasoningForModelLocked(meta)
+	result := SetReasoningResult{Effective: effective, Overridden: overridden, FallbackFrom: fallbackFrom}
+	if ref != (config.ProviderModelRef{}) {
+		result.Model = &runtimeevent.ModelSelection{
+			Provider: ref.Provider, Name: ref.Model, ContextWindow: meta.ContextWindow, Window: window,
+			Reasoning: new(modelReasoningOptions(meta)),
+		}
+	}
+	if !c.sessionID.IsZero() {
+		// This is a snapshot-backed projection: deliver reliably to live
+		// subscribers, and let a reconnect recover from a fresh snapshot.
+		result.EventSeq = c.publishDurable(c.sessionID, c.runID, c.turnCounter, runtimeevent.KindReasoningChanged, runtimeevent.ReasoningChangedPayload{
+			Effective: effective, Overridden: overridden, FallbackFrom: fallbackFrom, Model: result.Model,
+		})
+		c.modelSettingsSeq = max(c.modelSettingsSeq, result.EventSeq)
+	}
+	return result
+}
+
+// noteModelSettingsBaselineLocked orders a recovered session's settings after
+// the previous controller's events in the process-wide broker sequence space.
+func (c *Controller) noteModelSettingsBaselineLocked() {
+	if c.broker != nil {
+		c.modelSettingsSeq = c.broker.Sequence()
+	}
+}
+
+func (c *Controller) refreshModelSettings() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	resolved := c.resolvedConfig()
+	if resolved == nil || c.sessionID.IsZero() || c.state == ControllerStateClosed {
+		return
+	}
+	ref := c.currentLocked(resolved)
+	meta, _ := resolved.ModelMeta(ref)
+	c.publishReasoningLocked(ref, meta, windowInfoFor(resolved, meta))
 }
 
 // windowModelFor derives the model's context-window thresholds the one
 // way every consumer shares: the declared window (or the limits fallback)
 // scaled by the configured ratios, with an optional per-model utilization
 // override.
-func (c *Controller) windowModelFor(meta config.Model) agent.WindowModel {
-	contextCfg := c.bootstrap.Resolved().Context
+func windowModelFor(resolved *config.ResolvedConfig, meta config.Model) agent.WindowModel {
+	contextCfg := resolved.Context
 	if meta.WindowUtilization != nil {
 		contextCfg.Utilization = *meta.WindowUtilization
 	}
-	return agent.NewWindowModel(meta.ContextWindow, c.bootstrap.Resolved().Limits.MaxInputTokens, contextCfg)
+	return agent.NewWindowModel(meta.ContextWindow, resolved.Limits.MaxInputTokens, contextCfg)
 }
 
 // windowInfoFor projects windowModelFor for the wire; nil when the model
 // declares no usable window.
-func (c *Controller) windowInfoFor(meta config.Model) *WindowInfo {
-	window := c.windowModelFor(meta)
+func windowInfoFor(resolved *config.ResolvedConfig, meta config.Model) *WindowInfo {
+	if resolved == nil {
+		return nil
+	}
+	window := windowModelFor(resolved, meta)
 	if !window.Usable() {
 		return nil
 	}
@@ -2115,6 +2183,7 @@ func (c *Controller) handleResumeSession(cmd controllerCommand) {
 		c.approvalMode = ""
 	}
 	c.sessionID = cmd.SessionID
+	c.noteModelSettingsBaselineLocked()
 	c.runID = domain.RunID{}
 	c.activeTurn = domain.TurnID{}
 	c.turnCounter = 0
@@ -2189,20 +2258,23 @@ func (c *Controller) noteProjectionLocked() {
 
 func (c *Controller) handleRequestSnapshot(cmd controllerCommand) {
 	c.mu.Lock()
-	current := c.currentLocked()
-	var contextWindow int64
+	resolved := c.resolvedConfig()
+	current := c.currentLocked(resolved)
+	var meta config.Model
 	var windowInfo *WindowInfo
+	var reasoningOptions *runtimeevent.ModelReasoningOptions
 	var occupancy int64
-	if c.bootstrap != nil && c.bootstrap.Resolved() != nil {
-		if meta, ok := c.bootstrap.Resolved().ModelMeta(current); ok {
-			contextWindow = meta.ContextWindow
-			windowInfo = c.windowInfoFor(meta)
+	if resolved != nil {
+		var ok bool
+		if meta, ok = resolved.ModelMeta(current); ok {
+			windowInfo = windowInfoFor(resolved, meta)
+			reasoningOptions = new(modelReasoningOptions(meta))
 			if windowInfo != nil {
 				occupancy = int64(agent.EstimateTokens(c.messages)) + c.requestOverheadTokens
 			}
 		}
 	}
-	reasoning, overridden := c.reasoningLocked(current)
+	reasoning, overridden, fallbackFrom := c.reasoningForModelLocked(meta)
 	pending := make([]PendingRequest, 0, len(c.pendingCards)+len(c.pendingQuestions))
 	for id, card := range c.pendingCards {
 		card := card
@@ -2235,33 +2307,36 @@ func (c *Controller) handleRequestSnapshot(cmd controllerCommand) {
 		}
 	}
 	snap := Snapshot{
-		State:               c.state,
-		SessionID:           c.sessionID,
-		RunID:               c.runID,
-		ModelName:           current.Model,
-		ProviderName:        current.Provider,
-		ContextWindow:       contextWindow,
-		Window:              windowInfo,
-		Occupancy:           occupancy,
-		ReasoningEffort:     reasoning.Label(),
-		ReasoningOverridden: overridden,
-		WorkspaceRoot:       c.workspaceLocked(),
-		TurnCount:           c.turnCounter,
-		TurnID:              c.activeTurn,
-		Usage:               c.lastUsage,
-		Messages:            append([]domain.Message(nil), c.messages...),
-		PendingApprovals:    c.approver.PendingApprovals(),
-		PendingRequests:     pending,
-		ApprovalResults:     slices.Clone(c.approvalResults),
-		PendingSteers:       steers,
-		PendingFollowups:    followups,
-		PendingPrompts:      prompts,
-		QueueRevision:       c.queueRevision,
-		LastError:           c.lastError,
-		TurnSummaries:       append([]TurnSummary(nil), c.turnSummaries...),
-		TurnClosures:        append([]runtimeevent.TurnClosure(nil), c.turnClosures...),
-		EventSeq:            c.appliedSeq,
-		Timestamp:           c.clock.Now(),
+		State:                 c.state,
+		SessionID:             c.sessionID,
+		RunID:                 c.runID,
+		ModelName:             current.Model,
+		ProviderName:          current.Provider,
+		ContextWindow:         meta.ContextWindow,
+		Window:                windowInfo,
+		Occupancy:             occupancy,
+		ReasoningEffort:       reasoning.Label(),
+		ReasoningOverridden:   overridden,
+		ReasoningFallbackFrom: fallbackFrom,
+		ReasoningOptions:      reasoningOptions,
+		ModelSettingsSeq:      new(c.modelSettingsSeq),
+		WorkspaceRoot:         c.workspaceLocked(),
+		TurnCount:             c.turnCounter,
+		TurnID:                c.activeTurn,
+		Usage:                 c.lastUsage,
+		Messages:              append([]domain.Message(nil), c.messages...),
+		PendingApprovals:      c.approver.PendingApprovals(),
+		PendingRequests:       pending,
+		ApprovalResults:       slices.Clone(c.approvalResults),
+		PendingSteers:         steers,
+		PendingFollowups:      followups,
+		PendingPrompts:        prompts,
+		QueueRevision:         c.queueRevision,
+		LastError:             c.lastError,
+		TurnSummaries:         append([]TurnSummary(nil), c.turnSummaries...),
+		TurnClosures:          append([]runtimeevent.TurnClosure(nil), c.turnClosures...),
+		EventSeq:              c.appliedSeq,
+		Timestamp:             c.clock.Now(),
 	}
 	if c.hasPlan {
 		p := c.plan
@@ -2370,13 +2445,15 @@ func (c *Controller) enqueueMemoryJob(sessionID domain.SessionID, delegated bool
 	}
 }
 
-func (c *Controller) publishDurable(sessionID domain.SessionID, runID domain.RunID, turn int, kind runtimeevent.RuntimeEventKind, payload any) {
+func (c *Controller) publishDurable(sessionID domain.SessionID, runID domain.RunID, turn int, kind runtimeevent.RuntimeEventKind, payload any) uint64 {
 	if c.broker == nil {
-		return
+		return 0
 	}
-	if err := c.broker.PublishDurable(sessionID, runID, turn, kind, payload); err != nil {
+	sequence, err := c.broker.PublishDurableWithSequence(sessionID, runID, turn, kind, payload)
+	if err != nil {
 		c.logger.Error("publish durable event", "error", err, "kind", kind)
 	}
+	return sequence
 }
 
 func (c *Controller) publishEphemeral(sessionID domain.SessionID, runID domain.RunID, turn int, kind runtimeevent.RuntimeEventKind, payload any) {

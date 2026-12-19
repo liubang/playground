@@ -121,10 +121,11 @@ func modelCatalog(resolved *config.ResolvedConfig) []ui.ModelOption {
 		p := &resolved.Providers[i]
 		for _, mo := range p.Models {
 			models = append(models, ui.ModelOption{
-				Provider:      p.Name,
-				Name:          mo.Name,
-				ContextWindow: mo.ContextWindow,
-				WireAPI:       mo.WireAPI,
+				Provider:        p.Name,
+				Name:            mo.Name,
+				ContextWindow:   mo.ContextWindow,
+				WireAPI:         mo.WireAPI,
+				ReasoningLevels: mo.FixedReasoningLevels(),
 			})
 		}
 	}

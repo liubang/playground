@@ -6,11 +6,20 @@
 
 import { createApi, ApiError, type Api } from '../protocol/api'
 import { EventStream, type ConnState } from '../protocol/sse'
-import type { RuntimeEvent, Plan, SessionState, TokenUsage } from '../protocol/events'
+import type {
+  RuntimeEvent,
+  Plan,
+  ReasoningChangedPayload,
+  ReasoningSpec,
+  SessionState,
+  TokenUsage,
+} from '../protocol/events'
 import type {
   ApprovalMode,
   ContextWindow,
   ModelEntry,
+  ModelReasoningOptions,
+  ProjectedReasoning,
   SessionApprovalMode,
   SessionSummary,
   Snapshot,
@@ -71,6 +80,35 @@ function canControlTurn(s: AppState): boolean {
   return !s.sessionLoading && !s.archived && !s.readOnly && s.connState !== 'draining'
 }
 
+type ModelSettingChange = 'model' | 'reasoning'
+
+function reasoningProjection(source: ProjectedReasoning) {
+  return {
+    curReasoning: source.reasoning_effort || '',
+    reasoningOverridden: !!source.reasoning_overridden,
+    reasoningFallbackFrom: source.reasoning_fallback_from || '',
+  }
+}
+
+export function canChangeModelSettings(s: AppState): boolean {
+  return (
+    s.view === 'app' &&
+    canControlTurn(s) &&
+    !s.modelSettingPending &&
+    !s.promptSubmitting &&
+    !s.sessionCreating &&
+    (s.sessionId
+      ? s.sessionState === 'idle' ||
+        s.sessionState === 'running' ||
+        s.sessionState === 'awaiting_approval'
+      : s.landingVisible && !s.noWorkspace && !!s.curModelRef)
+  )
+}
+
+function reasoningSpecLabel(spec?: ReasoningSpec): string {
+  return spec?.effort || (spec?.budget_tokens ? `budget:${spec.budget_tokens}` : '')
+}
+
 export function captureStopTarget(s: AppState): StopTarget | null {
   if (!s.sessionId || !canControlTurn(s) || !s.busy || s.sessionState === 'cancelling') return null
   if (!s.turnId && s.turnProtocol !== 'legacy') return null
@@ -112,7 +150,12 @@ export interface AppState {
   defaultModelRef: string
   curModelRef: string
   curReasoning: string
+  modelReasoning?: ModelReasoningOptions
   reasoningOverridden: boolean
+  reasoningFallbackFrom: string
+  modelSettingPending: ModelSettingChange | null
+  promptSubmitting: boolean
+  sessionCreating: boolean
   readOnly: boolean
   readOnlyLabel: string
   readOnlyTitle: string
@@ -177,6 +220,10 @@ function initialState(): AppState {
     curModelRef: '',
     curReasoning: '',
     reasoningOverridden: false,
+    reasoningFallbackFrom: '',
+    modelSettingPending: null,
+    promptSubmitting: false,
+    sessionCreating: false,
     readOnly: false,
     readOnlyLabel: '',
     readOnlyTitle: '',
@@ -229,6 +276,14 @@ export class AppController {
   // A write can outlive its view. Don't read or start another change for the
   // same session until it settles, including when switching away and back.
   private approvalModeChanges = new Set<string>()
+  private modelSettingChanges = new Map<string | null, ModelSettingChange>()
+  private promptSubmissions = new Set<string | null>()
+  private modelCatalogRequest = 0
+  private defaultReasoning = reasoningProjection({})
+  // Only the composer settings use this watermark. A REST acknowledgement
+  // must not skip transcript/queue events that are still in flight.
+  private modelSettingsSeq = 0
+  private modelSettingsRevision = 0
   private queueRecoveryRevision = 0 // minimum revision a recovery snapshot must cover
   private snapshotAfterCommand = false // a snapshot already in flight may predate the command
   // Event watermark: snapshot's event_seq is the server-side projection
@@ -531,7 +586,7 @@ export class AppController {
 
   // ---------- session permissions ----------
 
-  private isCurrentApprovalSession(sessionId: string, load: number) {
+  private isCurrentWritableSession(sessionId: string, load: number) {
     const s = this.store.get()
     return (
       this.sessionLoad === load &&
@@ -548,13 +603,13 @@ export class AppController {
     const load = this.sessionLoad
     if (
       !sessionId ||
-      !this.isCurrentApprovalSession(sessionId, load) ||
+      !this.isCurrentWritableSession(sessionId, load) ||
       this.approvalModeChanges.has(sessionId)
     )
       return
     const read = ++this.approvalModeRead
     const isCurrent = () =>
-      this.approvalModeRead === read && this.isCurrentApprovalSession(sessionId, load)
+      this.approvalModeRead === read && this.isCurrentWritableSession(sessionId, load)
     this.store.set({ approvalModeError: '' })
     try {
       const result = await this.api.getSessionApprovalMode(sessionId)
@@ -572,7 +627,7 @@ export class AppController {
     confirmFullAccess?: (sessionName: string) => Promise<boolean>,
   ) {
     const load = this.sessionLoad
-    const isCurrent = () => this.isCurrentApprovalSession(sessionId, load)
+    const isCurrent = () => this.isCurrentWritableSession(sessionId, load)
     const s = this.store.get()
     if (
       !isCurrent() ||
@@ -919,102 +974,188 @@ export class AppController {
 
   // ---------- model / reasoning state sync ----------
 
-  modelLabel(ref: string): string {
-    // Show only the model name (drop the provider prefix) — more compact
-    return ref ? ref.split('/').pop() || 'model' : 'model'
-  }
-
-  // refreshModelCatalog refetches the model catalog and syncs all consumers.
-  // The desktop shell has no F5, so after settings hot-apply we must refresh
-  // in place, otherwise changes like modalities never surface in the UI.
+  // refreshModelCatalog refetches capabilities after settings hot-apply.
   refreshModelCatalog = async () => {
+    const request = ++this.modelCatalogRequest
     try {
       const cat = await this.api.metaModels()
-      this.store.set({ models: cat.models || [], defaultModelRef: cat.default || '' })
-      this.syncAttachCapability()
+      if (request !== this.modelCatalogRequest) return
+      const models = cat.models || []
+      const defaultModelRef = cat.default || ''
+      const s = this.store.get()
+      const curModelRef = s.sessionId ? s.curModelRef : defaultModelRef
+      this.defaultReasoning = reasoningProjection(cat)
+      this.store.set({
+        models,
+        defaultModelRef,
+        curModelRef,
+        ...(!s.sessionId && this.defaultReasoning),
+        ...this.attachCapability(curModelRef, models),
+      })
     } catch (e) {
       if ((e as ApiError).status !== 401) console.warn('refresh models:', e)
     }
   }
 
-  // syncAttachCapability gates the composer's image attachment entry on the
-  // current model's declared modalities. If the current model is missing from
-  // the catalog (stale config etc.), keep it enabled — the server-side submit
-  // gate reports the error.
-  private syncAttachCapability() {
-    const s = this.store.get()
-    const entry = s.models.find((m) => m.provider + '/' + m.name === s.curModelRef)
-    if (!entry) {
-      this.store.set({ imagesEnabled: true, imagesDisabledReason: '' })
-      return
+  private attachCapability(ref: string, models = this.store.get().models) {
+    const entry = models.find((m) => `${m.provider}/${m.name}` === ref)
+    // An unknown/legacy model is checked by the server on submit.
+    if (!entry || entry.modalities?.includes('image')) {
+      return { imagesEnabled: true, imagesDisabledReason: '' }
     }
-    const ok = (entry.modalities || []).includes('image')
-    this.store.set({
-      imagesEnabled: ok,
-      imagesDisabledReason: ok
-        ? ''
-        : `Model ${entry.name} does not declare image input (modalities); switch to a multimodal model, or enable image input under 设置 → 模型`,
-    })
+    return {
+      imagesEnabled: false,
+      imagesDisabledReason: `Model ${entry.name} does not declare image input (modalities); switch to a multimodal model, or enable image input under 设置 → 模型`,
+    }
   }
 
-  private applySnapshotMeta(snap: Snapshot) {
-    const s = this.store.get()
-    let curModelRef = s.curModelRef
-    if (snap.provider_name && snap.model_name) {
-      curModelRef = snap.provider_name + '/' + snap.model_name
-    } else if (snap.model_name) {
-      curModelRef = s.defaultModelRef || snap.model_name
-    }
-    this.store.set({
+  private projectModel(
+    curModelRef: string,
+    window?: ContextWindow | null,
+    modelReasoning?: ModelReasoningOptions,
+  ) {
+    return {
       curModelRef,
-      curReasoning: snap.reasoning_effort || '',
-      reasoningOverridden: !!snap.reasoning_overridden,
+      modelReasoning,
+      window: window?.effective ? window : null,
+      ...this.attachCapability(curModelRef),
+    }
+  }
+
+  private snapshotModelSettings(snap: Snapshot): Partial<AppState> {
+    const seq = snap.model_settings_seq ?? snap.event_seq ?? 0
+    if (seq < this.modelSettingsSeq) return {}
+    this.modelSettingsSeq = seq
+    const { models, defaultModelRef } = this.store.get()
+    const name = snap.model_name
+    let ref = name || defaultModelRef
+    if (name && snap.provider_name) {
+      ref = `${snap.provider_name}/${name}`
+    } else if (name) {
+      const matches = models.filter((model) => model.name === name)
+      if (matches.length === 1) ref = `${matches[0].provider}/${name}`
+    }
+    return {
+      ...this.projectModel(ref, snap.window, snap.reasoning_options),
+      ...reasoningProjection(snap),
+    }
+  }
+
+  private reasoningPatch(payload: ReasoningChangedPayload): Partial<AppState> {
+    const model = payload.model
+    return {
+      ...(model &&
+        this.projectModel(`${model.provider}/${model.name}`, model.window, model.reasoning)),
+      curReasoning: reasoningSpecLabel(payload.effective),
+      reasoningOverridden: !!payload.overridden,
+      reasoningFallbackFrom: payload.fallback_from || '',
+    }
+  }
+
+  async pickModel(sessionId: string | null, ref: string) {
+    if (this.store.get().curModelRef === ref) return
+    await this.changeModelSetting(sessionId, 'model', async (id) => {
+      const result = await this.api.setModel(id, ref)
+      const reasoning = result.Reasoning
+      const legacy = result.Meta?.Reasoning
+      const patch: Partial<AppState> = this.projectModel(ref, result.Window ?? result.window)
+      if (reasoning) {
+        Object.assign(
+          patch,
+          this.reasoningPatch({
+            effective: reasoning.Effective,
+            overridden: reasoning.Overridden,
+            fallback_from: reasoning.fallback_from,
+            model: reasoning.model,
+          }),
+        )
+      } else if (!this.store.get().reasoningOverridden) {
+        patch.curReasoning = reasoningSpecLabel({
+          effort: legacy?.Effort,
+          budget_tokens: legacy?.BudgetTokens,
+        })
+      }
+      return { seq: reasoning?.event_seq, patch }
     })
-    this.syncAttachCapability()
   }
 
-  async pickModel(ref: string) {
-    const sid = this.store.get().sessionId
-    if (!sid) {
-      toast('Create or select a session first')
+  async pickReasoning(sessionId: string | null, effort: string) {
+    const s = this.store.get()
+    const isDefault = effort === 'default'
+    if (
+      isDefault
+        ? !s.reasoningOverridden && !s.reasoningFallbackFrom
+        : s.reasoningOverridden && s.curReasoning === effort
+    )
       return
-    }
-    try {
-      const r = await this.api.setModel(sid, ref)
-      // Adopt the picker's ref directly: it shares provenance with the
-      // currentRef comparison in list items, so it always matches.
-      // (SetModelResult has no JSON tags; response keys are capitalized
-      // Cur/Meta, easy to misread.)
-      this.store.set({ curModelRef: ref })
-      this.syncAttachCapability()
-      // Window thresholds change on model switch: reset the occupancy ring
-      // from the server-derived new window projection; occupancy itself
-      // refreshes on the next context.usage / snapshot
-      this.store.set({ window: r.Window || r.window || null })
-      toast('Model switched to ' + this.modelLabel(ref), true)
-    } catch (e) {
-      if ((e as ApiError).status !== 401) toast('Failed to switch model: ' + (e as Error).message)
-    }
+    await this.changeModelSetting(sessionId, 'reasoning', async (id) => {
+      const result = await this.api.setReasoning(id, effort)
+      return {
+        seq: result.event_seq,
+        patch: this.reasoningPatch({
+          effective: result.Effective ?? (isDefault ? undefined : { effort }),
+          overridden: result.Overridden ?? result.overridden ?? !isDefault,
+          fallback_from: result.fallback_from,
+          model: result.model,
+        }),
+      }
+    })
   }
 
-  async pickReasoning(effort: string) {
-    const sid = this.store.get().sessionId
-    if (!sid) {
-      toast('Create or select a session first')
-      return
-    }
+  private async changeModelSetting(
+    sessionId: string | null,
+    change: ModelSettingChange,
+    request: (id: string) => Promise<{ seq?: number; patch: Partial<AppState> }>,
+  ) {
+    const s = this.store.get()
+    if (s.sessionId !== sessionId || !canChangeModelSettings(s)) return
+    let target = sessionId
+    let load = this.sessionLoad
+    this.modelSettingChanges.set(target, change)
+    this.store.set({ modelSettingPending: change })
+    const sameSession = () =>
+      this.store.get().view === 'app' &&
+      this.store.get().sessionId === target &&
+      (target !== null || load === this.sessionLoad)
     try {
-      const r = await this.api.setReasoning(sid, effort)
-      // Same as above: SetReasoningResult response keys are capitalized
-      // Effective/Overridden; effort comes from the picker's fixed option set,
-      // adopt it directly.
-      this.store.set({
-        curReasoning: effort,
-        reasoningOverridden: r.Overridden ?? r.overridden ?? effort !== 'default',
-      })
-      toast('reasoning: ' + (effort === 'default' ? 'default' : effort), true)
+      if (!target) {
+        // Confirming a choice on the landing page creates a session; just
+        // opening the dial does not. Carry the write lock and draft across.
+        const id = await this.createSessionForView(this.recentWorkspaceId())
+        if (!id || !sameSession()) return
+        this.modelSettingChanges.delete(null)
+        target = id
+        load = this.sessionLoad + 1
+        this.modelSettingChanges.set(id, change)
+        await this.openSession(id, { adoptDraft: true })
+        if (!this.isCurrentWritableSession(id, load) || this.store.get().connState === 'draining')
+          return
+      }
+      const observedRevision = this.modelSettingsRevision
+      const { seq, patch } = await request(target)
+      if (!sameSession()) return
+      if (load !== this.sessionLoad) {
+        // The session was reopened while writing. Its snapshot may have been
+        // captured before this write, so refresh instead of trusting an old view's reply.
+        this.refreshAfterCommand(target, 'model_settings_changed')
+        return
+      }
+      if (seq ? seq <= this.modelSettingsSeq : observedRevision !== this.modelSettingsRevision)
+        return
+      if (seq) this.modelSettingsSeq = seq
+      this.modelSettingsRevision++
+      this.store.set(patch)
     } catch (e) {
-      if ((e as ApiError).status !== 401) toast('Failed to set reasoning: ' + (e as Error).message)
+      if (sameSession() && load === this.sessionLoad && (e as ApiError).status !== 401) {
+        toast(
+          `Failed to ${change === 'model' ? 'switch model' : 'set reasoning'}: ${(e as Error).message}`,
+          false,
+          true,
+        )
+      }
+    } finally {
+      this.modelSettingChanges.delete(target)
+      if (this.store.get().sessionId === target) this.store.set({ modelSettingPending: null })
     }
   }
 
@@ -1148,8 +1289,8 @@ export class AppController {
           this.updateComposerLock()
           this.transcript.clear()
           this.store.set({ window: null, occupancy: 0, plan: null, hdrWorkspace: '' })
-          this.showLandingState()
           this.setSessionState('closed')
+          await this.returnToLanding()
         }
         toast('Session deleted', true)
       } else {
@@ -1181,12 +1322,16 @@ export class AppController {
     this.onComposerRestore?.(saved)
   }
 
-  openSession = async (id: string, { archived = false }: { archived?: boolean } = {}) => {
+  openSession = async (
+    id: string,
+    { archived = false, adoptDraft = false }: { archived?: boolean; adoptDraft?: boolean } = {},
+  ) => {
+    const previousId = this.store.get().sessionId
     const load = ++this.sessionLoad
     const isCurrent = () => this.sessionLoad === load && this.store.get().sessionId === id
     // Reopening the same session = resync (stream recovery / manual retry):
     // keep the scroll position, don't yank back to the bottom.
-    const isResync = this.store.get().sessionId === id
+    const isResync = previousId === id
     // Archived read-only state: refresh the lock immediately — if snapshot/
     // resume fails, the composer must not retain the previous session's state.
     if (!isResync) this.stashComposerDraft()
@@ -1197,6 +1342,7 @@ export class AppController {
     this.eventQueue.length = 0
     if (!isResync) {
       this.queueRecoveryRevision = 0
+      this.modelSettingsSeq = 0
       this.transcript.clear()
     }
     this.store.set({
@@ -1204,13 +1350,15 @@ export class AppController {
       sessionId: id,
       landingVisible: false,
       sessionLoading: true,
+      modelSettingPending: this.modelSettingChanges.get(id) ?? null,
+      promptSubmitting: this.promptSubmissions.has(id),
       sessionApprovalMode: null,
       approvalModePending: this.approvalModeChanges.has(id),
       approvalModeError: '',
       ...(!isResync && { turnId: '', turnProtocol: 'unknown', sessionState: '', busy: false }),
     })
     this.updateComposerLock()
-    if (!isResync) this.restoreComposerDraft(id)
+    if (!isResync && !(adoptDraft && !previousId)) this.restoreComposerDraft(id)
     this.collapseSidebarIfNarrow()
     this.syncHdrWorkspace()
 
@@ -1227,6 +1375,7 @@ export class AppController {
           await this.api.resumeSession(id)
           if (!isCurrent()) return
           this.queueRecoveryRevision = 0
+          this.modelSettingsSeq = 0
           snap = await this.api.snapshot(id)
         }
         if (!isCurrent()) return
@@ -1256,17 +1405,13 @@ export class AppController {
       snap.turn_id !== undefined ||
       snap.queue_revision !== undefined ||
       snap.pending_prompts !== undefined
-    this.applySnapshotMeta(snap)
     this.store.set({
+      ...this.snapshotModelSettings(snap),
       plan: snap.plan || null,
       sessionLoading: false,
       turnProtocol: versioned ? 'versioned' : 'legacy',
       usage: snap.usage,
       turnCount: snap.turn_count || 0,
-      // ctx occupancy ring: both the window threshold and occupancy are
-      // server-side projections (same accounting as the compaction trigger);
-      // the frontend does no local estimation
-      window: snap.window && snap.window.effective ? (snap.window as ContextWindow) : null,
       occupancy: snap.occupancy || 0,
     })
     // Clear the catch-up queue once more before attach: leftover events the
@@ -1358,21 +1503,37 @@ export class AppController {
     }
   }
 
-  newSession = async (workspaceId?: string) => {
-    const { sessionId } = this.store.get()
+  private async createSessionForView(workspaceId: string) {
+    const { sessionId, sessionCreating } = this.store.get()
+    if (sessionCreating) return null
     const fromLoad = this.sessionLoad
-    const { session_id } = await this.api.createSession(workspaceId || '')
-    await this.refreshSessions()
-    const current = this.store.get()
-    if (fromLoad !== this.sessionLoad || current.sessionId !== sessionId || current.view !== 'app')
-      return null
+    this.store.set({ sessionCreating: true })
+    try {
+      const { session_id } = await this.api.createSession(workspaceId)
+      void this.refreshSessions()
+      const current = this.store.get()
+      return fromLoad === this.sessionLoad &&
+        current.sessionId === sessionId &&
+        current.view === 'app'
+        ? session_id
+        : null
+    } finally {
+      this.store.set({ sessionCreating: false })
+    }
+  }
+
+  newSession = async (workspaceId = '') => {
+    const id = await this.createSessionForView(workspaceId)
+    if (!id) return null
     // openSession increments the generation before any async work.
     const load = this.sessionLoad + 1
-    await this.openSession(session_id, { archived: false })
-    return this.isCurrentApprovalSession(session_id, load) ? { sessionId: session_id, load } : null
+    await this.openSession(id)
+    return this.isCurrentWritableSession(id, load) ? { sessionId: id, load } : null
   }
 
   onNewSession = (wsId: string) => {
+    const { sessionId, promptSubmitting, modelSettingPending } = this.store.get()
+    if (!sessionId && (promptSubmitting || modelSettingPending)) return
     this.newSession(wsId).catch((e) => {
       if ((e as ApiError).status !== 401)
         toast('Failed to create session: ' + (e as Error).message, false, true)
@@ -1426,7 +1587,15 @@ export class AppController {
     // Deletion may enter the zero-workspace onboarding state; otherwise return
     // to the landing page (only when no session is open)
     if (this.syncWorkspaceGate()) return
-    if (!this.store.get().sessionId) this.showLandingState()
+    if (!this.store.get().sessionId) await this.returnToLanding()
+  }
+
+  private async returnToLanding() {
+    const load = ++this.sessionLoad
+    // Session writes also change what future sessions inherit. Read the
+    // process default again instead of showing the catalog cached at launch.
+    await this.refreshModelCatalog()
+    if (load === this.sessionLoad && this.store.get().view === 'app') this.showLandingState()
   }
 
   // Zero-workspace onboarding state: hide the chat area and sidebar list when
@@ -1449,9 +1618,11 @@ export class AppController {
       landingShowAddWs: !hasSessions,
       landingVisible: true,
       hdrWorkspace: '',
+      ...this.projectModel(this.store.get().defaultModelRef),
+      ...this.defaultReasoning,
+      modelSettingPending: this.modelSettingChanges.get(null) ?? null,
+      promptSubmitting: this.promptSubmissions.has(null),
     })
-    this.store.set({ curModelRef: this.store.get().defaultModelRef })
-    this.syncAttachCapability()
   }
 
   // Most recently active workspace: the session list is sorted by update time
@@ -1469,6 +1640,7 @@ export class AppController {
     text: string,
     images: { media_type: string; data: string }[] = [],
     followup = false,
+    onAccepted?: () => void,
   ) => {
     const s = this.store.get()
     if (s.readOnly) {
@@ -1479,12 +1651,20 @@ export class AppController {
       toast('This session is archived and read-only; unarchive it to continue')
       return
     }
-    if (s.view !== 'app' || s.sessionLoading) return
-    if (s.sessionId && (!s.sessionApprovalMode || s.approvalModePending)) return
+    if (s.view !== 'app' || !canControlTurn(s) || s.modelSettingPending || s.promptSubmitting)
+      return
+    if (
+      s.sessionId
+        ? !s.sessionApprovalMode || s.approvalModePending
+        : !s.landingVisible || s.noWorkspace || s.sessionCreating
+    ) {
+      return
+    }
     // followup is text-only: images go with a normal prompt (the backend also
     // rejects followup+images)
     if (followup && images.length) {
-      toast('Queued messages are text-only; images were dropped')
+      toast('Queued messages are text-only; images stay in the draft')
+      if (!text) return
       images = []
     }
     // Idempotency key: resending the same "text + image set + delivery mode"
@@ -1499,34 +1679,40 @@ export class AppController {
     this.lastSubmit = { fp, key }
     let sid = s.sessionId
     let load = this.sessionLoad
+    this.promptSubmissions.add(sid)
+    this.store.set({ promptSubmitting: true })
     const isCurrent = () =>
       this.sessionLoad === load &&
       this.store.get().sessionId === sid &&
       this.store.get().view === 'app'
     try {
       if (!sid) {
-        const created = await this.newSession(this.recentWorkspaceId())
-        if (!created) return
-        sid = created.sessionId
-        load = created.load
+        const id = await this.createSessionForView(this.recentWorkspaceId())
+        if (!id || !isCurrent()) return
+        this.promptSubmissions.delete(null)
+        this.promptSubmissions.add(id)
+        sid = id
+        load = this.sessionLoad + 1
+        await this.openSession(id, { adoptDraft: true })
+        if (!this.isCurrentWritableSession(id, load)) return
       }
       // The first prompt belongs to the session we created, not a session
       // the user navigated to while creation was in flight.
-      if (!isCurrent()) return
+      const current = this.store.get()
+      if (!isCurrent() || !canControlTurn(current) || current.modelSettingPending) return
       const result = await this.api.submitPrompt(sid, text, key, images, followup)
       if (isCurrent()) {
         if (result?.queue_id !== undefined || result?.queue_revision !== undefined) {
           this.noteVersionedTurnControl()
         }
-        this.onComposerRestore?.('')
+        onAccepted?.()
         this.lastSubmit = null
       }
       void this.refreshSessions()
     } catch (e) {
       const err = e as ApiError
       if (err.status === 401 || !isCurrent()) return
-      // On failure restore only the text; attachments stay in the composer for retry
-      this.onComposerRestore?.(text)
+      // The draft is still in the composer: leave both text and attachments intact.
       // Session was archived meanwhile (manual/auto): switch to read-only and
       // prompt to unarchive
       if (err.code === 'session_archived') {
@@ -1536,6 +1722,9 @@ export class AppController {
         return
       }
       toast('Failed to send: ' + err.message, false, true)
+    } finally {
+      this.promptSubmissions.delete(sid)
+      if (this.store.get().sessionId === sid) this.store.set({ promptSubmitting: false })
     }
   }
 
@@ -1707,11 +1896,10 @@ export class AppController {
         this.bumpGitStamp()
         break
       case 'reasoning.changed':
-        if (evt.payload?.effective) {
-          this.store.set({
-            curReasoning: evt.payload.effective.effort || '',
-            reasoningOverridden: !!evt.payload.overridden,
-          })
+        if (evt.payload?.effective && (!evt.sequence || evt.sequence > this.modelSettingsSeq)) {
+          if (evt.sequence) this.modelSettingsSeq = evt.sequence
+          this.modelSettingsRevision++
+          this.store.set(this.reasoningPatch(evt.payload))
         }
         break
       default:
@@ -1732,9 +1920,12 @@ export class AppController {
   async resync(reason: string) {
     const { sessionId: sid, archived, sessionLoading } = this.store.get()
     if (!sid || sessionLoading) return
-    if (reason === 'instance_changed' || reason === 'session_not_live') {
-      this.queueRecoveryRevision = 0 // the old controller's watermark no longer applies
-    }
+    const instanceReset =
+      reason === 'instance_changed' || reason === 'session_not_live' || reason === 'drain_recovered'
+    if (instanceReset) this.queueRecoveryRevision = 0
+    // An invalid replay cursor can also come from a previous broker. Let
+    // the new snapshot replace model settings even if its sequence is lower.
+    if (instanceReset || reason === 'server.resync') this.modelSettingsSeq = 0
     console.info('resync:', reason)
     try {
       await this.openSession(sid, { archived })

@@ -691,7 +691,7 @@ func PublishSubagentSnapshot(src *subagent.ModelSource, resolved *config.Resolve
 			snap.Model = pinProvider.ModelFor(pinned.Model)
 			snap.ModelName = pinned.Model
 			snap.Window = agent.NewWindowModel(pinMeta.ContextWindow, resolved.Limits.MaxInputTokens, pinContextCfg)
-			snap.Reasoning = pinMeta.Reasoning.DomainSpec()
+			snap.Reasoning = pinMeta.DefaultReasoning()
 		}
 	}
 	src.Set(snap)

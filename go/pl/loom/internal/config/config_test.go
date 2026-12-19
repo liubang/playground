@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -449,39 +450,90 @@ func TestReasoningAutoValidatesAndResolves(t *testing.T) {
 	cfg := loadFile(t, `
 providers:
   - name: o
-    type: openai
     base_url: https://example.com/v1
     api_key: sk-test
     models:
       - name: plain
       - name: adaptive
+        reasoning_levels: [high, low]
         reasoning: {effort: auto}
       - name: planner
+        reasoning_levels: [medium, high]
         reasoning: {effort: high}
-`, envWith(map[string]string{}))
+  - name: a
+    type: anthropic
+    base_url: https://example.com
+    api_key: sk-test
+    reasoning: {effort: high, budget_tokens: 2048}
+    models:
+      - name: limited
+        reasoning_levels: [low, medium, off]
+      - name: no-thinking
+        reasoning_levels: [off]
+      - name: legacy-budget
+        reasoning: {effort: off, budget_tokens: 4096}
+`, noEnv)
 
-	// Unset effort stays empty; the loop's auto policy treats empty as
-	// auto, so the zero config needs no normalization here.
-	meta, ok := cfg.ModelMeta(ProviderModelRef{Provider: "o", Model: "plain"})
-	if !ok {
-		t.Fatal("plain meta missing")
+	for _, tc := range []struct {
+		ref        string
+		configured domain.ReasoningEffort
+		levels     []domain.ReasoningEffort
+		allowsAuto bool
+		want       domain.ReasoningSpec
+	}{
+		{"o/plain", "", []domain.ReasoningEffort{"off", "low", "medium", "high"}, true, domain.ReasoningSpec{Effort: "auto"}},
+		{"o/adaptive", "auto", []domain.ReasoningEffort{"low", "high"}, true, domain.ReasoningSpec{Effort: "auto"}},
+		{"o/planner", "high", []domain.ReasoningEffort{"medium", "high"}, false, domain.ReasoningSpec{Effort: "high"}},
+		{"a/limited", "high", []domain.ReasoningEffort{"off", "low", "medium"}, false, domain.ReasoningSpec{Effort: "medium", BudgetTokens: 2048}},
+		{"a/no-thinking", "high", []domain.ReasoningEffort{"off"}, false, domain.ReasoningSpec{Effort: "off"}},
+		{"a/legacy-budget", "off", []domain.ReasoningEffort{"off", "low", "medium", "high"}, true, domain.ReasoningSpec{Effort: "off", BudgetTokens: 4096}},
+	} {
+		t.Run(tc.ref, func(t *testing.T) {
+			ref, err := cfg.ResolveRef(tc.ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta, ok := cfg.ModelMeta(ref)
+			if !ok {
+				t.Fatalf("missing metadata for %s", ref)
+			}
+			if spec := meta.Reasoning.DomainSpec(); spec.Effort != tc.configured {
+				t.Errorf("configured effort = %q, want %q before derivation", spec.Effort, tc.configured)
+			}
+			if got := meta.FixedReasoningLevels(); !slices.Equal(got, tc.levels) {
+				t.Errorf("selectable fixed levels = %v, want %v", got, tc.levels)
+			}
+			if got := meta.AllowsReasoning(domain.ReasoningEffortAuto); got != tc.allowsAuto {
+				t.Errorf("allows auto = %v, want %v", got, tc.allowsAuto)
+			}
+			if got := meta.DefaultReasoning(); got != tc.want {
+				t.Errorf("default reasoning = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
-	if spec := meta.Reasoning.DomainSpec(); spec.Effort != "" {
-		t.Fatalf("plain effort = %q, want empty (auto)", spec.Effort)
-	}
-	meta, ok = cfg.ModelMeta(ProviderModelRef{Provider: "o", Model: "adaptive"})
-	if !ok {
-		t.Fatal("adaptive meta missing")
-	}
-	if spec := meta.Reasoning.DomainSpec(); spec.Effort != "auto" {
-		t.Fatalf("adaptive effort = %q, want auto", spec.Effort)
-	}
-	meta, ok = cfg.ModelMeta(ProviderModelRef{Provider: "o", Model: "planner"})
-	if !ok {
-		t.Fatal("planner meta missing")
-	}
-	if spec := meta.Reasoning.DomainSpec(); spec.Effort != "high" {
-		t.Fatalf("planner effort = %q, want high", spec.Effort)
+}
+
+func TestLoadModelReasoningLevelsValidation(t *testing.T) {
+	const provider = "providers:\n  - name: x\n    base_url: https://example.com/v1\n    api_key: sk-test\n"
+	for _, tc := range []struct {
+		name    string
+		fields  string
+		wantErr string
+	}{
+		{"unknown level", "reasoning_levels: [off, extreme]", `got "extreme"`},
+		{"auto is not a fixed level", "reasoning_levels: [low, high, auto]", `got "auto"`},
+		{"duplicate level", "reasoning_levels: [low, low]", `duplicate "low"`},
+		{"unsupported model default", "reasoning_levels: [off, low], reasoning: {effort: high}", `reasoning.effort "high" is not supported`},
+		{"auto requires low and high", "reasoning_levels: [low, medium], reasoning: {effort: auto}", "auto requires both low and high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			yaml := provider + "    models: [{name: limited, " + tc.fields + "}]\n"
+			_, err := Load(writeConfig(t, yaml), LoadOptions{RequireProviders: true}, noEnv)
+			if err == nil || !strings.Contains(err.Error(), `"limited"`) ||
+				!strings.Contains(err.Error(), "reasoning_levels") || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Load() error = %v, want reasoning_levels diagnostic for limited containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 

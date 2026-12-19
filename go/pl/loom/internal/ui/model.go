@@ -108,9 +108,9 @@ type Model struct {
 	// is the model's control handle for the bound session.
 	controller client.Client
 	eventsCh   <-chan runtimeevent.RuntimeEvent
-	// Permissions mutations and session switches must not overlap: both
-	// operate on the same rebindable client.
+	// Settings mutations and session switches operate on a rebindable client.
 	permissionsWritePending bool
+	modelSettingPending     bool
 	sessionSwitchPending    bool
 	// lastEventSeq is the highest applied event sequence; re-subscriptions
 	// resume from it so a reconnect never replays already-applied deltas.
@@ -134,8 +134,11 @@ type Model struct {
 	// reasoningEffort is the effective reasoning dial shown in the header
 	// ("" = provider decides); reasoningOverridden marks a session-level
 	// /reasoning override (rendered with a trailing *).
-	reasoningEffort     string
-	reasoningOverridden bool
+	reasoningEffort       string
+	reasoningOverridden   bool
+	reasoningFallbackFrom domain.ReasoningEffort
+	modelReasoning        *runtimeevent.ModelReasoningOptions
+	modelSettingSeq       uint64
 	// compactions counts context compaction passes observed in this session
 	// view (shown in the status bar once non-zero).
 	compactions int

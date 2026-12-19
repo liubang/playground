@@ -5,7 +5,9 @@ import type {
   ApprovalResolvedPayload,
   ArtifactRef,
   FailurePayload,
+  ModelSelection,
   Plan,
+  ReasoningSpec,
   SessionState,
   TokenUsage,
   TurnFileChange,
@@ -136,12 +138,20 @@ export interface StopTurnResult {
   cleared_ids?: string[]
 }
 
-export interface Snapshot {
+export interface ProjectedReasoning {
+  reasoning_effort?: string
+  reasoning_overridden?: boolean
+  reasoning_fallback_from?: string
+}
+
+export interface Snapshot extends ProjectedReasoning {
   run_id?: string
   turn_id?: string
   turn_closures?: TurnClosure[]
   state?: SessionState
   event_seq?: number
+  model_settings_seq?: number
+  reasoning_options?: ModelReasoningOptions
   messages?: Message[]
   turn_summaries?: TurnSummary[]
   pending_requests?: PendingRequest[]
@@ -158,8 +168,6 @@ export interface Snapshot {
   occupancy?: number
   provider_name?: string
   model_name?: string
-  reasoning_effort?: string
-  reasoning_overridden?: boolean
   delegated?: boolean
   parent_session_id?: string
   plan?: Plan | null
@@ -188,14 +196,21 @@ export interface Workspace {
 
 // --- model catalog ---
 
+export interface ModelReasoningOptions {
+  levels: string[]
+  default_effort: string
+  disables_thinking?: boolean
+}
+
 export interface ModelEntry {
   provider: string
   name: string
   context_window?: number
   modalities?: string[]
+  reasoning?: ModelReasoningOptions
 }
 
-export interface ModelCatalog {
+export interface ModelCatalog extends ProjectedReasoning {
   models?: ModelEntry[]
   default?: string
 }
@@ -394,13 +409,19 @@ export interface SharedView {
 // --- other responses ---
 
 export interface SetModelResult {
-  Window?: ContextWindow
-  window?: ContextWindow
+  Meta?: { Reasoning?: { Effort?: string; BudgetTokens?: number } }
+  Window?: ContextWindow | null
+  window?: ContextWindow | null
+  Reasoning?: SetReasoningResult
 }
 
 export interface SetReasoningResult {
+  Effective?: ReasoningSpec
   Overridden?: boolean
   overridden?: boolean
+  fallback_from?: string
+  model?: ModelSelection
+  event_seq?: number
 }
 
 // --- Execution-trace maze (GET /v1/sessions/{id}/maze and

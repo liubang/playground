@@ -201,7 +201,7 @@ func (c *Controller) maybeGenerateSessionTitle(turn int, prompt string, hadHisto
 	}
 	c.titleTriggered = true
 	c.titlePending = true
-	sessionID, runID, ref := c.sessionID, c.runID, c.currentLocked()
+	sessionID, runID, ref := c.sessionID, c.runID, c.currentLocked(c.resolvedConfig())
 	c.mu.Unlock()
 	sidecar.Generate(sessionID, ref, prompt, func(title string) {
 		c.mu.Lock()

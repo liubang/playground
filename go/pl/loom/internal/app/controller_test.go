@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1697,126 +1698,162 @@ func TestControllerSetModelAppliesFromNextTurn(t *testing.T) {
 	}
 }
 
-// waitReasoningChanged drains the broker stream until the reasoning.changed
-// mirror arrives and asserts its payload (frontends apply it verbatim).
-func waitReasoningChanged(t *testing.T, events <-chan runtimeevent.RuntimeEvent, effort domain.ReasoningEffort, overridden bool) {
+func assertReasoningSnapshot(t *testing.T, snap Snapshot, model, effort string, overridden bool, fallback domain.ReasoningEffort) {
 	t.Helper()
-	deadline := time.After(5 * time.Second)
+	if got := snap.ProviderName + "/" + snap.ModelName; got != model {
+		t.Errorf("snapshot model = %q, want %q", got, model)
+	}
+	if snap.ReasoningEffort != effort || snap.ReasoningOverridden != overridden || snap.ReasoningFallbackFrom != fallback {
+		t.Errorf("%s snapshot reasoning = %q (overridden=%v, fallback=%q), want %q (overridden=%v, fallback=%q)",
+			model, snap.ReasoningEffort, snap.ReasoningOverridden, snap.ReasoningFallbackFrom, effort, overridden, fallback)
+	}
+}
+
+// The live event and acknowledgement must describe the same setting, so a
+// second frontend can observe the change without requesting a snapshot.
+func waitReasoningChanged(t *testing.T, events <-chan runtimeevent.RuntimeEvent, id domain.SessionID, result SetReasoningResult) {
+	t.Helper()
 	for {
-		select {
-		case evt := <-events:
-			if evt.Kind != runtimeevent.KindReasoningChanged {
-				continue
-			}
-			var payload runtimeevent.ReasoningChangedPayload
-			if err := json.Unmarshal(evt.Payload, &payload); err != nil {
-				t.Fatalf("unmarshal reasoning.changed payload: %v", err)
-			}
-			if payload.Effective.Effort != effort || payload.Overridden != overridden {
-				t.Fatalf("reasoning.changed payload = %+v, want effort=%q overridden=%v", payload, effort, overridden)
-			}
-			return
-		case <-deadline:
-			t.Fatal("timed out waiting for reasoning.changed")
+		evt := nextEvent(t, events)
+		if evt.Kind != runtimeevent.KindReasoningChanged {
+			continue
 		}
+		if !evt.Durable || evt.SessionID != id || evt.Sequence != result.EventSeq {
+			t.Fatalf("reasoning.changed durable=%v session=%s seq=%d, want durable session=%s seq=%d",
+				evt.Durable, evt.SessionID, evt.Sequence, id, result.EventSeq)
+		}
+		var got runtimeevent.ReasoningChangedPayload
+		if err := json.Unmarshal(evt.Payload, &got); err != nil {
+			t.Fatalf("unmarshal reasoning.changed payload: %v", err)
+		}
+		want := runtimeevent.ReasoningChangedPayload{
+			Effective: result.Effective, Overridden: result.Overridden, FallbackFrom: result.FallbackFrom, Model: result.Model,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("reasoning.changed payload = %s, want %+v for model %+v", evt.Payload, want, want.Model)
+		}
+		return
 	}
 }
 
 func TestControllerSetReasoning(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
+	ctx := t.Context()
 	store, err := session.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "sessions.db"))
 	if err != nil {
 		t.Fatalf("OpenSQLiteStore: %v", err)
 	}
 	defer store.Close()
 
-	// The default model carries a configured reasoning default; the other
-	// does not, so "back to config" is observable across a model switch.
-	resolved := &config.ResolvedConfig{
-		Providers: []config.ResolvedProvider{{
-			Name:  "test",
-			Model: fakes.NewFakeModel(),
-			Models: []config.Model{
-				{Name: "test-model", ContextWindow: 128000, Reasoning: config.Reasoning{Effort: "medium"}},
-				{Name: "new-model", ContextWindow: 64000},
-			},
-		}},
-		Default: config.ProviderModelRef{Provider: "test", Model: "test-model"},
-		Limits:  domain.DefaultLimits(),
-	}
-	proc := &ProcessRuntime{
-		Current: resolved.Default,
-		Store:   store,
-	}
-	proc.SwapResolved(resolved)
+	model := fakes.NewFakeModel(
+		fakes.ScriptEntry{Text: "plain answer", StopReason: domain.StopEndTurn},
+		fakes.ScriptEntry{Text: "reasoned answer", StopReason: domain.StopEndTurn},
+	)
+	bootstrap := testBootstrap(store, model)
+	models := bootstrap.Resolved().Providers[0].Models
+	models[0].Reasoning = config.Reasoning{Effort: "medium"}
+	models[1].ReasoningLevels = []domain.ReasoningEffort{"off"}
 	broker := runtimeevent.NewBroker()
+	defer broker.Close()
 	events, unsubscribe := broker.Subscribe()
 	defer unsubscribe()
 	controller := NewController(ControllerConfig{
-		Bootstrap: &Bootstrap{
-			ProcessRuntime: proc,
-			Registry:       agent.NewToolRegistry(),
-			SteerCell:      agent.NewSteerCell(),
-		},
-		Broker:   broker,
-		Approver: NewChannelApprover(),
-		Clock:    domain.RealClock{},
+		Bootstrap: bootstrap,
+		Broker:    broker,
+		Approver:  NewChannelApprover(),
+		Clock:     domain.RealClock{},
 	})
 	go controller.Run(ctx)
 	defer controller.Shutdown(context.Background())
-	// The reasoning.changed mirror is a session-scoped event, so the
-	// controller needs a live session for the publish to validate.
 	if err := controller.NewSession(ctx); err != nil {
 		t.Fatalf("NewSession: %v", err)
 	}
 
-	// Before any override the model's configured default is in effect.
-	snapshot, err := controller.RequestSnapshot(ctx)
-	if err != nil {
-		t.Fatalf("RequestSnapshot: %v", err)
+	snapshot := func() Snapshot {
+		t.Helper()
+		snap, err := controller.RequestSnapshot(ctx)
+		if err != nil {
+			t.Fatalf("RequestSnapshot: %v", err)
+		}
+		return snap
 	}
-	if snapshot.ReasoningEffort != "medium" || snapshot.ReasoningOverridden {
-		t.Fatalf("snapshot reasoning = %q (overridden=%v), want medium/config", snapshot.ReasoningEffort, snapshot.ReasoningOverridden)
+	assertChange := func(result SetReasoningResult, model string, effort domain.ReasoningEffort, overridden bool, fallback domain.ReasoningEffort) {
+		t.Helper()
+		if result.Effective != (domain.ReasoningSpec{Effort: effort}) || result.Overridden != overridden || result.FallbackFrom != fallback {
+			t.Fatalf("%s acknowledgement = %+v, want %q (overridden=%v, fallback=%q)", model, result, effort, overridden, fallback)
+		}
+		snap := snapshot()
+		assertReasoningSnapshot(t, snap, "test/"+model, string(effort), overridden, fallback)
+		if result.Model == nil || result.Model.Provider != "test" || result.Model.Name != model ||
+			result.Model.ContextWindow != snap.ContextWindow || !reflect.DeepEqual(result.Model.Window, snap.Window) ||
+			result.Model.Reasoning == nil || !reflect.DeepEqual(result.Model.Reasoning, snap.ReasoningOptions) {
+			t.Fatalf("acknowledgement model = %+v, want test/%s with snapshot window %+v and reasoning %+v", result.Model, model, snap.Window, snap.ReasoningOptions)
+		}
+		if result.EventSeq == 0 || snap.ModelSettingsSeq == nil || *snap.ModelSettingsSeq != result.EventSeq {
+			t.Fatalf("acknowledgement seq = %d, snapshot settings seq = %v; want the same nonzero sequence", result.EventSeq, snap.ModelSettingsSeq)
+		}
+		waitReasoningChanged(t, events, snap.SessionID, result)
+	}
+	setReasoning := func(arg string) SetReasoningResult {
+		t.Helper()
+		result, err := controller.SetReasoning(ctx, arg)
+		if err != nil {
+			t.Fatalf("SetReasoning(%q): %v", arg, err)
+		}
+		return result
+	}
+	setModel := func(name string) SetReasoningResult {
+		t.Helper()
+		result, err := controller.SetModel(ctx, name)
+		if err != nil {
+			t.Fatalf("SetModel(%q): %v", name, err)
+		}
+		return result.Reasoning
+	}
+	submit := func(prompt string) {
+		t.Helper()
+		if _, err := controller.SubmitPrompt(ctx, prompt); err != nil {
+			t.Fatalf("SubmitPrompt(%q): %v", prompt, err)
+		}
+		waitForIdle(t, controller)
 	}
 
-	result, err := controller.SetReasoning(ctx, "high")
-	if err != nil {
-		t.Fatalf("SetReasoning(high): %v", err)
-	}
-	if result.Effective.Effort != domain.ReasoningEffortHigh || !result.Overridden {
-		t.Fatalf("SetReasoning(high) = %+v, want high/override", result)
-	}
-	// The dial switch is mirrored live to every attached frontend, so a
-	// pick in one client shows up in the others without a snapshot.
-	waitReasoningChanged(t, events, domain.ReasoningEffortHigh, true)
+	assertReasoningSnapshot(t, snapshot(), "test/test-model", "medium", false, "")
+	assertChange(setReasoning("high"), "test-model", "high", true, "")
+	assertChange(setModel("new-model"), "new-model", "off", false, "high")
 
-	// The override is per-task intent: a model switch must not clear it.
-	if _, err := controller.SetModel(ctx, "new-model"); err != nil {
-		t.Fatalf("SetModel: %v", err)
-	}
-	snapshot, err = controller.RequestSnapshot(ctx)
-	if err != nil {
-		t.Fatalf("RequestSnapshot: %v", err)
-	}
-	if snapshot.ReasoningEffort != "high" || !snapshot.ReasoningOverridden {
-		t.Fatalf("snapshot reasoning after /model = %q (overridden=%v), want high/override", snapshot.ReasoningEffort, snapshot.ReasoningOverridden)
+	seq := broker.Sequence()
+	for _, arg := range []string{"high", "auto", "extreme"} {
+		_, err := controller.SetReasoning(ctx, arg)
+		if invalid, ok := errors.AsType[*domain.AgentError](err); !ok || invalid.Code != domain.ErrInvalidInput {
+			t.Fatalf("SetReasoning(%q) = %v, want invalid_input", arg, err)
+		}
+		assertReasoningSnapshot(t, snapshot(), "test/new-model", "off", false, "high")
+		if got := broker.Sequence(); got != seq {
+			t.Errorf("SetReasoning(%q) published an event: sequence %d -> %d", arg, seq, got)
+		}
 	}
 
-	// "default" clears the override; the new model has no configured
-	// reasoning, so the provider decides (empty dial).
-	result, err = controller.SetReasoning(ctx, "default")
-	if err != nil {
-		t.Fatalf("SetReasoning(default): %v", err)
+	// The effective value must also reach the next model request, not just
+	// the projections. Switching back reactivates the saved override.
+	submit("first question")
+	assertChange(setModel("test-model"), "test-model", "high", true, "")
+	submit("second question")
+	calls := model.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("model calls = %d, want 2", len(calls))
 	}
-	if result.Overridden || !result.Effective.IsZero() {
-		t.Fatalf("SetReasoning(default) = %+v, want zero/config", result)
+	for i, want := range []struct {
+		model  string
+		effort domain.ReasoningEffort
+	}{{"new-model", "off"}, {"test-model", "high"}} {
+		if got := calls[i]; got.ModelName != want.model || got.Reasoning.Effort != want.effort {
+			t.Errorf("call %d = %s/%+v, want model=%s effort=%q", i+1, got.ModelName, got.Reasoning, want.model, want.effort)
+		}
 	}
 
-	if _, err := controller.SetReasoning(ctx, "extreme"); err == nil {
-		t.Fatal("SetReasoning with unknown level should fail")
-	}
+	// Clearing the override on a model with no configured dial projects auto.
+	assertChange(setModel("third-model"), "third-model", "high", true, "")
+	assertChange(setReasoning("default"), "third-model", "auto", false, "")
 }
 
 func TestControllerRequestCompaction(t *testing.T) {
@@ -1950,43 +1987,66 @@ func TestControllerAnswerQuestion(t *testing.T) {
 }
 
 func TestControllerSetReasoningAppliesFromNextTurn(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	store, err := session.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "sessions.db"))
-	if err != nil {
-		t.Fatalf("OpenSQLiteStore: %v", err)
-	}
-	defer store.Close()
-
+	ctx := t.Context()
 	model := fakes.NewFakeModel(
 		fakes.ScriptEntry{Text: "first answer", StopReason: domain.StopEndTurn},
 		fakes.ScriptEntry{Text: "second answer", StopReason: domain.StopEndTurn},
 	)
-	controller := NewController(ControllerConfig{
-		Bootstrap: testBootstrap(store, model),
-		Broker:    runtimeevent.NewBroker(),
-		Approver:  NewChannelApprover(),
-		Clock:     domain.RealClock{},
-	})
-	go controller.Run(ctx)
-	defer controller.Shutdown(context.Background())
-
-	if err := controller.NewSession(ctx); err != nil {
-		t.Fatalf("NewSession: %v", err)
+	gate := newGateModel(model)
+	svc, broker := newTestService(t, gate)
+	h, err := svc.CreateSession(ctx, domain.WorkspaceID{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := controller.SubmitPrompt(ctx, "one"); err != nil {
+	if _, _, err := svc.SubmitPrompt(ctx, h.ID, "one", nil, "", false); err != nil {
 		t.Fatalf("SubmitPrompt(one): %v", err)
 	}
-	waitForIdle(t, controller)
+	select {
+	case <-gate.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first turn did not start")
+	}
 
-	if _, err := controller.SetReasoning(ctx, "low"); err != nil {
+	// Model deltas are not in the canonical transcript of an unfinished turn.
+	delta := runtimeevent.ModelTextDeltaPayload{Delta: "partial first answer"}
+	if err := broker.PublishEphemeral(h.ID, domain.RunID{}, 1, runtimeevent.KindModelTextDelta, delta); err != nil {
+		t.Fatal(err)
+	}
+	deltaSeq := broker.Sequence()
+	result, err := svc.SetReasoning(ctx, h.ID, "low")
+	if err != nil {
 		t.Fatalf("SetReasoning: %v", err)
 	}
-	if _, err := controller.SubmitPrompt(ctx, "two"); err != nil {
+	snap, err := svc.Snapshot(ctx, h.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertReasoningSnapshot(t, snap, "test/test-model", "low", true, "")
+	if snap.State != ControllerStateRunning || snap.ModelSettingsSeq == nil ||
+		*snap.ModelSettingsSeq != result.EventSeq || snap.EventSeq >= deltaSeq || deltaSeq >= result.EventSeq {
+		t.Fatalf("running snapshot event cursor=%d, delta=%d, settings=%v, reply=%d",
+			snap.EventSeq, deltaSeq, snap.ModelSettingsSeq, result.EventSeq)
+	}
+	events, err := svc.SubscribeEvents(ctx, h.ID, snap.EventSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for evt := nextEvent(t, events); ; evt = nextEvent(t, events) {
+		if evt.Sequence >= deltaSeq {
+			if evt.Sequence != deltaSeq || evt.Kind != runtimeevent.KindModelTextDelta {
+				t.Fatalf("replay skipped the unfinished turn delta: %+v", evt)
+			}
+			break
+		}
+	}
+	waitReasoningChanged(t, events, h.ID, result)
+
+	gate.Open()
+	waitForIdle(t, h.Controller)
+	if _, _, err := svc.SubmitPrompt(ctx, h.ID, "two", nil, "", false); err != nil {
 		t.Fatalf("SubmitPrompt(two): %v", err)
 	}
-	waitForIdle(t, controller)
+	waitForIdle(t, h.Controller)
 
 	calls := model.Calls()
 	if len(calls) != 2 {

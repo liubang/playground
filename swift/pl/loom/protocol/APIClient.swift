@@ -260,28 +260,38 @@ struct APIClient: Sendable {
     struct SetModelResponse: Decodable, Sendable {
         let meta: Meta?
         let window: ContextWindow?
+        let reasoning: SetReasoningResponse?
 
         struct Meta: Decodable, Sendable {
             let reasoning: ReasoningChangedPayload.Effective?
+            let contextWindow: Int?
 
             enum CodingKeys: String, CodingKey {
                 case reasoning = "Reasoning"
+                case contextWindow = "ContextWindow"
             }
         }
 
         enum CodingKeys: String, CodingKey {
             case meta = "Meta"
             case window = "Window"
+            case reasoning = "Reasoning"
         }
     }
 
     struct SetReasoningResponse: Decodable, Sendable {
         let effective: ReasoningChangedPayload.Effective?
         let overridden: Bool?
+        let fallbackFrom: String?
+        let model: ModelSelection?
+        let eventSeq: UInt64?
 
         enum CodingKeys: String, CodingKey {
             case effective = "Effective"
             case overridden = "Overridden"
+            case fallbackFrom = "fallback_from"
+            case model
+            case eventSeq = "event_seq"
         }
     }
 

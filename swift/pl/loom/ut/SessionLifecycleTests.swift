@@ -182,6 +182,34 @@ private final class LifecycleFrames: @unchecked Sendable {
     }
 }
 
+final class ReasoningDialStateTests: XCTestCase {
+    func testFixedLevelsStaySeparateFromPoliciesAndCanPinTheDefaultTier() {
+        let options = MetaModels.ReasoningOptions(levels: ["high", "off", "low"], defaultEffort: "low", disablesThinking: true)
+        let modelDefault = ReasoningDialState(options: options, override: nil, effective: "low", fallbackFrom: nil)
+        XCTAssertEqual(modelDefault.levels, ["low", "high"])
+        XCTAssertEqual(modelDefault.policies, ["default", "auto", "off"])
+        XCTAssertEqual(modelDefault.currentChoice, "default")
+        XCTAssertEqual(modelDefault.shownLevel, "low")
+        XCTAssertEqual(modelDefault.policyLabel(for: "off"), "关闭")
+
+        let pinned = ReasoningDialState(options: options, override: "low", effective: "low", fallbackFrom: nil)
+        XCTAssertEqual(pinned.shownLevel, modelDefault.shownLevel)
+        XCTAssertEqual(pinned.currentChoice, "low")
+        XCTAssertNil(pinned.fallbackNote)
+    }
+
+    func testFallbackShowsEffectiveLevelWithoutMarkingDefaultAsAnExplicitChoice() {
+        let options = MetaModels.ReasoningOptions(levels: ["off", "medium"], defaultEffort: "medium", disablesThinking: false)
+        let dial = ReasoningDialState(options: options, override: nil, effective: "medium", fallbackFrom: "high")
+        XCTAssertEqual(dial.levels, ["medium"])
+        XCTAssertEqual(dial.policies, ["default", "off"])
+        XCTAssertNil(dial.currentChoice)
+        XCTAssertEqual(dial.shownLevel, "medium")
+        XCTAssertEqual(dial.policyLabel(for: "off"), "不指定")
+        XCTAssertEqual(dial.fallbackNote, "当前模型不支持「高」，暂用模型默认。切回兼容模型后会恢复。")
+    }
+}
+
 @MainActor
 final class SessionLifecycleTests: XCTestCase {
     private func makeAPI() throws -> (APIClient, URLSession) {
@@ -1540,8 +1568,11 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertEqual(store.effectiveReasoningEffort, "medium")
 
         // Choosing the same effort explicitly changes the session preference.
-        await store.pickReasoning("medium")
+        let pin = try XCTUnwrap(store.pickReasoning("medium"))
+        let pinned = await pin.value
+        XCTAssertTrue(pinned)
         XCTAssertEqual(store.reasoningOverride, "medium")
+        XCTAssertNil(store.pickReasoning("medium"))
         XCTAssertTrue(LifecycleURLProtocol.commands.contains("POST \(path)"))
 
         frames.yield(event(2, "reasoning.changed", #"{"effective":{"effort":"low"},"overridden":true}"#))
@@ -1549,25 +1580,340 @@ final class SessionLifecycleTests: XCTestCase {
 
         let modelPath = "/v1/sessions/s/model"
         LifecycleURLProtocol.respond(to: modelPath, status: 200, json: #"{"Meta":{"Reasoning":{"Effort":"high"}},"Window":{"effective":80000,"compact_trigger":60000}}"#)
-        await store.pickModel("provider/other")
+        let other = MetaModels.ModelInfo(provider: "provider", name: "other", contextWindow: nil, reasoning: nil)
+        let switchToOther = try XCTUnwrap(store.pickModel(other))
+        let switched = await switchToOther.value
+        XCTAssertTrue(switched)
         XCTAssertEqual(store.modelName, "other")
         XCTAssertEqual(store.effectiveReasoningEffort, "low")
         XCTAssertEqual(store.reasoningOverride, "low")
         XCTAssertEqual(store.contextWindow, 80000)
 
         LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"Effective":{"effort":"high"},"Overridden":false}"#)
-        await store.pickReasoning("default")
+        let clear = try XCTUnwrap(store.pickReasoning("default"))
+        let cleared = await clear.value
+        XCTAssertTrue(cleared)
         XCTAssertNil(store.reasoningOverride)
         XCTAssertEqual(store.effectiveReasoningEffort, "high")
 
         LifecycleURLProtocol.respond(to: modelPath, status: 200, json: #"{"Meta":{"Reasoning":{"Effort":"medium"}}}"#)
-        await store.pickModel("provider/test")
+        let test = MetaModels.ModelInfo(provider: "provider", name: "test", contextWindow: nil, reasoning: nil)
+        let switchBack = try XCTUnwrap(store.pickModel(test))
+        let restored = await switchBack.value
+        XCTAssertTrue(restored)
+        XCTAssertNil(store.window)
+        XCTAssertNil(store.contextWindow)
         XCTAssertNil(store.reasoningOverride)
         XCTAssertEqual(store.effectiveReasoningEffort, "medium")
 
         frames.yield(event(3, "reasoning.changed", #"{"effective":{"budget_tokens":8000},"overridden":false}"#))
         try await waitFor { store.effectiveReasoningEffort == "budget:8000" }
         XCTAssertNil(store.reasoningOverride)
+    }
+
+    func testReasoningFallbackFollowsRemoteModelAndCanBeCleared() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"idle","session_id":"s","provider_name":"p","model_name":"compact","turn_count":0,"event_seq":1,
+         "reasoning_effort":"medium","reasoning_fallback_from":"high","window":{"effective":80000,"compact_trigger":64000}}
+        """#.utf8))
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        XCTAssertNil(store.reasoningOverride)
+        XCTAssertEqual(store.reasoningFallbackFrom, "high")
+        XCTAssertEqual(store.effectiveReasoningEffort, "medium")
+        XCTAssertEqual(store.contextWindow, 80000)
+
+        frames.yield(event(2, "reasoning.changed", #"""
+        {"effective":{"effort":"high"},"overridden":true,"model":{"provider":"q","name":"full",
+         "context_window":128000,"window":{"effective":100000,"compact_trigger":75000}}}
+        """#))
+        try await waitFor { store.reasoningOverride == "high" }
+        XCTAssertNil(store.reasoningFallbackFrom)
+        XCTAssertEqual(store.effectiveReasoningEffort, "high")
+        XCTAssertEqual(store.providerName, "q")
+        XCTAssertEqual(store.modelName, "full")
+        XCTAssertEqual(store.contextWindow, 100_000)
+        XCTAssertEqual(store.compactTriggerRatio, 0.75)
+
+        frames.yield(event(3, "reasoning.changed", #"""
+        {"effective":{"effort":"low"},"overridden":false,"fallback_from":"high",
+         "model":{"provider":"p","name":"compact","context_window":32000}}
+        """#))
+        // Subsequent requests in a running turn can still report that turn's old model.
+        frames.yield(event(4, "model.request_started", #"{"request_id":"r","model_name":"full"}"#))
+        try await waitFor { store.activityGeneration > 0 }
+        XCTAssertEqual(store.providerName, "p")
+        XCTAssertEqual(store.modelName, "compact")
+        XCTAssertNil(store.window)
+        XCTAssertEqual(store.contextWindow, 32000)
+        XCTAssertNil(store.reasoningOverride)
+        XCTAssertEqual(store.reasoningFallbackFrom, "high")
+        XCTAssertEqual(store.effectiveReasoningEffort, "low")
+
+        let path = "/v1/sessions/s/reasoning"
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"""
+        {"Effective":{"effort":"medium"},"Overridden":false,"event_seq":5,"model":{"provider":"q","name":"full",
+         "window":{"effective":102000,"compact_trigger":78000}}}
+        """#)
+        let clear = try XCTUnwrap(store.pickReasoning("default"))
+        let cleared = await clear.value
+        XCTAssertTrue(cleared)
+        XCTAssertTrue(LifecycleURLProtocol.commands.contains("POST \(path)"))
+        XCTAssertEqual(store.modelName, "full")
+        XCTAssertEqual(store.providerName, "q")
+        XCTAssertEqual(store.contextWindow, 102_000)
+        XCTAssertEqual(store.window?.compactTrigger, 78000)
+        XCTAssertNil(store.reasoningOverride)
+        XCTAssertNil(store.reasoningFallbackFrom)
+        XCTAssertEqual(store.effectiveReasoningEffort, "medium")
+        XCTAssertNil(store.pickReasoning("default"))
+    }
+
+    func testModelReceiptKeepsFallbackWithoutSkippingStreamOrOlderSnapshotContent() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        let path = "/v1/sessions/s/model"
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"""
+        {"Meta":{"ContextWindow":64000,"Reasoning":{"Effort":"auto"}},"Window":{"effective":50000},
+         "Reasoning":{"Effective":{"effort":"low"},"Overridden":false,"fallback_from":"high","event_seq":5,
+                      "model":{"provider":"p","name":"compact","context_window":64000}}}
+        """#)
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        let model = MetaModels.ModelInfo(provider: "p", name: "compact", contextWindow: nil, reasoning: nil)
+        let write = try XCTUnwrap(store.pickModel(model))
+        let acknowledged = await write.value
+        XCTAssertTrue(acknowledged)
+        XCTAssertEqual(store.modelName, "compact")
+        XCTAssertEqual(store.providerName, "p")
+        XCTAssertNil(store.window)
+        XCTAssertEqual(store.contextWindow, 64000)
+        XCTAssertNil(store.reasoningOverride)
+        XCTAssertEqual(store.effectiveReasoningEffort, "low")
+        XCTAssertEqual(store.reasoningFallbackFrom, "high")
+
+        LifecycleURLProtocol.respond(body: snapshot(sequence: 2))
+        let refreshed = await store.refresh()
+        XCTAssertEqual(refreshed, .committed)
+        XCTAssertEqual(store.messages.last?.copyText, "canonical")
+        XCTAssertEqual(store.modelName, "compact")
+        XCTAssertEqual(store.contextWindow, 64000)
+        XCTAssertEqual(store.reasoningFallbackFrom, "high")
+
+        frames.yield(event(3, "reasoning.changed", #"""
+        {"effective":{"effort":"high"},"overridden":true,"model":{"provider":"q","name":"old","window":{"effective":40000}}}
+        """#))
+        frames.yield(event(4, "context.usage", #"{"occupancy_tokens":9000}"#))
+        try await waitFor { store.occupancy == 9000 }
+        XCTAssertEqual(store.modelName, "compact")
+        XCTAssertNil(store.window)
+        XCTAssertNil(store.reasoningOverride)
+        XCTAssertEqual(store.effectiveReasoningEffort, "low")
+        XCTAssertEqual(store.reasoningFallbackFrom, "high")
+
+        store.pause()
+        store.start()
+        try await waitFor { frames.attachments.count == 2 }
+        XCTAssertEqual(frames.attachments, [1, 4])
+        XCTAssertEqual(store.reasoningFallbackFrom, "high")
+    }
+
+    func testSnapshotReasoningDialCanLeadTheStreamCursor() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"idle","session_id":"s","provider_name":"p","model_name":"m","turn_count":0,
+         "event_seq":20,"model_settings_seq":22,"reasoning_effort":"medium","reasoning_fallback_from":"high",
+         "reasoning_options":{"levels":["off","medium"],"default_effort":"medium"}}
+        """#.utf8))
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        XCTAssertEqual(frames.attachments, [20])
+        XCTAssertEqual(store.reasoningOptions?.levels, ["off", "medium"])
+        XCTAssertEqual(store.reasoningOptions?.defaultEffort, "medium")
+        XCTAssertEqual(store.reasoningFallbackFrom, "high")
+
+        let expanded = #"""
+        {"effective":{"effort":"high"},"overridden":true,"model":{"provider":"p","name":"m",
+         "reasoning":{"levels":["off","medium","high"],"default_effort":"medium"}}}
+        """#
+        frames.yield(event(21, "reasoning.changed", expanded))
+        frames.yield(event(22, "context.usage", #"{"occupancy_tokens":9000}"#))
+        try await waitFor { store.occupancy == 9000 }
+        XCTAssertEqual(store.effectiveReasoningEffort, "medium")
+        XCTAssertEqual(store.reasoningOptions?.levels, ["off", "medium"])
+
+        frames.yield(event(23, "reasoning.changed", expanded))
+        try await waitFor { store.reasoningOverride == "high" }
+        XCTAssertEqual(store.reasoningOptions?.levels, ["off", "medium", "high"])
+        XCTAssertNil(store.reasoningFallbackFrom)
+    }
+
+    func testReasoningWriteBlocksReentryAndSendUntilAcknowledged() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        let reasoningPath = "/v1/sessions/s/reasoning"
+        let promptPath = "/v1/sessions/s/prompts"
+        LifecycleURLProtocol.holdPost(to: reasoningPath)
+        LifecycleURLProtocol.holdPost(to: promptPath)
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        store.composerDraft = "next prompt"
+        XCTAssertTrue(store.canSendDraft)
+        let write = try XCTUnwrap(store.pickReasoning("high"))
+        let model = MetaModels.ModelInfo(provider: "p", name: "other", contextWindow: nil, reasoning: nil)
+        XCTAssertEqual(store.changingModelSetting, .reasoning)
+        XCTAssertFalse(store.canChangeModelSettings)
+        XCTAssertFalse(store.canSendDraft)
+        XCTAssertNil(store.pickReasoning("low"))
+        XCTAssertNil(store.pickModel(model))
+        XCTAssertNil(store.sendComposerDraft())
+        XCTAssertEqual(store.composerDraft, "next prompt")
+        try await waitFor { LifecycleURLProtocol.commands.contains("POST \(reasoningPath)") }
+        XCTAssertEqual(LifecycleURLProtocol.commands.filter { $0.hasPrefix("POST ") }, ["POST \(reasoningPath)"])
+        LifecycleURLProtocol.replyToPost(to: reasoningPath, json: #"{"Effective":{"effort":"high"},"Overridden":true,"event_seq":2}"#)
+        let acknowledged = await write.value
+        XCTAssertTrue(acknowledged)
+        XCTAssertNil(store.changingModelSetting)
+        XCTAssertEqual(store.reasoningOverride, "high")
+        XCTAssertTrue(store.canSendDraft)
+
+        let send = try XCTUnwrap(store.sendComposerDraft())
+        XCTAssertTrue(store.sendingPrompt)
+        XCTAssertNil(store.pickReasoning("low"))
+        XCTAssertNil(store.pickModel(model))
+        try await waitFor { LifecycleURLProtocol.commands.contains("POST \(promptPath)") }
+        LifecycleURLProtocol.replyToPost(to: promptPath, json: "{}")
+        await send.value
+        XCTAssertEqual(LifecycleURLProtocol.commands.filter { $0.hasPrefix("POST ") }, ["POST \(reasoningPath)", "POST \(promptPath)"])
+        XCTAssertEqual(store.composerDraft, "")
+    }
+
+    func testOlderReasoningReceiptCannotOverwriteNewerRemoteSettings() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        let path = "/v1/sessions/s/reasoning"
+        LifecycleURLProtocol.holdPost(to: path)
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        let write = try XCTUnwrap(store.pickReasoning("high"))
+        try await waitFor { LifecycleURLProtocol.commands.contains("POST \(path)") }
+        frames.yield(event(3, "reasoning.changed", #"""
+        {"effective":{"effort":"low"},"overridden":false,"fallback_from":"high",
+         "model":{"provider":"remote","name":"compact","window":{"effective":40000}}}
+        """#))
+        try await waitFor { store.reasoningFallbackFrom == "high" }
+        LifecycleURLProtocol.replyToPost(to: path, json: #"""
+        {"Effective":{"effort":"high"},"Overridden":true,"event_seq":2,
+         "model":{"provider":"local","name":"full","context_window":100000}}
+        """#)
+        let acknowledged = await write.value
+        XCTAssertTrue(acknowledged)
+        XCTAssertNil(store.changingModelSetting)
+        XCTAssertEqual(store.modelName, "compact")
+        XCTAssertEqual(store.providerName, "remote")
+        XCTAssertEqual(store.contextWindow, 40000)
+        XCTAssertEqual(store.effectiveReasoningEffort, "low")
+        XCTAssertNil(store.reasoningOverride)
+        XCTAssertEqual(store.reasoningFallbackFrom, "high")
+    }
+
+    func testModelWriteSurvivesPauseAndSameInstanceReattach() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        let path = "/v1/sessions/s/model"
+        LifecycleURLProtocol.holdPost(to: path)
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        frames.yield(connected)
+        try await waitFor { store.connection == .live }
+        let model = MetaModels.ModelInfo(provider: "p", name: "other", contextWindow: nil, reasoning: nil)
+        let write = try XCTUnwrap(store.pickModel(model))
+        try await waitFor { LifecycleURLProtocol.commands.contains("POST \(path)") }
+        store.pause()
+        store.start()
+        try await waitFor { frames.attachments.count == 2 }
+        frames.yield(connected, on: 1)
+        try await waitFor { store.connection == .live }
+        XCTAssertEqual(store.changingModelSetting, .model)
+        LifecycleURLProtocol.replyToPost(to: path, json: #"""
+        {"Reasoning":{"Effective":{"effort":"low"},"Overridden":false,"event_seq":2,
+                      "model":{"provider":"p","name":"other","window":{"effective":47000}}}}
+        """#)
+        let acknowledged = await write.value
+        XCTAssertTrue(acknowledged)
+        XCTAssertNil(store.changingModelSetting)
+        XCTAssertEqual(store.modelName, "other")
+        XCTAssertEqual(store.contextWindow, 47000)
+        XCTAssertEqual(store.effectiveReasoningEffort, "low")
+    }
+
+    func testBrokerResetDiscardsOldReceiptWithoutClearingNewWrite() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        let modelPath = "/v1/sessions/s/model"
+        let reasoningPath = "/v1/sessions/s/reasoning"
+        LifecycleURLProtocol.respond(body: snapshot(sequence: 40))
+        LifecycleURLProtocol.holdPost(to: modelPath)
+        LifecycleURLProtocol.holdPost(to: reasoningPath)
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        frames.yield(connected)
+        try await waitFor { store.connection == .live }
+        let model = MetaModels.ModelInfo(provider: "old", name: "stale", contextWindow: nil, reasoning: nil)
+        let oldWrite = try XCTUnwrap(store.pickModel(model))
+        try await waitFor { LifecycleURLProtocol.commands.contains("POST \(modelPath)") }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"idle","session_id":"s","model_name":"after-reset","provider_name":"new","turn_count":2,
+         "event_seq":2,"reasoning_effort":"medium","window":{"effective":60000}}
+        """#.utf8))
+        frames.yield(SSEFrame(content: .event(id: nil, event: "server.resync", data: "{}")))
+        try await waitFor { frames.attachments.count == 2 }
+        XCTAssertEqual(frames.attachments, [40, 2])
+        XCTAssertEqual(store.modelName, "after-reset")
+        XCTAssertEqual(store.effectiveReasoningEffort, "medium")
+        XCTAssertNil(store.changingModelSetting)
+        let newWrite = try XCTUnwrap(store.pickReasoning("low"))
+        try await waitFor { LifecycleURLProtocol.commands.contains("POST \(reasoningPath)") }
+
+        LifecycleURLProtocol.replyToPost(to: modelPath, json: #"""
+        {"Reasoning":{"Effective":{"effort":"high"},"Overridden":true,"event_seq":41,
+                      "model":{"provider":"old","name":"stale","context_window":120000}}}
+        """#)
+        let oldAcknowledged = await oldWrite.value
+        XCTAssertFalse(oldAcknowledged)
+        XCTAssertEqual(store.changingModelSetting, .reasoning)
+        XCTAssertEqual(store.modelName, "after-reset")
+        XCTAssertEqual(store.contextWindow, 60000)
+        XCTAssertEqual(store.effectiveReasoningEffort, "medium")
+        LifecycleURLProtocol.replyToPost(to: reasoningPath, json: #"{"Effective":{"effort":"low"},"Overridden":true,"event_seq":3}"#)
+        let newAcknowledged = await newWrite.value
+        XCTAssertTrue(newAcknowledged)
+        XCTAssertEqual(store.reasoningOverride, "low")
+        XCTAssertNil(store.changingModelSetting)
     }
 
     func testContextUsageCanExceedTheEffectiveWindow() async throws {

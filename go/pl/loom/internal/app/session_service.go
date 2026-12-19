@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/liubang/playground/go/pl/loom/internal/config"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
@@ -592,15 +593,27 @@ type ModelCatalogEntry struct {
 	// Modalities declares the model's input modalities (e.g. ["text",
 	// "image"]); empty means text-only. The frontend uses it to badge
 	// vision-capable models and to gate the image-attachment affordances.
-	Modalities []string `json:"modalities,omitempty"`
+	Modalities []string                           `json:"modalities,omitempty"`
+	Reasoning  runtimeevent.ModelReasoningOptions `json:"reasoning"`
+}
+
+func modelReasoningOptions(meta config.Model) runtimeevent.ModelReasoningOptions {
+	return runtimeevent.ModelReasoningOptions{
+		Levels:           meta.FixedReasoningLevels(),
+		DefaultEffort:    meta.DefaultReasoning().Label(),
+		DisablesThinking: meta.WireAPI == "messages",
+	}
 }
 
 // ModelCatalog is the wire shape of GET /v1/meta/models: every selectable
 // model plus the process default (docs/WEB_DESIGN.md — 模型切换器数据源)。
 type ModelCatalog struct {
 	Models []ModelCatalogEntry `json:"models"`
-	// Default is the configured default selection, "provider/model".
-	Default string `json:"default"`
+	// Default and the reasoning fields describe what a new session inherits.
+	Default               string                 `json:"default"`
+	ReasoningEffort       string                 `json:"reasoning_effort,omitempty"`
+	ReasoningOverridden   bool                   `json:"reasoning_overridden,omitzero"`
+	ReasoningFallbackFrom domain.ReasoningEffort `json:"reasoning_fallback_from,omitempty"`
 }
 
 // ModelCatalog returns the configured model catalog for frontend pickers.
@@ -608,12 +621,31 @@ type ModelCatalog struct {
 // switch wins over the configured default).
 func (s *SessionService) ModelCatalog() ModelCatalog {
 	resolved := s.proc.Resolved()
-	catalog := ModelCatalog{Default: s.proc.CurrentModel().String()}
+	ref := s.proc.CurrentModel()
+	meta, ok := resolved.ModelMeta(ref)
+	if !ok {
+		ref = resolved.Default
+		meta, ok = resolved.ModelMeta(ref)
+	}
+	catalog := ModelCatalog{Default: ref.String()}
+	if ok {
+		preferred := domain.ReasoningEffort(s.proc.ReasoningPreference())
+		if !(config.Model{}).AllowsReasoning(preferred) {
+			preferred = ""
+		}
+		effective, overridden := meta.ResolveReasoning(preferred)
+		catalog.ReasoningEffort = effective.Label()
+		catalog.ReasoningOverridden = overridden
+		if !overridden {
+			catalog.ReasoningFallbackFrom = preferred
+		}
+	}
 	for i := range resolved.Providers {
 		p := &resolved.Providers[i]
 		for _, m := range p.Models {
 			catalog.Models = append(catalog.Models, ModelCatalogEntry{
 				Provider: p.Name, Name: m.Name, ContextWindow: m.ContextWindow, Modalities: m.Modalities,
+				Reasoning: modelReasoningOptions(m),
 			})
 		}
 	}

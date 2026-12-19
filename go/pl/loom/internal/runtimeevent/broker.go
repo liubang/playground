@@ -125,10 +125,15 @@ func (b *Broker) removeSubscriber(id uint64) {
 // event store and it must recover through a snapshot/replay rather than block
 // the runtime.
 func (b *Broker) Publish(evt RuntimeEvent) error {
+	_, err := b.publishEvent(evt)
+	return err
+}
+
+func (b *Broker) publishEvent(evt RuntimeEvent) (uint64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
-		return ErrBrokerClosed
+		return 0, ErrBrokerClosed
 	}
 
 	// Validate with the tentative sequence BEFORE committing it: a rejected
@@ -138,7 +143,7 @@ func (b *Broker) Publish(evt RuntimeEvent) error {
 	evt.Time = time.Now().UTC()
 	evt.Version = RuntimeEventVersion
 	if err := evt.Validate(); err != nil {
-		return err
+		return 0, err
 	}
 	b.sequence++
 
@@ -154,29 +159,37 @@ func (b *Broker) Publish(evt RuntimeEvent) error {
 			}
 		}
 	}
-	return nil
+	return evt.Sequence, nil
 }
 
 // PublishDurable publishes a durable event.
 func (b *Broker) PublishDurable(sessionID domain.SessionID, runID domain.RunID, turn int, kind RuntimeEventKind, payload any) error {
+	_, err := b.PublishDurableWithSequence(sessionID, runID, turn, kind, payload)
+	return err
+}
+
+// PublishDurableWithSequence returns the event's own sequence, not a broker
+// watermark that may have advanced due to another publisher.
+func (b *Broker) PublishDurableWithSequence(sessionID domain.SessionID, runID domain.RunID, turn int, kind RuntimeEventKind, payload any) (uint64, error) {
 	return b.publish(true, sessionID, runID, turn, kind, payload)
 }
 
 // PublishEphemeral publishes an ephemeral event.
 func (b *Broker) PublishEphemeral(sessionID domain.SessionID, runID domain.RunID, turn int, kind RuntimeEventKind, payload any) error {
-	return b.publish(false, sessionID, runID, turn, kind, payload)
+	_, err := b.publish(false, sessionID, runID, turn, kind, payload)
+	return err
 }
 
-func (b *Broker) publish(durable bool, sessionID domain.SessionID, runID domain.RunID, turn int, kind RuntimeEventKind, payload any) error {
+func (b *Broker) publish(durable bool, sessionID domain.SessionID, runID domain.RunID, turn int, kind RuntimeEventKind, payload any) (uint64, error) {
 	var rawPayload json.RawMessage
 	if payload != nil {
 		data, err := json.Marshal(payload)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		rawPayload = json.RawMessage(data)
 	}
-	return b.Publish(RuntimeEvent{
+	return b.publishEvent(RuntimeEvent{
 		SessionID: sessionID,
 		RunID:     runID,
 		Turn:      turn,

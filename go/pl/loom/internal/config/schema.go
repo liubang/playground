@@ -24,6 +24,7 @@
 package config
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
@@ -142,6 +143,77 @@ type Model struct {
 	MaxOutputTokens int64     `yaml:"max_output_tokens,omitempty"`
 	WireAPI         string    `yaml:"wire_api,omitempty"`
 	Reasoning       Reasoning `yaml:"reasoning,omitempty"`
+	// ReasoningLevels restricts the model's fixed efforts; omit it for the
+	// adapter defaults, or use [off] for a model that takes no reasoning knob.
+	ReasoningLevels []domain.ReasoningEffort `yaml:"reasoning_levels,omitempty"`
+}
+
+// fixedReasoningLevels is the adapter vocabulary in display order.
+var fixedReasoningLevels = [...]domain.ReasoningEffort{
+	domain.ReasoningEffortOff, domain.ReasoningEffortLow, domain.ReasoningEffortMedium, domain.ReasoningEffortHigh,
+}
+
+// FixedReasoningLevels returns the model's selectable fixed efforts.
+func (m Model) FixedReasoningLevels() []domain.ReasoningEffort {
+	var levels []domain.ReasoningEffort
+	for _, effort := range fixedReasoningLevels {
+		if m.AllowsReasoning(effort) {
+			levels = append(levels, effort)
+		}
+	}
+	return levels
+}
+
+// AllowsReasoning also accounts for Loom's adaptive policy, which requires
+// both of the levels it uses (low and high).
+func (m Model) AllowsReasoning(effort domain.ReasoningEffort) bool {
+	if effort == domain.ReasoningEffortAuto {
+		return m.AllowsReasoning(domain.ReasoningEffortLow) && m.AllowsReasoning(domain.ReasoningEffortHigh)
+	}
+	if len(m.ReasoningLevels) == 0 {
+		return slices.Contains(fixedReasoningLevels[:], effort)
+	}
+	return slices.Contains(m.ReasoningLevels, effort)
+}
+
+// DefaultReasoning falls back to a supported fixed level if the inherited
+// setting (or implicit auto) is not available on this model.
+func (m Model) DefaultReasoning() domain.ReasoningSpec {
+	spec := m.Reasoning.DomainSpec()
+	// A budget-only setting still uses the adaptive policy unless the
+	// model needs a fixed effort. Preserve its budget label when it can.
+	effort := spec.Effort
+	if effort == "" {
+		effort = domain.ReasoningEffortAuto
+	}
+	if !m.AllowsReasoning(effort) {
+		for _, effort := range [...]domain.ReasoningEffort{
+			domain.ReasoningEffortMedium, domain.ReasoningEffortLow, domain.ReasoningEffortHigh, domain.ReasoningEffortOff,
+		} {
+			if m.AllowsReasoning(effort) {
+				spec.Effort = effort
+				break
+			}
+		}
+	}
+	if len(m.ReasoningLevels) != 0 && spec.Effort == domain.ReasoningEffortOff {
+		// An explicit capability restriction must not re-enable thinking via
+		// an inherited budget. Unrestricted models keep the adapter's legacy
+		// precedence for a configured budget.
+		spec.BudgetTokens = 0
+	} else if spec.IsZero() {
+		spec.Effort = domain.ReasoningEffortAuto
+	}
+	return spec
+}
+
+// ResolveReasoning applies a session preference only when this model can use it.
+// An empty or unsupported preference follows the model default.
+func (m Model) ResolveReasoning(preferred domain.ReasoningEffort) (domain.ReasoningSpec, bool) {
+	if m.AllowsReasoning(preferred) {
+		return domain.ReasoningSpec{Effort: preferred}, true
+	}
+	return m.DefaultReasoning(), false
 }
 
 // SupportsImages reports whether the model declares image input.

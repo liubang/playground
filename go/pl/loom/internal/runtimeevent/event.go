@@ -83,7 +83,7 @@ const (
 	KindContextCompacted RuntimeEventKind = "context.compacted"
 	// Plan events
 	KindPlanUpdated RuntimeEventKind = "plan.updated"
-	// Reasoning dial events (session-level /reasoning or frontend picks)
+	// Reasoning dial and its model selection (session-level frontend picks).
 	KindReasoningChanged RuntimeEventKind = "reasoning.changed"
 	// Steer events (user input submitted while a turn is busy)
 	KindSteerQueued   RuntimeEventKind = "steer.queued"
@@ -183,12 +183,38 @@ type TurnStartedPayload struct {
 	Images []domain.ArtifactRef `json:"images,omitempty"`
 }
 
-// ReasoningChangedPayload announces a session reasoning-dial switch:
-// the spec now in effect and whether it comes from the session override.
-// Frontends mirror it so several attached clients stay in sync.
+// ReasoningChangedPayload announces the reasoning dial for the next turn.
+// Include the model selection so clients can replace both together even if
+// an older setting event or HTTP acknowledgement arrives later.
 type ReasoningChangedPayload struct {
-	Effective  domain.ReasoningSpec `json:"effective"`
-	Overridden bool                 `json:"overridden"`
+	Effective    domain.ReasoningSpec   `json:"effective"`
+	Overridden   bool                   `json:"overridden"`
+	FallbackFrom domain.ReasoningEffort `json:"fallback_from,omitempty"`
+	Model        *ModelSelection        `json:"model,omitempty"`
+}
+
+type ModelSelection struct {
+	Provider      string                 `json:"provider"`
+	Name          string                 `json:"name"`
+	ContextWindow int64                  `json:"context_window,omitzero"`
+	Window        *WindowInfo            `json:"window,omitempty"`
+	Reasoning     *ModelReasoningOptions `json:"reasoning,omitempty"`
+}
+
+// ModelReasoningOptions describes the selectable dial, independent of any
+// session override. Off only promises to disable thinking on the Messages adapter.
+type ModelReasoningOptions struct {
+	Levels           []domain.ReasoningEffort `json:"levels"`
+	DefaultEffort    string                   `json:"default_effort"`
+	DisablesThinking bool                     `json:"disables_thinking,omitzero"`
+}
+
+// WindowInfo projects the model's effective context-window thresholds.
+type WindowInfo struct {
+	Nominal        int64 `json:"nominal"`
+	Effective      int64 `json:"effective"`
+	CompactTrigger int64 `json:"compact_trigger"`
+	CompactTarget  int64 `json:"compact_target"`
 }
 
 // RunPhasePayload describes a phase change.

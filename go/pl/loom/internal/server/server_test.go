@@ -30,6 +30,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -358,6 +360,72 @@ func TestMetaModels(t *testing.T) {
 	first, _ := models[0].(map[string]any)
 	if first["provider"] == "" || first["name"] == "" {
 		t.Fatalf("model entry malformed: %v", first)
+	}
+}
+
+func TestSessionReasoningEndpoints(t *testing.T) {
+	svc, _ := buildTestService(t, fakes.NewFakeModel(), nil, app.SessionServiceConfig{}, false, func(cfg *config.ResolvedConfig) {
+		cfg.Providers[0].Models = append(cfg.Providers[0].Models, config.Model{
+			Name: "model-b", WireAPI: "messages", ReasoningLevels: []domain.ReasoningEffort{"off"},
+		})
+	})
+	srv, err := New(Config{Token: testToken, Version: "test", Service: svc})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ts := httptest.NewServer(srv.http.Handler)
+	t.Cleanup(ts.Close)
+
+	status, catalog := doJSON(t, ts.Client(), "GET", ts.URL+"/v1/meta/models", "")
+	models, _ := catalog["models"].([]any)
+	if status != http.StatusOK || len(models) != 2 {
+		t.Fatalf("model catalog = (%d, %v), want two models", status, catalog)
+	}
+	model, _ := models[1].(map[string]any)
+	options, _ := model["reasoning"].(map[string]any)
+	levels, _ := options["levels"].([]any)
+	if model["name"] != "model-b" || !slices.Equal(levels, []any{"off"}) ||
+		options["default_effort"] != "off" || options["disables_thinking"] != true {
+		t.Fatalf("model entry = %v, want model-b with off-only reasoning that disables thinking", model)
+	}
+
+	base := ts.URL + "/v1/sessions/" + createTestSession(t, ts)
+	status, initial := doJSON(t, ts.Client(), "GET", base+"/snapshot", "")
+	if status != http.StatusOK || initial["reasoning_effort"] != "auto" || initial["reasoning_overridden"] == true {
+		t.Fatalf("initial snapshot = (%d, %v), want auto from model config", status, initial)
+	}
+	status, body := doJSON(t, ts.Client(), "POST", base+"/reasoning", `{"effort":"high"}`)
+	effective, _ := body["Effective"].(map[string]any)
+	if status != http.StatusOK || effective["effort"] != "high" || body["Overridden"] != true {
+		t.Fatalf("POST reasoning high = (%d, %v), want high/override", status, body)
+	}
+	status, body = doJSON(t, ts.Client(), "POST", base+"/model", `{"provider":"test","model":"model-b"}`)
+	reasoning, _ := body["Reasoning"].(map[string]any)
+	effective, _ = reasoning["Effective"].(map[string]any)
+	selection, _ := reasoning["model"].(map[string]any)
+	seq, _ := reasoning["event_seq"].(float64)
+	if status != http.StatusOK || effective["effort"] != "off" || reasoning["Overridden"] != false ||
+		reasoning["fallback_from"] != "high" || selection["provider"] != "test" || selection["name"] != "model-b" || seq <= 0 ||
+		!reflect.DeepEqual(selection["reasoning"], options) {
+		t.Fatalf("POST model = (%d, %v), want model-b with off/config falling back from high and an event sequence", status, body)
+	}
+
+	status, body = doJSON(t, ts.Client(), "POST", base+"/reasoning", `{"effort":"auto"}`)
+	apiErr, _ := body["error"].(map[string]any)
+	if status != http.StatusBadRequest || apiErr["code"] != "invalid_input" {
+		t.Fatalf("POST unsupported reasoning = (%d, %v), want 400/invalid_input", status, body)
+	}
+	status, snap := doJSON(t, ts.Client(), "GET", base+"/snapshot", "")
+	if status != http.StatusOK || snap["provider_name"] != "test" || snap["model_name"] != "model-b" ||
+		snap["reasoning_effort"] != "off" || snap["reasoning_fallback_from"] != "high" ||
+		(snap["reasoning_overridden"] != nil && snap["reasoning_overridden"] != false) || snap["model_settings_seq"] != seq ||
+		!reflect.DeepEqual(snap["reasoning_options"], options) {
+		t.Fatalf("snapshot = (%d, %v), want the unchanged model-b fallback at settings sequence %v", status, snap, seq)
+	}
+	status, catalog = doJSON(t, ts.Client(), "GET", ts.URL+"/v1/meta/models", "")
+	if status != http.StatusOK || catalog["default"] != "test/model-b" || catalog["reasoning_effort"] != "off" ||
+		catalog["reasoning_fallback_from"] != "high" || catalog["reasoning_overridden"] == true {
+		t.Fatalf("new-session defaults = (%d, %v), want model-b/off with saved high", status, catalog)
 	}
 }
 

@@ -102,13 +102,241 @@
   border-color: var(--primary);
   color: var(--primary);
 }
-/* Non-default level (reasoning etc.): text color hint only, border unchanged */
-.picker-btn.is-on {
-  color: var(--primary);
-}
 .picker-caret {
   font-size: 10px;
   color: var(--muted);
+}
+
+/* Model and reasoning share a quiet capsule; only a pinned effort gets accent color. */
+.reasoning-capsule {
+  gap: 7px;
+  min-width: 0;
+  max-width: min(240px, 62vw);
+  height: 29px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg2) 65%, var(--bg1));
+}
+.reasoning-capsule:hover:not(:disabled),
+.reasoning-capsule.is-active {
+  background: var(--bg2);
+}
+.reasoning-capsule-model,
+.reasoning-model-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reasoning-capsule-dot {
+  width: 3px;
+  height: 3px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.reasoning-capsule-value {
+  flex: none;
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.reasoning-capsule-value.is-pinned {
+  color: var(--primary);
+}
+
+.reasoning-popover.menu {
+  width: min(320px, calc(100vw - 16px));
+  min-width: 0;
+  max-width: none;
+  border-color: var(--bg3);
+  border-radius: var(--radius-lg);
+}
+.reasoning-panel {
+  display: grid;
+  gap: 12px;
+  padding: 10px 10px 8px;
+  text-align: center;
+}
+.reasoning-hero {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+}
+.reasoning-eyebrow,
+.reasoning-timing {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.reasoning-hero h2 {
+  margin: 0;
+  color: var(--fg);
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  line-height: 1.14;
+}
+.reasoning-model-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.reasoning-model-link > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.reasoning-model-link > .icon {
+  flex: none;
+}
+.reasoning-model-link:hover {
+  background: var(--bg2);
+  color: var(--fg);
+}
+.effort-track {
+  display: flex;
+  padding: 4px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-md);
+  background: var(--bg0);
+}
+.effort-step {
+  position: relative;
+  display: grid;
+  flex: 1;
+  justify-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 7px 3px 5px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.effort-step::before,
+.effort-step::after {
+  position: absolute;
+  top: 13px;
+  width: 50%;
+  height: 1px;
+  background: var(--bg3);
+  content: '';
+}
+.effort-step::before {
+  left: 0;
+}
+.effort-step::after {
+  right: 0;
+}
+.effort-step:first-child::before,
+.effort-step:last-child::after {
+  display: none;
+}
+.effort-tick {
+  position: relative;
+  z-index: 1;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--bg0);
+  border-radius: 50%;
+  background: var(--muted);
+}
+.effort-step:hover {
+  background: var(--bg2);
+  color: var(--fg);
+}
+.effort-step[aria-pressed='true'] {
+  color: var(--primary);
+  font-weight: 700;
+}
+.effort-step[aria-pressed='true'] .effort-tick {
+  background: var(--primary);
+  outline: 1px solid var(--primary);
+}
+.reasoning-hint,
+.reasoning-fallback {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+}
+.reasoning-policies {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 5px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+.reasoning-policies button {
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--bg2);
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.reasoning-policies button:hover {
+  color: var(--fg);
+}
+.reasoning-policies button[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--primary) 28%, transparent);
+  background: color-mix(in srgb, var(--primary) 12%, var(--bg1));
+  color: var(--primary);
+}
+.reasoning-fallback {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg2);
+}
+.reasoning-model-browser header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px 5px;
+}
+.reasoning-model-browser h2 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 650;
+}
+.reasoning-model-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 4px 3px;
+  padding: 0 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg0);
+  color: var(--muted);
+}
+.reasoning-model-search:focus-within {
+  border-color: var(--primary);
+}
+.reasoning-model-search input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+}
+.reasoning-model-browser > .reasoning-hint {
+  padding: 12px 8px;
+}
+.reasoning-model-name {
+  flex: 1;
 }
 
 /* Send button: compact rounded square */

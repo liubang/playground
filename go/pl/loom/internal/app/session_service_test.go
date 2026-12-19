@@ -25,6 +25,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -468,36 +469,102 @@ func TestSessionServiceSubscribeCursorInvalid(t *testing.T) {
 }
 
 func TestSessionServiceResumeFromStore(t *testing.T) {
-	model := fakes.NewFakeModel(fakes.ScriptEntry{Text: "answer", StopReason: domain.StopEndTurn})
-	svc, _ := newTestService(t, model)
-	ctx := context.Background()
-
-	h, err := svc.CreateSession(ctx, domain.WorkspaceID{})
+	ctx := t.Context()
+	store, err := session.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "sessions.db"))
 	if err != nil {
-		t.Fatalf("CreateSession: %v", err)
+		t.Fatalf("OpenSQLiteStore: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	model := fakes.NewFakeModel(
+		fakes.ScriptEntry{Text: "answer", StopReason: domain.StopEndTurn},
+		fakes.ScriptEntry{Text: "follow-up answer", StopReason: domain.StopEndTurn},
+	)
+	newService := func() *SessionService {
+		t.Helper()
+		bootstrap := testBootstrap(store, model)
+		bootstrap.Resolved().Providers[0].Models[1].ReasoningLevels = []domain.ReasoningEffort{"off"}
+		bootstrap.loadPrefs(ctx)
+		broker := runtimeevent.NewBroker()
+		t.Cleanup(broker.Close)
+		svc := NewSingletonWorkspaceService(bootstrap, broker, SessionServiceConfig{})
+		t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+		return svc
+	}
+	createSession := func(svc *SessionService) *SessionHandle {
+		t.Helper()
+		h, err := svc.CreateSession(ctx, domain.WorkspaceID{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		return h
+	}
+	snapshot := func(svc *SessionService, id domain.SessionID) Snapshot {
+		t.Helper()
+		snap, err := svc.Snapshot(ctx, id)
+		if err != nil {
+			t.Fatalf("Snapshot(%s): %v", id, err)
+		}
+		return snap
+	}
+
+	svc := newService()
+	h := createSession(svc)
+	if _, err := svc.SetReasoning(ctx, h.ID, "low"); err != nil {
+		t.Fatalf("SetReasoning(low): %v", err)
 	}
 	if _, _, err := svc.SubmitPrompt(ctx, h.ID, "question", nil, "", false); err != nil {
 		t.Fatalf("SubmitPrompt: %v", err)
 	}
 	waitForIdle(t, h.Controller)
-	sessionID := h.ID
 
-	// Simulate a fresh process attaching to the persisted session: the
-	// service has no live handle, ResumeSession rebuilds one.
-	resumed, err := svc.ResumeSession(ctx, sessionID)
-	if err != nil {
-		t.Fatalf("ResumeSession: %v", err)
+	// Another live session moves the global preferences. Reattaching to
+	// the older live session must not overwrite its local selection.
+	other := createSession(svc)
+	if _, err := svc.SetReasoning(ctx, other.ID, "high"); err != nil {
+		t.Fatalf("SetReasoning(high): %v", err)
 	}
-	if resumed != h {
-		t.Fatalf("ResumeSession returned a new handle for a live session")
+	if _, err := svc.SetModel(ctx, other.ID, "test/new-model"); err != nil {
+		t.Fatalf("SetModel(new-model): %v", err)
 	}
-	snap, err := svc.Snapshot(ctx, sessionID)
-	if err != nil {
-		t.Fatalf("Snapshot: %v", err)
+	if _, err := svc.SetReasoning(ctx, other.ID, "medium"); err == nil {
+		t.Fatal("SetReasoning(medium) accepted by an off-only model")
 	}
-	if snap.TurnCount != 1 {
-		t.Fatalf("snapshot TurnCount = %d, want 1", snap.TurnCount)
+	if resumed, err := svc.ResumeSession(ctx, h.ID); err != nil || resumed != h {
+		t.Fatalf("ResumeSession(live) = %p, %v; want existing handle %p", resumed, err, h)
 	}
+	live := snapshot(svc, h.ID)
+	assertReasoningSnapshot(t, live, "test/test-model", "low", true, "")
+	if live.TurnCount != 1 || len(live.Messages) != 2 || messageText(live.Messages[1]) != "answer" {
+		t.Fatalf("live snapshot has %d turns and transcript %+v, want one completed exchange", live.TurnCount, live.Messages)
+	}
+
+	// A first attachment after restart restores the transcript but seeds
+	// next-turn settings from the persisted process preferences. Neither
+	// the fallback nor a rejected edit should replace the saved high.
+	if err := svc.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	restarted := newService()
+	resumed, err := restarted.ResumeSession(ctx, h.ID)
+	if err != nil || resumed == nil || resumed == h {
+		t.Fatalf("ResumeSession(from store) = %p, %v; want a new handle", resumed, err)
+	}
+	restored := snapshot(restarted, h.ID)
+	if restored.SessionID != h.ID || !reflect.DeepEqual(restored.Messages, live.Messages) {
+		t.Fatalf("restored session %s transcript = %+v, want %s transcript %+v", restored.SessionID, restored.Messages, h.ID, live.Messages)
+	}
+	assertReasoningSnapshot(t, restored, "test/new-model", "off", false, "high")
+	if _, _, err := restarted.SubmitPrompt(ctx, h.ID, "follow-up question", nil, "", false); err != nil {
+		t.Fatalf("SubmitPrompt after restore: %v", err)
+	}
+	waitForIdle(t, resumed.Controller)
+	if calls := model.Calls(); len(calls) != 2 || calls[1].ModelName != "new-model" || calls[1].Reasoning.Effort != "off" {
+		t.Fatalf("first model request after restore did not use new-model/off: %+v", calls)
+	}
+	if _, err := restarted.SetModel(ctx, h.ID, "test/test-model"); err != nil {
+		t.Fatalf("SetModel(test-model) after restore: %v", err)
+	}
+	assertReasoningSnapshot(t, snapshot(restarted, h.ID), "test/test-model", "high", true, "")
 }
 
 func TestSessionServiceDoesNotResumeWhileClosing(t *testing.T) {
