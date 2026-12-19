@@ -179,8 +179,7 @@ struct MarkdownText: View {
     /// JS highlighter on the whole block each frame would hog the main
     /// thread. Highlighting pops in when the segment seals.
     var live = false
-    /// The WebUI's .stream-cursor: a primary→info gradient "▍" riding
-    /// the END of the rendered content while the segment streams.
+    /// A single accent cursor rides the end of the streaming segment.
     var streamCursor = false
 
     /// Per-view append-only scan state. Reuse all safely sealed blocks;
@@ -267,7 +266,7 @@ struct MarkdownText: View {
                 .frame(maxWidth: Theme.proseWidth, alignment: .leading)
         case .rule:
             Rectangle()
-                .fill(Theme.bg2)
+                .fill(Theme.lineSoft)
                 .frame(maxWidth: Theme.proseWidth)
                 .frame(height: 1)
         }
@@ -275,13 +274,17 @@ struct MarkdownText: View {
 
     /// More space above a heading than below it ties it to the content it introduces.
     private func blockGap(before block: Block, after previous: Block) -> CGFloat {
-        if case .heading = previous {
-            return 8
-        }
         if case let .heading(level, _) = block {
-            return level <= 2 ? 24 : 20
+            return level <= 2 ? 27 : 21
         }
-        return 14
+        if case .heading = previous {
+            return 9
+        }
+        switch block {
+        case .code, .table, .quote, .rule: return 20
+        case .list: return 12
+        default: return 16
+        }
     }
 
     /// Sealed sources go through the shared memoization; live ones
@@ -641,30 +644,22 @@ struct MarkdownText: View {
 
 // MARK: - Prose
 
-private let proseLineSpacing: CGFloat = 6.5
+private let proseLineSpacing: CGFloat = 7
 
 private struct ProseText: View {
     let markdown: String
     /// Append the streaming cursor at the end of this paragraph.
     var cursor = false
-    /// Live (still-streaming) prose: sealed paragraphs render once
-    /// ever; only the growing tail re-parses per flush
-    /// (LiveInlineCache). Sealed prose renders whole.
+    /// Live prose keeps its last render per paragraph instead of caching every partial token sequence.
     var live = false
 
-    /// Per-view append-only render state (same pattern as
-    /// MarkdownText.liveCache).
+    /// Per-view render state (same pattern as MarkdownText.liveCache).
     @State private var liveInlineCache = LiveInlineCache()
 
     var body: some View {
         var text = Text(live ? liveInlineCache.render(markdown) : renderInlineMarkdown(markdown))
         if cursor {
-            // The WebUI's cursor also pulses (1.2s); SwiftUI can't
-            // animate a concatenated Text run, so the gradient glyph
-            // is static — the churning stream itself is the activity
-            // signal (the same call the WebUI makes for .reasoning-tail).
-            text = text + Text(" ▍")
-                .foregroundStyle(Self.cursorGradient)
+            text = text + Text(" ▍").foregroundStyle(Theme.primaryText)
         }
         return text
             // Keep regular-weight prose readable in either appearance.
@@ -674,18 +669,9 @@ private struct ProseText: View {
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
-
-    /// .stream-cursor: linear-gradient(180deg, primary, info).
-    static let cursorGradient = LinearGradient(
-        colors: [Theme.primary, Theme.info],
-        startPoint: .top,
-        endPoint: .bottom,
-    )
 }
 
-/// The standalone stream cursor for non-prose tails: same gradient
-/// glyph, WITH the WebUI's 1.2s breathing (a View here can animate,
-/// unlike a concatenated Text run).
+/// The standalone cursor animates only when it isn't part of a Text run.
 private struct StreamCursorGlyph: View {
     @State private var dim = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -693,7 +679,8 @@ private struct StreamCursorGlyph: View {
     var body: some View {
         Text("▍")
             .font(.system(size: Theme.textLg))
-            .foregroundStyle(ProseText.cursorGradient)
+            .foregroundStyle(Theme.primaryText)
+            .accessibilityHidden(true)
             .opacity(dim && !reduceMotion ? 0.4 : 1)
             .frame(maxWidth: .infinity, alignment: .leading)
             .onAppear {
@@ -705,99 +692,19 @@ private struct StreamCursorGlyph: View {
     }
 }
 
-/// Incremental inline renderer for live (append-only) prose, held per
-/// ProseText via @State. Split at the LAST blank line: paragraphs
-/// before it are sealed — parse each ONCE on the frame it seals and
-/// append; only the growing tail paragraph is re-parsed per 40ms
-/// flush. Without this a long prose-only stream re-parses the whole
-/// block every frame — measured 10.6s cumulative / 16.4ms worst frame
-/// over a 24KB stream (PerfBenchmarksTests.testBenchStreamingTailReparse),
-/// blowing the 16.6ms frame budget late in the stream. Sealed prose
-/// never takes this path — the final render is always the exact
-/// whole-block parse, the same tradeoff as deferHighlight for live
-/// code blocks.
+/// The block parser already splits prose at blank lines. Reuse a paragraph's
+/// inline rendering across stream frames; only the changing paragraph reparses.
 final class LiveInlineCache {
-    private var sealedSource = ""
-    private var sealedRendered = AttributedString()
-    private var maxIdentity = 0
+    private var last: (source: String, size: CGFloat, rendered: AttributedString)?
 
     func render(_ markdown: String, size: CGFloat = Theme.textLg) -> AttributedString {
-        guard let split = stableProsePrefixSplit(markdown) else {
-            // No sealed paragraph yet (a single growing paragraph):
-            // the whole source is a changing tail — same cost as the
-            // old path, minus the cache pollution.
-            return parseInlineMarkdown(markdown, size: size)
+        if let last, last.size == size, last.source.utf8.elementsEqual(markdown.utf8) {
+            return last.rendered
         }
-        let prefix = String(markdown[..<split])
-        if prefix != sealedSource {
-            guard prefix.hasPrefix(sealedSource) else {
-                // Wholesale replacement (new stream): start over.
-                sealedSource = ""
-                sealedRendered = AttributedString()
-                maxIdentity = 0
-                return render(markdown, size: size)
-            }
-            // Only the NEWLY sealed paragraphs parse — never the whole
-            // prefix again (a re-parse per seal spiked the worst frame
-            // to 30ms).
-            let rendered = parseWithIdentityOffset(String(prefix.dropFirst(sealedSource.count)), size: size)
-            bumpIdentity(rendered)
-            sealedRendered.append(rendered)
-            sealedSource = prefix
-        }
-        let tail = parseWithIdentityOffset(String(markdown[split...]), size: size)
-        var result = sealedRendered
-        result.append(tail)
-        return result
+        let rendered = parseInlineMarkdown(markdown, size: size)
+        last = (markdown, size, rendered)
+        return rendered
     }
-
-    /// presentationIntent identities restart at 1 in a fresh parse, so
-    /// appending a raw parse MERGES its first paragraph with the
-    /// previous one (identical attributes → one run, and the markdown
-    /// parser strips the "\n\n" separator — the paragraph break is
-    /// GONE). Parse behind one dummy paragraph per consumed identity so
-    /// the numbering continues, then drop the dummy characters.
-    private func parseWithIdentityOffset(_ source: String, size: CGFloat) -> AttributedString {
-        guard maxIdentity > 0 else { return parseInlineMarkdown(source, size: size) }
-        let padded = parseInlineMarkdown(String(repeating: "x\n\n", count: maxIdentity) + source, size: size)
-        // Each dummy paragraph renders as exactly one "x" character
-        // (the parser strips the "\n\n" separators); dropping them
-        // leaves the source with identities maxIdentity+1….
-        let dummyEnd = padded.characters.index(padded.characters.startIndex, offsetBy: maxIdentity)
-        return AttributedString(padded[dummyEnd...])
-    }
-
-    private func bumpIdentity(_ rendered: AttributedString) {
-        for run in rendered.runs {
-            guard let intent = run.presentationIntent else { continue }
-            for component in intent.components {
-                maxIdentity = max(maxIdentity, component.identity)
-            }
-        }
-    }
-}
-
-/// Start of the growing tail: just past the newline of the LAST blank
-/// (whitespace-only) line, or nil when no blank line precedes any
-/// content. Paragraph breaks end every GFM inline construct, so the
-/// prefix and tail parse independently to the same characters and
-/// attributes as the whole (link-reference definitions are the known
-/// exception — live-only, resolved by the sealed whole-parse).
-func stableProsePrefixSplit(_ markdown: String) -> String.Index? {
-    guard markdown.contains("\n") else { return nil }
-    var split: String.Index?
-    var lineStart = markdown.startIndex
-    while lineStart < markdown.endIndex {
-        let lineEnd = markdown[lineStart...].firstIndex(of: "\n") ?? markdown.endIndex
-        if markdown[lineStart ..< lineEnd].allSatisfy({ $0 == " " || $0 == "\t" || $0 == "\r" }),
-           lineEnd < markdown.endIndex, markdown.index(after: lineEnd) < markdown.endIndex
-        {
-            split = markdown.index(after: lineEnd)
-        }
-        guard lineEnd < markdown.endIndex else { break }
-        lineStart = markdown.index(after: lineEnd)
-    }
-    return split
 }
 
 /// Inline Markdown shared by prose, headings and table cells. Use the
@@ -962,9 +869,7 @@ private struct HeadingText: View {
     }
 }
 
-/// Blockquote block (blocks.css .md blockquote): a 3px --bg2 bar
-/// leading muted prose — the same visual language as the reasoning
-/// block's expanded region.
+/// Give quotations their own surface rather than coloring their text as an accent.
 private struct QuoteText: View {
     let text: String
 
@@ -975,11 +880,15 @@ private struct QuoteText: View {
             .lineSpacing(proseLineSpacing)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 12)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusMd))
             .overlay(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Theme.bg2)
-                    .frame(width: 3)
+                Capsule()
+                    .fill(Theme.line)
+                    .frame(width: 2)
+                    .padding(.vertical, 8)
+                    .allowsHitTesting(false)
             }
     }
 }
@@ -990,9 +899,9 @@ private struct MarkdownListView: View {
 
     var body: some View {
         let markerWidth = markerWidth
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 9) {
                     marker(item)
                         .frame(width: markerWidth, alignment: .trailing)
                     Text(renderInlineMarkdown(item.text))
@@ -1036,11 +945,7 @@ private struct MarkdownListView: View {
 
 // MARK: - Table (.md table)
 
-/// GFM pipe table, styled after blocks.css: bordered cells (1px --bg2,
-/// 5px 12px padding), the header row on --bg1 at weight 600, and a
-/// horizontal scroll for tables wider than the column. Columns whose
-/// body cells are all numeric get the data-table idiom — right
-/// alignment plus tabular figures — so magnitudes compare at a glance.
+/// Wide GFM tables scroll horizontally. Numeric columns align right with tabular figures.
 private struct MarkdownTableView: View {
     let header: [String]
     let rows: [[String]]
@@ -1097,12 +1002,11 @@ private struct MarkdownTableView: View {
                     .allowsHitTesting(false)
             }
         }
-        .padding(.vertical, 4)
     }
 
     private func tableRow(_ cells: [String], numeric: [Bool], row: Int?) -> some View {
         let isHeader = row == nil
-        let surface = isHeader ? Theme.bg2 : (row ?? 0).isMultiple(of: 2) ? Theme.bg1.opacity(0.42) : .clear
+        let surface = isHeader ? Theme.bg2 : (row ?? 0).isMultiple(of: 2) ? Theme.cardSurface : Theme.bg0
         return GridRow {
             ForEach(0 ..< columnCount, id: \.self) { col in
                 cell(
@@ -1130,8 +1034,8 @@ private struct MarkdownTableView: View {
             .lineSpacing(5.5)
             .multilineTextAlignment(numeric ? .trailing : .leading)
             .textSelection(.enabled)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: numeric ? .trailing : .leading)
     }
@@ -1151,9 +1055,7 @@ struct CodeBlockView: View {
         copyFeedbackID != nil
     }
 
-    /// hljs-highlighted code (same engine and code.css theme as the
-    /// WebUI); plain mono text when the language is unknown or the
-    /// block is still streaming.
+    /// Plain monospace when the language is unknown or the block is still streaming.
     private var highlightedCode: AttributedString {
         deferHighlight
             ? SyntaxHighlighter.plain(code.isEmpty ? " " : code)
@@ -1164,18 +1066,18 @@ struct CodeBlockView: View {
         VStack(spacing: 0) {
             header
             Hairline(axis: .horizontal)
-            HScrollFade(color: Theme.bg1) {
+            HScrollFade(color: Theme.cardSurface) {
                 Text(highlightedCode)
-                    .lineSpacing(4.5) // ≈ the WebUI's 1.55 line-height (.md pre)
+                    .lineSpacing(5)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
             }
         }
-        .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-        .clipShape(.rect(cornerRadius: Theme.radiusMd))
+        .background(Theme.cardSurface)
+        .clipShape(.rect(cornerRadius: Theme.radiusLg))
         .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
+            RoundedRectangle(cornerRadius: Theme.radiusLg)
                 .strokeBorder(Theme.lineSoft, lineWidth: 1)
                 .allowsHitTesting(false)
         }
@@ -1189,27 +1091,33 @@ struct CodeBlockView: View {
     }
 
     private var header: some View {
-        let copyLabel = language.map { "复制 \($0) 代码" } ?? "复制代码"
+        let name = language?.split(whereSeparator: \.isWhitespace).first.map(String.init)
+        let copyLabel = name.map { "复制 \($0) 代码" } ?? "复制代码"
         return HStack(spacing: 8) {
-            Text(language ?? "代码")
-                .font(.system(size: Theme.textXs, weight: .medium))
+            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                .font(.system(size: Theme.textSm, weight: .medium))
                 .foregroundStyle(Theme.muted)
+                .accessibilityHidden(true)
+            Text(name ?? "代码")
+                .font(Theme.monoSm.weight(.medium))
+                .foregroundStyle(Theme.hint)
                 .lineLimit(1)
-            Spacer(minLength: 0)
+            Spacer(minLength: 6)
 
-            GhostButton(size: Theme.textXs, minWidth: 26, minHeight: 24, action: copy) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .foregroundStyle(copied ? Theme.successText : Theme.muted)
-                    .frame(width: 14, height: 14)
+            GhostButton(size: Theme.textXs, hoverBackground: Theme.bg3, minHeight: 26, action: copy) {
+                Label(copied ? LoomCopy.copied : LoomCopy.copy, systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .foregroundStyle(copied ? Theme.successText : Theme.hint)
+                    .frame(minWidth: 50)
             }
             .fixedSize()
             .help(copied ? LoomCopy.copied : copyLabel)
             .accessibilityLabel(copyLabel)
             .accessibilityValue(copied ? LoomCopy.copied : "")
         }
-        .padding(.leading, 14)
+        .padding(.leading, 16)
         .padding(.trailing, 8)
-        .padding(.vertical, 2)
+        .frame(height: 36)
+        .background(Theme.bg2)
     }
 
     private func copy() {

@@ -1445,6 +1445,14 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertEqual(parsed.lines[2].kind, .add)
     }
 
+    func testDiffDistinguishesOmittedContextFromLiteralDots() {
+        let parsed = parseDiff("+++ b/f.txt\n+...\n ...\n...\n-...")
+        XCTAssertEqual(parsed.lines.map(\.kind), [.add, .ctx, .omitted, .del])
+        XCTAssertEqual(parsed.lines.map(\.text), ["...", "...", "...", "..."])
+        XCTAssertEqual(parsed.adds, 1)
+        XCTAssertEqual(parsed.dels, 1)
+    }
+
     func testDiffParseCacheReturnsConsistentResults() {
         let text = "+ a\n+ b"
         XCTAssertEqual(DiffParseCache.parse(text).lines.count, parseDiff(text).lines.count)

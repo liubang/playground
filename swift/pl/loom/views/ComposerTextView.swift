@@ -32,11 +32,8 @@ import SwiftUI
 ///    semantics (bare = submit, ⇧ = newline, ⌘ = submit) and the IME-
 ///    composition guard direct overrides of keyDown(with:).
 ///
-/// Geometry mirrors the WebUI's .composer textarea: 5pt leading inset,
-/// 6pt top/bottom inset, 14pt system font, 5pt line spacing (≈ the
-/// WebUI's 1.55 line-height), growing from 44 to 200pt before the
-/// overlay scroller engages (the clamp lives in the scroll view's
-/// intrinsicContentSize — see ComposerScrollView).
+/// The native editor grows with its content from 44 to 200pt, then scrolls.
+/// TextKit owns the insets and height so selection and caret stay aligned.
 struct ComposerTextView: NSViewRepresentable {
     @Binding var text: String
     /// The @ScaledMetric-resolved point size (Dynamic Type aware).
@@ -89,7 +86,7 @@ struct ComposerTextView: NSViewRepresentable {
         textView.maxSize = NSSize(
             width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude,
         )
-        textView.insertionPointColor = Theme.AppKit.fg
+        textView.insertionPointColor = Theme.AppKit.primary
         textView.selectedTextAttributes = [
             .backgroundColor: Theme.AppKit.fgSelection,
         ]
@@ -204,8 +201,7 @@ struct ComposerTextView: NSViewRepresentable {
 /// slot 200 vs an actual NSView frame of 5287pt on a large paste) left
 /// the editor painted across the transcript and under the composer bar.
 final class ComposerScrollView: NSScrollView {
-    /// The composer's growth window (composer.css .composer textarea):
-    /// tracks content from 44 to 200pt, then scrolls.
+    /// Match the writing card while letting long drafts scroll within it.
     static let minHeight: CGFloat = 44
     static let maxHeight: CGFloat = 200
 
@@ -274,7 +270,6 @@ final class ComposerScrollView: NSScrollView {
 // MARK: - Text view (caret, placeholder, keys)
 
 final class ComposerNSTextView: NSTextView {
-    /// ≈ the WebUI's 1.55 line-height at 14px.
     static let lineSpacing: CGFloat = 5
 
     /// See ComposerTextView.onSubmit.
@@ -326,14 +321,13 @@ final class ComposerNSTextView: NSTextView {
         typingAttributes = contentAttributes
         font = contentFont
         textColor = Theme.AppKit.fg
-        // IME preedit: themed single underline, NOT the default gold
-        // highlight, which clashes badly with the dark Everforest palette.
+        // Use an underline for IME preedit so it stays distinct from selection.
         markedTextAttributes = [
             .font: contentFont,
             .foregroundColor: Theme.AppKit.fg,
             .backgroundColor: NSColor.clear,
             .underlineStyle: NSUnderlineStyle.single.rawValue,
-            .underlineColor: Theme.AppKit.muted,
+            .underlineColor: Theme.AppKit.primary,
         ]
         if let storage = textStorage, storage.length > 0 {
             storage.setAttributes(
@@ -368,7 +362,7 @@ final class ComposerNSTextView: NSTextView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        insertionPointColor = Theme.AppKit.fg
+        insertionPointColor = Theme.AppKit.primary
         selectedTextAttributes = [
             .backgroundColor: Theme.AppKit.fgSelection,
         ]

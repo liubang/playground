@@ -2080,6 +2080,117 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(store.draft?.toolModels["h"]?.approvals.pending).isEmpty)
     }
 
+    func testWindowToolbarAlignsWithTheSplitAndKeepsBothTogglesReachable() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let store = makeStore(api, frames: LifecycleFrames())
+        let title = String(repeating: "这是一段需要截断的会话标题 ", count: 10)
+        var toolbarHeight: CGFloat = 0
+        var sidebarClicks = 0
+        var inspectorClicks = 0
+
+        func layout(sidebarColumnWidth: CGFloat) -> some View {
+            VStack(spacing: 0) {
+                WindowToolbar(isFullScreen: false, sidebarColumnWidth: sidebarColumnWidth, onToggleSidebar: { sidebarClicks += 1 }) {
+                    SessionToolbarItems(
+                        store: store, sessionTitle: title, workspaceName: "Playground", archived: false,
+                        viewMode: .constant(.chat), lastExecutionMode: .trace, onReviewRequests: {},
+                    )
+                    WorkspaceInspectorButton(isOpen: false, changeCount: 0) { inspectorClicks += 1 }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { toolbarHeight = $0 }
+
+                HStack(spacing: 0) {
+                    if sidebarColumnWidth > 0 {
+                        Theme.bg1.frame(width: sidebarColumnWidth)
+                    }
+                    Theme.bg0
+                }
+            }
+            .ignoresSafeArea(.container, edges: .top)
+        }
+
+        _ = NSApplication.shared
+        let size = CGSize(width: 780, height: 100)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: true,
+        )
+        window.isReleasedWhenClosed = false
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.alphaValue = 0
+        defer { window.close() }
+        let host = NSHostingView(rootView: layout(sidebarColumnWidth: Theme.sidebarWidth + 1))
+        window.contentView = host
+        window.orderBack(nil)
+        let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
+        let zoom = try XCTUnwrap(window.standardWindowButton(.zoomButton))
+        var expandedHeight: CGFloat?
+
+        for sidebarColumnWidth in [Theme.sidebarWidth + 1, Theme.sidebarMinWidth + 1, 0] {
+            host.rootView = layout(sidebarColumnWidth: sidebarColumnWidth)
+            host.layoutSubtreeIfNeeded()
+            let center = close.convert(CGPoint(x: close.bounds.midX, y: close.bounds.midY), to: nil)
+            let closeY = host.convert(center, from: nil).y
+            let nativeCenterY = host.isFlipped ? closeY - host.bounds.minY : host.bounds.maxY - closeY
+            let nativeTrailing = host.convert(zoom.convert(zoom.bounds, to: nil), from: nil).maxX
+            let left = (nativeTrailing + 8) ..< (nativeTrailing + 40)
+            let right = (size.width - 40) ..< (size.width - 8)
+            let contentLeading = max(sidebarColumnWidth, left.upperBound)
+            try await waitFor {
+                host.layoutSubtreeIfNeeded()
+                guard toolbarHeight > 2, let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return false }
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let glyphY: (Range<CGFloat>) -> CGFloat? = { columns in
+                    self.toolbarGlyphY(
+                        in: bitmap, size: size, columns: columns, backgroundX: nativeTrailing + 3, height: toolbarHeight,
+                    )
+                }
+                let togglesAligned = [left, right].allSatisfy { columns in
+                    guard let y = glyphY(columns) else { return false }
+                    return abs(y - nativeCenterY) <= 1.5
+                }
+                // The title starts over the conversation, and the unused sidebar rail stays clear.
+                return togglesAligned && glyphY((contentLeading + 12) ..< (contentLeading + 36)) != nil
+                    && glyphY(left.upperBound ..< contentLeading) == nil
+            }
+            if let expandedHeight {
+                XCTAssertEqual(toolbarHeight, expandedHeight, accuracy: 0.5)
+            } else {
+                expandedHeight = toolbarHeight
+                XCTAssertLessThan(toolbarHeight, 52)
+            }
+            for columns in [left, right] {
+                let x = (columns.lowerBound + columns.upperBound) / 2
+                try click(host.convert(CGPoint(x: x, y: closeY), to: nil), in: window)
+            }
+        }
+        XCTAssertEqual(sidebarClicks, 3)
+        XCTAssertEqual(inspectorClicks, 3)
+    }
+
+    /// Sample the rendered glyph rather than the layout frame: an offset could move one without the other.
+    private func toolbarGlyphY(
+        in bitmap: NSBitmapImageRep, size: CGSize, columns: Range<CGFloat>, backgroundX: CGFloat, height: CGFloat,
+    ) -> CGFloat? {
+        let scaleX = CGFloat(bitmap.pixelsWide) / size.width
+        let scaleY = CGFloat(bitmap.pixelsHigh) / size.height
+        let pixels = Int(columns.lowerBound * scaleX) ..< Int(columns.upperBound * scaleX)
+        let rows = (0 ..< Int((height - 2) * scaleY)).filter { y in
+            guard let background = bitmap.colorAt(x: Int(backgroundX * scaleX), y: y)?.usingColorSpace(.deviceRGB) else { return false }
+            return pixels.contains { x in
+                guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+                return abs(pixel.redComponent - background.redComponent)
+                    + abs(pixel.greenComponent - background.greenComponent)
+                    + abs(pixel.blueComponent - background.blueComponent) > 0.25
+            }
+        }
+        guard let first = rows.first, let last = rows.last else { return nil }
+        return CGFloat(first + last + 1) / (2 * scaleY)
+    }
+
     func testSidebarMoreGlyphIsOnlyVisibleForTheActiveRowAtRest() throws {
         let summary = try LoomJSON.decoder.decode(SessionSummary.self, from: Data(#"{"id":"s","title":"Session"}"#.utf8))
         let active = SessionRow(session: summary, isActive: true, onArchive: {}, onDelete: {}, onToggleMark: {}, onSelect: {})
@@ -2091,7 +2202,7 @@ final class SessionLifecycleTests: XCTestCase {
     func testSidebarWorkspaceActionsAreHiddenAtRest() throws {
         // An empty, collapsed registered workspace has both actions but no badge.
         let group = WorkspaceGroup(
-            name: "Workspace", sessions: [], selection: .constant(nil), isCollapsed: true,
+            name: "Workspace", sessions: [], selection: .constant(nil), isCollapsed: true, isCurrentWorkspace: false,
             onToggle: {}, onNewSession: {}, onDeleteWorkspace: {}, onArchiveSession: { _ in },
             onDeleteSession: { _ in }, marked: [], onToggleMark: { _ in }, onMarkAll: { _ in }, onClearMarks: {},
         )
@@ -2145,7 +2256,7 @@ final class SessionLifecycleTests: XCTestCase {
         )
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: ChatView(
-            store: store, viewMode: .constant(.chat), onReviewRequests: {},
+            store: store, viewMode: .constant(.chat),
         ).environment(\.turnChangeLayoutObserver, layoutObserver))
         // Order the window for native layout without showing it or taking focus.
         window.alphaValue = 0

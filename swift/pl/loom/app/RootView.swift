@@ -15,13 +15,15 @@
 import AppKit
 import SwiftUI
 
-/// Window chrome above the session sidebar, conversation, and workspace inspector.
+/// Desktop split view: session navigation, conversation, and workspace inspector.
 struct RootView: View {
     @Bindable var appState: AppState
     @State private var selection: String?
     @State private var selectionRevision = 0
     @State private var selectedFromArchive = false
     @State private var viewMode: SessionViewMode = .chat
+    @State private var lastExecutionMode: SessionViewMode = .trace
+    @State private var reviewRequest = 0
     /// The singleton image lightbox (WebUI lightbox): any zoomable
     /// image posts .loomZoomImage; the overlay lives at window level
     /// so it covers the sidebar + transcript + composer alike.
@@ -29,7 +31,8 @@ struct RootView: View {
     /// Non-nil while the settings panel (config.yaml editor) is up;
     /// a fresh store per open keeps stale state out of the sheet.
     @State private var settingsStore: SettingsStore?
-    @AppStorage("loom.theme") private var theme = "dark"
+    @AppStorage(LoomAppearance.storageKey) private var appearance = LoomAppearance.defaultAppearance
+    @State private var searchFocusRequested = false
     @AppStorage("loom.sidebarCollapsed") private var sidebarCollapsed = false
     @AppStorage("loom.sidebarWidth") private var sidebarWidth = Theme.sidebarWidth
     /// Right workspace-explorer panel: collapsed by default, width
@@ -60,13 +63,6 @@ struct RootView: View {
                     .ignoresSafeArea()
             }
         }
-        // Global toasts (WebUI ToastHost at the App root), top-right
-        // under the toolbar. The settings sheet mounts its own host.
-        .overlay(alignment: .topTrailing) {
-            ToastHost()
-                .padding(.top, Theme.windowToolbarHeight + 12)
-                .padding(.trailing, 16)
-        }
         // The window-level confirm-dialog host; a sheet mounts its own
         // host on top and wins while presented (ConfirmCenter).
         .overlay { ConfirmDialogHost().ignoresSafeArea() }
@@ -81,6 +77,10 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .loomOpenSettings)) { _ in
             guard let list = appState.sessionList else { return }
             openSettings(list: list)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .loomSearchSessions)) { _ in
+            guard appState.sessionList != nil else { return }
+            focusSessionSearch()
         }
         .onReceive(NotificationCenter.default.publisher(for: .loomPrevSession)) { _ in
             moveSelection(by: -1)
@@ -120,6 +120,11 @@ struct RootView: View {
         list.workspace(for: list.workspaceId(forSession: selection)) ?? list.defaultWorkspace
     }
 
+    private func focusSessionSearch() {
+        sidebarCollapsed = false
+        searchFocusRequested = true
+    }
+
     private func createSession(in list: SessionListStore, workspace: Workspace?) {
         let preferredId = selection
         let revision = selectionRevision
@@ -148,6 +153,7 @@ struct RootView: View {
         guard id != selection || selectedFromArchive != wasArchived else { return }
         selectionRevision += 1
         if id != selection {
+            lastExecutionMode = .trace
             // Invalidate the previous session's actions before SwiftUI redraws the pane.
             appState.sessionList?.setActive(id)
         }
@@ -194,34 +200,36 @@ struct RootView: View {
         list.explorer.bind(workspaceId: workspaceId)
     }
 
-    /// Header toggle for the workspace panel; the trailing count
-    /// surfaces pending working-tree changes while the panel is shut.
-    private func explorerToggle(list: SessionListStore) -> some View {
-        GhostButton {
-            explorerCollapsed.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "sidebar.right")
-                    .foregroundStyle(explorerVisible ? Theme.primaryText : Theme.muted)
-                if list.explorer.changeCount > 0 {
-                    Text("\(list.explorer.changeCount)")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Theme.warningText)
-                }
+    private func windowToolbar(
+        list: SessionListStore, store: SessionStore?, sidebarColumnWidth: CGFloat, drawerOpen: Bool,
+    ) -> some View {
+        WindowToolbar(isFullScreen: isFullScreen, sidebarColumnWidth: sidebarColumnWidth, onToggleSidebar: { sidebarCollapsed.toggle() }) {
+            if let store {
+                let title = list.sessions.first { $0.id == store.sessionId }?.title
+                let workspace = list.workspace(for: list.workspaceId(forSession: store.sessionId))
+                SessionToolbarItems(
+                    store: store, sessionTitle: title, workspaceName: workspace?.name, archived: selectedFromArchive,
+                    viewMode: $viewMode, lastExecutionMode: lastExecutionMode,
+                    onReviewRequests: {
+                        if drawerOpen {
+                            explorerCollapsed = true
+                        }
+                        viewMode = .chat
+                        reviewRequest &+= 1
+                    },
+                )
+                .id(store.sessionId)
+            } else {
+                WindowToolbarTitle(title: "工作台")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .windowDragSurface()
+            }
+
+            WorkspaceInspectorButton(isOpen: explorerVisible, changeCount: list.explorer.changeCount) {
+                explorerCollapsed.toggle()
             }
         }
-        .help(explorerVisible ? "隐藏工作区面板（⌥⌘0）" : "显示工作区面板（⌥⌘0）")
-        .accessibilityLabel(explorerVisible ? "隐藏工作区面板" : "显示工作区面板")
-    }
-
-    private var sidebarToggle: some View {
-        GhostButton {
-            sidebarCollapsed.toggle()
-        } label: {
-            Image(systemName: "sidebar.left")
-        }
-        .help(sidebarVisible ? "隐藏侧栏（⌃⌘S）" : "显示侧栏（⌃⌘S）")
-        .accessibilityLabel(sidebarVisible ? "隐藏侧栏" : "显示侧栏")
     }
 
     private func shell(list: SessionListStore, version: String) -> some View {
@@ -229,11 +237,13 @@ struct RootView: View {
             shellLayout(list: list, version: version, width: geo.size.width)
         }
         .background(Theme.bg0)
-        // The custom toolbar takes the place of the hidden titlebar.
+        // The window toolbar extends under the native traffic lights; all panes start below it.
         .ignoresSafeArea(.container, edges: .top)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: sidebarCollapsed)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: explorerCollapsed)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: selection == nil)
+        .onChange(of: viewMode) { _, mode in
+            if mode != .chat {
+                lastExecutionMode = mode
+            }
+        }
         .onChange(of: selection) { _, _ in
             bindExplorer(list)
         }
@@ -261,10 +271,11 @@ struct RootView: View {
     }
 
     private func shellLayout(list: SessionListStore, version: String, width: CGFloat) -> some View {
-        let sidebarMinimum = sidebarVisible ? Theme.sidebarMinWidth + 1 : 0
+        let sidebarDividerWidth: CGFloat = sidebarVisible ? 1 : 0
+        let sidebarMinimum = (sidebarVisible ? Theme.sidebarMinWidth : 0) + sidebarDividerWidth
         let dockedExplorer = explorerVisible && width >=
             Theme.minConversationWidth + sidebarMinimum + Theme.explorerMinWidth + 1
-        let dividerWidth: CGFloat = (sidebarVisible ? 1 : 0) + (dockedExplorer ? 1 : 0)
+        let dividerWidth = sidebarDividerWidth + (dockedExplorer ? 1 : 0)
         let contentWidth = width - dividerWidth
         let widths = effectivePanelWidths(
             available: max(0, contentWidth - Theme.minConversationWidth), dockedExplorer: dockedExplorer,
@@ -272,9 +283,13 @@ struct RootView: View {
         let gutter = contentWidth - widths.sidebar - widths.explorer < 640
             ? Theme.compactConversationGutter : Theme.conversationGutter
         let drawerWidth: CGFloat? = explorerVisible && !dockedExplorer ? min(explorerWidth, width * 0.45) : nil
+        let store = selection.map(list.store(for:))
 
         return VStack(spacing: 0) {
-            windowToolbar(list: list, sidebarWidth: widths.sidebar)
+            windowToolbar(
+                list: list, store: store, sidebarColumnWidth: widths.sidebar + sidebarDividerWidth, drawerOpen: drawerWidth != nil,
+            )
+
             HStack(spacing: 0) {
                 if sidebarVisible {
                     sessionSidebar(list: list)
@@ -283,7 +298,8 @@ struct RootView: View {
                     PanelDivider(width: $sidebarWidth)
                 }
 
-                sessionPane(list: list, version: version, gutter: gutter, drawerWidth: drawerWidth)
+                sessionPane(list: list, store: store, version: version, gutter: gutter, drawerWidth: drawerWidth)
+                    .layoutPriority(1)
 
                 if dockedExplorer {
                     PanelDivider(
@@ -291,12 +307,20 @@ struct RootView: View {
                         range: Theme.explorerMinWidth ... Theme.explorerMaxWidth,
                         inverted: true,
                     )
-                    inspector(list: list)
+                    WorkspaceExplorerView(store: list.explorer)
                         .frame(width: widths.explorer)
                         .transition(.move(edge: .trailing))
                 }
             }
+            .overlay(alignment: .topTrailing) {
+                // The pane edge already follows the toolbar's measured height.
+                ToastHost()
+                    .padding(.top, 12)
+                    .padding(.trailing, 16)
+            }
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: sidebarCollapsed)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: explorerCollapsed)
     }
 
     private func sessionSidebar(list: SessionListStore) -> some View {
@@ -306,6 +330,8 @@ struct RootView: View {
                 get: { selection }, set: { selectSession($0, archived: list.sessionsAreArchived) },
             ),
             destination: destination(in: list),
+            appearance: $appearance,
+            searchFocusRequested: $searchFocusRequested,
             onNewSession: { createSession(in: list, workspace: $0) },
             onDisconnect: {
                 appState.disconnect()
@@ -315,81 +341,47 @@ struct RootView: View {
         )
     }
 
-    private func sessionPane(list: SessionListStore, version: String, gutter: CGFloat, drawerWidth: CGFloat?) -> some View {
+    private func sessionPane(
+        list: SessionListStore, store: SessionStore?, version: String, gutter: CGFloat, drawerWidth: CGFloat?,
+    ) -> some View {
         Group {
-            if let selection {
-                let title = list.sessions.first { $0.id == selection }?.title
-                let workspace = list.workspace(for: list.workspaceId(forSession: selection))
+            if let store {
                 ChatView(
-                    store: list.store(for: selection), sessionTitle: title, workspaceName: workspace?.name,
-                    version: version, models: list.models, gutter: gutter, archived: selectedFromArchive,
-                    viewMode: $viewMode,
-                    onReviewRequests: {
-                        if drawerWidth != nil {
-                            explorerCollapsed = true
-                        }
-                    },
+                    store: store, version: version, models: list.models, gutter: gutter, archived: selectedFromArchive,
+                    inspectorOverlaysContent: drawerWidth != nil, reviewRequest: reviewRequest, viewMode: $viewMode,
                 )
-                .id(selection)
+                .id(store.sessionId)
             } else {
-                emptyState(list: list)
+                emptyState(list: list, gutter: gutter)
+                    .disabled(drawerWidth != nil)
+                    .allowsHitTesting(drawerWidth == nil)
+                    .accessibilityHidden(drawerWidth != nil)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .trailing) {
+        .overlay {
             if let drawerWidth {
-                inspector(list: list)
-                    .frame(width: drawerWidth)
-                    .overlay(alignment: .leading) { Hairline(axis: .vertical) }
-                    .shadow(color: .black.opacity(0.24), radius: 14, x: -5)
-                    // Keep navigation and pending-request actions reachable above the drawer.
-                    .padding(.top, selection == nil ? 0 : Theme.sessionHeaderHeight)
-                    .transition(.move(edge: .trailing))
+                inspectorDrawer(list: list, width: drawerWidth)
             }
         }
     }
 
-    private func windowToolbar(list: SessionListStore, sidebarWidth: CGFloat) -> some View {
-        HStack(spacing: 6) {
-            if !isFullScreen {
-                Color.clear
-                    .frame(width: 68)
+    private func inspectorDrawer(list: SessionListStore, width: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            Button { explorerCollapsed = true } label: {
+                Rectangle()
+                    .fill(.black.opacity(0.16))
                     .contentShape(Rectangle())
-                    .windowDragSurface()
-                    .accessibilityHidden(true)
             }
-            sidebarToggle
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .windowDragSurface()
-                .accessibilityHidden(true)
-            appearanceToggle
-            explorerToggle(list: list)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: Theme.windowToolbarHeight)
-        // Continue the sidebar surface through the title bar, leaving the
-        // conversation canvas uninterrupted behind the window controls.
-        .background(alignment: .leading) {
-            Theme.bg1.frame(width: sidebarWidth)
-        }
-    }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("关闭工作区面板")
 
-    private var appearanceToggle: some View {
-        let isLight = theme == "light"
-        let label = LoomCopy.appearanceAction(isLight: isLight)
-        return GhostButton(size: 14) {
-            theme = isLight ? "dark" : "light"
-        } label: {
-            Image(systemName: isLight ? "moon" : "sun.max")
+            WorkspaceExplorerView(store: list.explorer)
+                .frame(width: width)
+                .overlay(alignment: .leading) { Hairline(axis: .vertical).allowsHitTesting(false) }
         }
-        .help(label)
-        .accessibilityLabel(label)
-    }
-
-    private func inspector(list: SessionListStore) -> some View {
-        WorkspaceExplorerView(store: list.explorer) { explorerCollapsed = true }
+        .transition(.opacity)
     }
 
     /// Preserve both panel minima before distributing the remaining room by preference.
@@ -404,58 +396,70 @@ struct RootView: View {
         return (sidebarMin + floor(sidebarExtra * scale), explorerMin + floor(explorerExtra * scale))
     }
 
-    private func emptyState(list: SessionListStore) -> some View {
+    private func emptyState(list: SessionListStore, gutter: CGFloat) -> some View {
         let workspace = destination(in: list)
-        return VStack(spacing: 10) {
-            Image(systemName: "diamond.fill")
-                .font(.system(size: 21, weight: .medium))
-                .foregroundStyle(Theme.primaryText)
-                .frame(width: 52, height: 52)
-                .background(Theme.primary.opacity(0.11), in: RoundedRectangle(cornerRadius: Theme.radiusXl))
-                .accessibilityHidden(true)
-                .padding(.bottom, 4)
-            Text("开始新会话")
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(Theme.fg)
-                .accessibilityAddTraits(.isHeader)
-            Text("让 Loom 解答代码问题、协助完成任务，或帮你审查变更。")
-                .font(.system(size: Theme.textLg))
-                .foregroundStyle(Theme.muted)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 350)
-            HStack(spacing: 5) {
-                Button {
-                    createSession(in: list, workspace: workspace)
-                } label: {
-                    if list.isCreatingSession {
-                        Label(LoomCopy.creatingSession, systemImage: "hourglass")
-                    } else {
-                        Label(LoomCopy.newSession, systemImage: "plus")
+        return LoomWelcomeViewport(gutter: gutter) {
+            VStack(spacing: 18) {
+                LoomWelcomeHeading(
+                    title: "开始一段新会话",
+                    message: "在工作区里阅读代码、审查变更，或交给 Loom 一个新的编码任务。",
+                )
+                VStack(spacing: 10) {
+                    Label(workspace?.name ?? LoomCopy.defaultWorkspace, systemImage: "folder")
+                        .font(.system(size: Theme.textSm, weight: .medium))
+                        .foregroundStyle(Theme.hint)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Theme.bg1, in: Capsule())
+                        .frame(maxWidth: 300)
+                        .help(workspace?.rootPath ?? LoomCopy.defaultWorkspace)
+                        .accessibilityLabel("新会话工作区：\(workspace?.name ?? LoomCopy.defaultWorkspace)")
+
+                    Button {
+                        createSession(in: list, workspace: workspace)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Group {
+                                if list.isCreatingSession {
+                                    ProgressView().controlSize(.mini).tint(Theme.onAccent)
+                                } else {
+                                    Image(systemName: "square.and.pencil")
+                                }
+                            }
+                            .frame(width: 15, height: 15)
+                            .accessibilityHidden(true)
+                            Text(list.isCreatingSession ? LoomCopy.creatingSession : LoomCopy.newSession)
+                            if !list.isCreatingSession {
+                                Text("⌘N")
+                                    .font(Theme.monoXs)
+                                    .opacity(0.88)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(list.isCreatingSession)
+                    .help(LoomCopy.newSessionHint(in: workspace?.name))
+
+                    HStack(spacing: 12) {
+                        if list.workspaces.count > 1 {
+                            WorkspaceCreationMenu(list: list, title: "在其他工作区新建", excluding: workspace?.id) {
+                                createSession(in: list, workspace: $0)
+                            }
+                        }
+                        if !list.sessions.isEmpty || !sidebarVisible {
+                            GhostButton(size: Theme.textSm, action: focusSessionSearch) {
+                                Label("查找会话", systemImage: "magnifyingglass")
+                            }
+                            .help("搜索会话（⌥⌘F）")
+                        }
                     }
                 }
-                .buttonStyle(PrimaryButtonStyle())
-                .disabled(list.isCreatingSession)
-                .help(LoomCopy.newSessionHint(in: workspace?.name))
-                if list.workspaces.count > 1 {
-                    WorkspaceCreationMenu(list: list) { createSession(in: list, workspace: $0) }
-                }
-            }
-            .padding(.top, 10)
-            Label(workspace?.name ?? LoomCopy.defaultWorkspace, systemImage: "folder")
-                .font(.system(size: Theme.textSm))
-                .foregroundStyle(Theme.muted)
-                .lineLimit(1)
-                .help(workspace?.rootPath ?? "")
-            if !sidebarVisible {
-                Button("显示会话列表") { sidebarCollapsed = false }
-                    .buttonStyle(.link)
-                    .font(.system(size: Theme.textSm))
-                    .padding(.top, 4)
             }
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.bg0)
     }
 }
 

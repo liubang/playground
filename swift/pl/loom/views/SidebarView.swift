@@ -16,20 +16,14 @@ import Network
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Sidebar (shell.css, tuned for native): a bg1 column holding the
-/// WORKSPACES bar, the New session / filter pair (⌥⌘F focuses the
-/// filter; filtering hides empty groups and force-expands collapsed
-/// ones), per-workspace groups with persisted collapse state, and a
-/// footer with Archive and utility actions. Counts are secondary to
-/// workspace names; timestamps live in session tooltips. Rows keep
-/// status and actions in fixed slots so hovering never shifts a title.
-/// The active session uses a tinted title and a leading accent bar.
-/// ⌘-click marks rows for the batch bar (archive/delete) pinned above
-/// the footer.
+/// Quick actions, a project-grouped session list, and secondary utilities.
+/// Filtering expands matching groups; ⌘-click marks rows for batch actions.
 struct SidebarView: View {
     @Bindable var list: SessionListStore
     @Binding var selection: String?
     let destination: Workspace?
+    @Binding var appearance: LoomAppearance
+    @Binding var searchFocusRequested: Bool
     let onNewSession: (Workspace?) -> Void
     let onDisconnect: () -> Void
     let onOpenSettings: () -> Void
@@ -47,7 +41,6 @@ struct SidebarView: View {
     @FocusState private var filterFocused: Bool
     @State private var newSessionHovered = false
     @FocusState private var newSessionFocused: Bool
-    @State private var archiveToggleHovered = false
     @State private var showsAddWorkspace = false
     @State private var addedWorkspace: Workspace?
     @State private var workspaceToReveal: String?
@@ -80,34 +73,24 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            workspaceBar
-                .frame(height: Theme.paneToolbarHeight)
-                .padding(.horizontal, 12)
-
-            // Keep the primary action and the session filter together.
-            HStack(spacing: 4) {
-                newSessionButton
-                if list.workspaces.count > 1 {
-                    WorkspaceCreationMenu(list: list, onSelect: onNewSession)
-                }
+            VStack(spacing: 8) {
+                newSessionControl
+                MiniSearchField(
+                    placeholder: "搜索会话",
+                    text: $filter,
+                    width: nil,
+                    prominent: true,
+                    trailingHint: "⌥⌘F",
+                    externalFocus: $filterFocused,
+                )
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 2)
-            .padding(.bottom, 8)
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+            .padding(.bottom, 12)
 
-            MiniSearchField(
-                placeholder: "筛选会话",
-                text: $filter,
-                width: nil,
-                prominent: true,
-                trailingHint: "⌥⌘F",
-                externalFocus: $filterFocused,
-            )
-            .padding(.horizontal, 10)
-            .padding(.bottom, 10)
-
-            Hairline(axis: .horizontal)
-
+            workspaceBar
+                .padding(.horizontal, 16)
+                .frame(height: Theme.paneToolbarHeight)
             sessionTree
 
             if !markedSessions.isEmpty {
@@ -117,13 +100,16 @@ struct SidebarView: View {
             footBar
         }
         .background(Theme.bg1)
-        .background {
-            // ⌥⌘F focuses the filter; a zero-frame button carries the
-            // shortcut (ConfirmDialogView's Esc pattern).
-            Button("筛选会话") { filterFocused = true }
-                .keyboardShortcut("f", modifiers: [.option, .command])
-                .opacity(0)
-                .frame(width: 0, height: 0)
+        .task(id: searchFocusRequested) {
+            guard searchFocusRequested else { return }
+            filterFocused = true
+            searchFocusRequested = false
+        }
+        .onExitCommand {
+            if filterFocused {
+                filter = ""
+                filterFocused = false
+            }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: markedSessions.isEmpty)
         // Prune marks for sessions that vanished (deleted elsewhere,
@@ -211,31 +197,46 @@ struct SidebarView: View {
         })
     }
 
-    // MARK: Top (.ws-bar + .new-session)
+    // MARK: Navigation
+
+    private var newSessionControl: some View {
+        HStack(spacing: 0) {
+            newSessionButton
+            if list.workspaces.count > 1 {
+                Hairline(axis: .vertical).frame(height: 22)
+                WorkspaceCreationMenu(list: list, onSelect: onNewSession)
+                    .padding(.horizontal, 5)
+            }
+        }
+        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusLg)
+                .strokeBorder(Theme.line)
+                .allowsHitTesting(false)
+        }
+    }
 
     private var workspaceBar: some View {
         HStack {
             // The archived view swaps the bar's title so the listing is
             // unmistakably the read-only history, not the live tree.
             Text(list.showArchived ? "已归档会话" : "工作区")
-                .font(.system(size: Theme.textSm, weight: .semibold))
-                .foregroundStyle(Theme.fg)
+                .font(.system(size: Theme.textXs, weight: .semibold))
+                .foregroundStyle(Theme.hint)
                 .accessibilityAddTraits(.isHeader)
             Spacer()
             if !list.showArchived {
-                GhostButton {
+                GhostButton(size: 13, minWidth: 26) {
                     workspaceToReveal = nil
                     revealedWorkspaceId = nil
                     showsAddWorkspace = true
                 } label: {
                     Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 11, weight: .medium))
                 }
                 .help("添加工作区…")
                 .accessibilityLabel("添加工作区")
             }
         }
-        .padding(.horizontal, 4)
     }
 
     private var newSessionButton: some View {
@@ -268,18 +269,18 @@ struct SidebarView: View {
                     .foregroundStyle(Theme.muted)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
         .buttonStyle(HoverFillButtonStyle(
             hovered: newSessionHovered || newSessionFocused,
-            idleBackground: Theme.bg2,
-            hoverBackground: Theme.bg3,
-            cornerRadius: Theme.radiusMd,
+            idleBackground: .clear,
+            hoverBackground: Theme.bg2,
+            cornerRadius: Theme.radiusLg,
         ))
         .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
+            RoundedRectangle(cornerRadius: Theme.radiusLg)
                 .strokeBorder(newSessionFocused ? Theme.primaryText : .clear)
                 .allowsHitTesting(false)
         }
@@ -297,6 +298,10 @@ struct SidebarView: View {
         let showsGroups = !loading && list.showArchived == list.sessionsAreArchived
         let workspaces = showsGroups ? visibleWorkspaces : []
         let orphans = showsGroups ? orphanGroups : []
+        // Use the unfiltered listing so a query doesn't move the current workspace marker.
+        let currentWorkspaceId = selection.flatMap { id in
+            list.sessions.first { $0.id == id }?.workspaceId
+        }
         let revealId = workspaceToReveal.flatMap { id in
             workspaces.contains { $0.id == id } ? id : nil
         }
@@ -316,10 +321,13 @@ struct SidebarView: View {
                             .padding(.vertical, 20)
                     } else if showsGroups {
                         ForEach(workspaces) { workspace in
-                            workspaceGroup(for: workspace, sessions: visibleSessions(for: workspace.id), collapsed: collapsed)
+                            workspaceGroup(
+                                for: workspace, sessions: visibleSessions(for: workspace.id), collapsed: collapsed,
+                                isCurrentWorkspace: workspace.id == currentWorkspaceId,
+                            )
                         }
                         ForEach(orphans, id: \.id) { group in
-                            orphanGroup(group, collapsed: collapsed)
+                            orphanGroup(group, collapsed: collapsed, isCurrentWorkspace: group.id == currentWorkspaceId)
                         }
                         if filtering || list.showArchived, workspaces.isEmpty, orphans.isEmpty {
                             Text(filtering ? "没有匹配的会话" : "暂无已归档会话")
@@ -331,8 +339,10 @@ struct SidebarView: View {
                     }
                 }
                 .padding(.horizontal, 10)
-                .padding(.top, 6)
+                .padding(.top, 2)
+                .padding(.bottom, 8)
             }
+            .scrollIndicators(.never)
             .task(id: revealId) {
                 guard let id = revealId else { return }
                 await Task.yield()
@@ -375,6 +385,7 @@ struct SidebarView: View {
         for workspace: Workspace,
         sessions: [SessionSummary],
         collapsed: Set<String>,
+        isCurrentWorkspace: Bool,
     ) -> some View {
         WorkspaceGroup(
             name: workspace.name,
@@ -383,6 +394,7 @@ struct SidebarView: View {
             // Filtering force-expands: collapsed groups would swallow
             // their own matches.
             isCollapsed: collapsed.contains(workspace.id) && !filtering,
+            isCurrentWorkspace: isCurrentWorkspace,
             onToggle: { toggleGroup(workspace.id) },
             onNewSession: { onNewSession(workspace) },
             isCreatingSession: list.isCreatingSession,
@@ -404,12 +416,14 @@ struct SidebarView: View {
     private func orphanGroup(
         _ group: (id: String, sessions: [SessionSummary]),
         collapsed: Set<String>,
+        isCurrentWorkspace: Bool,
     ) -> some View {
         WorkspaceGroup(
             name: "已删除的工作区",
             sessions: group.sessions,
             selection: $selection,
             isCollapsed: collapsed.contains(group.id) && !filtering,
+            isCurrentWorkspace: isCurrentWorkspace,
             onToggle: { toggleGroup(group.id) },
             onNewSession: nil,
             onDeleteWorkspace: nil,
@@ -517,74 +531,57 @@ struct SidebarView: View {
         }
     }
 
-    // MARK: Footer (.sidebar-foot)
+    // MARK: Sidebar utilities
 
-    /// .sidebar-foot: the Archive/Back view toggle on the left, the
-    /// refresh/settings/disconnect ghost buttons on the right. (The
-    /// brand mark moved out — it was the brightest element in the
-    /// footer and did nothing; it still fronts the empty state.)
     private var footBar: some View {
-        HStack(spacing: 8) {
-            Button {
+        HStack(spacing: 3) {
+            GhostButton(size: Theme.textSm, minHeight: 30) {
                 Task { await list.toggleArchivedView() }
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: list.showArchived ? "arrow.left" : "archivebox")
-                    Text(list.showArchived ? "返回" : "归档记录")
-                }
-                .font(.system(size: Theme.textXs))
-                .foregroundStyle(
-                    list.showArchived
-                        ? Theme.primary
-                        : (archiveToggleHovered ? Theme.fg : Theme.muted),
-                )
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
+                Label(list.showArchived ? "返回会话" : "归档记录", systemImage: list.showArchived ? "arrow.left" : "archivebox")
+                    .foregroundStyle(list.showArchived ? Theme.primaryText : Theme.hint)
             }
-            .buttonStyle(HoverFillButtonStyle(
-                hovered: archiveToggleHovered,
-                idleBackground: .clear,
-                hoverBackground: Theme.bg3,
-                cornerRadius: Theme.radiusSm,
-            ))
-            .onHover { archiveToggleHovered = $0 }
             .help(list.showArchived ? "返回会话列表" : "查看已归档会话")
 
-            Spacer()
+            Spacer(minLength: 0)
 
-            GhostButton(size: 13) {
-                Task {
-                    await list.loadWorkspaces()
-                    await list.loadSessions()
-                }
-            } label: {
-                Image(systemName: "arrow.clockwise")
+            GhostButton(size: 14, action: onOpenSettings) {
+                Image(systemName: "gearshape")
             }
-            .help("刷新工作区和会话")
-            .accessibilityLabel("刷新工作区和会话")
-            .disabled(list.isLoading)
-
-            GhostButton(size: 13, action: onOpenSettings) {
-                Image(systemName: "gear")
-            }
-            .help("设置")
+            .help("设置（⌘,）")
             .accessibilityLabel("设置")
 
-            GhostButton(size: 13, action: onDisconnect) {
-                // network.slash: this severs the server connection,
-                // it does not quit the app (power read as "quit").
-                Image(systemName: "network.slash")
+            Menu {
+                Button("刷新工作区和会话", systemImage: "arrow.clockwise") {
+                    Task {
+                        await list.loadWorkspaces()
+                        await list.loadSessions()
+                    }
+                }
+                .disabled(list.isLoading)
+                Picker("外观", selection: $appearance) {
+                    ForEach(LoomAppearance.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
+                }
+                Divider()
+                Button("断开连接", systemImage: "network.slash", action: onDisconnect)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 26, height: 28)
             }
-            .help("断开连接")
-            .accessibilityLabel("断开连接")
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .menuOrder(.fixed)
+            .fixedSize()
+            .help("更多应用操作")
+            .accessibilityLabel("更多应用操作")
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-        .overlay(alignment: .top) {
-            Hairline(axis: .horizontal)
-        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .overlay(alignment: .top) { Hairline(axis: .horizontal) }
     }
 
     // MARK: Batch bar (visible while marks exist)
@@ -887,27 +884,35 @@ private struct AddWorkspaceView: View {
 /// button always states its destination; the menu never changes it silently.
 struct WorkspaceCreationMenu: View {
     let list: SessionListStore
+    var title: String?
+    var excluding: String?
     let onSelect: (Workspace) -> Void
 
     var body: some View {
         Menu {
-            ForEach(list.workspaces) { workspace in
+            ForEach(list.workspaces.filter { $0.id != excluding }) { workspace in
                 Button(workspace.name + (workspace.isDefault == true ? "（默认）" : "")) {
                     onSelect(workspace)
                 }
             }
         } label: {
-            Image(systemName: "chevron.down")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(Theme.muted)
-                .frame(width: 22, height: 26)
+            HStack(spacing: 5) {
+                if let title {
+                    Text(title).font(.system(size: Theme.textSm))
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(Theme.muted)
+            .frame(minWidth: 22, minHeight: 26)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(list.isCreatingSession)
-        .help("选择新会话的工作区")
-        .accessibilityLabel("选择新会话的工作区")
+        .help(title ?? "选择新会话的工作区")
+        .accessibilityLabel(title ?? "选择新会话的工作区")
     }
 }
 
@@ -951,8 +956,9 @@ private enum SidebarRowLayout {
     static let horizontalInset: CGFloat = 6
     static let iconWidth: CGFloat = 16
     static let labelSpacing: CGFloat = 6
-    static let titleInset = horizontalInset + iconWidth + labelSpacing
-    static let minHeight: CGFloat = 26
+    static let disclosureWidth: CGFloat = 26
+    static let titleInset = horizontalInset + disclosureWidth + labelSpacing
+    static let minHeight: CGFloat = 30
     static let actionSize: CGFloat = 24
     static let actionSpacing: CGFloat = 2
 }
@@ -962,6 +968,7 @@ struct WorkspaceGroup: View {
     let sessions: [SessionSummary]
     @Binding var selection: String?
     let isCollapsed: Bool
+    let isCurrentWorkspace: Bool
     let onToggle: () -> Void
     let onNewSession: (() -> Void)?
     var isCreatingSession = false
@@ -1006,8 +1013,8 @@ struct WorkspaceGroup: View {
     }
 
     private var highlightsHeader: Bool {
-        // When expanded, the selected session itself carries the highlight.
-        isCollapsed && sessions.contains { $0.id == selection }
+        // A collapsed group stands in for its hidden selected session.
+        isCollapsed && isCurrentWorkspace
     }
 
     private var groupAccessibilityLabel: String {
@@ -1016,7 +1023,7 @@ struct WorkspaceGroup: View {
 
     private var groupAccessibilityValue: String {
         let expansion = isCollapsed ? LoomCopy.collapsed : LoomCopy.expanded
-        return highlightsHeader ? "\(expansion)，包含当前会话" : expansion
+        return isCurrentWorkspace ? "\(expansion)，当前会话所在工作区" : expansion
     }
 
     /// In-group hierarchy (WebUI orderedItems): sub-agent sessions
@@ -1052,7 +1059,7 @@ struct WorkspaceGroup: View {
     }
 
     var body: some View {
-        VStack(spacing: 1) {
+        VStack(spacing: 2) {
             groupHeader
 
             if !isCollapsed {
@@ -1084,7 +1091,7 @@ struct WorkspaceGroup: View {
                 }
             }
         }
-        .padding(.bottom, 6)
+        .padding(.bottom, 8)
     }
 
     /// The count and hover actions occupy the same trailing space.
@@ -1101,7 +1108,7 @@ struct WorkspaceGroup: View {
             }
         }
         .background(
-            highlightsHeader ? Theme.bg3.opacity(0.45) : (headerEngaged ? Theme.bg2 : .clear),
+            highlightsHeader ? Theme.selection : (headerEngaged ? Theme.bg2 : .clear),
             in: RoundedRectangle(cornerRadius: Theme.radiusMd),
         )
         .overlay {
@@ -1129,6 +1136,7 @@ struct WorkspaceGroup: View {
         .accessibilityLabel(groupAccessibilityLabel)
         .accessibilityValue(groupAccessibilityValue)
         .accessibilityHint(isCollapsed ? "展开工作区" : "收起工作区")
+        .help(name)
         .accessibilityAction(named: "全选会话") { onMarkAll(true) }
         .accessibilityAction(named: "取消全选") { onMarkAll(false) }
         .contextMenu { groupMenuActions }
@@ -1205,22 +1213,20 @@ struct WorkspaceGroup: View {
         headerHovered || focusedControl != nil || accessibilityFocusedControl != nil
     }
 
-    private var workspaceNameColor: Color {
-        if highlightsHeader {
-            return Theme.primaryText
-        }
-        return !isCollapsed || headerEngaged ? Theme.fg : Theme.muted
-    }
-
     private var disclosureIcon: some View {
-        let symbol = headerEngaged
-            ? (isCollapsed ? "chevron.right" : "chevron.down")
-            : (isCollapsed ? "folder" : "folder.fill")
-        return Image(systemName: symbol)
-            .font(.system(size: headerEngaged ? 9 : 13, weight: headerEngaged ? .semibold : .regular))
-            .foregroundStyle(highlightsHeader ? Theme.primaryText : Theme.muted)
-            .frame(width: SidebarRowLayout.iconWidth, height: SidebarRowLayout.iconWidth)
-            .accessibilityHidden(true)
+        HStack(spacing: 3) {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(headerEngaged ? Theme.fg : Theme.muted)
+                .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                .frame(width: 7)
+            WorkspaceFolderGlyph(
+                isOpen: !isCollapsed,
+                tint: isCurrentWorkspace ? Theme.primaryText : (isCollapsed ? Theme.muted : Theme.hint),
+            )
+        }
+        .frame(width: SidebarRowLayout.disclosureWidth)
+        .accessibilityHidden(true)
     }
 
     private var headerLabel: some View {
@@ -1228,8 +1234,8 @@ struct WorkspaceGroup: View {
             disclosureIcon
 
             Text(name)
-                .font(.system(size: Theme.textMd, weight: highlightsHeader ? .semibold : .medium))
-                .foregroundStyle(workspaceNameColor)
+                .font(.system(size: Theme.textMd, weight: .semibold))
+                .foregroundStyle(highlightsHeader ? Theme.heading : Theme.fg)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1245,6 +1251,59 @@ struct WorkspaceGroup: View {
                     .accessibilityHidden(true)
             }
         }
+    }
+}
+
+/// The open folder uses a separate front flap; the overall 16 pt slot never moves.
+private struct WorkspaceFolderGlyph: View {
+    let isOpen: Bool
+    let tint: Color
+
+    var body: some View {
+        let stroke = StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round)
+        ZStack {
+            outline.stroke(tint, style: stroke)
+            if isOpen {
+                Self.flap.fill(tint.opacity(0.16))
+                Self.flap.stroke(tint, style: stroke)
+            }
+        }
+        .frame(width: 16, height: 16)
+    }
+
+    private var outline: Path {
+        let right: CGFloat = isOpen ? 12.4 : 14.2
+        return Path { path in
+            path.move(to: CGPoint(x: 2, y: 11.5))
+            path.addLine(to: CGPoint(x: 2, y: 4.5))
+            path.addQuadCurve(to: CGPoint(x: 3.5, y: 3), control: CGPoint(x: 2, y: 3))
+            path.addLine(to: CGPoint(x: 6, y: 3))
+            path.addLine(to: CGPoint(x: 7.7, y: 4.7))
+            path.addLine(to: CGPoint(x: right - 1.5, y: 4.7))
+            path.addQuadCurve(to: CGPoint(x: right, y: 6.2), control: CGPoint(x: right, y: 4.7))
+            if isOpen {
+                path.addLine(to: CGPoint(x: right, y: 7.5))
+            } else {
+                path.addLine(to: CGPoint(x: right, y: 11.5))
+                path.addQuadCurve(to: CGPoint(x: right - 1.5, y: 13), control: CGPoint(x: right, y: 13))
+                path.addLine(to: CGPoint(x: 3.5, y: 13))
+                path.addQuadCurve(to: CGPoint(x: 2, y: 11.5), control: CGPoint(x: 2, y: 13))
+                path.closeSubpath()
+            }
+        }
+    }
+
+    private static let flap = Path { path in
+        path.move(to: CGPoint(x: 2, y: 11.5))
+        path.addLine(to: CGPoint(x: 4.2, y: 8))
+        path.addQuadCurve(to: CGPoint(x: 5.1, y: 7.5), control: CGPoint(x: 4.5, y: 7.5))
+        path.addLine(to: CGPoint(x: 14, y: 7.5))
+        path.addQuadCurve(to: CGPoint(x: 14.7, y: 8.5), control: CGPoint(x: 15.2, y: 7.5))
+        path.addLine(to: CGPoint(x: 12.7, y: 12.2))
+        path.addQuadCurve(to: CGPoint(x: 11.4, y: 13), control: CGPoint(x: 12.3, y: 13))
+        path.addLine(to: CGPoint(x: 3.5, y: 13))
+        path.addQuadCurve(to: CGPoint(x: 2, y: 11.5), control: CGPoint(x: 2, y: 13))
+        path.closeSubpath()
     }
 }
 
@@ -1325,37 +1384,20 @@ struct SessionRow: View {
         }
         .padding(.trailing, SidebarRowLayout.horizontalInset)
         .background(
-            isMarked || isActive ? Theme.bg2 : (hovered ? Theme.bg2.opacity(0.4) : .clear),
-            in: UnevenRoundedRectangle(
-                topLeadingRadius: isChild ? 0 : Theme.radiusSm,
-                bottomLeadingRadius: isChild ? 0 : Theme.radiusSm,
-                bottomTrailingRadius: Theme.radiusSm,
-                topTrailingRadius: Theme.radiusSm,
-            ),
+            isMarked || isActive ? Theme.selection : (hovered ? Theme.bg2 : .clear),
+            in: .rect(cornerRadius: Theme.radiusMd),
         )
-        .overlay(alignment: .leading) {
-            if isActive, !isMarked {
-                Capsule()
-                    .fill(Theme.primary)
-                    .frame(width: 2)
-                    .padding(.vertical, 4)
-                    .padding(.leading, 2)
-                    .allowsHitTesting(false)
-            }
-        }
-        // Keep the hierarchy guide visible without intercepting clicks.
-        .overlay(alignment: .leading) {
-            if isChild {
-                Rectangle()
-                    .fill(Theme.lineSoft)
-                    .frame(width: 1)
+        .overlay {
+            if focusedControl == .session {
+                RoundedRectangle(cornerRadius: Theme.radiusMd)
+                    .strokeBorder(Theme.primaryText)
                     .allowsHitTesting(false)
             }
         }
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
         .contextMenu { rowMenuActions }
-        .padding(.leading, isChild ? 12 : 0)
+        .padding(.leading, isChild ? 26 : 12)
     }
 
     private var rowButton: some View {
@@ -1415,7 +1457,7 @@ struct SessionRow: View {
 
     private var rowLabel: some View {
         HStack(spacing: SidebarRowLayout.labelSpacing) {
-            // Use the workspace icon column even when there is no status to draw.
+            // A stable leading slot keeps titles aligned as activity changes.
             Color.clear
                 .frame(width: SidebarRowLayout.iconWidth, height: SidebarRowLayout.iconWidth)
                 .overlay {
@@ -1437,7 +1479,7 @@ struct SessionRow: View {
             // prompt prefix and only differ at the tail.
             Text(title)
                 .font(.system(size: Theme.textMd, weight: isActive ? .semibold : .regular))
-                .foregroundStyle(isActive ? Theme.primaryText : Theme.fg)
+                .foregroundStyle(isActive ? Theme.heading : Theme.hint)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)

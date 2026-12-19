@@ -863,6 +863,23 @@ final class SessionStore {
             && !sendingPrompt && !hasAcknowledgedPrompt && !mayHaveQueuedPrompts && pendingShareRequests == 0
     }
 
+    /// An acknowledgement can beat the first stream event; don't bring the welcome screen back in that gap.
+    var isEmptyConversation: Bool {
+        hasLoaded && turnCount == 0 && transcript.rows.isEmpty && !isBusy
+            && draft == nil && closingReview == nil && pendingRequestCount == 0 && turnFeedback == nil
+            && !sendingPrompt && !hasAcknowledgedPrompt && !mayHaveQueuedPrompts
+    }
+
+    var canApplyStarterPrompt: Bool {
+        acceptsPrompt && isEmptyConversation && composerDraft.isEmpty
+    }
+
+    func applyStarterPrompt(_ prompt: String) {
+        guard canApplyStarterPrompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        composerDraft = prompt
+        focusComposer()
+    }
+
     func focusComposer() {
         composerFocusRequest = UUID()
     }

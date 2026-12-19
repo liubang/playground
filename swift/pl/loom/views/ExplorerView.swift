@@ -20,21 +20,19 @@ import SwiftUI
 // by design — the review surface for what the agent (or the user)
 // changed, never a file manager.
 //
-// Layout idiom: an inspector column. The tab strip heads the
-// inspector, independent of the window toolbar. Its body switches
+// The inspector's local tabs sit below the window toolbar. Its body switches
 // between the tabbed list and a pushed drill-down detail (diff /
 // preview) — a narrow panel reads better with one level of navigation
 // than with accordion-stacked inline expansions.
 
-// MARK: - Toolbar strip (window toolbar row)
+// MARK: - Inspector toolbar
 
-/// Changes/Files tabs, change count, and close affordance scoped to the inspector.
+/// Changes/Files tabs and change count scoped to the inspector.
 private struct ExplorerTabStrip: View {
     @Bindable var store: WorkspaceExplorerStore
-    let onClose: () -> Void
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             ForEach(WorkspaceExplorerStore.Tab.allCases) { tab in
                 Button {
                     store.back()
@@ -43,54 +41,41 @@ private struct ExplorerTabStrip: View {
                     HStack(spacing: 4) {
                         Text(tab == .changes ? "变更" : "文件")
                         if tab == .changes, store.changeCount > 0 {
-                            Text("\(store.changeCount)")
-                                .font(.system(size: 9, weight: .bold, design: .rounded))
-                                .foregroundStyle(Theme.onAccent)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Theme.warning, in: Capsule())
+                            Text(store.changeCount, format: .number)
+                                .font(.system(size: Theme.textXs, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(Theme.muted)
+                                .padding(.leading, 2)
                         }
                     }
                     .font(.system(
                         size: Theme.textXs,
-                        weight: store.tab == tab ? .semibold : .regular,
+                        weight: store.tab == tab ? .semibold : .medium,
                     ))
-                    .foregroundStyle(store.tab == tab ? Theme.fg : Theme.muted)
+                    .foregroundStyle(store.tab == tab ? Theme.heading : Theme.hint)
                     .padding(.horizontal, 10)
-                    .frame(height: Theme.paneToolbarHeight)
+                    .frame(height: 28)
+                    .background(store.tab == tab ? Theme.bg2 : .clear, in: .rect(cornerRadius: Theme.radiusSm))
                     .contentShape(Rectangle())
-                    .overlay(alignment: .bottom) {
-                        if store.tab == tab {
-                            Rectangle().fill(Theme.primary).frame(height: 2)
-                        }
-                    }
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(store.tab == tab ? .isSelected : [])
             }
-            Spacer(minLength: 0)
-            GhostButton(size: 11, minWidth: 22, minHeight: 22, action: onClose) {
-                Image(systemName: "xmark")
-            }
-            .help("隐藏工作区面板（⌥⌘0）")
-            .accessibilityLabel("隐藏工作区面板")
-            .padding(.trailing, 6)
         }
-        .padding(.leading, 6)
-        .frame(height: Theme.paneToolbarHeight)
-        .background(Theme.bg1)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: Theme.paneToolbarHeight - 1)
+        .background(Theme.cardSurface)
     }
 }
 
 // MARK: - Panel body
 
 struct WorkspaceExplorerView: View {
-    @Bindable var store: WorkspaceExplorerStore
-    let onClose: () -> Void
+    let store: WorkspaceExplorerStore
 
     var body: some View {
         VStack(spacing: 0) {
-            ExplorerTabStrip(store: store, onClose: onClose)
+            ExplorerTabStrip(store: store)
             Hairline(axis: .horizontal)
             Group {
                 switch store.route {
@@ -528,21 +513,13 @@ private struct ExplorerDiffDetail: View {
                 Text("\(parsed.lines.count) 行")
                     .foregroundStyle(Theme.muted)
                 Spacer(minLength: 6)
-                Text("+\(parsed.adds)").foregroundStyle(Theme.successText)
-                Text("−\(parsed.dels)").foregroundStyle(Theme.errorText)
+                DiffChangeCounts(added: parsed.adds, removed: parsed.dels)
             }
             .font(Theme.monoXs)
             .padding(.horizontal, 12)
             .frame(height: 26)
             Hairline(axis: .horizontal)
-            ScrollView([.horizontal, .vertical]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(parsed.lines.indices, id: \.self) { index in
-                        DiffLineView(line: parsed.lines[index])
-                    }
-                }
-                .padding(.vertical, 6)
-            }
+            DiffLines(lines: parsed.lines[...], scrollsVertically: true)
         }
     }
 }

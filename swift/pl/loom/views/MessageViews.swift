@@ -15,7 +15,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Message row (WebUI blocks.css)
+// MARK: - Message rows
 
 /// Renders one precomputed TranscriptModel.MessageRowModel. All
 /// derivation (tool call/result pairing, diff computation, the
@@ -45,20 +45,20 @@ struct MessageRow: View {
         }
     }
 
-    // MARK: User (.block-user)
+    // MARK: User
 
-    /// Quiet right-aligned user bubble with uniform corners and actions below.
     private var userRow: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .trailing, spacing: 3) {
+            VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(message.parts.enumerated()), id: \.offset) { _, part in
                     switch part {
                     case let .text(text):
                         Text(text)
-                            .font(.system(size: Theme.textMd))
-                            .lineSpacing(6)
+                            .font(.system(size: Theme.textLg))
+                            .lineSpacing(5)
                             .foregroundStyle(Theme.fg)
                             .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     case let .image(image):
                         InlineImageView(mediaType: image.mediaType, data: image.data, maxDim: 320)
                     default:
@@ -68,39 +68,40 @@ struct MessageRow: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(
-                Theme.bubbleUser,
-                in: RoundedRectangle(cornerRadius: Theme.radiusMd),
-            )
+            .background(Theme.bubbleUser, in: .rect(
+                topLeadingRadius: Theme.radiusXl, bottomLeadingRadius: Theme.radiusXl,
+                bottomTrailingRadius: Theme.radiusSm, topTrailingRadius: Theme.radiusXl,
+            ))
 
-            // .block-user .msg-actions: right-aligned, time left of copy.
-            MessageActionsView(
-                text: message.copyText,
-                createdAt: message.createdAt,
-                timeOnLeft: true,
-            )
+            MessageActionsView(text: message.copyText, createdAt: message.createdAt, timeOnLeft: true)
+                .padding(.trailing, 3)
         }
-        .frame(maxWidth: 660, alignment: .trailing)
+        .frame(maxWidth: Theme.userMessageWidth, alignment: .trailing)
+        .padding(.leading, 32)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    // MARK: Assistant (.block-assistant + tool/notice blocks)
+    // MARK: Assistant
 
     private var assistantRow: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             ForEach(Array(row.items.enumerated()), id: \.offset) { _, item in
                 switch item {
                 case let .markdown(text):
                     MarkdownText(source: text)
                 case let .reasoning(reasoning):
                     ReasoningBlock(
-                        text: reasoning.text ?? "",
+                        text: reasoning.redacted == true ? "" : (reasoning.text ?? ""),
                         durationMs: reasoning.durationMs,
                         live: false,
                     )
                 case let .tool(model):
-                    ToolBlock(model: model, artifactLoader: artifactLoader, approvalActions: approvalActions)
-                        .id(ToolRevealRequest.scrollId(callId: model.callId ?? message.id, rowId: message.id))
+                    let callId = model.callId ?? message.id
+                    ToolBlock(
+                        model: model, artifactLoader: artifactLoader, approvalActions: approvalActions,
+                        toolRevealRequest: toolRevealRequest?.callId == callId ? toolRevealRequest : nil,
+                    )
+                    .id(ToolRevealRequest.scrollId(callId: callId, rowId: message.id))
                 case let .toolDelivery(model):
                     ToolDeliveryMedia(tool: model, artifactLoader: artifactLoader)
                 case let .toolGroup(group):
@@ -131,8 +132,7 @@ struct MessageRow: View {
                     .foregroundStyle(Theme.muted)
             }
 
-            // .msg-actions: copy + time, the "this message is finished"
-            // marker — attached at the turn boundary only (precomputed).
+            // Attach metadata only at the precomputed turn boundary.
             if row.showActions, !message.copyText.isEmpty {
                 MessageActionsView(
                     text: message.copyText,
@@ -143,21 +143,23 @@ struct MessageRow: View {
         }
     }
 
-    // MARK: System (.notice)
+    // MARK: System
 
     private var systemRow: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(message.parts.enumerated()), id: \.offset) { _, part in
                 if case let .text(text) = part {
-                    Text(text)
-                        .font(.system(size: Theme.textMd).italic())
-                        .foregroundStyle(Theme.muted)
-                        .textSelection(.enabled)
+                    Label {
+                        Text(text).textSelection(.enabled)
+                    } icon: {
+                        Image(systemName: "info.circle").accessibilityHidden(true)
+                    }
+                    .font(.system(size: Theme.textSm))
+                    .foregroundStyle(Theme.muted)
                 }
             }
         }
-        .padding(.leading, 16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: Theme.proseWidth, alignment: .leading)
     }
 }
 
@@ -220,15 +222,16 @@ struct DeliveryRow: View {
             ToolDeliveryMedia(tool: tool, artifactLoader: artifactLoader)
         }
         if row.showsReview, tool.needsReview {
-            Button {
+            let title = "查看改动\(tool.target.map { " · \($0)" } ?? "")"
+            GhostButton(size: Theme.textSm, minHeight: 26) {
                 onShowProcess(tool.callId)
             } label: {
-                Label("查看改动\(tool.target.map { " · \($0)" } ?? "")", systemImage: "square.and.pencil")
-                    .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.muted)
+                Label(title, systemImage: "square.and.pencil")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .buttonStyle(.plain)
-            .help("在执行过程中查看工具调用及其改动")
+            .help(title)
+            .accessibilityHint("展开执行过程并定位改动")
         }
     }
 }
@@ -267,97 +270,128 @@ private struct ToolDeliveryMedia: View {
     }
 }
 
-// MARK: - Message actions (.msg-actions)
+// MARK: - Message metadata
 
-/// The action row under a finished message: ghost copy button + short
-/// time. `timeOnLeft` matches the user bubble's right-aligned variant.
+/// The action row follows the user's trailing edge or the assistant's leading edge.
 struct MessageActionsView: View {
     let text: String
     let createdAt: Date?
     var timeOnLeft = false
 
-    @State private var copied = false
-    @State private var hovered = false
-
     var body: some View {
-        HStack(spacing: 4) {
-            if timeOnLeft {
-                // .block-user: right-aligned row (the caller trails it),
-                // time on the left, copy on the right.
-                timeTip
-                copyButton
-            } else {
-                // Assistant (.msg-actions): left-aligned, copy then time.
-                copyButton
-                timeTip
+        if !text.isEmpty || createdAt != nil {
+            HStack(spacing: 4) {
+                if timeOnLeft {
+                    timestamp
+                    copyButton
+                } else {
+                    copyButton
+                    timestamp
+                }
             }
         }
-        .font(.system(size: Theme.textXs))
-        .foregroundStyle(Theme.muted)
     }
 
-    private var copyButton: some View {
-        Button(action: copy) {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: Theme.textXs))
-                // .msg-action:hover: fg glyph on a bg2 wash.
-                .foregroundStyle(copied ? Theme.successText : (hovered ? Theme.fg : Theme.muted))
-                .frame(width: 26, height: 24)
-                .background(
-                    hovered ? Theme.bg2 : Color.clear,
-                    in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-                )
-                .contentShape(Rectangle())
+    @ViewBuilder private var copyButton: some View {
+        if !text.isEmpty {
+            TranscriptCopyButton(text: text, title: "复制消息")
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .help(copied ? LoomCopy.copied : "复制消息")
-        .accessibilityLabel(copied ? LoomCopy.copied : "复制消息")
     }
 
-    @ViewBuilder private var timeTip: some View {
+    @ViewBuilder private var timestamp: some View {
         if let createdAt {
             Text(formatMessageTime(createdAt))
-                .opacity(0.85)
-        }
-    }
-
-    private func copy() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        copied = true
-        Task {
-            try? await Task.sleep(for: .seconds(1.5))
-            copied = false
+                .font(.system(size: Theme.textXs))
+                .monospacedDigit()
+                .foregroundStyle(Theme.muted)
         }
     }
 }
 
-// MARK: - Reasoning (.block-reasoning — deliberately de-carded)
+private struct TranscriptCopyButton: View {
+    let text: String
+    let title: String
+    var tooltip: String?
 
-/// The reasoning header's bulb: solid + breathing while the block is
-/// live, outline + muted once finalized (WebUI .block-reasoning.is-live).
-private struct LightbulbIcon: View {
-    let active: Bool
-    @State private var dim = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var copyToken: UUID?
 
     var body: some View {
-        Image(systemName: active ? "lightbulb.fill" : "lightbulb")
-            .font(.system(size: Theme.textSm))
-            .foregroundStyle(active ? Theme.primary : Theme.muted)
-            .opacity(active && dim && !reduceMotion ? 0.4 : 1)
-            .onChange(of: active, initial: true) { _, isActive in
-                if isActive, !reduceMotion {
-                    withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
-                        dim = true
-                    }
-                } else {
-                    withAnimation(nil) {
-                        dim = false
-                    }
-                }
+        GhostButton(size: Theme.textXs, minWidth: 24, minHeight: 24) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            copyToken = UUID()
+        } label: {
+            if copyToken != nil {
+                Image(systemName: "checkmark").foregroundStyle(Theme.successText)
+            } else {
+                Image(systemName: "doc.on.doc")
             }
+        }
+        .help(copyToken != nil ? LoomCopy.copied : (tooltip ?? title))
+        .accessibilityLabel(copyToken != nil ? LoomCopy.copied : title)
+        .task(id: copyToken) {
+            guard copyToken != nil else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled {
+                copyToken = nil
+            }
+        }
+    }
+}
+
+// MARK: - Transcript disclosures
+
+/// Compact controls keep operational metadata from competing with answer text.
+struct TranscriptDisclosureButton: View {
+    let title: String
+    let icon: String
+    var detail: String?
+    let expanded: Bool
+    var active = false
+    let toggle: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: Theme.textXs, weight: .medium))
+                    .foregroundStyle(active ? Theme.primaryText : Theme.muted)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: Theme.textSm, weight: .medium))
+                    .foregroundStyle(active ? Theme.primaryText : Theme.fg)
+                if let detail {
+                    Text(detail)
+                        .font(.system(size: Theme.textXs))
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize()
+                }
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 28)
+            .background(isEnabled && (hovered || focused) ? Theme.bg2 : Theme.bg1,
+                        in: .rect(cornerRadius: Theme.radiusMd))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusMd)
+                    .strokeBorder(focused ? Theme.primaryText : Theme.lineSoft)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
     }
 }
 
@@ -368,62 +402,41 @@ struct ReasoningBlock: View {
     @State private var expanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// active = live and no finalized duration (WebUI's is-live gate).
     private var active: Bool {
         live && durationMs == nil
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
+        VStack(alignment: .leading, spacing: 8) {
+            TranscriptDisclosureButton(
+                title: active ? LoomCopy.reasoningInProgress : LoomCopy.reasoning,
+                icon: active ? "lightbulb.fill" : "lightbulb",
+                detail: durationMs.map(formatDuration), expanded: expanded, active: active,
+            ) {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10))
-                    LightbulbIcon(active: active)
-                    Text(head)
-                        .font(.system(size: Theme.textSm, weight: .medium))
-                        .foregroundStyle(active ? Theme.primary : Theme.muted)
-                }
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
+            .accessibilityHint(expanded ? "收起推理详情" : "查看推理详情")
 
             if expanded {
-                let reasoningText = Text(text)
+                let reasoningText = Text(text.isEmpty ? (active ? "正在等待推理内容…" : LoomCopy.reasoningRedacted) : text)
                     .font(.system(size: Theme.textSm))
-                    .lineSpacing(5) // ≈ the WebUI's 1.6 line-height (.block-reasoning .body)
+                    .lineSpacing(5)
                     .foregroundStyle(Theme.muted)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 ViewThatFits(in: .vertical) {
-                    reasoningText
-                    ScrollView {
-                        reasoningText
-                    }
-                    .defaultScrollAnchor(.bottom)
+                    reasoningText.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { reasoningText }
+                        .defaultScrollAnchor(active ? .bottom : .top)
                 }
-                .frame(maxHeight: 320)
+                .frame(maxHeight: 280)
+                .padding(.vertical, 4)
                 .padding(.leading, 12)
-                .overlay(alignment: .leading) {
-                    Rectangle().fill(Theme.bg2).frame(width: 1)
-                }
-                .padding(.leading, 5)
+                .overlay(alignment: .leading) { Hairline(axis: .vertical).allowsHitTesting(false) }
+                .padding(.leading, 8)
             }
         }
-        .padding(.vertical, 3)
-        .padding(.horizontal, 2)
-    }
-
-    private var head: String {
-        if active {
-            return LoomCopy.reasoningInProgress
-        }
-        if let durationMs {
-            return "\(LoomCopy.reasoning) · \(formatDuration(durationMs))"
-        }
-        return LoomCopy.reasoning
+        .frame(maxWidth: Theme.proseWidth, alignment: .leading)
     }
 }
 
@@ -435,42 +448,35 @@ struct ToolGroupView: View {
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
     var toolRevealRequest: ToolRevealRequest?
     @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button { expanded.toggle() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: Theme.textXs))
-                    Text("\(LoomCopy.toolCallCount(group.tools.count)) · \(group.verbs.joined(separator: " · "))")
-                        .font(.system(size: Theme.textSm))
-                        .foregroundStyle(Theme.fg)
-                    Spacer(minLength: 4)
-                    if let duration = group.combinedDurationMs {
-                        Text("累计用时 · \(formatDuration(duration))")
-                            .font(.system(size: Theme.textXs))
+        VStack(alignment: .leading, spacing: 8) {
+            TranscriptDisclosureButton(
+                title: "\(LoomCopy.toolCallCount(group.tools.count)) · \(group.verbs.joined(separator: "、"))",
+                icon: "square.stack", detail: group.combinedDurationMs.map { "累计 \(formatDuration($0))" },
+                expanded: expanded,
+            ) {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { expanded.toggle() }
+            }
+            .accessibilityHint(expanded ? "收起工具详情" : "展开工具详情")
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(group.tools.indices, id: \.self) { index in
+                        if index != group.tools.startIndex {
+                            Hairline(axis: .horizontal).padding(.horizontal, 12)
+                        }
+                        let tool = group.tools[index]
+                        ToolBlock(model: tool, artifactLoader: artifactLoader, grouped: true)
+                            .id(ToolRevealRequest.scrollId(callId: tool.callId ?? "\(group.id)-\(index)", rowId: rowId))
                     }
                 }
-                .foregroundStyle(Theme.muted)
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("已完成 \(group.tools.count) 次只读工具调用：\(group.verbs.joined(separator: "、"))")
-            .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
-            .accessibilityHint(expanded ? "收起工具详情" : "展开工具详情")
-            if expanded {
-                ForEach(Array(group.tools.enumerated()), id: \.offset) { index, tool in
-                    ToolBlock(model: tool, artifactLoader: artifactLoader)
-                        .id(ToolRevealRequest.scrollId(callId: tool.callId ?? "\(group.id)-\(index)", rowId: rowId))
+                .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Theme.radiusLg).strokeBorder(Theme.lineSoft).allowsHitTesting(false)
                 }
             }
-        }
-        .overlay(alignment: .top) {
-            Rectangle().fill(Theme.lineSoft).frame(height: 1)
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(Theme.lineSoft).frame(height: 1)
         }
         .onChange(of: toolRevealRequest, initial: true) { _, request in
             // Reveal on mount as well as on navigation. A different or cleared
@@ -482,74 +488,84 @@ struct ToolGroupView: View {
     }
 }
 
-// MARK: - Tool block (.block-tool)
+// MARK: - Tool calls
 
-/// Quiet tool boundary, header row (kind icon · verb ·
-/// target · status · duration), error line, collapsible output preview,
-/// and an optional diff. Pure layout — the render model arrives fully
-/// derived (ToolRenderModel, built by TranscriptModel or the live
-/// draft path), so a tool card looks identical during the turn and
-/// after it, and body evaluation never recomputes the diff.
+/// Summary on top, detailed output and changes on demand. Pending approvals
+/// and failures remain visible even when the surrounding process is folded.
 struct ToolBlock: View {
     let model: ToolRenderModel
     /// Authenticated loader for result artifacts, including command attachments.
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
     var approvalActions: ToolApprovalActions?
+    var toolRevealRequest: ToolRevealRequest?
+    var grouped = false
 
     @State private var targetExpanded = false
     @State private var outputExpanded = false
     @State private var reviewExpanded = false
-    @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 8) {
             header
             approvalDetails
 
             if let error = model.errorMessage, !error.isEmpty {
-                Text(error)
-                    .font(.system(size: Theme.textSm))
-                    .foregroundStyle(Theme.errorText)
-                    .textSelection(.enabled)
-                    .padding(.top, 8)
+                errorPreview(error)
             }
-
             if let output = model.output, !output.isEmpty {
                 outputDisclosure(output)
-                    .padding(.top, 8)
             }
-
-            // Result media (WebUI ToolBlock): inline base64 images
-            // first; the artifact path is used only when there are no
-            // inline images. An artifact is not necessarily an image
-            // (run_cmd's stdout artifact is text) — the block dispatches
-            // by media type.
             ForEach(model.images.indices, id: \.self) { index in
                 InlineImageView(
                     mediaType: model.images[index].mediaType,
                     data: model.images[index].data,
                     maxDim: 360,
                 )
-                .padding(.top, 8)
             }
             if let artifactLoader {
                 ForEach(model.artifacts, id: \.id) { artifact in
                     ArtifactBlockView(artifact: artifact, loader: artifactLoader)
-                        .padding(.top, 8)
                 }
             }
-
             if let diff = model.diff, !diff.isEmpty {
-                DiffView(diff: diff)
-                    .padding(.top, 8)
+                DiffView(diff: diff, target: model.target, revealRequest: toolRevealRequest)
             }
         }
-        .padding(.horizontal, 2)
-        .padding(.vertical, 10)
-        .overlay(alignment: .top) {
-            Rectangle().fill(Theme.lineSoft).frame(height: 1)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(grouped ? .clear : Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+        .overlay {
+            if !grouped {
+                RoundedRectangle(cornerRadius: Theme.radiusLg).strokeBorder(border).allowsHitTesting(false)
+            }
         }
+    }
+
+    private var border: Color {
+        if !model.approvals.pending.isEmpty {
+            return Theme.warningText.opacity(0.35)
+        }
+        if model.displayStatus == .failed {
+            return Theme.errorText.opacity(0.28)
+        }
+        return Theme.lineSoft
+    }
+
+    private func errorPreview(_ error: String) -> some View {
+        let content = Text(error)
+            .font(.system(size: Theme.textSm))
+            .foregroundStyle(Theme.errorText)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        return ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView { content }
+        }
+        .frame(maxHeight: 110)
+        .padding(8)
+        .background(Theme.errorText.opacity(0.07), in: .rect(cornerRadius: Theme.radiusSm))
     }
 
     @ViewBuilder private var approvalDetails: some View {
@@ -561,7 +577,6 @@ struct ToolBlock: View {
                 ) { decision in
                     approvalActions.resolve(request, decision)
                 }
-                .padding(.top, 8)
                 .modifier(TranscriptScrollTarget(target: .approval(request.scrollId)))
             }
             .onAppear { reviewExpanded = true }
@@ -589,34 +604,43 @@ struct ToolBlock: View {
                 }
             }
             .font(.system(size: Theme.textSm))
-            .padding(.top, 8)
         }
     }
 
-    // MARK: Header (.tool-head)
-
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Image(systemName: ToolMeta.icon(for: model.name))
-                .font(.system(size: Theme.textSm))
-                .foregroundStyle(Theme.muted)
-                .help(model.name)
+                .font(.system(size: Theme.textXs, weight: .medium))
+                .foregroundStyle(Theme.hint)
+                .frame(width: 24, height: 24)
+                .background(Theme.bg2, in: .rect(cornerRadius: Theme.radiusSm))
+                .accessibilityHidden(true)
 
             Text(ToolMeta.verb(for: model.name))
                 .font(.system(size: Theme.textSm, weight: .medium))
                 .foregroundStyle(Theme.fg)
-                .fixedSize()
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 145, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
                 .help(model.name)
 
             if let target = model.target, !target.isEmpty {
-                Text(target)
-                    .font(Theme.monoSm)
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(targetExpanded ? nil : 1)
-                    .truncationMode(.tail)
-                    .onTapGesture { targetExpanded.toggle() }
-                    .help(target)
+                Button { targetExpanded.toggle() } label: {
+                    Text(target)
+                        .font(Theme.monoXs)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(targetExpanded ? nil : 1)
+                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(target)
+                .accessibilityHint(targetExpanded ? "收起完整参数" : "显示完整参数")
             }
+
+            Spacer(minLength: 0)
 
             if model.approvals.pending.isEmpty || approvalActions == nil {
                 statusView.fixedSize()
@@ -625,9 +649,6 @@ struct ToolBlock: View {
                     .foregroundStyle(Theme.warningText)
                     .fixedSize()
             }
-
-            Spacer(minLength: 4)
-
             if let durationMs = model.durationMs {
                 Text(formatDuration(durationMs))
                     .font(Theme.monoXs)
@@ -635,7 +656,7 @@ struct ToolBlock: View {
                     .fixedSize()
             }
         }
-        .font(.system(size: Theme.textSm))
+        .font(.system(size: Theme.textXs))
     }
 
     /// Success is icon-only (the common case — repeated "Succeeded"
@@ -701,57 +722,38 @@ struct ToolBlock: View {
                 .buttonStyle(.plain)
                 .accessibilityValue(outputExpanded ? LoomCopy.expanded : LoomCopy.collapsed)
 
-                Button(action: copyOutput) {
-                    Text(copied ? LoomCopy.copied : (model.commandOutputFormatted ? "复制预览" : LoomCopy.copy))
-                        .font(.system(size: Theme.textXs))
-                        .foregroundStyle(copied ? Theme.successText : Theme.muted)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 1)
-                        .contentShape(Rectangle())
-                        .overlay(
-                            RoundedRectangle(cornerRadius: Theme.radiusSm)
-                                .strokeBorder(copied ? Theme.successText : Theme.bg2, lineWidth: 1),
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(model.commandOutputFormatted ? "复制命令输出预览；完整输出可在附件中复制" : "复制完整输出")
+                TranscriptCopyButton(
+                    text: model.fullOutput ?? output,
+                    title: model.commandOutputFormatted ? "复制预览" : "复制输出",
+                    tooltip: model.commandOutputFormatted && !model.outputAttachments.isEmpty
+                        ? "复制命令输出预览；完整输出可在附件中复制" : nil,
+                )
             }
 
             if outputExpanded {
                 let outputText = Text(output)
                     .font(Theme.monoSm)
-                    .lineSpacing(4.5) // ≈ the WebUI's 1.55 line-height (.tool-preview)
+                    .lineSpacing(4.5)
                     .foregroundStyle(Theme.fg)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                 ViewThatFits(in: .vertical) {
-                    outputText
-                    ScrollView {
-                        outputText
-                    }
+                    outputText.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { outputText }
                 }
                 .frame(maxHeight: 200)
-                .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
+                .background(Theme.bg0, in: .rect(cornerRadius: Theme.radiusMd))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Theme.radiusMd).strokeBorder(Theme.lineSoft).allowsHitTesting(false)
+                }
                 if let artifactLoader {
                     ForEach(model.outputAttachments, id: \.name) { entry in
                         RunCmdAttachmentView(name: entry.name, artifact: entry.artifact, loader: artifactLoader)
                     }
                 }
             }
-        }
-    }
-
-    /// Copy always uses the FULL output (WebUI getFullText), not the
-    /// bounded display excerpt.
-    private func copyOutput() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(model.fullOutput ?? "", forType: .string)
-        copied = true
-        Task {
-            try? await Task.sleep(for: .seconds(1.5))
-            copied = false
         }
     }
 }
@@ -1111,7 +1113,7 @@ extension Notification.Name {
 /// the whole window — backdrop click, the × button, or Esc all close
 /// it. The image fits ~86% of the WINDOW (scaled down when larger,
 /// scaled up for small bitmaps, capped at 2.5x to avoid mush); pinch /
-/// ctrl-scroll zooms to 4x, and dragging pans while zoomed. Sizing is
+/// double-click zooms to 2×, and dragging pans while zoomed. Sizing is
 /// relative to the lightbox container, never the screen — the earlier
 /// screen-based fit let the image flood a small window.
 struct ImageLightboxView: View {
@@ -1135,10 +1137,7 @@ struct ImageLightboxView: View {
                 2.5,
             )
             ZStack(alignment: .topTrailing) {
-                // Backdrop: a click anywhere off the chrome closes (the
-                // WebUI's overlay.onclick), and it swallows every hit so
-                // the transcript below is inert while zoomed. Black at
-                // 72%, same as the WebUI's .lightbox.
+                // Click outside the image and controls to dismiss the preview.
                 Color.black.opacity(0.72)
                     .contentShape(Rectangle())
                     .onTapGesture { close() }
@@ -1156,7 +1155,6 @@ struct ImageLightboxView: View {
                     .scaleEffect(zoom)
                     .offset(pan)
                     .shadow(color: .black.opacity(0.5), radius: 24)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .gesture(
                         MagnifyGesture()
@@ -1203,11 +1201,7 @@ struct ImageLightboxView: View {
                             }
                         }
                     }
-                    .onTapGesture(count: 1) {
-                        if zoom <= 1 {
-                            close()
-                        }
-                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 HStack(spacing: 8) {
                     Button(action: copy) {
@@ -1300,136 +1294,176 @@ struct InlineImageView: View {
     }
 }
 
-// MARK: - Diff (.diff — tinted add/del rows with a sign gutter)
+// MARK: - Diff previews
 
-/// Unified diff rendering (WebUI DiffView): diffs longer than
-/// DIFF_COLLAPSE_LINES collapse into a disclosure whose head carries
-/// the file and the `N lines · +adds −dels` stat; short diffs render
-/// flat under the same .d-head strip. The parsed model is memoized by
-/// diff text — this view sits inside every tool card and its body is
-/// re-evaluated on every transcript frame.
+/// Tools show a compact file summary first. Opening it shows short diffs
+/// inline and keeps large diffs in a bounded, scrollable viewport.
 struct DiffView: View {
     let diff: String
+    var target: String?
+    var revealRequest: ToolRevealRequest?
 
-    /// WebUI DIFF_COLLAPSE_LINES (diff.ts).
-    private static let collapseLines = 30
-
+    private static let inlineLineLimit = 16
     @State private var expanded = false
+    @State private var hovered = false
+    @FocusState private var focused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var parsed: ParsedDiff {
-        DiffParseCache.parse(diff)
+    var body: some View {
+        let parsed = DiffParseCache.parse(diff)
+        VStack(alignment: .leading, spacing: 0) {
+            diffHeader(parsed)
+            if expanded, !parsed.lines.isEmpty {
+                Hairline(axis: .horizontal)
+                bodyLines(parsed.lines)
+            }
+        }
+        .background(Theme.bg0, in: .rect(cornerRadius: Theme.radiusMd))
+        .clipShape(.rect(cornerRadius: Theme.radiusMd))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusMd)
+                .strokeBorder(focused ? Theme.primaryText : Theme.lineSoft)
+                .allowsHitTesting(false)
+        }
+        .onChange(of: revealRequest, initial: true) { _, request in
+            if request != nil {
+                expanded = true
+            }
+        }
     }
+
+    private func diffHeader(_ parsed: ParsedDiff) -> some View {
+        let path = parsed.file.isEmpty || parsed.file == "/dev/null" ? (target ?? "") : parsed.file
+        let filename = path.isEmpty ? "文件差异" : path
+        return Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { expanded.toggle() }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.text")
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
+                Text(filename)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                DiffChangeCounts(added: parsed.adds, removed: parsed.dels)
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
+            }
+            .font(Theme.monoXs)
+            .foregroundStyle(Theme.fg)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 30)
+            .background(hovered || focused ? Theme.bg2 : Theme.bg1)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .disabled(parsed.lines.isEmpty)
+        .help(filename)
+        .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
+    }
+
+    private func bodyLines(_ lines: [ParsedDiff.Line]) -> some View {
+        let scrollsVertically = lines.count > Self.inlineLineLimit
+        return DiffLines(lines: lines[...], scrollsVertically: scrollsVertically)
+            .frame(height: scrollsVertically ? 280 : nil)
+    }
+}
+
+/// Inline previews only scroll horizontally; long diffs reuse the same rows in a lazy viewport.
+struct DiffLines: View {
+    let lines: ArraySlice<ParsedDiff.Line>
+    var scrollsVertically = false
+    @State private var viewportWidth: CGFloat = 0
 
     var body: some View {
-        let parsed = parsed
-        VStack(alignment: .leading, spacing: 0) {
-            if parsed.lines.count > Self.collapseLines {
-                Button {
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { expanded.toggle() }
-                } label: {
-                    head(parsed, collapsible: true)
-                }
-                .buttonStyle(.plain)
-                if expanded {
-                    bodyLines(parsed)
+        Group {
+            if scrollsVertically {
+                ScrollView([.horizontal, .vertical]) {
+                    LazyVStack(alignment: .leading, spacing: 0) { rows }
+                        .padding(.vertical, 4)
                 }
             } else {
-                head(parsed, collapsible: false)
-                bodyLines(parsed)
-            }
-        }
-        .background(Theme.bg1)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.radiusSm))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusSm)
-                .strokeBorder(Theme.bg3, lineWidth: 1),
-        )
-    }
-
-    /// .d-head: bg2 strip; the collapsible variant adds the disclosure
-    /// chevron and the trailing line/+/− stat.
-    private func head(_ parsed: ParsedDiff, collapsible: Bool) -> some View {
-        HStack(spacing: 8) {
-            if collapsible {
-                Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9))
-            }
-            Text(parsed.file.isEmpty ? "文件差异" : parsed.file)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            if collapsible {
-                Spacer(minLength: 8)
-                Text("\(parsed.lines.count) 行 · +\(parsed.adds) −\(parsed.dels)")
-                    .fixedSize()
-            }
-        }
-        .font(Theme.monoSm)
-        .foregroundStyle(Theme.muted)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.bg2)
-        .contentShape(Rectangle())
-    }
-
-    @ViewBuilder
-    private func bodyLines(_ parsed: ParsedDiff) -> some View {
-        if parsed.lines.count > Self.collapseLines {
-            ScrollView(.vertical) {
-                HScrollFade(color: Theme.bg1) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(parsed.lines.indices, id: \.self) { index in
-                            DiffLineView(line: parsed.lines[index])
-                        }
-                    }
-                    .padding(.vertical, 6)
+                HScrollFade(color: Theme.bg0) {
+                    VStack(alignment: .leading, spacing: 0) { rows }
+                        .padding(.vertical, 4)
                 }
             }
-            .frame(maxHeight: 400)
-            .textSelection(.enabled)
-        } else {
-            HScrollFade(color: Theme.bg1) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(parsed.lines.indices, id: \.self) { index in
-                        DiffLineView(line: parsed.lines[index])
-                    }
-                }
-                .padding(.vertical, 6)
-            }
-            .textSelection(.enabled)
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
+        .textSelection(.enabled)
+    }
+
+    private var rows: some View {
+        ForEach(lines.indices, id: \.self) { index in
+            DiffLineView(line: lines[index], minWidth: viewportWidth)
         }
     }
 }
 
-/// One rendered diff line (hunk header, or sign gutter + content).
-/// File-scope so the workspace explorer's diff detail renders the same
-/// row as the transcript's DiffView without duplicating the styling.
-struct DiffLineView: View {
+struct DiffChangeCounts: View {
+    let added: Int
+    let removed: Int
+
+    var body: some View {
+        if added > 0 || removed > 0 {
+            HStack(spacing: 6) {
+                if added > 0 {
+                    Text("+\(added)")
+                        .foregroundStyle(Theme.successText)
+                        .accessibilityLabel("新增 \(added) 行")
+                }
+                if removed > 0 {
+                    Text("−\(removed)")
+                        .foregroundStyle(Theme.errorText)
+                        .accessibilityLabel("删除 \(removed) 行")
+                }
+            }
+            .font(Theme.monoXs)
+            .fixedSize()
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+/// Shared by tool output, turn review and the workspace inspector. Color
+/// emphasizes the sign and its background; code remains in the reading color.
+private struct DiffLineView: View {
     let line: ParsedDiff.Line
+    let minWidth: CGFloat
 
     var body: some View {
         Group {
-            if line.kind == .hunk {
+            switch line.kind {
+            case .hunk:
                 Text(line.text)
-                    .foregroundStyle(Theme.purple)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.bg1)
-            } else {
+                    .foregroundStyle(Theme.purpleText)
+                    .padding(.horizontal, 10)
+            case .omitted:
+                Text("⋯")
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityLabel("省略的上下文")
+            default:
                 HStack(spacing: 0) {
                     Text(line.sign)
-                        .frame(width: 28, alignment: .center)
+                        .frame(width: 24)
                         .foregroundStyle(signColor)
                     Text(line.text.isEmpty ? " " : line.text)
-                        .foregroundStyle(textColor)
-                    Spacer(minLength: 12)
+                        .foregroundStyle(Theme.fg)
                 }
-                .background(background)
+                .padding(.trailing, 12)
             }
         }
         .font(Theme.monoSm)
-        .lineSpacing(4.5) // ≈ the WebUI's 1.55 line-height (.diff)
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.vertical, line.kind == .hunk ? 3 : 2)
+        .frame(minWidth: minWidth, maxWidth: .infinity, alignment: line.kind == .omitted ? .center : .leading)
+        .background(background)
     }
 
     private var signColor: Color {
@@ -1440,16 +1474,12 @@ struct DiffLineView: View {
         }
     }
 
-    private var textColor: Color {
-        line.kind == .hunk ? Theme.purple : Theme.fg
-    }
-
     private var background: Color {
         switch line.kind {
-        case .add: Theme.successText.opacity(0.12)
-        case .del: Theme.errorText.opacity(0.12)
+        case .add: Theme.successText.opacity(0.09)
+        case .del: Theme.errorText.opacity(0.09)
         case .hunk: Theme.bg1
-        case .ctx: .clear
+        default: .clear
         }
     }
 }
@@ -1461,11 +1491,12 @@ struct DraftView: View {
     let showsProcess: Bool
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
     var approvalActions: ToolApprovalActions?
+    var toolRevealRequest: ToolRevealRequest?
 
     var body: some View {
         let segments = draft.visibleSegments(showingProcess: showsProcess)
         if !segments.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 ForEach(segments) { segment in
                     switch segment {
                     case let .reasoning(reasoning):
@@ -1478,8 +1509,11 @@ struct DraftView: View {
                     case let .tool(tool):
                         if let model = draft.toolModels[tool.id] {
                             if showsProcess || model.requiresFullToolBlock {
-                                ToolBlock(model: model, artifactLoader: artifactLoader, approvalActions: approvalActions)
-                                    .id(ToolRevealRequest.scrollId(callId: tool.id))
+                                ToolBlock(
+                                    model: model, artifactLoader: artifactLoader, approvalActions: approvalActions,
+                                    toolRevealRequest: toolRevealRequest?.callId == tool.id ? toolRevealRequest : nil,
+                                )
+                                .id(ToolRevealRequest.scrollId(callId: tool.id))
                             } else {
                                 ToolDeliveryMedia(tool: model, artifactLoader: artifactLoader)
                             }
@@ -1598,12 +1632,12 @@ struct TurnSummaryView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.fg.opacity(0.12), lineWidth: 1)
-                .allowsHitTesting(false),
-        )
+        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusLg)
+                .strokeBorder(Theme.lineSoft)
+                .allowsHitTesting(false)
+        }
         .task(id: open) {
             if open, !statsReady {
                 await loadStats()
@@ -1620,24 +1654,15 @@ struct TurnSummaryView: View {
             }
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: open ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: Theme.textSm, weight: .medium))
                     .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
                 Text("本轮改动 \(changes.count) 个文件")
                     .font(.system(size: Theme.textMd, weight: .semibold))
                     .foregroundStyle(Theme.fg)
                 if let totals {
-                    // A zero count hides: red/green 0 reads as noise,
-                    // not as information.
-                    HStack(spacing: 6) {
-                        if totals.added > 0 {
-                            Text("+\(totals.added)").foregroundStyle(Theme.successText)
-                        }
-                        if totals.removed > 0 {
-                            Text("−\(totals.removed)").foregroundStyle(Theme.errorText)
-                        }
-                    }
-                    .font(Theme.monoSm)
+                    DiffChangeCounts(added: totals.added, removed: totals.removed)
                 }
                 if summary.cancelled == true {
                     tag("已取消", icon: "nosign", tint: Theme.muted, border: Theme.fg.opacity(0.18))
@@ -1647,6 +1672,10 @@ struct TurnSummaryView: View {
                         tint: Theme.warning, border: Theme.warning.opacity(0.40))
                 }
                 Spacer(minLength: 0)
+                Image(systemName: open ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
             }
             .contentShape(Rectangle())
         }
@@ -1915,15 +1944,16 @@ private struct TurnSummaryFileRow: View {
             )
     }
 
-    /// .tsm-names: base name (fg, never truncates) + directory tail
-    /// (muted, ellipsis) sharing one baseline.
+    /// Prioritize the base name over the directory, but keep long names within the row.
     private var names: some View {
         let (base, dir) = Self.splitPath(change.path)
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(base)
                 .font(Theme.monoSm)
                 .foregroundStyle(Theme.fg)
-                .fixedSize()
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .layoutPriority(1)
             if !dir.isEmpty {
                 Text(dir)
                     .font(Theme.monoSm)
@@ -1945,20 +1975,12 @@ private struct TurnSummaryFileRow: View {
             if edits > 1 {
                 Text("\(edits) 次修改")
             }
-            if let stat, (stat.notComparable ?? "").isEmpty, stat.added > 0 || stat.removed > 0 {
-                // Zero halves hide (same "no noise" rule as the head).
-                if stat.added > 0 {
-                    Text("+\(stat.added)")
-                        .foregroundStyle(Theme.successText)
-                }
-                if stat.removed > 0 {
-                    Text("−\(stat.removed)")
-                        .foregroundStyle(Theme.errorText)
-                }
+            if let stat, (stat.notComparable ?? "").isEmpty {
+                DiffChangeCounts(added: stat.added, removed: stat.removed)
             }
             if expandable {
                 Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 9, weight: .semibold))
             }
         }
         .font(Theme.monoXs)
@@ -1979,7 +2001,7 @@ private struct TurnSummaryFileRow: View {
                 if stat?.diffTruncated == true {
                     note("差异已截断，统计仅覆盖文件开头部分")
                 }
-                TurnSummaryInlineDiff(path: change.path, diffText: diff)
+                TurnSummaryInlineDiff(diffText: diff)
                     .modifier(ObserveTurnChangeLayout(region: .preview(change.path)))
             }
         } else if stat != nil {
@@ -2011,99 +2033,30 @@ private struct TurnSummaryFileRow: View {
 
 // MARK: - Turn summary inline diff (.tsm-diff)
 
-/// blocks.tsx InlineDiff: the review diff rendered WITHOUT DiffView's
-/// frame — a shared bg0 box, lines COLORED BY KIND (whole-line
-/// red/green, unlike the tool card's tinted-background-only style).
-/// Overlong diffs cap at 80 lines with a fold note.
+/// Review previews stay in the conversation's scroll flow. Cap the number of
+/// rendered lines so one large file does not dominate the expanded review.
 private struct TurnSummaryInlineDiff: View {
-    let path: String
     let diffText: String
-
-    /// INLINE_DIFF_MAX_LINES (blocks.tsx).
     private static let maxLines = 80
 
-    /// parseDiff wants the +++ header for the file label; the review
-    /// endpoint emits bare hunks, so the caller re-attaches one.
-    private var parsed: ParsedDiff {
-        DiffParseCache.parse("+++ b/\(path)\n" + diffText)
-    }
-
     var body: some View {
-        let lines = parsed.lines
-        let shown = lines.count > Self.maxLines ? Array(lines.prefix(Self.maxLines)) : lines
-        HScrollFade(color: Theme.bg0) {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(shown.enumerated()), id: \.offset) { _, line in
-                    row(line)
-                }
-                if lines.count > shown.count {
-                    Text("另有 \(lines.count - shown.count) 行未显示")
-                        .foregroundStyle(Theme.muted)
-                        .font(.system(size: Theme.textXs))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+        let lines = DiffParseCache.parse(diffText).lines
+        let shown = lines.prefix(Self.maxLines)
+        VStack(alignment: .leading, spacing: 0) {
+            DiffLines(lines: shown)
+            if lines.count > shown.count {
+                Hairline(axis: .horizontal)
+                Text("另有 \(lines.count - shown.count) 行未显示")
+                    .foregroundStyle(Theme.muted)
+                    .font(.system(size: Theme.textXs))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
             }
         }
-        .font(Theme.monoSm)
-        .lineSpacing(4.5) // .tsm-diff line-height 1.55 at 13px
-        .textSelection(.enabled)
         .background(Theme.bg0)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.radiusMd))
-    }
-
-    @ViewBuilder
-    private func row(_ line: ParsedDiff.Line) -> some View {
-        // Unified-hunk header: a full-width strip, no sign column.
-        if line.kind == .hunk {
-            Text(line.text)
-                .foregroundStyle(Theme.purple)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } else if line.kind == .ctx, line.text == "..." {
-            // Compact-format region separator: a subtle ellipsis row.
-            Text("⋯")
-                .foregroundStyle(Theme.muted)
-                .frame(maxWidth: .infinity)
-        } else {
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                Text(line.sign)
-                    .frame(width: 28)
-                    .foregroundStyle(signColor(for: line.kind))
-                Text(line.text)
-            }
-            .padding(.trailing, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .foregroundStyle(textColor(for: line.kind))
-            .background(backgroundColor(for: line.kind))
-        }
-    }
-
-    /// Whole-line coloring (.tsm-dline.d-add/.d-del): text AND a 12%
-    /// tint; context lines stay fg with a muted sign.
-    private func textColor(for kind: ParsedDiff.Kind) -> Color {
-        switch kind {
-        case .add: Theme.successText
-        case .del: Theme.errorText
-        default: Theme.fg
-        }
-    }
-
-    private func signColor(for kind: ParsedDiff.Kind) -> Color {
-        switch kind {
-        case .add: Theme.successText
-        case .del: Theme.errorText
-        default: Theme.muted
-        }
-    }
-
-    private func backgroundColor(for kind: ParsedDiff.Kind) -> Color {
-        switch kind {
-        case .add: Theme.successText.opacity(0.12)
-        case .del: Theme.errorText.opacity(0.12)
-        default: .clear
+        .clipShape(.rect(cornerRadius: Theme.radiusMd))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusMd).strokeBorder(Theme.lineSoft).allowsHitTesting(false)
         }
     }
 }

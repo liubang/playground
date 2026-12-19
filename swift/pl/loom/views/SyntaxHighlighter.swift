@@ -22,9 +22,8 @@ import SwiftUI
 /// JavaScriptCore context. hljs emits a tiny, fixed HTML dialect —
 /// only `<span class="hljs-*">` wraps plus five escaped entities — so
 /// the HTML → attributed-string conversion is a small stack parser
-/// rather than the full (and slow) AppKit HTML importer. Token colors
-/// map one-to-one onto the WebUI's code.css classes, so a fenced
-/// block renders identically on both clients.
+/// rather than the full (and slow) AppKit HTML importer. The token classes
+/// share the desktop palette with SwiftUI and the AppKit editor.
 @MainActor
 enum SyntaxHighlighter {
     private static let bridge = HighlightBridge()

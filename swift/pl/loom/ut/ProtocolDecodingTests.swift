@@ -493,6 +493,55 @@ final class ProtocolDecodingTests: XCTestCase {
     }
 
     @MainActor
+    func testStarterPromptFillsOnlyAnEmptyWritableComposerWithoutSending() async throws {
+        let protocolMock = PromptURLProtocol.self
+        protocolMock.requests = []
+        var delegated = false
+        protocolMock.reply = { _ in
+            (200, Data("""
+            {"state":"idle","session_id":"s","model_name":"test","turn_count":0,"event_seq":1,"delegated":\(delegated)}
+            """.utf8))
+        }
+        defer { protocolMock.reply = nil; protocolMock.requests = [] }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [protocolMock]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let store = try SessionStore(sessionId: "s", api: APIClient(
+            baseURL: XCTUnwrap(URL(string: "http://localhost")), token: "", session: session,
+        ))
+        let initialFocus = store.composerFocusRequest
+        store.applyStarterPrompt("not loaded")
+        XCTAssertTrue(store.composerDraft.isEmpty)
+        XCTAssertEqual(store.composerFocusRequest, initialFocus)
+
+        await store.refresh()
+        XCTAssertTrue(store.isEmptyConversation)
+        XCTAssertTrue(store.canApplyStarterPrompt)
+        store.applyStarterPrompt(" \n")
+        XCTAssertTrue(store.composerDraft.isEmpty)
+        XCTAssertEqual(store.composerFocusRequest, initialFocus)
+        store.applyStarterPrompt("了解这个工作区")
+        XCTAssertEqual(store.composerDraft, "了解这个工作区")
+        XCTAssertNotEqual(store.composerFocusRequest, initialFocus)
+        XCTAssertTrue(store.isEmptyConversation)
+        XCTAssertFalse(store.canApplyStarterPrompt)
+        let focused = store.composerFocusRequest
+        store.applyStarterPrompt("do not overwrite")
+        XCTAssertEqual(store.composerDraft, "了解这个工作区")
+        XCTAssertEqual(store.composerFocusRequest, focused)
+
+        delegated = true
+        store.composerDraft = ""
+        await store.refresh()
+        XCTAssertTrue(store.readOnly)
+        store.applyStarterPrompt("read only")
+        XCTAssertTrue(store.composerDraft.isEmpty)
+        XCTAssertEqual(store.composerFocusRequest, focused)
+        XCTAssertTrue(protocolMock.requests.isEmpty)
+    }
+
+    @MainActor
     func testPromptRetryReusesKeyAndPreservesDraft() async throws {
         let protocolMock = PromptURLProtocol.self
         protocolMock.requests = []
@@ -518,6 +567,7 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertTrue(store.canReuseAsEmptySession)
         let first = try XCTUnwrap(store.sendComposerDraft())
         XCTAssertFalse(store.canReuseAsEmptySession)
+        XCTAssertFalse(store.isEmptyConversation)
         XCTAssertNil(store.sendComposerDraft()) // in-flight submission is claimed synchronously
         store.composerDraft = "new draft"
         await first.value
@@ -533,6 +583,8 @@ final class ProtocolDecodingTests: XCTestCase {
                        protocolMock.requests[1].value(forHTTPHeaderField: "Idempotency-Key"))
         XCTAssertEqual(store.composerDraft, "")
         XCTAssertFalse(store.canReuseAsEmptySession) // even before a new snapshot or turn.started
+        XCTAssertFalse(store.isEmptyConversation)
+        XCTAssertFalse(store.canApplyStarterPrompt)
 
         // After an acknowledged retry, an identical message is a NEW intent.
         store.composerDraft = "hello"
@@ -568,6 +620,8 @@ final class ProtocolDecodingTests: XCTestCase {
         await store.sendComposerDraft()?.value
         XCTAssertEqual(store.composerDraft, "hello")
         XCTAssertTrue(store.canReuseAsEmptySession)
+        XCTAssertTrue(store.isEmptyConversation)
+        XCTAssertFalse(store.canApplyStarterPrompt)
         await store.sendComposerDraft()?.value
         XCTAssertEqual(protocolMock.requests.count, 2)
         XCTAssertNotEqual(protocolMock.requests[0].value(forHTTPHeaderField: "Idempotency-Key"),

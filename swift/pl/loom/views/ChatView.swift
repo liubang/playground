@@ -15,52 +15,36 @@
 import AppKit
 import SwiftUI
 
-/// Session header and reading column above the transcript, composer, and status bar.
+/// Session content below the shared window toolbar.
 ///
-/// Each pane is its own View reading only the SessionStore properties
-/// it needs: @Observable tracks access per property, so a streaming
-/// draft frame re-evaluates only the transcript; the header and status bar
-/// don't rebuild at token rate.
+/// Each pane reads only the SessionStore properties it needs, so a
+/// streaming draft frame doesn't rebuild the toolbar or status bar.
 struct ChatView: View {
     let store: SessionStore
-    var sessionTitle: String?
-    var workspaceName: String?
     var version: String = ""
     /// Model catalog for the composer picker (SessionListStore.models).
     var models: [MetaModels.ModelInfo] = []
     var gutter: CGFloat = Theme.conversationGutter
     var archived = false
+    var inspectorOverlaysContent = false
+    var reviewRequest = 0
     @Binding var viewMode: SessionViewMode
-    let onReviewRequests: () -> Void
-    @State private var reviewRequest = 0
     @State private var locateRequest: LocateRequest?
     @State private var traceTarget: TraceTarget?
-    @State private var lastExecutionMode: SessionViewMode = .trace
     @State private var openedExecution = false
     @State private var editorFocused = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            SessionHeaderView(
-                store: store, sessionTitle: sessionTitle, workspaceName: workspaceName,
-                archived: archived, viewMode: $viewMode, lastExecutionMode: lastExecutionMode,
-                onReviewRequests: {
-                    onReviewRequests()
-                    viewMode = .chat
-                    reviewRequest &+= 1
-                },
-            )
-            .conversationColumn(gutter: gutter)
-
-            sessionContent
-        }
-        .background(Theme.bg0)
-        .onChange(of: viewMode, initial: true) { _, mode in
-            if mode != .chat {
-                openedExecution = true
-                lastExecutionMode = mode
+        sessionContent
+            .disabled(inspectorOverlaysContent)
+            .allowsHitTesting(!inspectorOverlaysContent)
+            .accessibilityHidden(inspectorOverlaysContent)
+            .background(Theme.bg0)
+            .onChange(of: viewMode, initial: true) { _, mode in
+                if mode != .chat {
+                    openedExecution = true
+                }
             }
-        }
     }
 
     private var sessionContent: some View {
@@ -113,7 +97,10 @@ struct ChatView: View {
                 .allowsHitTesting(viewMode == .chat)
                 .accessibilityHidden(viewMode != .chat)
             }
-            StatusBarView(store: store, version: version, gutter: gutter)
+            StatusBarView(
+                store: store, version: version, gutter: gutter,
+                showsInputHints: viewMode == .chat && !archived && !store.readOnly,
+            )
         }
     }
 }
@@ -151,10 +138,10 @@ private struct SessionExecutionView: View {
                     SessionNavigationTab(title: "时间线", icon: "list.bullet.rectangle", active: mode == .trace) { mode = .trace }
                     SessionNavigationTab(title: "执行图", icon: "point.3.connected.trianglepath.dotted", active: mode == .maze) { mode = .maze }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.bg1)
+                .background(Theme.cardSurface)
                 Hairline(axis: .horizontal)
             }
             ZStack {
@@ -195,6 +182,7 @@ private struct SessionNavigationTab: View {
     let title: String
     var icon: String?
     let active: Bool
+    var compact = false
     let action: () -> Void
     @State private var hovered = false
     @FocusState private var focused: Bool
@@ -207,17 +195,18 @@ private struct SessionNavigationTab: View {
                 }
                 Text(title)
             }
-            .font(.system(size: Theme.textSm, weight: active ? .semibold : .medium))
-            .foregroundStyle(active ? Theme.primaryText : Theme.hint)
-            .padding(.horizontal, 9)
-            .frame(height: 26)
-            .background(active ? Theme.primary.opacity(0.13) : hovered ? Theme.bg2 : .clear,
+            .font(.system(size: compact ? Theme.textXs : Theme.textSm, weight: active ? .semibold : .medium))
+            .foregroundStyle(active ? Theme.heading : Theme.hint)
+            .padding(.horizontal, compact ? 7 : 9)
+            .frame(height: compact ? 22 : 26)
+            .background(active ? (compact ? Theme.selection : Theme.bg3) : hovered ? Theme.bg2 : .clear,
                         in: .rect(cornerRadius: Theme.radiusSm))
             .overlay {
                 RoundedRectangle(cornerRadius: Theme.radiusSm)
                     .strokeBorder(focused ? Theme.primaryText : .clear)
                     .allowsHitTesting(false)
             }
+            .frame(height: compact ? Theme.windowToolbarControlHeight : 26)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -242,9 +231,9 @@ private struct ActivityDock: View {
 
     var body: some View {
         if let activity = store.liveActivity {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 activityContent(activity)
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
                 if case let .executing(execution, _) = activity {
                     GhostButton(size: 11, minWidth: 24, minHeight: 26) {
                         locate(execution.callId)
@@ -254,16 +243,24 @@ private struct ActivityDock: View {
                     .help("定位正在运行的工具")
                     .accessibilityLabel("定位正在运行的工具")
                 }
-                Button(store.showsLiveProcess ? LoomCopy.collapseProcess : LoomCopy.revealProcess) {
-                    store.setLiveProcessVisible(!store.showsLiveProcess)
+                let expanded = store.showsLiveProcess
+                GhostButton(size: Theme.textXs, minHeight: 26) {
+                    store.setLiveProcessVisible(!expanded)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(LoomCopy.executionProcess)
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }
+                    .fixedSize()
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(Theme.primaryText)
-                .fixedSize()
+                .help(expanded ? LoomCopy.collapseProcess : LoomCopy.revealProcess)
+                .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
             }
             .font(.system(size: Theme.textSm))
-            .padding(.horizontal, 12)
-            .frame(height: 28)
+            .padding(.leading, 6)
+            .frame(minHeight: 28)
             .conversationColumn(gutter: gutter)
         }
     }
@@ -306,16 +303,19 @@ private struct ActivityDock: View {
                 let seconds = max(0, Int(context.date.timeIntervalSince(execution.startedAt)))
                 let detail = [execution.target, additional > 0 ? "另有 \(additional) 个工具运行中" : nil, "\(seconds) 秒"]
                     .compactMap(\.self).joined(separator: " · ")
-                status(execution.name, icon: ToolMeta.icon(for: execution.name), detail: detail)
+                status(ToolMeta.verb(for: execution.name), icon: ToolMeta.icon(for: execution.name), detail: detail)
+                    .help(detail.isEmpty ? execution.name : "\(execution.name) · \(detail)")
             }
         }
     }
 
     private func status(_ title: String, icon: String, detail: String? = nil, tint: Color = Theme.primaryText) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 7) {
             Image(systemName: icon)
+                .font(.system(size: Theme.textXs, weight: .medium))
                 .foregroundStyle(tint)
-                .frame(width: 14)
+                .frame(width: 22, height: 22)
+                .background(tint.opacity(0.10), in: .rect(cornerRadius: Theme.radiusSm))
                 .accessibilityHidden(true)
             Text(title)
                 .fontWeight(.medium)
@@ -334,9 +334,37 @@ private struct ActivityDock: View {
     }
 }
 
-// MARK: - Session header
+// MARK: - Session toolbar items
 
-private struct SessionHeaderView: View {
+struct WorkspaceInspectorButton: View {
+    let isOpen: Bool
+    let changeCount: Int
+    let action: () -> Void
+
+    private var title: String {
+        isOpen ? "隐藏工作区面板" : "显示工作区面板"
+    }
+
+    var body: some View {
+        GhostButton(size: Theme.windowToolbarIconSize, minHeight: Theme.windowToolbarControlHeight, action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "sidebar.right")
+                    .foregroundStyle(isOpen ? Theme.primaryText : Theme.hint)
+                if changeCount > 0 {
+                    Text(changeCount, format: .number)
+                        .font(.system(size: Theme.textXs, weight: .medium).monospacedDigit())
+                        .foregroundStyle(Theme.hint)
+                }
+            }
+            .fixedSize()
+        }
+        .help("\(title)（⌥⌘0）")
+        .accessibilityLabel(title)
+        .accessibilityValue(changeCount > 0 ? "\(changeCount) 个文件有变更" : "")
+    }
+}
+
+struct SessionToolbarItems: View {
     let store: SessionStore
     var sessionTitle: String?
     var workspaceName: String?
@@ -348,86 +376,68 @@ private struct SessionHeaderView: View {
     @State private var updatingShareLink = false
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
             titleCluster
-                .frame(maxWidth: .infinity, alignment: .leading)
-            navigation
-            if !archived, !store.readOnly, store.pendingRequestCount > 0 {
-                reviewButton
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .windowDragSurface()
+
+            HStack(spacing: 3) {
+                if !archived, !store.readOnly, store.pendingRequestCount > 0 {
+                    reviewButton
+                }
+                navigation
+                shareButton
+                sessionMenu
             }
-            shareButton
-            sessionMenu
-        }
-        .frame(height: Theme.sessionHeaderHeight)
-        .overlay(alignment: .bottom) {
-            Hairline(axis: .horizontal)
-                .opacity(0.65)
-                .allowsHitTesting(false)
+            .fixedSize()
         }
     }
 
     private var titleCluster: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(displayTitle)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(Theme.heading)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .accessibilityAddTraits(.isHeader)
-                .help(displayTitle)
-            ViewThatFits(in: .horizontal) {
-                sessionMetadata(compact: false)
-                sessionMetadata(compact: true)
-            }
-        }
-    }
-
-    private func sessionMetadata(compact: Bool) -> some View {
-        HStack(spacing: 7) {
-            Label(workspaceName ?? LoomCopy.defaultWorkspace, systemImage: "folder")
-                .font(.system(size: Theme.textXs))
-                .foregroundStyle(Theme.muted)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(workspaceName ?? LoomCopy.defaultWorkspace)
-            statusPills(compact: compact)
+        HStack(spacing: 4) {
+            WindowToolbarTitle(title: displayTitle, workspaceName: workspaceName ?? LoomCopy.defaultWorkspace)
+            statusIcons
         }
     }
 
     private var navigation: some View {
-        HStack(spacing: 2) {
-            SessionNavigationTab(title: "会话", active: viewMode == .chat) { viewMode = .chat }
-            SessionNavigationTab(title: "执行", active: viewMode != .chat) { viewMode = lastExecutionMode }
-                .help("查看时间线和执行图")
+        HStack(spacing: 0) {
+            SessionNavigationTab(title: "会话", active: viewMode == .chat, compact: true) { viewMode = .chat }
+            SessionNavigationTab(title: "执行", active: viewMode != .chat, compact: true) {
+                viewMode = lastExecutionMode
+            }
+            .help("查看时间线和执行图")
         }
-        .fixedSize()
     }
 
     private var reviewButton: some View {
-        Button(action: onReviewRequests) {
-            Label(store.pendingRequestCount > 1 ? "处理 \(store.pendingRequestCount) 项" : reviewTitle,
-                  systemImage: "exclamationmark.bubble")
-                .fixedSize()
+        GhostButton(
+            size: Theme.windowToolbarIconSize, hoverColor: Theme.warningText, hoverBackground: Theme.warning.opacity(0.10),
+            minHeight: Theme.windowToolbarControlHeight, action: onReviewRequests,
+        ) {
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.bubble")
+                Text(store.pendingRequestCount, format: .number).monospacedDigit()
+            }
+            .foregroundStyle(Theme.warningText)
+            .fixedSize()
         }
-        .buttonStyle(OutlineButtonStyle(color: Theme.warningText))
         .help(reviewTitle)
         .accessibilityLabel(reviewTitle)
     }
 
     private var shareButton: some View {
-        GhostButton(size: Theme.textSm, minHeight: 30, action: confirmShare) {
-            HStack(spacing: 5) {
-                Group {
-                    if updatingShareLink {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "square.and.arrow.up")
-                    }
+        GhostButton(size: Theme.windowToolbarIconSize, minHeight: Theme.windowToolbarControlHeight, action: confirmShare) {
+            Group {
+                if updatingShareLink {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "square.and.arrow.up")
                 }
-                .frame(width: 14, height: 14)
-                .accessibilityHidden(true)
             }
-            .fixedSize()
+            .frame(width: 14, height: 14)
+            .accessibilityHidden(true)
         }
         .disabled(updatingShareLink)
         .help(updatingShareLink ? "正在更新公开链接…" : "复制此会话的公开只读链接")
@@ -451,9 +461,10 @@ private struct SessionHeaderView: View {
                 .disabled(updatingShareLink)
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: Theme.windowToolbarIconSize, weight: .semibold))
                 .foregroundStyle(Theme.muted)
-                .frame(width: 26, height: 28)
+                .frame(width: 32, height: Theme.windowToolbarControlHeight)
+                .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -462,16 +473,15 @@ private struct SessionHeaderView: View {
         .accessibilityLabel("更多会话操作")
     }
 
-    private func statusPills(compact: Bool) -> some View {
-        HStack(spacing: 5) {
+    private var statusIcons: some View {
+        HStack(spacing: 2) {
             if store.readOnly {
-                StatusPill(color: Theme.warningText, text: "子代理 · 只读", symbol: "lock", compact: compact)
-                    .help(store.readOnlyTitle)
+                SessionToolbarStatus(tint: Theme.warningText, text: "子代理 · 只读", symbol: "lock", detail: store.readOnlyTitle)
             } else if archived {
-                StatusPill(color: Theme.warningText, text: "已归档 · 只读", symbol: "archivebox", compact: compact)
+                SessionToolbarStatus(tint: Theme.warningText, text: "已归档 · 只读", symbol: "archivebox")
             }
-            statePill(compact: compact)
-            connectionPill(compact: compact)
+            turnStatus
+            connectionStatus
         }
         .fixedSize()
     }
@@ -533,75 +543,58 @@ private struct SessionHeaderView: View {
         }
     }
 
-    /// Turn state, exceptional cases only (idle is the default and
-    /// stays quiet). Pulses while the turn is in flight.
-    @ViewBuilder private func statePill(compact: Bool) -> some View {
+    /// In chat the activity dock already explains in-progress states.
+    @ViewBuilder private var turnStatus: some View {
         switch store.state {
         case .running where viewMode != .chat && store.pendingRequestCount == 0:
-            StatusPill(color: Theme.successText, text: LoomCopy.running, symbol: "bolt", compact: compact, pulses: true)
+            SessionToolbarStatus(tint: Theme.successText, text: LoomCopy.running, symbol: "bolt")
         case .awaitingApproval where viewMode != .chat && store.pendingRequestCount == 0:
-            StatusPill(color: Theme.warningText, text: LoomCopy.awaitingApproval, symbol: "exclamationmark.bubble", compact: compact)
+            SessionToolbarStatus(tint: Theme.warningText, text: LoomCopy.awaitingApproval, symbol: "exclamationmark.bubble")
         case .cancelling where viewMode != .chat:
-            StatusPill(color: Theme.warningText, text: LoomCopy.stopping, symbol: "stop.circle", compact: compact, pulses: true)
+            SessionToolbarStatus(tint: Theme.warningText, text: LoomCopy.stopping, symbol: "stop.circle")
         case .closed where !archived:
-            StatusPill(color: Theme.muted, text: "已关闭", symbol: "checkmark", compact: compact)
+            SessionToolbarStatus(tint: Theme.muted, text: "已关闭", symbol: "checkmark")
         case .fatal:
-            StatusPill(color: Theme.errorText, text: "会话出错", symbol: "exclamationmark.circle", compact: compact)
+            SessionToolbarStatus(tint: Theme.errorText, text: "会话出错", symbol: "exclamationmark.circle")
         default:
             EmptyView()
         }
     }
 
-    /// Connection state, exceptional cases only (live is the default
-    /// and stays quiet — the WebUI's always-on "live" badge was
-    /// noise).
-    @ViewBuilder private func connectionPill(compact: Bool) -> some View {
+    @ViewBuilder private var connectionStatus: some View {
         switch store.connection {
         case .live:
             EmptyView()
         case .connecting:
-            StatusPill(color: Theme.muted, text: LoomCopy.connecting, symbol: "link", compact: compact)
+            SessionToolbarStatus(tint: Theme.muted, text: LoomCopy.connecting, symbol: "link")
         case let .offline(attempt):
-            StatusPill(color: Theme.warningText, text: "正在重新连接…", symbol: "wifi.exclamationmark", compact: compact)
-                .help("正在尝试第 \(attempt) 次重新连接")
+            SessionToolbarStatus(tint: Theme.warningText, text: "正在重新连接…", symbol: "wifi.exclamationmark",
+                                 detail: "正在尝试第 \(attempt) 次重新连接")
         case .drained:
-            StatusPill(color: Theme.errorText, text: "服务器已停止", symbol: "wifi.slash", compact: compact)
+            SessionToolbarStatus(tint: Theme.errorText, text: "服务器已停止", symbol: "wifi.slash")
         }
     }
 }
 
-/// Compact metadata keeps the meaning of each badge without crowding out the title.
-private struct StatusPill: View {
-    let color: Color
+/// Keep exceptional states visible without adding a metadata row.
+private struct SessionToolbarStatus: View {
+    let tint: Color
     let text: String
     let symbol: String
-    let compact: Bool
-    var pulses = false
+    var detail: String?
 
     var body: some View {
-        HStack(spacing: 4) {
-            if pulses, !compact {
-                PulsingDot(color: color, size: 6)
-            } else {
-                Image(systemName: symbol)
-                    .font(.system(size: 10, weight: .medium))
-            }
-            if !compact {
-                Text(text)
-            }
-        }
-        .font(.system(size: Theme.textXs, weight: .medium))
-        .foregroundStyle(color)
-        .padding(.horizontal, compact ? 5 : 7)
-        .frame(height: 18)
-        .background(color.opacity(0.12), in: Capsule())
-        .help(text)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text)
+        Image(systemName: symbol)
+            .font(.system(size: Theme.windowToolbarIconSize, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(width: 18, height: Theme.windowToolbarControlHeight)
+            .help(detail.flatMap { $0.isEmpty ? nil : "\(text)\n\($0)" } ?? text)
+            .accessibilityLabel(text)
+            .accessibilityHint(detail ?? "")
     }
 }
 
-// MARK: - Transcript (with the WebUI's edge scroll-fades)
+// MARK: - Transcript
 
 private struct TranscriptView: View {
     /// The same ID can move from the fallback tool to the draft or saved row.
@@ -667,6 +660,7 @@ private struct TranscriptView: View {
     @State private var approvalScroll: TranscriptScrollRequest?
     @State private var observesProcessInput = false
     @State private var toolRevealRequest: ToolRevealRequest?
+    @State private var draftRevealRequest: ToolRevealRequest?
     @State private var locateSequence: UInt64 = 0
     @State private var locateTask: Task<Void, Never>?
     @State private var scrollFrame: CGRect = .zero
@@ -831,10 +825,10 @@ private struct TranscriptView: View {
                     }
                 }
             }
-            // Follow the tail while streaming, but do not let content-size
-            // changes (such as a fallback approval at the tail) snap a reader
-            // out of history. The approval marker handles explicit jumps.
+            // Follow the tail while streaming, but start short conversations
+            // at the top. Explicit approval jumps still use their own marker.
             .defaultScrollAnchor(awayFromBottom ? nil : .bottom)
+            .modifier(TranscriptUnderflowAlignment())
             .onChange(of: isReading) { _, reading in
                 if !reading {
                     approvalScroll = nil
@@ -896,17 +890,9 @@ private struct TranscriptView: View {
                     backfilling = false
                 }
             }
-            .overlay {
-                if !store.hasLoaded, store.transcript.rows.isEmpty, store.lastError == nil {
-                    ProgressView("正在加载会话内容…")
-                } else if store.hasLoaded, store.turnCount == 0, store.transcript.rows.isEmpty,
-                          !store.isBusy, store.pendingRequestCount == 0, store.turnFeedback == nil
-                {
-                    emptyConversation
-                }
-            }
             .overlay(alignment: .top) { scrollFade(fromTop: true) }
             .overlay(alignment: .bottom) { scrollFade(fromTop: false) }
+            .overlay { transcriptPlaceholder }
             .overlay(alignment: .bottomTrailing) {
                 if awayFromBottom {
                     Button {
@@ -949,6 +935,7 @@ private struct TranscriptView: View {
                 locateTask?.cancel()
                 locateTask = nil
                 toolRevealRequest = nil
+                draftRevealRequest = nil
             }
             .onAppear {
                 observesProcessInput = true
@@ -960,6 +947,7 @@ private struct TranscriptView: View {
                 locateTask?.cancel()
                 locateTask = nil
                 toolRevealRequest = nil
+                draftRevealRequest = nil
             }
         }
     }
@@ -1044,6 +1032,7 @@ private struct TranscriptView: View {
             DraftView(
                 draft: draft, showsProcess: store.showsLiveProcess,
                 artifactLoader: { await store.artifactData($0) }, approvalActions: approvalActions,
+                toolRevealRequest: draftRevealRequest,
             )
         }
         if let approvalActions {
@@ -1053,24 +1042,38 @@ private struct TranscriptView: View {
         }
     }
 
-    private var emptyConversation: some View {
-        VStack(spacing: 9) {
-            Image(systemName: "bubble.left.and.bubble.right")
-                .font(.system(size: 24, weight: .medium))
-                .foregroundStyle(Theme.primaryText)
-                .accessibilityHidden(true)
-            Text(canInteract ? "想做些什么？" : "此会话暂无消息")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(Theme.fg)
-                .accessibilityAddTraits(.isHeader)
-            if canInteract {
-                Text("描述要完成的任务，或就此工作区提问。")
-                    .font(.system(size: Theme.textMd))
+    @ViewBuilder private var transcriptPlaceholder: some View {
+        if !store.hasLoaded, store.transcript.rows.isEmpty {
+            if let error = store.lastError {
+                VStack(spacing: 8) {
+                    Label("暂时无法载入会话", systemImage: "exclamationmark.circle")
+                        .font(.system(size: Theme.textMd, weight: .semibold))
+                    // Read-only sessions don't have a composer error card.
+                    if !canInteract {
+                        Text(error)
+                            .font(.system(size: Theme.textSm))
+                            .lineLimit(3)
+                            .textSelection(.enabled)
+                            .help(error)
+                    }
+                }
+                .foregroundStyle(Theme.warningText)
+                .multilineTextAlignment(.center)
+                .conversationColumn(gutter: gutter)
+            } else {
+                ProgressView("正在加载会话内容…")
+            }
+        } else if store.isEmptyConversation {
+            if canInteract, store.acceptsPrompt {
+                LoomWelcomeViewport(gutter: gutter) {
+                    ConversationWelcomeView(store: store)
+                }
+            } else {
+                Label("此会话暂无消息", systemImage: "bubble.left")
+                    .font(.system(size: Theme.textLg, weight: .medium))
                     .foregroundStyle(Theme.muted)
             }
         }
-        .multilineTextAlignment(.center)
-        .padding(gutter)
     }
 
     private var pendingCount: Int {
@@ -1180,19 +1183,18 @@ private struct TranscriptView: View {
         switch request {
         case let .trace(location):
             if let tool = location.callId, location.messageId == nil, store.draft?.tool(callId: tool) != nil {
-                store.setLiveProcessVisible(true)
-                scrollTo(ToolRevealRequest.scrollId(callId: tool), proxy: proxy)
+                revealDraftTool(tool, proxy: proxy)
                 return
             }
             (callId, runId, fallbackTurn) = (location.callId, location.runId, location.turn)
         case let .tool(run, tool):
             (callId, runId, fallbackTurn) = (tool, run, nil)
         case let .live(tool):
-            store.setLiveProcessVisible(true)
             if let tool, store.draft?.tool(callId: tool) != nil {
-                scrollTo(ToolRevealRequest.scrollId(callId: tool), proxy: proxy)
+                revealDraftTool(tool, proxy: proxy)
                 return
             }
+            store.setLiveProcessVisible(true)
             (callId, runId, fallbackTurn) = (tool, store.activeRunId, nil)
         }
 
@@ -1215,6 +1217,13 @@ private struct TranscriptView: View {
         } else if case .live = request {
             scrollTo(Self.bottomId, anchor: .bottom, proxy: proxy)
         }
+    }
+
+    private func revealDraftTool(_ callId: String, proxy: ScrollViewProxy) {
+        store.setLiveProcessVisible(true)
+        locateSequence &+= 1
+        draftRevealRequest = ToolRevealRequest(callId: callId, sequence: locateSequence, rowId: "")
+        scrollTo(ToolRevealRequest.scrollId(callId: callId), proxy: proxy)
     }
 
     private func materializeRow(_ rowId: String) {
@@ -1259,6 +1268,107 @@ private struct TranscriptView: View {
         )
         .frame(height: transcriptEdgeFadeHeight)
         .allowsHitTesting(false)
+    }
+}
+
+private struct TranscriptUnderflowAlignment: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.defaultScrollAnchor(.top, for: .alignment)
+        } else {
+            content
+        }
+    }
+}
+
+private struct ConversationWelcomeView: View {
+    let store: SessionStore
+    @ScaledMetric(relativeTo: .body) private var cardWidth: CGFloat = 142
+
+    var body: some View {
+        VStack(spacing: 19) {
+            LoomWelcomeHeading(
+                title: "今天想做什么？",
+                message: "描述一个任务，或用下方的建议起草第一条消息。",
+            )
+            VStack(spacing: 10) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { starterButtons(minWidth: cardWidth) }
+                    VStack(spacing: 6) { starterButtons(minWidth: 0) }
+                }
+                Text(store.composerDraft.isEmpty ? "建议只填入输入框，不会自动发送。" : "输入框已有草稿，可继续编辑。")
+                    .font(.system(size: Theme.textXs))
+                    .foregroundStyle(Theme.muted)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: 530)
+        }
+    }
+
+    private func starterButtons(minWidth: CGFloat) -> some View {
+        ForEach(ConversationStarter.all, id: \.title) { starter in
+            ConversationStarterButton(starter: starter, minWidth: minWidth) {
+                if let editor = NSApp.keyWindow?.firstResponder as? ComposerNSTextView, editor.hasMarkedText() {
+                    return
+                }
+                store.applyStarterPrompt(starter.prompt)
+            }
+            .disabled(!store.canApplyStarterPrompt)
+        }
+    }
+}
+
+private struct ConversationStarter {
+    let title: String
+    let icon: String
+    let prompt: String
+
+    static let all = [
+        Self(title: "了解代码库", icon: "book.closed", prompt: "请介绍这个代码库的目录结构、核心模块，以及从哪里开始阅读比较合适。"),
+        Self(title: "审查变更", icon: "checkmark.bubble", prompt: "请审查当前工作区的变更，优先指出可能的回归、遗漏的测试，以及对应的文件位置。先不要修改代码。"),
+        Self(title: "拟定方案", icon: "list.bullet.rectangle", prompt: "请为下面的任务拟定实现方案，说明改动范围、取舍和验证方式。先不要修改代码。\n\n我的任务："),
+    ]
+}
+
+private struct ConversationStarterButton: View {
+    let starter: ConversationStarter
+    let minWidth: CGFloat
+    let action: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        let emphasized = isEnabled && (hovered || focused)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: starter.icon)
+                    .foregroundStyle(isEnabled ? Theme.primaryText : Theme.muted)
+                    .accessibilityHidden(true)
+                Text(starter.title)
+                    .foregroundStyle(isEnabled ? Theme.fg : Theme.muted)
+                    .fixedSize()
+                Spacer(minLength: 0)
+                Image(systemName: "arrow.down.left")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(emphasized ? Theme.primaryText : Theme.muted)
+                    .accessibilityHidden(true)
+            }
+            .font(.system(size: Theme.textMd, weight: .medium))
+            .padding(.horizontal, 11)
+            .frame(minWidth: minWidth, maxWidth: .infinity, minHeight: 38)
+            .background(emphasized ? Theme.bg1 : Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusLg)
+                    .strokeBorder(focused && isEnabled ? Theme.primaryText : Theme.lineSoft)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .accessibilityHint("填入输入框，不会自动发送")
     }
 }
 
@@ -1413,25 +1523,14 @@ struct ProcessDisclosure: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
-            GhostButton(size: Theme.textSm, minWidth: 24, minHeight: 24, action: toggle) {
-                HStack(spacing: 6) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .accessibilityHidden(true)
-                    Text(LoomCopy.executionProcess).fontWeight(.medium)
-                    if let elapsed {
-                        Text("· \(elapsed)")
-                            .monospacedDigit()
-                            .foregroundStyle(Theme.muted)
-                    }
-                }
-                .lineLimit(1)
-            }
+        HStack(spacing: 8) {
+            TranscriptDisclosureButton(
+                title: LoomCopy.executionProcess, icon: "slider.horizontal.3", detail: elapsed,
+                expanded: expanded, toggle: toggle,
+            )
             .disabled(keepsOpenForApproval)
             .help(keepsOpenForApproval ? "等待审批，暂不能折叠" : (expanded ? LoomCopy.collapseProcess : LoomCopy.revealProcess))
             .accessibilityLabel(title)
-            .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
 
             if let issue = summary.firstIssue {
                 Button { onLocate(issue.id) } label: {
@@ -1785,6 +1884,7 @@ private struct StatusBarView: View {
     let store: SessionStore
     var version: String
     var gutter: CGFloat
+    var showsInputHints: Bool
     @State private var showingDetails = false
 
     private static let title = "状态详情"
@@ -1803,33 +1903,84 @@ private struct StatusBarView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            GhostButton(size: Theme.textXs, minHeight: 26) {
-                showingDetails.toggle()
-            } label: {
-                if let contextWarning {
-                    Label(contextWarning, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(Theme.warningText)
-                } else {
-                    Label(Self.title, systemImage: "info.circle")
+        HStack(spacing: 8) {
+            if showsInputHints, store.acceptsPrompt {
+                HStack(spacing: 9) {
+                    keyHint("↩", title: store.isBusy ? "加入队列" : "发送")
+                    keyHint("⇧↩", title: "换行")
                 }
+                .foregroundStyle(Theme.muted)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(store.isBusy ? "回车加入队列，Shift 加回车换行" : "回车发送，Shift 加回车换行")
             }
-            .help(Self.detailsHint)
-            .accessibilityLabel(contextWarning ?? Self.title)
-            .accessibilityHint(Self.detailsHint)
-            .popover(isPresented: $showingDetails, arrowEdge: .top) {
-                details
-            }
-
             // Only the empty space drags the window; it must not steal button clicks.
             Color.clear
                 .frame(height: 26)
                 .contentShape(Rectangle())
                 .windowDragSurface()
                 .accessibilityHidden(true)
+
+            if store.turnCount > 0 {
+                Text("第 \(store.turnCount) 轮")
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+            }
+            usageButton
         }
+        .font(.system(size: Theme.textXs))
+        .padding(.leading, 4)
         .conversationColumn(gutter: gutter)
         .padding(.bottom, 3)
+    }
+
+    private func keyHint(_ shortcut: String, title: String) -> some View {
+        HStack(spacing: 4) {
+            Text(shortcut)
+                .font(Theme.monoXs)
+                .padding(.horizontal, 4)
+                .background(Theme.bg1, in: .rect(cornerRadius: 3))
+            Text(title)
+        }
+        .fixedSize()
+    }
+
+    private var usageButton: some View {
+        GhostButton(size: Theme.textXs, minHeight: 26) {
+            showingDetails.toggle()
+        } label: {
+            if let fraction = store.occupancyFraction, let contextPercent {
+                let tint = contextWarning == nil ? Theme.muted : Theme.warningText
+                HStack(spacing: 5) {
+                    if contextWarning != nil {
+                        Image(systemName: "exclamationmark.triangle")
+                            .accessibilityHidden(true)
+                    } else {
+                        Circle()
+                            .strokeBorder(Theme.line, lineWidth: 1.5)
+                            .overlay {
+                                Circle()
+                                    .trim(from: 0, to: min(fraction, 1))
+                                    .stroke(Theme.primaryText, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                                    .padding(0.75)
+                            }
+                            .frame(width: 12, height: 12)
+                            .accessibilityHidden(true)
+                    }
+                    Text("上下文 \(contextPercent)").monospacedDigit()
+                }
+                .foregroundStyle(tint)
+                .fixedSize()
+            } else {
+                Label("用量", systemImage: "info.circle").fixedSize()
+            }
+        }
+        .help(contextWarning ?? Self.detailsHint)
+        .accessibilityLabel(Self.title)
+        .accessibilityValue(contextWarning ?? contextPercent.map { "\(LoomCopy.contextUsage) \($0)" } ?? "")
+        .accessibilityHint(Self.detailsHint)
+        .popover(isPresented: $showingDetails, arrowEdge: .top) { details }
     }
 
     private var details: some View {

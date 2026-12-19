@@ -15,82 +15,59 @@
 import AppKit
 import SwiftUI
 
-/// Exact port of the WebUI's design tokens
-/// (webui/src/styles/tokens.css — Everforest dark, the WebUI's default,
-/// plus its Everforest Light Medium variant). Every token is
-/// appearance-adaptive: the toolbar's theme toggle flips the window's
-/// color scheme (loom.theme) and all colors re-resolve, exactly like
-/// the WebUI swapping [data-theme] on the root element.
-///
-/// The hex pairs below mirror tokens.css one-to-one (keep in sync —
-/// SyntaxHighlighter's NSColor Palette carries the same pairs).
+/// Loom's Everforest Dark Hard and Light Medium palettes, matching the WebUI's base tokens.
+/// AppKit drawing and SwiftUI use the same text and syntax colors.
 enum Theme {
-    // Surfaces
-    static let bg0 = adaptive(dark: 0x1E2326, light: 0xFDF6E3)
+    static let bg0 = adaptive(dark: bg0Hex.dark, light: bg0Hex.light)
     static let bg1 = adaptive(dark: 0x272E33, light: 0xF4F0D9)
-    static let bg2 = adaptive(dark: 0x2E383C, light: 0xEFEBD4)
+    static let bg2 = adaptive(dark: bg2Hex.dark, light: bg2Hex.light)
     static let bg3 = adaptive(dark: 0x3D484D, light: 0xE2DCC4)
+    static let cardSurface = bg1
     static let bubbleUser = adaptive(dark: 0x3A4148, light: 0xE6E2CC)
-
-    // Text
-    static let fg = adaptive(dark: fgHex.dark, light: fgHex.light)
-    static let muted = adaptive(dark: mutedHex.dark, light: mutedHex.light)
-    // Headings have more contrast without taking on an interaction color.
-    static let heading = adaptive(dark: 0xE4D9C0, light: 0x37464C)
-    static let inlineCodeBackground = bg3.opacity(0.26)
+    static let selection = adaptive(
+        dark: mixHex(bg2Hex.dark, primaryHex.dark, by: 0.14),
+        light: mixHex(bg2Hex.light, primaryHex.light, by: 0.10),
+    )
     static let line = bg3
     static let lineSoft = bg2
+    static let inlineCodeBackground = bg3.opacity(0.26)
 
-    // Accents
-    static let primary = adaptive(dark: 0x7FBBB3, light: 0x2273A8)
+    static let fg = Color(nsColor: AppKit.fg)
+    static let muted = Color(nsColor: AppKit.muted)
+    static let heading = adaptive(dark: 0xE4D9C0, light: 0x37464C)
+    static let hint = adaptive(
+        dark: mixHex(mutedHex.dark, fgHex.dark, by: 0.2),
+        light: mixHex(mutedHex.light, fgHex.light, by: 0.2),
+    )
+
+    static let primary = adaptive(dark: primaryHex.dark, light: primaryHex.light)
+    static let primaryText = Color(nsColor: AppKit.primary)
+    static let primaryHover = adaptive(
+        dark: mixHex(primaryHex.dark, bg0Hex.dark, by: 0.12),
+        light: primaryTextLightHex,
+    )
+    static let onAccent = bg0
+    static let ring = primary.opacity(0.35)
+
     static let success = adaptive(dark: 0xA7C080, light: 0x8DA101)
     static let info = adaptive(dark: 0x83C092, light: 0x35A77C)
     static let warning = adaptive(dark: 0xDBBC7F, light: 0xDFA000)
     static let error = adaptive(dark: 0xE67E80, light: 0xF85552)
     static let highlight = adaptive(dark: 0xE69875, light: 0xF57D26)
     static let purple = adaptive(dark: 0xD699B6, light: 0xDF69BA)
-    static let onAccent = adaptive(dark: 0x1E2326, light: 0xFDF6E3)
 
-    // Text-grade accents. The base accents are graphics-grade: on the
-    // light canvas they sit at 2.2–3.3:1 — fine for dots, badges and
-    // timeline bars, below WCAG AA 4.5:1 for text. These variants keep
-    // the hue and deepen to ≥4.5:1 on bg0. Dark mode maps them to the
-    // base accents (already AA there), so text usages can pick the
-    // *Text grade unconditionally. Swift-side addition; tokens.css has
-    // no twin (the WebUI's text usages live on darker surfaces).
-    /// Text-grade light-mode accents for syntax highlighting & text on light surfaces.
-    static let infoText = adaptive(dark: 0x83C092, light: 0x257A58)
-    static let highlightText = adaptive(dark: 0xE69875, light: 0xB8510A)
-    static let purpleText = adaptive(dark: 0xD699B6, light: 0x9B357A)
-    static let primaryText = adaptive(dark: 0x7FBBB3, light: 0x1D6594)
+    static let successText = Color(nsColor: AppKit.success)
+    static let infoText = Color(nsColor: AppKit.info)
+    static let warningText = Color(nsColor: AppKit.warning)
+    static let errorText = Color(nsColor: AppKit.error)
+    static let highlightText = Color(nsColor: AppKit.highlight)
+    static let purpleText = Color(nsColor: AppKit.purple)
 
-    static let successText = adaptive(dark: 0xA7C080, light: 0x5C7501)
-    static let warningText = adaptive(dark: 0xDBBC7F, light: 0x8A6100)
-    static let errorText = adaptive(dark: 0xE67E80, light: 0xC7281F)
-
-    /// tokens.css --ring-color: the uniform focus halo (gate input /
-    /// question card / pickers) — primary at 35%.
-    static let ring = primary.opacity(0.35)
-
-    /// composer.css .send-btn:hover — color-mix(primary 88%, on-accent).
-    static let primaryHover = adaptive(
-        dark: mixHex(0x7FBBB3, 0x1E2326, by: 0.12),
-        light: mixHex(0x2273A8, 0xFDF6E3, by: 0.12),
-    )
-
-    /// tokens.css color-mix(--muted 80%, --fg): one notch brighter than
-    /// muted — 11px hint text (menu descriptions, footnotes) needs the
-    /// extra contrast to stay readable.
-    static let hint = adaptive(
-        dark: mixHex(mutedHex.dark, fgHex.dark, by: 0.2),
-        light: mixHex(mutedHex.light, fgHex.light, by: 0.2),
-    )
-
-    // Typography (tokens.css --text-* scale)
+    // System UI faces preserve the platform's CJK fallback. Monospace is for code and data.
     static let textXs: CGFloat = 11.5
     static let textSm: CGFloat = 12.5
     static let textMd: CGFloat = 13
-    static let textLg: CGFloat = 14.5
+    static let textLg: CGFloat = 15
 
     static let monoSm = Font.system(size: textSm, design: .monospaced)
     static let monoXs = Font.system(size: textXs, design: .monospaced)
@@ -102,28 +79,26 @@ enum Theme {
     static let radiusLg: CGFloat = 12
     static let radiusXl: CGFloat = 16
 
-    // Window chrome and content headers occupy separate tiers.
-    static let windowToolbarHeight: CGFloat = 34
-    static let sessionHeaderHeight: CGFloat = 46
+    static let windowToolbarHeight: CGFloat = 36
+    static let windowToolbarControlHeight: CGFloat = 28
+    static let windowToolbarIconSize: CGFloat = 12
     static let paneToolbarHeight: CGFloat = 34
-    static let contentWidth: CGFloat = 840
-    static let proseWidth: CGFloat = 620
-    static let minConversationWidth: CGFloat = 520
-    static let sidebarWidth: CGFloat = 244
-    static let conversationGutter: CGFloat = 28
+    static let contentWidth: CGFloat = 784
+    static let proseWidth: CGFloat = 640
+    static let userMessageWidth: CGFloat = 560
+    static let minConversationWidth: CGFloat = 500
+    static let conversationGutter: CGFloat = 32
     static let compactConversationGutter: CGFloat = 20
-    /// Sidebar drag-resize clamp (SidebarDivider).
-    static let sidebarMinWidth: CGFloat = 220
-    static let sidebarMaxWidth: CGFloat = 420
-    /// Right workspace-explorer panel (RootView): default width + the
-    /// drag-resize clamp of its divider.
-    static let explorerWidth: CGFloat = 300
-    static let explorerMinWidth: CGFloat = 240
+    static let sidebarWidth: CGFloat = 248
+    static let sidebarMinWidth: CGFloat = 216
+    static let sidebarMaxWidth: CGFloat = 392
+    static let explorerWidth: CGFloat = 304
+    static let explorerMinWidth: CGFloat = 248
     static let explorerMaxWidth: CGFloat = 480
 }
 
 extension View {
-    /// Keep the session header, transcript, and composer on one axis as panels resize.
+    /// Align the transcript, composer, and inline activity as the side panels resize.
     func conversationColumn(gutter: CGFloat) -> some View {
         frame(minWidth: 0, maxWidth: Theme.contentWidth)
             .padding(.horizontal, gutter)
@@ -131,29 +106,51 @@ extension View {
     }
 }
 
-/// Raw hex pairs for the tokens that participate in blends (fg/muted).
-/// Light fg/muted run deeper than Everforest Light Medium's originals:
-/// fg ~6.5:1 on bg0 (crisper primary text) and muted ≥4.5:1 even on
-/// bg2 cards (the stock #5C6E5E dips to ~4.4:1 there) — while keeping
-/// the fg-darker-than-muted hierarchy.
+enum LoomAppearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+
+    static let storageKey = "loom.theme"
+    static let defaultAppearance = Self.dark
+
+    var id: Self {
+        self
+    }
+
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+private let bg0Hex = (dark: UInt32(0x1E2326), light: UInt32(0xFDF6E3))
+private let bg2Hex = (dark: UInt32(0x2E383C), light: UInt32(0xEFEBD4))
 private let fgHex = (dark: UInt32(0xD3C6AA), light: UInt32(0x4F5B63))
 private let mutedHex = (dark: UInt32(0x9DA9A0), light: UInt32(0x576B59))
+private let primaryHex = (dark: UInt32(0x7FBBB3), light: UInt32(0x2273A8))
+private let primaryTextLightHex: UInt32 = 0x1D6594
 
-/// sRGB channel blend of two hex colors (the WebUI's color-mix) so
-/// derived tokens stay compile-time constants — Color.mix would need
-/// macOS 15 and a resolved (non-adaptive) source color.
-private func mixHex(_ a: UInt32, _ b: UInt32, by t: Double) -> UInt32 {
+/// Mix in sRGB before creating appearance-adaptive colors.
+private func mixHex(_ base: UInt32, _ tint: UInt32, by fraction: Double) -> UInt32 {
     func channel(_ shift: UInt32) -> UInt32 {
-        let av = Double((a >> shift) & 0xFF)
-        let bv = Double((b >> shift) & 0xFF)
-        return UInt32((av * (1 - t) + bv * t).rounded())
+        let from = Double((base >> shift) & 0xFF)
+        let to = Double((tint >> shift) & 0xFF)
+        return UInt32((from * (1 - fraction) + to * fraction).rounded())
     }
     return (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
-/// A token color resolved from the hosting view's effective appearance,
-/// so flipping `loom.theme` repaints every surface without touching the
-/// views (the WebUI's [data-theme] swap).
+/// Resolve tokens from the hosting view's effective appearance.
 private func adaptive(dark: UInt32, light: UInt32) -> Color {
     Color(nsColor: adaptiveNS(dark: dark, light: light))
 }
@@ -165,7 +162,7 @@ private func adaptiveNS(dark: UInt32, light: UInt32, alpha: CGFloat = 1) -> NSCo
     NSColor(name: nil) { appearance in
         let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
         return NSColor(
-            red: CGFloat((hex >> 16) & 0xFF) / 255,
+            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
             green: CGFloat((hex >> 8) & 0xFF) / 255,
             blue: CGFloat(hex & 0xFF) / 255,
             alpha: alpha,
@@ -174,20 +171,77 @@ private func adaptiveNS(dark: UInt32, light: UInt32, alpha: CGFloat = 1) -> NSCo
 }
 
 extension Theme {
-    /// Appearance-adaptive NSColor twins of the text & syntax tokens —
-    /// single source of truth shared by ComposerTextView and SyntaxHighlighter.
-    /// Light-mode syntax accents use text-grade deepened hues (≥4.5:1 on bg1).
     enum AppKit {
         static let fg = adaptiveNS(dark: fgHex.dark, light: fgHex.light)
         static let muted = adaptiveNS(dark: mutedHex.dark, light: mutedHex.light)
-        static let fgSelection = adaptiveNS(dark: fgHex.dark, light: fgHex.light, alpha: 0.3)
-        static let primary = adaptiveNS(dark: 0x7FBBB3, light: 0x1D6594)
+        static let fgSelection = adaptiveNS(dark: primaryHex.dark, light: primaryHex.light, alpha: 0.22)
+        static let primary = adaptiveNS(dark: primaryHex.dark, light: primaryTextLightHex)
+        // The darker light-mode variants keep syntax and status text readable on paper surfaces.
         static let success = adaptiveNS(dark: 0xA7C080, light: 0x5C7501)
         static let info = adaptiveNS(dark: 0x83C092, light: 0x257A58)
         static let warning = adaptiveNS(dark: 0xDBBC7F, light: 0x8A6100)
         static let error = adaptiveNS(dark: 0xE67E80, light: 0xC7281F)
         static let highlight = adaptiveNS(dark: 0xE69875, light: 0xB8510A)
         static let purple = adaptiveNS(dark: 0xD699B6, light: 0x9B357A)
+    }
+}
+
+struct LoomMark: View {
+    var size: CGFloat = 24
+
+    var body: some View {
+        Image(systemName: "square.stack.3d.up")
+            .font(.system(size: size * 0.49, weight: .semibold))
+            .foregroundStyle(Theme.primaryText)
+            .frame(width: size, height: size)
+            .background(Theme.selection, in: .rect(cornerRadius: size * 0.28))
+            .accessibilityHidden(true)
+    }
+}
+
+/// Centers the welcome content when it fits, without clipping controls above a tall composer.
+struct LoomWelcomeViewport<Content: View>: View {
+    let gutter: CGFloat
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            panel.fixedSize(horizontal: false, vertical: true)
+            ScrollView { panel }
+                .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var panel: some View {
+        content
+            .padding(.vertical, 22)
+            .conversationColumn(gutter: gutter)
+    }
+}
+
+struct LoomWelcomeHeading: View {
+    let title: String
+    let message: String
+    @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 32
+    @ScaledMetric(relativeTo: .body) private var messageSize: CGFloat = Theme.textLg
+
+    var body: some View {
+        VStack(spacing: 8) {
+            LoomMark(size: 46)
+                .padding(.bottom, 5)
+            Text(title)
+                .font(.system(size: titleSize, weight: .semibold))
+                .foregroundStyle(Theme.heading)
+                .accessibilityAddTraits(.isHeader)
+            Text(message)
+                .font(.system(size: messageSize))
+                .foregroundStyle(Theme.muted)
+                .lineSpacing(3)
+                .frame(maxWidth: 410)
+        }
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -252,10 +306,6 @@ enum LoomCopy {
         case "high": "高"
         default: value
         }
-    }
-
-    static func appearanceAction(isLight: Bool) -> String {
-        isLight ? "切换到深色外观" : "切换到浅色外观"
     }
 }
 
@@ -520,9 +570,7 @@ struct MiniSearchField: View {
     /// Fixed cap for toolbars (the 180 default); nil = fill the
     /// container (the sidebar filter).
     var width: CGFloat? = 180
-    /// The first-class variant (the sidebar filter): taller, textSm,
-    /// a bg0 fill one shade below the sidebar so the box reads at a
-    /// glance. Off keeps the dense toolbar look (maze / trace).
+    /// The sidebar filter has a larger hit target than the dense execution toolbars.
     var prominent = false
     /// A trailing shortcut hint ("⌘F"), shown muted at the right edge.
     var trailingHint: String?
@@ -537,11 +585,12 @@ struct MiniSearchField: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: prominent ? 7 : 4) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: prominent ? 11 : 10))
+                .font(.system(size: prominent ? 12 : 10))
                 .foregroundStyle(Theme.muted)
-            TextField(placeholder, text: $text)
+                .accessibilityHidden(true)
+            TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(Theme.muted))
                 .textFieldStyle(.plain)
                 .font(.system(size: prominent ? Theme.textSm : Theme.textXs))
                 .foregroundStyle(Theme.fg)
@@ -560,18 +609,19 @@ struct MiniSearchField: View {
             } else if let trailingHint {
                 Text(trailingHint)
                     .font(.system(size: 10))
-                    .foregroundStyle(Theme.muted.opacity(0.8))
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
             }
         }
         .padding(.horizontal, prominent ? 10 : 8)
-        .padding(.vertical, prominent ? 7 : 3)
+        .padding(.vertical, prominent ? 8 : 3)
         .frame(maxWidth: width ?? .infinity, alignment: .leading)
-        .background(
-            prominent ? Theme.bg0 : Theme.bg1,
-            in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-        )
-        .overlay(RoundedRectangle(cornerRadius: Theme.radiusSm)
-            .strokeBorder(isFocused ? Theme.primary : Theme.bg2, lineWidth: 1))
+        .background(prominent ? Theme.bg2 : Theme.bg1, in: .rect(cornerRadius: Theme.radiusMd))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusMd)
+                .strokeBorder(isFocused ? Theme.primary : Theme.lineSoft)
+                .allowsHitTesting(false)
+        }
     }
 }
 
@@ -1011,6 +1061,149 @@ struct ToastHost: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: center.items)
         .onAppear { hostId = center.registerHost() }
         .onDisappear { center.unregisterHost(hostId) }
+    }
+}
+
+// MARK: - Window toolbar
+
+/// One row for window controls and the active session, aligned to the split below.
+struct WindowToolbar<Content: View>: View {
+    let isFullScreen: Bool
+    /// The visible sidebar and its divider, or zero when collapsed.
+    let sidebarColumnWidth: CGFloat
+    let onToggleSidebar: () -> Void
+    @ViewBuilder let content: Content
+    @State private var trafficLights = TrafficLightPosition()
+
+    var body: some View {
+        let centerY = isFullScreen ? Theme.windowToolbarHeight / 2 : trafficLights.centerY
+        let controlHeight = Theme.windowToolbarControlHeight
+        let height = max(Theme.windowToolbarHeight, ceil(centerY + controlHeight / 2 + 2))
+        let leadingInset = isFullScreen ? 8 : trafficLights.trailing + 8
+        let sidebarTitle = sidebarColumnWidth > 0 ? "隐藏侧栏" : "显示侧栏"
+
+        HStack(spacing: 12) {
+            GhostButton(size: Theme.windowToolbarIconSize, minHeight: controlHeight, action: onToggleSidebar) {
+                Image(systemName: "sidebar.left")
+            }
+            .help("\(sidebarTitle)（⌃⌘S）")
+            .accessibilityLabel(sidebarTitle)
+            .padding(.leading, leadingInset)
+            .frame(minWidth: sidebarColumnWidth, alignment: .leading)
+            .fixedSize(horizontal: true, vertical: false)
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .windowDragSurface()
+                    .padding(.leading, leadingInset)
+                    .accessibilityHidden(true)
+            }
+
+            HStack(spacing: 6) {
+                content
+            }
+        }
+        .padding(.trailing, 8)
+        .frame(maxWidth: .infinity)
+        .frame(height: controlHeight)
+        .offset(y: centerY - controlHeight / 2)
+        .frame(height: height, alignment: .top)
+        .background(Theme.bg1)
+        .background {
+            if !isFullScreen {
+                TrafficLightPositionReader(position: $trafficLights)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .overlay(alignment: .bottom) { Hairline(axis: .horizontal).allowsHitTesting(false) }
+    }
+}
+
+struct WindowToolbarTitle: View {
+    let title: String
+    var workspaceName: String?
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: Theme.textMd, weight: .medium))
+            .foregroundStyle(Theme.heading)
+            .lineLimit(1)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityHint(workspaceName.map { "工作区：\($0)" } ?? "")
+            .help(workspaceName.map { "\(title)\n工作区：\($0)" } ?? title)
+    }
+}
+
+private struct TrafficLightPosition: Equatable {
+    var trailing: CGFloat = 72
+    var centerY: CGFloat = 16
+}
+
+/// Use the real AppKit controls for both the reservation and the row's center line.
+private struct TrafficLightPositionReader: NSViewRepresentable {
+    @Binding var position: TrafficLightPosition
+
+    func makeNSView(context _: Context) -> Probe {
+        Probe(frame: .zero)
+    }
+
+    func updateNSView(_ view: Probe, context _: Context) {
+        view.onPositionChange = { value in
+            if position != value {
+                position = value
+            }
+        }
+        view.scheduleMeasurement()
+    }
+
+    final class Probe: NSView {
+        var onPositionChange: ((TrafficLightPosition) -> Void)?
+        private var measurementScheduled = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let notifications = NotificationCenter.default
+            notifications.removeObserver(self, name: NSWindow.didExitFullScreenNotification, object: nil)
+            if let window {
+                notifications.addObserver(
+                    self, selector: #selector(windowDidExitFullScreen(_:)),
+                    name: NSWindow.didExitFullScreenNotification, object: window,
+                )
+            }
+            scheduleMeasurement()
+        }
+
+        override func layout() {
+            super.layout()
+            scheduleMeasurement()
+        }
+
+        @objc private func windowDidExitFullScreen(_: Notification) {
+            scheduleMeasurement()
+        }
+
+        func scheduleMeasurement() {
+            guard window != nil, !measurementScheduled else { return }
+            measurementScheduled = true
+            // Wait for both AppKit's title bar and SwiftUI's header to finish layout.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                measurementScheduled = false
+                guard let window, !bounds.isEmpty else { return }
+                let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+                let frames = buttons.compactMap { type -> NSRect? in
+                    guard let button = window.standardWindowButton(type),
+                          !button.isHiddenOrHasHiddenAncestor, !button.bounds.isEmpty
+                    else { return nil }
+                    return self.convert(button.convert(button.bounds, to: nil), from: nil)
+                }
+                guard let first = frames.first, let trailing = frames.map(\.maxX).max() else { return }
+                let centerY = isFlipped ? first.midY - bounds.minY : bounds.maxY - first.midY
+                guard centerY >= 0 else { return }
+                onPositionChange?(TrafficLightPosition(trailing: trailing - bounds.minX, centerY: centerY))
+            }
+        }
     }
 }
 

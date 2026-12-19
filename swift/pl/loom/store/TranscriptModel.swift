@@ -1344,7 +1344,7 @@ enum ToolDiffCache {
 /// diff.ts parseDiff: the `+++ b/…` header supplies the file label;
 /// unmatched lines degrade to context (lenient, same as the WebUI).
 struct ParsedDiff {
-    enum Kind { case hunk, add, del, ctx }
+    enum Kind { case hunk, add, del, ctx, omitted }
 
     struct Line {
         let kind: Kind
@@ -1381,7 +1381,11 @@ func parseDiff(_ diffText: String) -> ParsedDiff {
         var kind: ParsedDiff.Kind = .ctx
         var sign = " "
         var text = raw
-        if raw.hasPrefix("+") {
+        if raw == "..." {
+            // The compact edit preview emits a bare omission marker. A real
+            // context line containing dots has the diff's leading space.
+            kind = .omitted
+        } else if raw.hasPrefix("+") {
             kind = .add
             sign = "+"
             text = String(raw.dropFirst())

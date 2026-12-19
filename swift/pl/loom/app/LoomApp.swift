@@ -22,9 +22,7 @@ import SwiftUI
 struct LoomApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var appState = AppState()
-    /// WebUI loom_theme: the window toolbar's toggle flips it; every token
-    /// color re-resolves from the new effective appearance.
-    @AppStorage("loom.theme") private var theme = "dark"
+    @AppStorage(LoomAppearance.storageKey) private var appearance = LoomAppearance.defaultAppearance
     /// Mirrors RootView's key: the menu's Toggle Sidebar flips it
     /// directly (AppStorage shares the UserDefaults value, so the
     /// sidebar reacts without a notification hop).
@@ -40,16 +38,14 @@ struct LoomApp: App {
         Window("Loom", id: "main") {
             RootView(appState: appState)
                 .onAppear { delegate.appState = appState }
-                .frame(minWidth: 900, minHeight: 580)
-                // The WebUI's default (and reference) theme is dark
-                // Everforest; light is its Everforest Light Medium.
-                .preferredColorScheme(theme == "light" ? .light : .dark)
+                .frame(minWidth: 780, minHeight: 560)
+                .preferredColorScheme(appearance.colorScheme)
+                .tint(Theme.primaryText)
         }
-        // The WebUI shell has no native chrome: content — including the
-        // sidebar's bg1 — runs edge to edge under the traffic lights.
+        // The desktop split view continues under the native traffic lights.
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
-        .defaultSize(width: 1200, height: 780)
+        .defaultSize(width: 1220, height: 790)
         .commands {
             CommandGroup(after: .newItem) {
                 Button(LoomCopy.newSession) {
@@ -82,10 +78,17 @@ struct LoomApp: App {
                 }
                 .keyboardShortcut("0", modifiers: [.option, .command])
                 .disabled(appState.sessionList == nil)
-                Button(LoomCopy.appearanceAction(isLight: theme == "light")) {
-                    theme = theme == "dark" ? "light" : "dark"
+                Picker("外观", selection: $appearance) {
+                    ForEach(LoomAppearance.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
                 }
                 Divider()
+                Button("搜索会话") {
+                    NotificationCenter.default.post(name: .loomSearchSessions, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: [.option, .command])
+                .disabled(appState.sessionList == nil)
                 Button("上一个会话") {
                     NotificationCenter.default.post(name: .loomPrevSession, object: nil)
                 }
@@ -108,6 +111,7 @@ extension Notification.Name {
     static let loomPrevSession = Notification.Name("loom.prevSession")
     static let loomNextSession = Notification.Name("loom.nextSession")
     static let loomOpenSettings = Notification.Name("loom.openSettings")
+    static let loomSearchSessions = Notification.Name("loom.searchSessions")
 }
 
 /// Window dragging on a hiddenTitleBar window: macOS 15+ uses explicit

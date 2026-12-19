@@ -14,12 +14,7 @@
 
 import SwiftUI
 
-/// Token gate — pixel-faithful port of the WebUI's Gate page
-/// (Gate.tsx / gate.css): a centered 400px card on bg0 with the
-/// "◆ loom" brand, halo-focused inputs and a full-width Connect
-/// button. Normally the app starts its bundled `loom serve` and blows
-/// straight past this screen; it appears only when that fails or when
-/// attaching to a remote instance.
+/// Connection form shown while the bundled server starts or when attaching to a remote server.
 struct ConnectView: View {
     @Bindable var appState: AppState
 
@@ -29,26 +24,26 @@ struct ConnectView: View {
     private enum Field { case server, token }
 
     var body: some View {
-        // .gate-wrap: grid place-items center on --bg0
         ZStack {
             Theme.bg0
                 .ignoresSafeArea()
                 .windowDragSurface()
 
             VStack(spacing: 0) {
-                // .brand
-                Text("◆ Loom")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(Theme.primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 4)
-
-                Text("输入服务器地址和连接令牌。")
-                    .font(.system(size: Theme.textMd))
-                    .foregroundStyle(Theme.muted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 14)
-                    .padding(.bottom, 10)
+                HStack(spacing: 12) {
+                    LoomMark(size: 40)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("连接到 Loom")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(Theme.heading)
+                            .accessibilityAddTraits(.isHeader)
+                        Text("输入服务器地址和连接令牌。")
+                            .font(.system(size: Theme.textMd))
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 20)
 
                 VStack(spacing: 14) {
                     gateField(
@@ -130,14 +125,14 @@ struct ConnectView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 14)
             }
-            .padding(.horizontal, 36)
-            .padding(.vertical, 40)
-            .frame(width: 400)
-            .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusLg))
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusLg)
-                    .strokeBorder(Theme.bg2, lineWidth: 1),
-            )
+            .padding(28)
+            .frame(width: 432)
+            .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusXl))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusXl)
+                    .strokeBorder(Theme.lineSoft)
+                    .allowsHitTesting(false)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {

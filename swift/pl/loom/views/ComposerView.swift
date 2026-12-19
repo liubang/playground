@@ -38,9 +38,11 @@ struct ComposerView: View {
     @State private var steerQueueExpanded = false
     @State private var stopSelection: StopSelection?
     @State private var modelControlsOpen = false
+    @State private var approvalControlsOpen = false
     @State private var approvalConfirmationID: UUID?
     @State private var sendHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
@@ -50,23 +52,7 @@ struct ComposerView: View {
             }
 
             if !store.notices.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle")
-                    Text(store.notices.joined(separator: " · "))
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button { store.dismissNotices() } label: {
-                        Image(systemName: "xmark")
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("关闭提示")
-                    .accessibilityLabel("关闭提示")
-                }
-                .font(.system(size: Theme.textXs))
-                .foregroundStyle(Theme.muted)
-                .padding(.horizontal, 4)
+                notices
             }
 
             if let plan = store.plan, !plan.items.isEmpty {
@@ -74,63 +60,21 @@ struct ComposerView: View {
                     .id(store.planIdentity)
             }
 
-            VStack(spacing: 0) {
-                if !store.pendingPrompts.isEmpty {
-                    steerQueue
-                        .clipShape(.rect(topLeadingRadius: Theme.radiusXl, topTrailingRadius: Theme.radiusXl))
-                }
-
-                // Textarea (composer.css .composer textarea): a
-                // hand-rolled NSTextView — caret, placeholder, and typed
-                // text share one coordinate space (the TextEditor's
-                // overlay placeholder was hand-aligned and the default
-                // caret sliced through its first glyph). Bare Return
-                // submits, ⇧Return inserts a newline, ⌘Return submits
-                // too — see ComposerNSTextView.keyDown.
-                ComposerTextView(
-                    text: $store.composerDraft,
-                    fontSize: inputFontSize,
-                    placeholder: placeholder,
-                    focusRequest: focusToken,
-                    isActive: editorActive,
-                    onFocusChange: { editorFocused = $0 },
-                    onSubmit: send,
-                    onStop: stop,
-                )
-                // The REAL clamp lives in the scroll view's
-                // intrinsicContentSize (a platform view's frame follows
-                // its sizeThatFits result, not this slot); this frame
-                // only keeps the SwiftUI-side layout in agreement.
-                .frame(minHeight: ComposerScrollView.minHeight, maxHeight: ComposerScrollView.maxHeight)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 13)
-                .padding(.top, 10)
-                .padding(.bottom, 9)
-                .accessibilityLabel(LoomCopy.messageInput)
-                .accessibilityHint(store.isBusy ? "回车加入队列，Shift 加回车换行" : "回车发送，Shift 加回车换行")
-
-                controlBar
+            if !store.pendingPrompts.isEmpty {
+                steerQueue
             }
-            .background(Theme.bg2, in: .rect(cornerRadius: Theme.radiusXl))
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusXl)
-                    .strokeBorder(
-                        editorFocused ? Theme.primaryText.opacity(contrast == .increased ? 1 : 0.6) : Theme.line,
-                        lineWidth: editorFocused && contrast == .increased ? 2 : 1,
-                    )
-                    .allowsHitTesting(false)
-            }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: editorFocused)
-            if editorActive, store.changingApprovalMode || store.changingModelSetting != nil
-                || (!store.acceptsPrompt && store.state != .cancelling)
-            {
-                composerStatus
+            if editorActive, let status = statusMessage {
+                Label(status, systemImage: "info.circle")
+                    .font(.system(size: Theme.textXs))
+                    .foregroundStyle(Theme.hint)
+                    .padding(.horizontal, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            editorCard
         }
         .conversationColumn(gutter: gutter)
-        .padding(.top, 10)
-        .padding(.bottom, 9)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
         .background(Theme.bg0)
         .onAppear {
             if editorActive {
@@ -142,6 +86,7 @@ struct ComposerView: View {
                 editorFocused = false
                 stopSelection = nil
                 modelControlsOpen = false
+                approvalControlsOpen = false
                 dismissApprovalConfirmation()
             }
         }
@@ -165,14 +110,43 @@ struct ComposerView: View {
         }
     }
 
-    // MARK: Composer controls
+    // MARK: Writing surface
+
+    private var editorCard: some View {
+        VStack(spacing: 4) {
+            ComposerTextView(
+                text: $store.composerDraft, fontSize: inputFontSize, placeholder: placeholder,
+                focusRequest: focusToken, isActive: editorActive, onFocusChange: { editorFocused = $0 },
+                onSubmit: send, onStop: stop,
+            )
+            // TextKit clamps its own intrinsic size; this keeps the SwiftUI slot in agreement.
+            .frame(minHeight: ComposerScrollView.minHeight, maxHeight: ComposerScrollView.maxHeight)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 11)
+            .padding(.top, 8)
+            .accessibilityLabel(LoomCopy.messageInput)
+            .accessibilityHint(inputHint)
+
+            controlBar
+        }
+        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusXl))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusXl)
+                .strokeBorder(
+                    editorFocused ? Theme.primaryText.opacity(contrast == .increased ? 1 : 0.45) : Theme.line,
+                    lineWidth: contrast == .increased ? 2 : 1,
+                )
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.08), radius: 10, y: 3)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: editorFocused)
+    }
 
     private var controlBar: some View {
-        HStack(spacing: 8) {
-            approvalPicker.fixedSize(horizontal: true, vertical: false)
-            Spacer(minLength: 4)
+        HStack(spacing: 7) {
             modelPicker
-
+            approvalPicker
+            Spacer(minLength: 2)
             HStack(spacing: 6) {
                 if store.isBusy || store.requestingStop || store.canStopAndClearQueue {
                     stopButton
@@ -181,8 +155,8 @@ struct ComposerView: View {
             }
             .fixedSize()
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 9)
     }
 
     // MARK: Queued steering
@@ -196,33 +170,34 @@ struct ComposerView: View {
                     steerQueueExpanded.toggle()
                 }
             } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "arrow.turn.down.right")
-                        .font(.system(size: Theme.textSm, weight: .semibold))
-                        .foregroundStyle(Theme.primary)
-                        .frame(width: 16)
-
-                    Text("待发送 · \(store.pendingPrompts.count) 条")
-                        .font(.system(size: Theme.textXs, weight: .semibold))
-                        .foregroundStyle(Theme.muted)
+                HStack(spacing: 8) {
+                    Label("待发送", systemImage: "tray.full")
+                        .font(.system(size: Theme.textSm, weight: .medium))
+                        .foregroundStyle(Theme.fg)
                         .fixedSize()
-
+                    Text(store.pendingPrompts.count, format: .number)
+                        .font(.system(size: Theme.textXs, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(Theme.primaryText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Theme.selection, in: Capsule())
+                        .fixedSize()
                     if steerQueueExpanded {
                         Spacer(minLength: 0)
                     } else {
                         Text(steerPreview)
                             .font(.system(size: Theme.textSm))
-                            .foregroundStyle(Theme.fg)
+                            .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(Theme.muted)
                         .rotationEffect(.degrees(steerQueueExpanded ? 180 : 0))
                 }
-                .padding(.horizontal, 16)
-                .frame(height: 42)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 34)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -232,30 +207,40 @@ struct ComposerView: View {
             .accessibilityHint(steerQueueExpanded ? "收起待发送消息" : "查看或撤回待发送消息")
 
             if steerQueueExpanded {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(store.pendingPrompts.enumerated()), id: \.element.id) { index, prompt in
-                            queuedPromptRow(prompt, position: index + 1)
-                        }
-                    }
-                    .padding(.horizontal, 16)
+                Hairline(axis: .horizontal)
+                ViewThatFits(in: .vertical) {
+                    queuedPrompts.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { queuedPrompts }
                 }
-                .frame(height: min(CGFloat(store.pendingPrompts.count) * 56, 168))
-                .padding(.bottom, 6)
+                .frame(maxHeight: 144)
             }
-
-            Hairline(axis: .horizontal)
         }
-        .background(Theme.bg1.opacity(0.6))
+        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusLg).strokeBorder(Theme.lineSoft).allowsHitTesting(false)
+        }
+    }
+
+    private var queuedPrompts: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(store.pendingPrompts.enumerated()), id: \.element.id) { index, prompt in
+                if index != 0 {
+                    Hairline(axis: .horizontal)
+                }
+                queuedPromptRow(prompt, position: index + 1)
+            }
+        }
+        .padding(.horizontal, 12)
     }
 
     private func queuedPromptRow(_ prompt: QueuedPrompt, position: Int) -> some View {
         let withdrawing = store.withdrawingPrompts.contains(prompt.id)
         return HStack(alignment: .top, spacing: 10) {
             Text("\(position)")
-                .font(.system(size: Theme.textXs, design: .monospaced))
+                .font(Theme.monoXs)
                 .foregroundStyle(Theme.muted)
-                .frame(width: 16, alignment: .leading)
+                .frame(minWidth: 20, minHeight: 20)
+                .background(Theme.bg2, in: .rect(cornerRadius: Theme.radiusSm))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(prompt.text)
@@ -299,6 +284,23 @@ struct ComposerView: View {
     }
 
     // MARK: Contextual feedback
+
+    private var notices: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle").accessibilityHidden(true)
+            Text(store.notices.joined(separator: " · "))
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            GhostButton(size: 10, minWidth: 24, minHeight: 24, action: store.dismissNotices) {
+                Image(systemName: "xmark")
+            }
+            .help("关闭提示")
+            .accessibilityLabel("关闭提示")
+        }
+        .font(.system(size: Theme.textXs))
+        .foregroundStyle(Theme.muted)
+        .padding(.horizontal, 4)
+    }
 
     private func feedbackCard(message: String) -> some View {
         let summary = message.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
@@ -441,7 +443,7 @@ struct ComposerView: View {
                     if store.sendingPrompt {
                         ProgressView().controlSize(.mini)
                     } else {
-                        Image(systemName: queues ? "arrow.turn.down.right" : "arrow.up")
+                        Image(systemName: queues ? "text.badge.plus" : "arrow.up")
                             .font(.system(size: queues ? 11 : 14, weight: .semibold))
                     }
                 }
@@ -453,9 +455,9 @@ struct ComposerView: View {
             }
             .fixedSize()
             .padding(.horizontal, queues ? 11 : 0)
-            .frame(minWidth: 34, minHeight: 34)
+            .frame(minWidth: 33, minHeight: 33)
             .foregroundStyle(canSend ? Theme.onAccent : Theme.muted)
-            .background(canSend ? (sendHovered ? Theme.primaryHover : Theme.primary) : Theme.bg3, in: Capsule())
+            .background(canSend ? (sendHovered ? Theme.primaryHover : Theme.primary) : Theme.bg2, in: Capsule())
             .contentShape(Capsule())
             .overlay {
                 Capsule()
@@ -474,20 +476,20 @@ struct ComposerView: View {
         .accessibilityLabel(store.sendingPrompt ? "正在发送消息" : queues ? "将消息加入队列" : "发送消息")
     }
 
-    private var composerStatus: some View {
-        Group {
-            if store.changingApprovalMode {
-                Text(LoomCopy.updatingApprovalMode)
-            } else if let change = store.changingModelSetting {
-                Text(change == .model ? "正在切换模型…" : "正在调整推理强度…")
-            } else if store.hasLoaded {
-                Text("暂时无法发送，草稿已保留。")
-            } else {
-                Text("正在准备会话…")
-            }
+    private var statusMessage: String? {
+        if store.changingApprovalMode {
+            return LoomCopy.updatingApprovalMode
         }
-        .font(.system(size: Theme.textXs))
-        .foregroundStyle(Theme.hint)
+        if let change = store.changingModelSetting {
+            return change == .model ? "正在切换模型…" : "正在调整推理强度…"
+        }
+        if store.sendingPrompt {
+            return "正在发送消息…"
+        }
+        if store.hasLoaded, !store.acceptsPrompt, store.state != .cancelling {
+            return "暂时无法发送，草稿会保留。"
+        }
+        return nil
     }
 
     // MARK: Model and permissions
@@ -497,7 +499,8 @@ struct ComposerView: View {
             guard editorActive, ConfirmCenter.shared.current == nil else { return }
             focusToken += 1
         }
-        .disabled(!editorActive || stopSelection != nil)
+        .frame(maxWidth: 244)
+        .disabled(!editorActive || stopSelection != nil || approvalControlsOpen)
     }
 
     private var approvalPicker: some View {
@@ -511,8 +514,7 @@ struct ComposerView: View {
             icon: mode?.icon ?? "shield",
             label: label,
             isWarn: mode == .fullAccess,
-            popoverWidth: 320,
-            help: "审批模式：\(label)（仅限此会话）",
+            popoverWidth: 320, help: "审批模式：\(label)（仅限此会话）", isOpen: $approvalControlsOpen,
         ) { close in
             if store.changingApprovalMode {
                 approvalPickerNotice(LoomCopy.updatingApprovalMode)
@@ -536,6 +538,7 @@ struct ComposerView: View {
                 .disabled(!store.canPickApprovalMode(option))
             }
         }
+        .disabled(!editorActive || stopSelection != nil || modelControlsOpen)
     }
 
     private func approvalPickerNotice(_ message: String) -> some View {
@@ -574,7 +577,14 @@ struct ComposerView: View {
     // MARK: Submit
 
     private var placeholder: String {
-        store.isBusy ? "输入后续消息…" : "输入消息…"
+        store.isBusy ? "写下后续消息…" : "告诉 Loom 你想做什么…"
+    }
+
+    private var inputHint: String {
+        if !store.acceptsPrompt {
+            return "可继续编辑草稿，暂时无法发送"
+        }
+        return store.isBusy ? "回车加入队列，Shift 加回车换行" : "回车发送，Shift 加回车换行"
     }
 
     private var editorActive: Bool {
@@ -586,11 +596,12 @@ struct ComposerView: View {
     }
 
     private var windowShortcutsEnabled: Bool {
-        editorActive && !editorFocused && !modelControlsOpen && stopSelection == nil && ConfirmCenter.shared.current == nil
+        editorActive && !editorFocused && !modelControlsOpen && !approvalControlsOpen
+            && stopSelection == nil && ConfirmCenter.shared.current == nil
     }
 
     private var canHandleComposerAction: Bool {
-        guard editorActive, !modelControlsOpen, ConfirmCenter.shared.current == nil else { return false }
+        guard editorActive, !modelControlsOpen, !approvalControlsOpen, ConfirmCenter.shared.current == nil else { return false }
         let editor = NSApp.keyWindow?.firstResponder as? ComposerNSTextView
         return editor?.hasMarkedText() != true
     }
@@ -766,7 +777,6 @@ private struct ModelReasoningControl: View {
     let returnToComposer: () -> Void
 
     @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.colorSchemeContrast) private var contrast
     @State private var hovered = false
     @FocusState private var focused: Bool
 
@@ -780,7 +790,12 @@ private struct ModelReasoningControl: View {
         return Button {
             isOpen.toggle()
         } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "cpu")
+                    .font(.system(size: Theme.textXs, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize()
+                    .accessibilityHidden(true)
                 Text(modelLabel)
                     .font(.system(size: Theme.textSm, weight: .medium))
                     .foregroundStyle(Theme.fg)
@@ -794,22 +809,15 @@ private struct ModelReasoningControl: View {
                     .foregroundStyle(dial.override == nil ? Theme.muted : Theme.primaryText)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
+                    .frame(maxWidth: 66, alignment: .leading)
+                    .clipped()
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(Theme.muted)
                     .fixedSize()
             }
-            .padding(.horizontal, 11)
-            .frame(minHeight: 30)
-            .background(Theme.bg3.opacity(hovered || isOpen ? 0.92 : 0.56), in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(focused ? Theme.primaryText : Theme.line, lineWidth: focused || contrast == .increased ? 2 : 1)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ComposerCapsuleStyle(hovered: hovered, focused: focused, isOpen: isOpen))
         .focused($focused)
         .onHover { hovered = $0 }
         .onChange(of: isEnabled) { _, enabled in
@@ -1292,16 +1300,16 @@ private struct PickerCapsule<Content: View>: View {
     var isWarn = false
     var popoverWidth: CGFloat
     var help: String
+    @Binding var isOpen: Bool
     @ViewBuilder var content: (_ close: @escaping () -> Void) -> Content
 
     @Environment(\.isEnabled) private var isEnabled
-    @State private var open = false
     @State private var hovered = false
     @FocusState private var focused: Bool
 
     var body: some View {
         Button {
-            open.toggle()
+            isOpen.toggle()
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: icon)
@@ -1317,33 +1325,21 @@ private struct PickerCapsule<Content: View>: View {
             }
             .font(.system(size: Theme.textSm, weight: .medium))
             .foregroundStyle(isWarn ? Theme.warningText : Theme.fg)
-            .padding(.horizontal, 8)
-            .frame(minHeight: 30)
-            .background(
-                isWarn ? Theme.bg1 : (hovered || open ? Theme.bg3 : .clear),
-                in: .rect(cornerRadius: Theme.radiusMd),
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusMd)
-                    .strokeBorder(outline, lineWidth: focused ? 2 : 1)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ComposerCapsuleStyle(hovered: hovered, focused: focused, isOpen: isOpen, warns: isWarn))
         .focused($focused)
         .onHover { hovered = $0 }
         .onChange(of: isEnabled) { _, enabled in
             if !enabled {
-                open = false
+                isOpen = false
             }
         }
         .help(help)
         .accessibilityLabel(title)
         .accessibilityValue(label)
-        .popover(isPresented: $open, arrowEdge: .top) {
+        .popover(isPresented: $isOpen, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
-                content { open = false }
+                content { isOpen = false }
             }
             .padding(6)
             .frame(width: popoverWidth, alignment: .leading)
@@ -1351,12 +1347,31 @@ private struct PickerCapsule<Content: View>: View {
             .presentationCompactAdaptation(.popover)
         }
     }
+}
 
-    private var outline: Color {
-        if open || focused {
-            return Theme.primaryText
-        }
-        return isWarn ? Theme.warningText.opacity(hovered ? 0.65 : 0.4) : .clear
+private struct ComposerCapsuleStyle: ButtonStyle {
+    let hovered: Bool
+    let focused: Bool
+    let isOpen: Bool
+    var warns = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func makeBody(configuration: Configuration) -> some View {
+        let highlighted = isEnabled && (hovered || isOpen || configuration.isPressed)
+        let surface = warns ? Theme.warningText.opacity(highlighted ? 0.16 : 0.08) : (highlighted ? Theme.bg2 : Theme.bg1)
+        let border = focused || isOpen ? Theme.primaryText : warns ? Theme.warningText.opacity(0.42) : Theme.lineSoft
+        return configuration.label
+            .padding(.horizontal, 9)
+            .frame(minHeight: 28)
+            .background(surface, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(border, lineWidth: focused || contrast == .increased ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Capsule())
+            .opacity(isEnabled ? 1 : 0.56)
     }
 }
 
@@ -1676,8 +1691,13 @@ struct PlanPanel: View {
             ScrollViewReader { proxy in
                 ScrollView { itemRows }
                     .frame(maxHeight: 168) // ~7 rows
-                    .onAppear {
-                        if let currentIndex {
+                    .onChange(of: currentIndex, initial: true) { previous, current in
+                        guard isActive, let current else { return }
+                        let animation = !reduceMotion && previous != current ? Animation.easeOut(duration: 0.2) : nil
+                        withAnimation(animation) { proxy.scrollTo(current, anchor: .center) }
+                    }
+                    .onChange(of: isActive) { _, active in
+                        if active, let currentIndex {
                             proxy.scrollTo(currentIndex, anchor: .center)
                         }
                     }

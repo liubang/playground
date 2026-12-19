@@ -671,17 +671,12 @@ final class MarkdownBlocksTests: XCTestCase {
         }
     }
 
-    /// stableProsePrefixSplit: the split sits just past the LAST blank
-    /// line; sources without a blank line (or ending on one) stay whole.
-    func testStableProsePrefixSplitBoundaries() {
-        XCTAssertEqual(stableProsePrefixSplit("a\n\nb").map { String("a\n\nb"[$0...]) }, "b")
-        XCTAssertEqual(stableProsePrefixSplit("a\n\nb\n\nc").map { String("a\n\nb\n\nc"[$0...]) }, "c")
-        // Whitespace-only lines count as blank.
-        XCTAssertEqual(stableProsePrefixSplit("a\n \nb").map { String("a\n \nb"[$0...]) }, "b")
-        // No blank line, or the blank line is the tail: no split.
-        XCTAssertNil(stableProsePrefixSplit("one growing paragraph"))
-        XCTAssertNil(stableProsePrefixSplit("a\n\n"))
-        XCTAssertNil(stableProsePrefixSplit(""))
+    func testProseParagraphBoundaries() {
+        XCTAssertEqual(MarkdownText.splitBlocks("a\n\nb\n\nc"), [.prose("a"), .prose("b"), .prose("c")])
+        XCTAssertEqual(MarkdownText.splitBlocks("a\n \t\nb"), [.prose("a"), .prose("b")])
+        XCTAssertEqual(MarkdownText.splitBlocks("one\ngrowing paragraph"), [.prose("one\ngrowing paragraph")])
+        XCTAssertEqual(MarkdownText.splitBlocks("a\n\n"), [.prose("a")])
+        XCTAssertEqual(MarkdownText.splitBlocks(""), [])
     }
 
     /// Multiple blank lines between paragraphs survive the split render
