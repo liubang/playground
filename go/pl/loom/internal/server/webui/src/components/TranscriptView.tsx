@@ -50,6 +50,7 @@ import { fmtDuration } from '../lib/format'
 import { QuestionCard } from './blocks/cards'
 import { ArtifactBlock, InlineImage } from './blocks/images'
 import { useRafScroll } from '../lib/rafScroll'
+import type { AnswerMarkdownPart } from '../lib/markdown'
 
 const FOLLOW_THRESHOLD_PX = 80
 
@@ -133,17 +134,24 @@ const BlockView = memo(
     block,
     io,
     searchHit,
+    answerMarkdown,
   }: {
     block: BlockModel
     io: TranscriptViewIO
     searchHit?: boolean
+    answerMarkdown?: readonly AnswerMarkdownPart[]
   }) {
     switch (block.kind) {
       case 'user':
         return <UserBlock text={block.text} createdAt={block.createdAt} images={block.images} />
       case 'assistant':
         return (
-          <AssistantBlock text={block.text} actions={block.actions} onFeedback={io.onFeedback} />
+          <AssistantBlock
+            text={block.text}
+            actions={block.actions}
+            onFeedback={io.onFeedback}
+            answerMarkdown={answerMarkdown}
+          />
         )
       case 'stream':
         return <StreamBlock text={block.text} />
@@ -241,7 +249,10 @@ const BlockView = memo(
     }
   },
   (prev, next) =>
-    prev.block === next.block && prev.io === next.io && prev.searchHit === next.searchHit,
+    prev.block === next.block &&
+    prev.io === next.io &&
+    prev.searchHit === next.searchHit &&
+    prev.answerMarkdown === next.answerMarkdown,
 )
 
 function ToolGroupView({
@@ -595,7 +606,9 @@ export function TranscriptView({
   const layoutKey = useCallback(
     (item: RenderItem) =>
       item.kind === 'block'
-        ? item.id
+        ? item.layoutVariant
+          ? `${item.id}:${item.layoutVariant}`
+          : item.id
         : item.kind === 'delivery-tool'
           ? `${item.id}:${item.tool.v}:${item.review ? 'review' : 'media'}`
           : item.kind === 'process-head'
@@ -605,9 +618,13 @@ export function TranscriptView({
   )
   const heightOf = useCallback(
     (item: RenderItem) => {
-      if (item.kind === 'block') return blockHeightOf(item.block)
+      if (item.kind === 'block' && !item.layoutVariant) return blockHeightOf(item.block)
       const measured = heightsRef.current.get(layoutKey(item))
       if (measured != null) return measured
+      if (item.kind === 'block') {
+        const figures = item.answerMarkdown?.filter((part) => part.kind === 'image').length ?? 0
+        return estimateHeight(item.block) + figures * 340
+      }
       if (item.kind === 'process-head') return 28
       if (item.kind === 'delivery-tool') {
         const completion = item.tool.completion
@@ -1074,7 +1091,12 @@ export function TranscriptView({
             seenIds={seenIdsRef.current}
           >
             {b.kind === 'block' ? (
-              <BlockView block={b.block} io={io} searchHit={b.id === searchTarget} />
+              <BlockView
+                block={b.block}
+                io={io}
+                searchHit={b.id === searchTarget}
+                answerMarkdown={b.answerMarkdown}
+              />
             ) : b.kind === 'delivery-tool' ? (
               <ToolBlock
                 {...b.tool}

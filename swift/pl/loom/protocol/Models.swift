@@ -263,6 +263,7 @@ enum ContentPart: Decodable, Sendable, Equatable {
         /// the WebUI's histCompletion derives duration_ms from these.
         let startedAt: Date?
         let finishedAt: Date?
+        var metadata: [String: String]?
 
         struct ResultError: Decodable, Sendable, Equatable {
             let code: String
@@ -278,7 +279,7 @@ enum ContentPart: Decodable, Sendable, Equatable {
 
         enum CodingKeys: String, CodingKey {
             case callId = "call_id"
-            case status, content, error
+            case status, content, error, metadata
             case startedAt = "started_at"
             case finishedAt = "finished_at"
         }

@@ -64,7 +64,7 @@ final class LiveBlockCache {
     private var lineStartOffset = 0
     private var parsedOffset = 0
     private var stableOffset = 0
-    private var inCode = false
+    private var fence: MarkdownFence?
     private var inTable = false
     private var tableHeader = false
     private var inQuote = false
@@ -107,7 +107,7 @@ final class LiveBlockCache {
         lineStartOffset = 0
         parsedOffset = 0
         stableOffset = 0
-        inCode = false
+        fence = nil
         inTable = false
         tableHeader = false
         inQuote = false
@@ -134,7 +134,7 @@ final class LiveBlockCache {
     }
 
     private func scanLine(_ line: String, endOffset: Int) {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         // A table consumes ALL pipe rows, even rows that resemble fences.
         // Use the whole parser's predicates and precedence, rather than
         // counting backticks that the parser never visits as fence lines.
@@ -144,19 +144,24 @@ final class LiveBlockCache {
             }
             inTable = false
         }
-        if !inCode, tableHeader, MarkdownText.isSeparatorRow(line) {
+        if fence == nil, tableHeader, MarkdownText.isSeparatorRow(line) {
             tableHeader = false
             inTable = true
             inQuote = false
             return
         }
         tableHeader = false
-        if trimmed.hasPrefix("```") {
-            inCode.toggle()
+        if let open = fence {
+            if MarkdownFence(line)?.closes(open) == true {
+                fence = nil
+            }
+            return
+        }
+        if let opening = MarkdownFence(line) {
+            fence = opening
             inQuote = false
             return
         }
-        guard !inCode else { return }
         if trimmed.isEmpty {
             stableOffset = endOffset
             inQuote = false
@@ -172,15 +177,60 @@ final class LiveBlockCache {
     }
 }
 
+/// CommonMark fences are closed only by the same marker, with at least as many
+/// delimiters and no info string. Shared by the sealed and incremental parsers.
+private struct MarkdownFence {
+    let marker: Character
+    let length: Int
+    let language: String?
+
+    init?(_ line: String) {
+        var rest = Substring(line)
+        for _ in 0 ..< 3 where rest.first == " " {
+            rest = rest.dropFirst()
+        }
+        guard let marker = rest.first, marker == "`" || marker == "~" else { return nil }
+        let marks = rest.prefix { $0 == marker }
+        guard marks.count >= 3 else { return nil }
+        let info = rest[marks.endIndex...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard marker != "`" || !info.contains("`") else { return nil }
+        self.marker = marker
+        length = marks.count
+        language = info.isEmpty ? nil : info
+    }
+
+    func closes(_ open: Self) -> Bool {
+        marker == open.marker && length >= open.length && language == nil
+    }
+}
+
 struct MarkdownText: View {
-    let source: String
+    private let source: String
+    private let answerBlocks: [Block]?
+    private let artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
     /// Live (still-streaming) text: code blocks render unhighlighted —
     /// an unterminated fence grows with every flush, and re-running the
     /// JS highlighter on the whole block each frame would hog the main
     /// thread. Highlighting pops in when the segment seals.
-    var live = false
+    private let live: Bool
     /// A single accent cursor rides the end of the streaming segment.
-    var streamCursor = false
+    private let streamCursor: Bool
+
+    init(source: String, live: Bool = false, streamCursor: Bool = false) {
+        self.source = source
+        self.live = live
+        self.streamCursor = streamCursor
+        answerBlocks = nil
+        artifactLoader = nil
+    }
+
+    init(answerBlocks: [Block], artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?) {
+        self.answerBlocks = answerBlocks
+        self.artifactLoader = artifactLoader
+        source = ""
+        live = false
+        streamCursor = false
+    }
 
     /// Per-view append-only scan state. Reuse all safely sealed blocks;
     /// only the unsealed tail parses whole, without polluting the shared
@@ -189,6 +239,8 @@ struct MarkdownText: View {
 
     enum Block: Equatable {
         case prose(String)
+        /// Only produced by a verified transcript projection, never by the ordinary renderer.
+        case answerImage(artifact: ContentPart.Artifact, caption: String)
         /// ATX heading line (# … ######); the marker is consumed by
         /// the parser, the view supplies the heading style.
         case heading(level: Int, text: String)
@@ -251,6 +303,18 @@ struct MarkdownText: View {
         case let .prose(markdown):
             ProseText(markdown: markdown, cursor: cursor, live: live)
                 .frame(maxWidth: Theme.proseWidth, alignment: .leading)
+        case let .answerImage(artifact, caption):
+            VStack(alignment: .leading, spacing: 8) {
+                if let artifactLoader {
+                    ArtifactBlockView(artifact: artifact, loader: artifactLoader, fillsProseWidth: true)
+                }
+                Text(verbatim: caption)
+                    .font(.system(size: Theme.textSm))
+                    .foregroundStyle(Theme.muted)
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: Theme.proseWidth, alignment: .leading)
         case let .heading(level, text):
             HeadingText(level: level, text: text)
                 .frame(maxWidth: Theme.proseWidth, alignment: .leading)
@@ -281,7 +345,7 @@ struct MarkdownText: View {
             return 9
         }
         switch block {
-        case .code, .table, .quote, .rule: return 20
+        case .answerImage, .code, .table, .quote, .rule: return 20
         case .list: return 12
         default: return 16
         }
@@ -290,7 +354,7 @@ struct MarkdownText: View {
     /// Sealed sources go through the shared memoization; live ones
     /// parse incrementally (append-only deltas).
     private var resolvedBlocks: [Block] {
-        live ? liveCache.blocks(for: source) : Self.blocks(source)
+        answerBlocks ?? (live ? liveCache.blocks(for: source) : Self.blocks(source))
     }
 
     /// Splits on ``` fences and GFM table blocks. An unterminated fence
@@ -315,7 +379,7 @@ struct MarkdownText: View {
             case let .table(header, rows):
                 total + (header + rows.flatMap(\.self)).reduce(0) { $0 + $1.utf8.count }
             case let .quote(text): total + text.utf8.count
-            case .rule:
+            case .answerImage, .rule:
                 total
             }
         }
@@ -325,7 +389,84 @@ struct MarkdownText: View {
         return blocks
     }
 
-    /// Splits on ``` fences, GFM table blocks, thematic breaks and
+    private static let answerImageScheme = "loom-image:"
+
+    /// A rejected reference still opts out of legacy placement, but a literal
+    /// mention of the scheme (e.g. inside a code block) does not.
+    static func containsAnswerImageReference(_ source: String) -> Bool {
+        guard source.contains(answerImageScheme),
+              let parsed = parseAnswerImageMarkdown(normalizeAnswerLineEndings(source), sourcePositions: false)
+        else { return false }
+        return parsed.runs.contains { $0.imageURL?.scheme == "loom-image" }
+    }
+
+    private static func parseAnswerImageMarkdown(_ source: String, sourcePositions: Bool) -> AttributedString? {
+        try? AttributedString(
+            markdown: source,
+            options: .init(interpretedSyntax: .full, appliesSourcePositionAttributes: sourcePositions),
+        )
+    }
+
+    static func normalizeAnswerLineEndings(_ source: String) -> String {
+        // Use the same Markdown line endings for source positions and block parsing.
+        // A trailing CR otherwise leaks into headings and invalidates table rows.
+        source.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    static func isAnswerImageID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.allSatisfy { byte in
+            switch byte {
+            case 48 ... 57, 65 ... 90, 97 ... 122, 45, 95: true // ASCII letters, digits, hyphen, underscore.
+            default: false
+            }
+        }
+    }
+
+    /// The wire syntax is deliberately narrower than Markdown image syntax:
+    /// one top-level image, on its own line with blank-line boundaries, and
+    /// a bare loom-image ID without a link title. Foundation's parsed intent
+    /// excludes code, quotes, lists and HTML; the source check enforces the wire shape.
+    static func projectAnswerImages(
+        in source: String, resolve: (String) -> ContentPart.Artifact?,
+    ) -> [Block]? {
+        guard source.contains(answerImageScheme) else { return nil }
+        let normalized = normalizeAnswerLineEndings(source)
+        guard let parsed = parseAnswerImageMarkdown(normalized, sourcePositions: true) else { return nil }
+        let lines = normalized.components(separatedBy: "\n")
+        let runs = parsed.runs
+        var images: [Int: Block] = [:]
+        func isBlank(_ line: String) -> Bool {
+            line.allSatisfy { $0 == " " || $0 == "\t" }
+        }
+        for index in runs.indices {
+            let run = runs[index]
+            guard let url = run.imageURL, let intent = run.presentationIntent,
+                  intent.components.map(\.kind) == [.paragraph],
+                  index == runs.startIndex || runs[runs.index(before: index)].presentationIntent != intent,
+                  runs.index(after: index) == runs.endIndex || runs[runs.index(after: index)].presentationIntent != intent,
+                  let position = run.markdownSourcePosition, position.startLine == position.endLine,
+                  (1 ... lines.count).contains(position.startLine)
+            else { continue }
+            let lineNumber = position.startLine - 1
+            guard lineNumber == 0 || isBlank(lines[lineNumber - 1]),
+                  lineNumber == lines.count - 1 || isBlank(lines[lineNumber + 1])
+            else { continue }
+            let line = lines[lineNumber].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("!["), line.hasSuffix(")"),
+                  let separator = line.range(of: "](\(answerImageScheme)", options: .backwards)
+            else { continue }
+            let id = String(line[separator.upperBound ..< line.index(before: line.endIndex)])
+            let caption = String(parsed[run.range].characters).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isAnswerImageID(id), url.absoluteString == answerImageScheme + id, !caption.isEmpty,
+                  let artifact = resolve(id)
+            else { continue }
+            images[lineNumber] = .answerImage(artifact: artifact, caption: caption)
+        }
+        return images.isEmpty ? nil : splitBlocks(lines, answerImages: images)
+    }
+
+    /// Splits on code fences, GFM table blocks, thematic breaks and
     /// block-level line structure (headings, list items, blank-line
     /// paragraph breaks). An unterminated fence — the common case
     /// mid-stream — treats the rest of the input as code, so streaming
@@ -338,12 +479,15 @@ struct MarkdownText: View {
     /// thematic break reaches Text as the bare "⸻" glyph its intent
     /// carries, not the WebUI's full-width .md hr.
     static func splitBlocks(_ source: String) -> [Block] {
+        splitBlocks(source.components(separatedBy: "\n"), answerImages: [:])
+    }
+
+    private static func splitBlocks(_ lines: [String], answerImages: [Int: Block]) -> [Block] {
         var blocks: [Block] = []
         var paragraph: [String] = []
         var listItems: [ListItem] = []
         var code: [String] = []
-        var language: String?
-        var inCode = false
+        var fence: MarkdownFence?
 
         func flushParagraph() {
             let markdown = paragraph.joined(separator: "\n")
@@ -366,28 +510,25 @@ struct MarkdownText: View {
             flushList()
         }
 
-        let lines = source.components(separatedBy: "\n")
         var i = 0
         while i < lines.count {
             let line = lines[i]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
-                if inCode {
-                    blocks.append(.code(language: language, code: code.joined(separator: "\n")))
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let delimiter = MarkdownFence(line)
+            if let open = fence {
+                if delimiter?.closes(open) == true {
+                    blocks.append(.code(language: open.language, code: code.joined(separator: "\n")))
                     code = []
-                    language = nil
-                    inCode = false
+                    fence = nil
                 } else {
-                    flushProse()
-                    let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                    language = lang.isEmpty ? nil : lang
-                    inCode = true
+                    code.append(line)
                 }
                 i += 1
                 continue
             }
-            if inCode {
-                code.append(line)
+            if let delimiter {
+                flushProse()
+                fence = delimiter
                 i += 1
                 continue
             }
@@ -405,7 +546,10 @@ struct MarkdownText: View {
                 blocks.append(.table(header: header, rows: rows))
                 continue
             }
-            if trimmed.isEmpty {
+            if let image = answerImages[i] {
+                flushProse()
+                blocks.append(image)
+            } else if trimmed.isEmpty {
                 flushProse()
             } else if let heading = parseHeading(line) {
                 flushProse()
@@ -436,8 +580,8 @@ struct MarkdownText: View {
             }
             i += 1
         }
-        if inCode {
-            blocks.append(.code(language: language, code: code.joined(separator: "\n")))
+        if let fence {
+            blocks.append(.code(language: fence.language, code: code.joined(separator: "\n")))
         } else {
             flushProse()
         }
@@ -807,6 +951,11 @@ private func parseInlineMarkdown(_ source: String, size: CGFloat) -> AttributedS
         return AttributedString(source)
     }
     for run in parsed.runs {
+        // Raw prose (including live text and unresolved references) can show the
+        // alt text, but only a verified artifact block may display a Loom image.
+        if run.imageURL?.scheme == "loom-image" {
+            parsed[run.range].imageURL = nil
+        }
         // A link stays recognizable without letting system blue dominate the response.
         if run.link != nil {
             parsed[run.range][SwiftUIAttrs.ForegroundColorAttribute.self] = Theme.primaryText

@@ -1494,15 +1494,15 @@ func TestToolResultPreviewExtractsAndBounds(t *testing.T) {
 			},
 		}},
 	}
-	gotID, preview, artifacts := toolResultPreview(msg)
+	gotID, display := toolResultPreview(msg)
 	if gotID != callID {
 		t.Fatalf("call ID = %v, want %v", gotID, callID)
 	}
-	if preview != "line1\nline2" {
-		t.Fatalf("preview = %q, want joined text", preview)
+	if display.preview != "line1\nline2" {
+		t.Fatalf("preview = %q, want joined text", display.preview)
 	}
-	if len(artifacts) != 0 {
-		t.Fatalf("artifacts = %v, want none for a text-only result", artifacts)
+	if len(display.artifacts) != 0 {
+		t.Fatalf("artifacts = %v, want none for a text-only result", display.artifacts)
 	}
 
 	// A result carrying an artifact reference surfaces it for live rendering.
@@ -1521,9 +1521,10 @@ func TestToolResultPreviewExtractsAndBounds(t *testing.T) {
 			},
 		}},
 	}
-	gotID, _, gotArtifacts := toolResultPreview(artMsg)
-	if gotID != callID || len(gotArtifacts) != 1 || gotArtifacts[0] != ref {
-		t.Fatalf("artifact extraction = (%v, %v), want (%v, [%v])", gotID, gotArtifacts, callID, ref)
+	gotID, display = toolResultPreview(artMsg)
+	if gotID != callID || !slices.Equal(display.artifacts, []domain.ArtifactRef{ref}) || display.imageReference != "" {
+		t.Fatalf("legacy artifact extraction: call ID = %v, artifacts = %v, image reference = %q; want %v, [%v], no image reference",
+			gotID, display.artifacts, display.imageReference, callID, ref)
 	}
 
 	// Model-only artifacts (view_image) stay out of the live display channel:
@@ -1542,8 +1543,8 @@ func TestToolResultPreviewExtractsAndBounds(t *testing.T) {
 			},
 		}},
 	}
-	if _, preview, got := toolResultPreview(modelOnlyMsg); len(got) != 0 {
-		t.Fatalf("model-only artifacts surfaced for display: %v (preview %q)", got, preview)
+	if _, display := toolResultPreview(modelOnlyMsg); len(display.artifacts) != 0 || display.imageReference != "" {
+		t.Fatalf("model-only artifacts surfaced for display: %+v", display)
 	}
 
 	errMsg := domain.Message{
@@ -1557,8 +1558,8 @@ func TestToolResultPreviewExtractsAndBounds(t *testing.T) {
 			},
 		}},
 	}
-	if _, preview, _ := toolResultPreview(errMsg); preview != "boom" {
-		t.Fatalf("error preview = %q, want error message", preview)
+	if _, display := toolResultPreview(errMsg); display.preview != "boom" {
+		t.Fatalf("error preview = %q, want error message", display.preview)
 	}
 }
 

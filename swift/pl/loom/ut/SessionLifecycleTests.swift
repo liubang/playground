@@ -51,7 +51,11 @@ private final class LifecycleURLProtocol: URLProtocol {
     }
 
     static func respond(to path: String, status: Int, json: String = "") {
-        state.lock.withLock { state.commandReplies[path] = (status, Data(json.utf8)) }
+        respond(to: path, status: status, body: Data(json.utf8))
+    }
+
+    static func respond(to path: String, status: Int, body: Data) {
+        state.lock.withLock { state.commandReplies[path] = (status, body) }
     }
 
     static func holdPost(to path: String) {
@@ -466,6 +470,93 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(store.processState.expandedRuns.contains("r"))
         XCTAssertFalse(other.processState.expandedRuns.contains("r"))
         other.stop()
+    }
+
+    func testAnswerImageMovesFromLiveToolToTerminalSnapshotWithoutProcessDuplicate() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+
+        let marker = "![趋势 **图**](loom-image:chosen)"
+        let answer = "前文\n\n\(marker)\n\n后文"
+        func snapshot(state: String, sequence: Int, terminal: Bool) -> Data {
+            let boundary = terminal
+                ? #", "turn_closures":[{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"]}]"#
+                : #", "run_id":"r""#
+            return Data(#"""
+            {"state":"\#(state)","session_id":"s","model_name":"test","turn_count":1,"event_seq":\#(sequence),"messages":[
+              {"id":"tools","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[
+                {"kind":"tool_call","tool_call":{"id":"c1","name":"present_image"}},
+                {"kind":"tool_result","tool_result":{"call_id":"c1","status":"success","metadata":{"image_reference":"chosen"},"content":[
+                  {"kind":"artifact_ref","present_only":true,"artifact":{"id":"chosen","media_type":"image/png"}}]}},
+                {"kind":"tool_call","tool_call":{"id":"c2","name":"present_image"}},
+                {"kind":"tool_result","tool_result":{"call_id":"c2","status":"success","metadata":{"image_reference":"unused"},"content":[
+                  {"kind":"artifact_ref","present_only":true,"artifact":{"id":"unused","media_type":"image/png"}}]}}
+              ]},
+              {"id":"final","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[
+                {"kind":"text","text":"前文\n\n\#(marker)\n\n后文"}]}
+            ]\#(boundary)}
+            """#.utf8)
+        }
+        func items(in rowId: String) throws -> [TranscriptModel.Item] {
+            let row = try XCTUnwrap(store.projectedRows.first { $0.id == rowId })
+            guard case let .message(message) = row else {
+                XCTFail("expected message row \(rowId)")
+                return []
+            }
+            return message.items
+        }
+        func toolImageIDs() throws -> [String] {
+            try items(in: "tools").flatMap { item -> [String] in
+                switch item {
+                case let .tool(tool), let .toolDelivery(tool): tool.artifacts.map(\.id)
+                default: []
+                }
+            }
+        }
+
+        LifecycleURLProtocol.respond(body: snapshot(state: "running", sequence: 1, terminal: false))
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        XCTAssertEqual(try items(in: "final"), [.markdown(answer)])
+        XCTAssertEqual(try toolImageIDs(), ["chosen", "unused"])
+
+        LifecycleURLProtocol.respond(body: snapshot(state: "idle", sequence: 2, terminal: true))
+        frames.yield(event(2, "turn.finished", runId: "r"))
+        try await waitFor { !store.isBusy && store.transcript.processes["r"] != nil }
+        store.setProcessExpanded(runId: "r", expanded: false)
+        let folded = store.projectedRows
+        XCTAssertEqual(folded.map(\.id), ["process-r", "final"])
+        let selected = ContentPart.Artifact(id: "chosen", size: nil, mediaType: "image/png", presentOnly: true)
+        let expected: [TranscriptModel.Item] = [.answerMarkdown([
+            .prose("前文"), .answerImage(artifact: selected, caption: "趋势 图"), .prose("后文"),
+        ])]
+        let finalItems = try items(in: "final")
+        XCTAssertEqual(finalItems, expected)
+        guard case let .answerMarkdown(blocks) = finalItems.first,
+              case let .answerImage(projected, _) = blocks.dropFirst().first
+        else { return XCTFail("expected an inline answer figure") }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0,
+        ))
+        bitmap.setColor(.black, atX: 0, y: 0)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        LifecycleURLProtocol.respond(to: "/v1/artifacts/chosen", status: 200, body: png)
+        let entry = await store.artifactData(projected)
+        XCTAssertEqual(entry?.data, png)
+        XCTAssertNotNil(entry.flatMap { NSImage(data: $0.data) })
+        XCTAssertEqual(LifecycleURLProtocol.commands.filter { $0.hasPrefix("GET /v1/artifacts/") }, ["GET /v1/artifacts/chosen"])
+
+        store.setProcessExpanded(runId: "r", expanded: true)
+        XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "tools", "final"])
+        XCTAssertEqual(try toolImageIDs(), ["unused"])
+        XCTAssertEqual(try items(in: "final"), expected)
+        store.setProcessExpanded(runId: "r", expanded: false)
+        XCTAssertEqual(store.projectedRows, folded)
     }
 
     func testPreviousRunStartEnvelopeBindsOnlyRealProgressDuringSelection() async throws {

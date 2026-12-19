@@ -3,23 +3,6 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import ts from 'typescript'
-import {
-  projectRenderItems,
-  combinedToolTime,
-  readingAnchorTop,
-  readProcessPreferences,
-  writeProcessPreference,
-  shouldHoldProcessOpen,
-  snapshotBodyComplete,
-  snapshotReadingHolds,
-  continuesSnapshotRun,
-  toolDelivery,
-  runCmdResult,
-  isReviewTool,
-  revealedProcessRuns,
-  hasToolDelivery,
-} from './toolGroups.ts'
-
 // Production TS uses bundler-style extensionless imports. Resolve those to
 // their source files for real controller regressions under Node's TS runner.
 const sourceImports = registerHooks({
@@ -50,6 +33,23 @@ const sourceImports = registerHooks({
     return { format: 'module', source: outputText, shortCircuit: true }
   },
 })
+const {
+  projectRenderItems,
+  combinedToolTime,
+  readingAnchorTop,
+  readProcessPreferences,
+  writeProcessPreference,
+  shouldHoldProcessOpen,
+  snapshotBodyComplete,
+  snapshotReadingHolds,
+  continuesSnapshotRun,
+  toolDelivery,
+  runCmdResult,
+  isReviewTool,
+  revealedProcessRuns,
+  hasToolDelivery,
+} = await import('./toolGroups.ts')
+const { analyzeAnswerMarkdown, projectAnswerMarkdown } = await import('./markdown.ts')
 const { AppController, captureQueueClearTarget, captureStopTarget } =
   await import('../app/controller.ts')
 const { TranscriptController } = await import('../app/transcript.ts')
@@ -1358,7 +1358,7 @@ test('stdout/stderr attachments retain exact text refs, complete JSON checks and
   assert.deepEqual(inline.media, [])
 })
 
-test('weather workflow folds automatic command logs and delivers only the chart', () => {
+test('legacy weather chart stays in the answer before the footer, with files in processing details', () => {
   const command = (id, stdout) => {
     const artifact = { id: `stdout-${id}`, size: stdout.length, media_type: 'text/plain' }
     return owned(
@@ -1391,27 +1391,277 @@ test('weather workflow folds automatic command logs and delivers only the chart'
     ),
     command('cleanup', 'cleaned'),
   ]
-  const input = [block('user'), ...steps, finalBody()]
+  const answer = {
+    ...finalBody(),
+    text: 'Weekly forecast.\n\n| Day | AQI |\n| --- | --- |\n| Friday | 100 |',
+  }
+  const summary = {
+    ...block('turn_summary', 'summary'),
+    runId: 'r',
+    changes: [{ path: 'data.json' }],
+  }
+  const input = [block('user'), ...steps, answer, summary]
   const items = processProjection(input)
   assert.deepEqual(
     items.map((i) => i.id),
-    ['user', 'process:r', 'final', 'delivery:present'],
+    ['user', 'process:r', 'final'],
   )
   assert.deepEqual(items[1].members, steps)
-  assert.equal(items.at(-1).tool, steps[4])
+  assert.equal(items[2].block, answer)
+  assert.deepEqual(
+    items[2].answerMarkdown.map((p) => p.kind),
+    ['markdown', 'image', 'markdown'],
+  )
+  assert.equal(items[2].answerMarkdown[0].tokens[0].type, 'paragraph')
+  assert.equal(items[2].answerMarkdown[1].artifact, chart)
+  assert.equal(items[2].answerMarkdown[2].tokens.at(-1).type, 'table')
   for (const index of [2, 3, 5]) {
     assert.equal(hasToolDelivery(steps[index]), false)
     assert.equal(toolDelivery(steps[index]).attachments.length, 1)
     assert.deepEqual(toolDelivery(steps[index]).deliveryMedia, [])
   }
-  assertRefs(
-    processProjection(input, { expandedRunIds: new Set(['r']) }).filter(
-      (i) => i.kind !== 'process-head',
-    ),
-    input,
+  const expanded = processProjection(input, { expandedRunIds: new Set(['r']) })
+  assert.deepEqual(
+    expanded.map((i) => i.id),
+    ['user', 'process:r', ...steps.map((s) => s.id), 'summary', 'final'],
   )
+  assert.deepEqual(expanded.find((i) => i.id === 'present').block.completion.artifacts, [])
+  assert.deepEqual(expanded.at(-1).answerMarkdown, items.at(-1).answerMarkdown)
+  assert.equal(expanded.at(-1).layoutVariant, items.at(-1).layoutVariant)
   assertRefs(processProjection(input, { activeRunIds: new Set(['r']) }), input)
 })
+
+const chartRef = (id) => ({ id, size: 123, media_type: 'image/png' })
+const chartTool = (artifact, modern = true) =>
+  owned(
+    tool(`present-${artifact.id}`, {
+      toolName: 'present_image',
+      completion: {
+        status: 'success',
+        preview: 'A tool receipt',
+        artifacts: [artifact],
+        image_reference: modern ? artifact.id : undefined,
+      },
+    }),
+  )
+const chartMarkdown = (id) => `![Trend **chart**](loom-image:${id})`
+const imagesIn = (item) => (item?.answerMarkdown ?? []).filter((part) => part.kind === 'image')
+
+function projectController(controller) {
+  const { blocks, closures, activeRunIds, deferredClosureRunIds, unknownActivity } =
+    controller.store.get()
+  return projectRenderItems(blocks, false, new Set(), {
+    closures,
+    activeRunIds: new Set([...activeRunIds, ...deferredClosureRunIds]),
+    unknownActivity,
+  })
+}
+
+test('structured answer renders the chosen figure once without changing final text or other media', () => {
+  const preview = chartRef('preview')
+  const selected = chartRef('trend')
+  const source = chartTool(selected)
+  const other = chartTool(preview)
+  const unrelated = { id: 'report', size: 30, media_type: 'text/plain' }
+  const untypedCopy = { id: selected.id, size: selected.size }
+  const writer = owned(
+    tool('write', {
+      toolName: 'write',
+      completion: { status: 'success', artifacts: [unrelated, untypedCopy] },
+    }),
+  )
+  const first = finalBody('opening', 'r', 'first')
+  const answer = {
+    ...finalBody(),
+    text: `Takeaway.\n\n${chartMarkdown(selected.id)}\n\n[Source][ref]\n\n[ref]: https://example.test/`,
+  }
+  const copy = owned(
+    { ...block('artifact', 'copy'), artifact: untypedCopy, sourceBodyComplete: true },
+    'r',
+    'f',
+  )
+  const input = [other, source, writer, first, answer, copy]
+  const patch = { closures: [closure('r', 'succeeded', ['f', 'first'])] }
+  const folded = processProjection(input, patch)
+  assert.deepEqual(
+    folded.map((i) => i.id),
+    ['process:r', 'opening', 'final', 'delivery:write'],
+  )
+  assert.deepEqual(folded.at(-1).tool.completion.artifacts, [unrelated])
+  const final = folded.find((i) => i.id === 'final')
+  assert.equal(final.block, answer)
+  assert.deepEqual(
+    final.answerMarkdown.map((p) => p.kind),
+    ['markdown', 'image', 'markdown'],
+  )
+  assert.deepEqual(imagesIn(final), [{ kind: 'image', artifact: selected, caption: 'Trend chart' }])
+  const tail = final.answerMarkdown[2].tokens.find((t) => t.type === 'paragraph')
+  assert.equal(tail.tokens[0].href, 'https://example.test/')
+  const expanded = processProjection(input, { ...patch, expandedRunIds: new Set(['r']) })
+  assert.equal(expanded.find((i) => i.id === other.id).block, other)
+  assert.deepEqual(expanded.find((i) => i.id === source.id).block.completion, {
+    ...source.completion,
+    artifacts: [],
+  })
+  assert.deepEqual(
+    expanded.find((i) => i.id === 'final'),
+    final,
+  )
+  assert.deepEqual(source.completion.artifacts, [selected])
+})
+
+test('list, code, link and invalid image syntax never turn into displayed artifacts', () => {
+  const image = chartMarkdown('trend')
+  const invalid = [
+    `Before ${image}`,
+    `Before\n${image}`,
+    `# Heading\n${image}`,
+    `${image}\n## Heading`,
+    `> ${image}`,
+    `- item\n\n  ${image}`,
+    `    ${image}`,
+    `\\${image}`,
+    `<!--\n\n${image}\n\n-->`,
+    `\`${image}\``,
+    `\`\`\`markdown\n\n${image}\n\n\`\`\``,
+    `[${image}](https://example.test)`,
+    '![Chart][ref]\n\n[ref]: loom-image:trend',
+    '![Chart](loom-image:trend "Title")',
+    '![Chart](<loom-image:trend>)',
+    '![Chart](loom-image:tr%65nd)',
+    '![](loom-image:trend)',
+    '![Chart](loom-image:trend/other)',
+    '![Chart](https://example.test/trend)',
+  ]
+  for (const text of invalid) {
+    assert.equal(
+      projectAnswerMarkdown(analyzeAnswerMarkdown(text), () => assert.fail(text)),
+      undefined,
+    )
+  }
+  const example = `\`\`\`markdown\n\n${image}\n\n\`\`\``
+  assert.equal(analyzeAnswerMarkdown(example).hasImageReference, false)
+  const valid = `# Heading\r\n\r\n![Chart [℃] &amp; **PM2.5**](loom-image:trend)\r\n\r\nTail.`
+  assert.deepEqual(
+    [...analyzeAnswerMarkdown(valid).references.values()],
+    [{ id: 'trend', caption: 'Chart [℃] &amp; PM2.5' }],
+  )
+  assert.deepEqual(
+    [...analyzeAnswerMarkdown(example + '\n\n' + image).references.values()],
+    [{ id: 'trend', caption: 'Trend chart' }],
+  )
+})
+
+test('no fallback for modern previews, ambiguous or referenced history, or unverified turns', () => {
+  const chart = chartRef('trend')
+  const modern = chartTool(chart)
+  const legacy = chartTool(chart, false)
+  const final = finalBody()
+  const answer = { ...final, text: chartMarkdown(chart.id) }
+  const image = owned({ ...block('image'), data: 'inline', sourceBodyComplete: true }, 'r', 'f')
+  const examples = [
+    [modern, final],
+    [legacy, chartTool(chartRef('other'), false), final],
+    [legacy, chartTool(chartRef('modern')), final],
+    [legacy, { ...final, text: chartMarkdown('unknown') }],
+    [legacy, final, image],
+    [{ ...modern, runId: 'other' }, answer],
+    [{ ...modern, toolName: 'view_image' }, answer],
+    [{ ...modern, completion: { ...modern.completion, status: 'error' } }, answer],
+    [{ ...modern, completion: { ...modern.completion, artifacts: [chartRef('other')] } }, answer],
+    [{ ...modern, completion: { ...modern.completion, snapshotPresentOnlyIds: [] } }, answer],
+    [answer, modern],
+    [modern, { ...answer, sourceMessageId: 'progress' }, final],
+  ]
+  for (const blocks of examples) {
+    const items = processProjection(blocks)
+    assert.equal(items.flatMap(imagesIn).length, 0, blocks.map((b) => b.id).join(', '))
+    assert.equal(
+      items.some((i) => i.kind === 'delivery-tool' && i.tool.toolName === 'present_image'),
+      false,
+    )
+  }
+  for (const patch of [
+    { closures: [] },
+    { closures: [closure(), closure()] },
+    { closures: [closure('r', 'failed')] },
+    { closures: [closure('r', 'cancelled')] },
+    { activeRunIds: new Set(['r']) },
+    { unknownActivity: true },
+  ]) {
+    const items = processProjection([modern, answer], patch)
+    assertRefs(items, [modern, answer])
+    assert.equal(items.flatMap(imagesIn).length, 0)
+  }
+})
+
+controllerTest(
+  'live result and terminal snapshot both present the same selected image',
+  (controller) => {
+    const artifact = chartRef('trend')
+    const text = `Takeaway.\n\n${chartMarkdown(artifact.id)}\n\nSource.`
+    controller.handleEvent({
+      kind: 'tool.started',
+      run_id: 'r',
+      payload: { call_id: 'p', tool_name: 'present_image' },
+    })
+    controller.handleEvent({
+      kind: 'tool.completed',
+      run_id: 'r',
+      payload: {
+        call_id: 'p',
+        status: 'success',
+        artifacts: [artifact],
+        image_reference: artifact.id,
+      },
+    })
+    controller.handleEvent(completedEvent('M', text))
+    assert.equal(projectController(controller).flatMap(imagesIn).length, 0)
+    controller.handleEvent({
+      kind: 'turn.finished',
+      run_id: 'r',
+      payload: { closure: closure('r', 'succeeded', ['M']) },
+    })
+    const live = projectController(controller).flatMap(imagesIn)
+    assert.deepEqual(
+      live.map((p) => p.artifact),
+      [artifact],
+    )
+
+    const snapshot = canonicalSnapshot([{ kind: 'text', text }])
+    const row = (id, parts) => ({
+      id,
+      role: 'assistant',
+      status: 'final',
+      metadata: { run_id: 'r' },
+      parts,
+    })
+    const call = row('call', [{ kind: 'tool_call', tool_call: { id: 'p', name: 'present_image' } }])
+    const receipt = (flags) =>
+      row('receipt', [
+        {
+          kind: 'tool_result',
+          tool_result: {
+            call_id: 'p',
+            status: 'success',
+            metadata: { image_reference: artifact.id },
+            content: [{ kind: 'artifact_ref', artifact, ...flags }],
+          },
+        },
+      ])
+    const result = receipt({ present_only: true })
+    controller.applySnapshot({ ...snapshot, messages: [call, result, ...snapshot.messages] })
+    assert.deepEqual(projectController(controller).flatMap(imagesIn), live)
+    for (const history of [
+      [call, ...snapshot.messages, result],
+      [call, receipt({ present_only: true, model_only: true }), ...snapshot.messages],
+      [call, receipt({}), ...snapshot.messages],
+    ]) {
+      controller.applySnapshot({ ...snapshot, messages: history })
+      assert.equal(projectController(controller).flatMap(imagesIn).length, 0)
+    }
+  },
+)
 
 test('repeated projection classifies immutable command completion only once', () => {
   let reads = 0

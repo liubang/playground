@@ -47,10 +47,10 @@ func NewPresentImageTool(validator *workspacepkg.PathValidator, artifacts domain
 	}
 	base, err := newBaseTool(domain.ToolDefinition{
 		Name: "present_image",
-		Description: "Display a local image file (png, jpeg, gif, webp) to the user, e.g. a plot, diagram, " +
-			"or render you just produced. The image is shown in the user's transcript; you do NOT see it " +
-			"yourself and it does not enter your context. Use this whenever the goal is to show an image " +
-			"rather than to inspect one; use view_image when you need to look at an image. Relative paths " +
+		Description: "Display a local image file (png, jpeg, gif, webp) as a preview for the user, e.g. a plot, " +
+			"diagram, or render you just produced. To deliver it in your final answer, use the Markdown image " +
+			"reference returned by this tool in its own paragraph, with a descriptive caption. Leave draft " +
+			"previews unreferenced. The image itself does not enter your context; use view_image to inspect it. Relative paths " +
 			"resolve inside the workspace; absolute paths outside the workspace work too (credential " +
 			"locations are always denied).",
 		InputSchema:  json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string","minLength":1,"maxLength":4096}},"required":["path"]}`),
@@ -81,8 +81,11 @@ func (t *PresentImageTool) Execute(ctx context.Context, prepared domain.Prepared
 		return toolkit.ErrorResult(prepared.Call.ID, startedAt, err)
 	}
 	header := imageHeader(path, ref, data) +
-		"\nNote: the image is now displayed to the user. It is not attached to your context; " +
-		"call view_image if you later need to inspect it."
+		"\nTo include this image in the final answer, place the following on its own line between blank lines, " +
+		"replacing the caption with a short description in the user's language (not a file path):\n" +
+		"![Caption](loom-image:" + ref.ID.String() + ")\n" +
+		"Put the key takeaway before the image and supporting details or sources after it. Omit the reference for previews " +
+		"you are not delivering. The image bytes are not attached to your context."
 	return domain.ToolResult{
 		CallID: prepared.Call.ID,
 		Status: domain.ToolStatusSuccess,
@@ -92,5 +95,6 @@ func (t *PresentImageTool) Execute(ctx context.Context, prepared domain.Prepared
 		},
 		StartedAt:  startedAt,
 		FinishedAt: time.Now(),
+		Metadata:   map[string]string{domain.ToolMetaImageReference: ref.ID.String()},
 	}
 }

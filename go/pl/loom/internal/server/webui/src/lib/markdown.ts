@@ -3,7 +3,8 @@
 // DOMPurify's whitelist; the diff's inline syntax highlighting reuses this
 // module's sanitizeHtml — no private innerHTML openings. Logic mirrors the legacy static/js/markdown.js one-to-one.
 
-import { marked } from 'marked'
+import { marked, Parser, TextRenderer, type Token } from 'marked'
+import type { ArtifactRef } from '../protocol/events'
 import DOMPurify from 'dompurify'
 // hljs registered on demand: only bundle the languages covered by the diff
 // highlight whitelist (lib/diff.ts EXT_TO_LANG) — highlight.js/lib/common's
@@ -73,6 +74,9 @@ const HLJS_LANGS: [string, LanguageFn][] = [
 ]
 for (const [name, fn] of HLJS_LANGS) hljs.registerLanguage(name, fn)
 
+const ANSWER_IMAGE_SCHEME = 'loom-image:'
+const ANSWER_IMAGE_ID = /^[a-zA-Z0-9_-]+$/
+
 marked.setOptions({ gfm: true, breaks: false })
 
 function escapeHtml(s: string): string {
@@ -101,6 +105,13 @@ marked.use({
     },
   },
   renderer: {
+    image({ href, tokens }) {
+      // A Loom reference is never a browser URL. While streaming, or when a
+      // final reference cannot be resolved, retain its alt text, not a broken image.
+      if (href.startsWith(ANSWER_IMAGE_SCHEME))
+        return escapeHtml(this.parser.parseInline(tokens, this.parser.textRenderer))
+      return false
+    },
     code({ text, lang }: { text: string; lang?: string }) {
       const language = (lang || '').trim().split(/\s+/)[0]
       if (language && hljs.getLanguage(language)) {
@@ -117,12 +128,14 @@ marked.use({
 })
 
 // Open external links in a new window without an opener; DOMPurify doesn't filter target by default.
-DOMPurify.addHook('afterSanitizeAttributes', (node) => {
-  if ((node as Element).tagName === 'A') {
-    ;(node as Element).setAttribute('target', '_blank')
-    ;(node as Element).setAttribute('rel', 'noopener noreferrer')
-  }
-})
+if (DOMPurify.isSupported) {
+  DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    if (node.tagName === 'A') {
+      node.setAttribute('target', '_blank')
+      node.setAttribute('rel', 'noopener noreferrer')
+    }
+  })
+}
 
 const PURIFY_OPTS = {
   USE_PROFILES: { html: true },
@@ -134,6 +147,126 @@ const PURIFY_OPTS = {
 // Reused by the diff's hljs inline highlighting (hljs output is only span[class]).
 export function sanitizeHtml(html: string): string {
   return DOMPurify.sanitize(html, PURIFY_OPTS)
+}
+
+type AnswerFigure = { kind: 'image'; artifact: ArtifactRef; caption: string }
+export type AnswerMarkdownPart = { kind: 'markdown'; tokens: Token[] } | AnswerFigure
+
+export interface AnswerMarkdown {
+  tokens: Token[]
+  references: ReadonlyMap<number, { id: string; caption: string }>
+  hasImageReference: boolean
+}
+
+export function isAnswerImageID(id: string): boolean {
+  return ANSWER_IMAGE_ID.test(id)
+}
+
+// Inspect the same lexer output we will render. A reference is only actionable
+// as an independent top-level paragraph, never as an example in a code block,
+// quoted text, link, or list. Rejected image references still opt out of guessing.
+export function analyzeAnswerMarkdown(text: string): AnswerMarkdown {
+  const source = text.replace(/\r\n?/g, '\n')
+  const tokens = marked.lexer(source)
+  const references = new Map<number, { id: string; caption: string }>()
+  let hasImageReference = false
+  if (!source.includes(ANSWER_IMAGE_SCHEME)) return { tokens, references, hasImageReference }
+
+  marked.walkTokens(tokens, (token) => {
+    if (token.type === 'image' && token.href.startsWith(ANSWER_IMAGE_SCHEME))
+      hasImageReference = true
+  })
+  if (!hasImageReference) return { tokens, references, hasImageReference }
+
+  const plainText = new TextRenderer()
+  const parser = new Parser()
+  let offset = 0
+  for (const [index, token] of tokens.entries()) {
+    const start = offset
+    offset += token.raw.length
+    if (token.type !== 'paragraph' || !token.tokens) continue
+    const content = token.tokens.filter((item) => item.type !== 'text' || item.raw.trim())
+    const image = content[0]
+    if (
+      content.length !== 1 ||
+      image.type !== 'image' ||
+      !image.tokens ||
+      token.raw.trim() !== image.raw
+    )
+      continue
+    const match = /^!\[.+\]\(loom-image:([a-zA-Z0-9_-]+)\)$/.exec(image.raw)
+    if (!match || image.href !== ANSWER_IMAGE_SCHEME + match[1]) continue
+
+    const position = start + token.raw.indexOf(image.raw)
+    if (
+      !source.startsWith(image.raw, position) ||
+      !blankLineBoundaries(source, position, image.raw.length)
+    )
+      continue
+    const caption = parser.parseInline(image.tokens, plainText).trim()
+    if (caption) references.set(index, { id: match[1], caption })
+  }
+  return { tokens, references, hasImageReference }
+}
+
+function blankLineBoundaries(source: string, start: number, length: number): boolean {
+  const previous = source.lastIndexOf('\n', start - 1)
+  const before =
+    previous <= 0 ||
+    /^[ \t]*$/.test(source.slice(source.lastIndexOf('\n', previous - 1) + 1, previous))
+  const next = source.indexOf('\n', start + length)
+  const end = next < 0 ? -1 : source.indexOf('\n', next + 1)
+  return (
+    before && (next < 0 || /^[ \t]*$/.test(source.slice(next + 1, end < 0 ? source.length : end)))
+  )
+}
+
+export function projectAnswerMarkdown(
+  { tokens, references }: AnswerMarkdown,
+  resolve: (id: string) => ArtifactRef | undefined,
+  legacy?: ArtifactRef,
+): AnswerMarkdownPart[] | undefined {
+  // Indexes are insertion points before top-level tokens. For a legacy image,
+  // insert without replacing a token; a modern figure replaces its paragraph.
+  const figures = new Map<number, AnswerFigure>()
+  for (const [index, { id, caption }] of references) {
+    const artifact = resolve(id)
+    if (artifact) figures.set(index, { kind: 'image', artifact, caption })
+  }
+  if (legacy && !figures.size) {
+    const afterIntro = tokens.findIndex((token) => token.type === 'paragraph') + 1
+    figures.set(afterIntro, { kind: 'image', artifact: legacy, caption: 'Presented image' })
+  }
+  if (!figures.size) return undefined
+
+  const parts: AnswerMarkdownPart[] = []
+  let start = 0
+  const flush = (end: number) => {
+    const slice = tokens.slice(start, end)
+    if (slice.some((token) => token.type !== 'space' && token.type !== 'def')) {
+      parts.push({ kind: 'markdown', tokens: slice })
+    }
+  }
+  for (const [index, figure] of figures) {
+    flush(index)
+    parts.push(figure)
+    start = index + (legacy ? 0 : 1)
+  }
+  flush(tokens.length)
+  return parts
+}
+
+export function renderMarkdownTokens(tokens: Token[]): string {
+  return sanitizeHtml(marked.parser(tokens))
+}
+
+// The lexer keeps entity spellings in alt text. Decode them as text, not markup.
+export function decodeCaption(text: string): string {
+  return (
+    DOMPurify.sanitize(text.replaceAll('<', '&lt;'), {
+      RETURN_DOM_FRAGMENT: true,
+    }).textContent?.trim() || 'Presented image'
+  )
 }
 
 // highlightToHtml highlights one text fragment with an explicit language and

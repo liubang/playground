@@ -1573,7 +1573,7 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 		Run:            run,
 		Model:          provider.ModelFor(current.Model),
 		ModelName:      current.Model,
-		Store:          &publishingStore{inner: store, broker: c.broker, sessionID: c.sessionID, runID: run.ID, clock: clock, controller: c, previews: make(map[domain.ToolCallID]string), artifacts: make(map[domain.ToolCallID][]domain.ArtifactRef), pendingArgs: make(map[domain.ToolCallID]json.RawMessage)},
+		Store:          &publishingStore{inner: store, broker: c.broker, sessionID: c.sessionID, runID: run.ID, clock: clock, controller: c, toolDisplays: make(map[domain.ToolCallID]toolResultDisplay), pendingArgs: make(map[domain.ToolCallID]json.RawMessage)},
 		Approver:       approver,
 		ApprovalActor:  c.approvalActor,
 		Reviewer:       reviewer,
@@ -2584,15 +2584,9 @@ type publishingStore struct {
 	clock      domain.Clock
 	controller *Controller
 
-	// previews stashes bounded tool-result excerpts keyed by call ID between
-	// EventToolResultAdded and EventToolExecutionCompleted, so the runtime
-	// ToolCompleted event can carry a displayable preview.
-	previews map[domain.ToolCallID]string
-
-	// artifacts stashes the artifact references of a tool result keyed by call
-	// ID over the same window, so the runtime ToolCompleted event can carry
-	// them for live rendering (images and externalized outputs alike).
-	artifacts map[domain.ToolCallID][]domain.ArtifactRef
+	// toolDisplays bridges EventToolResultAdded and EventToolExecutionCompleted
+	// so the live event can carry the same display data as the snapshot.
+	toolDisplays map[domain.ToolCallID]toolResultDisplay
 
 	// pendingArgs stashes raw tool-call arguments keyed by call ID between
 	// EventModelResponseCompleted (which carries them in the assistant
@@ -2830,15 +2824,9 @@ func (s *publishingStore) publishForEvent(sessionID domain.SessionID, ev domain.
 	case domain.EventToolResultAdded:
 		var payload domain.MessageEventPayload
 		if err := json.Unmarshal(ev.Payload, &payload); err == nil {
-			callID, preview, artifacts := toolResultPreview(payload.Message)
-			if callID.IsZero() {
-				break
-			}
-			if preview != "" && s.previews != nil {
-				s.previews[callID] = preview
-			}
-			if len(artifacts) > 0 && s.artifacts != nil {
-				s.artifacts[callID] = artifacts
+			callID, display := toolResultPreview(payload.Message)
+			if !callID.IsZero() && s.toolDisplays != nil {
+				s.toolDisplays[callID] = display
 			}
 		}
 	case domain.EventToolExecutionStarted:
@@ -2854,20 +2842,19 @@ func (s *publishingStore) publishForEvent(sessionID domain.SessionID, ev domain.
 		var payload toolExecutionCompletedDTO
 		if err := json.Unmarshal(ev.Payload, &payload); err == nil {
 			durationMs := payload.FinishedAt.Sub(payload.StartedAt).Milliseconds()
-			preview := s.previews[payload.CallID]
-			delete(s.previews, payload.CallID)
-			artifacts := s.artifacts[payload.CallID]
-			delete(s.artifacts, payload.CallID)
+			display := s.toolDisplays[payload.CallID]
+			delete(s.toolDisplays, payload.CallID)
 			s.controller.publishDurable(sessionID, s.runID, 0, runtimeevent.KindToolCompleted, runtimeevent.ToolCompletedPayload{
-				CallID:       payload.CallID,
-				ToolName:     payload.ToolName,
-				Status:       payload.Status,
-				DurationMs:   durationMs,
-				Error:        payload.ErrorCode,
-				ErrorMessage: payload.ErrorMessage,
-				FinishedAt:   payload.FinishedAt,
-				Preview:      preview,
-				Artifacts:    artifacts,
+				CallID:         payload.CallID,
+				ToolName:       payload.ToolName,
+				Status:         payload.Status,
+				DurationMs:     durationMs,
+				Error:          payload.ErrorCode,
+				ErrorMessage:   payload.ErrorMessage,
+				FinishedAt:     payload.FinishedAt,
+				Preview:        display.preview,
+				Artifacts:      display.artifacts,
+				ImageReference: display.imageReference,
 			})
 		}
 	case domain.EventBudgetUpdated:
@@ -3181,26 +3168,36 @@ func runCmdCommandLine(args json.RawMessage) string {
 // that never reach execution (e.g. denied approvals).
 const pendingArgsCap = 256
 
+type toolResultDisplay struct {
+	preview        string
+	artifacts      []domain.ArtifactRef
+	imageReference string
+}
+
 // toolResultPreview extracts a bounded text excerpt from a tool-result
 // message (the joined text parts, falling back to the error message) plus
 // the displayable artifact references carried by the result content.
 // Model-only artifacts (view_image) are excluded: live clients render the
 // text header as the audit reference and must not render the image itself.
-func toolResultPreview(msg domain.Message) (domain.ToolCallID, string, []domain.ArtifactRef) {
+func toolResultPreview(msg domain.Message) (domain.ToolCallID, toolResultDisplay) {
 	for _, part := range msg.Parts {
 		if part.Kind != domain.PartToolResult || part.ToolResult == nil {
 			continue
 		}
 		result := part.ToolResult
 		var b strings.Builder
-		var artifacts []domain.ArtifactRef
+		var display toolResultDisplay
 		for _, cp := range result.Content {
 			switch cp.Kind {
 			case domain.PartText:
 				b.WriteString(cp.Text)
 			case domain.PartArtifact:
 				if cp.Artifact != nil && !cp.ModelOnly {
-					artifacts = append(artifacts, *cp.Artifact)
+					display.artifacts = append(display.artifacts, *cp.Artifact)
+					if cp.PresentOnly && result.Status == domain.ToolStatusSuccess && !cp.Artifact.ID.IsZero() &&
+						result.Metadata[domain.ToolMetaImageReference] == cp.Artifact.ID.String() {
+						display.imageReference = cp.Artifact.ID.String()
+					}
 				}
 			}
 		}
@@ -3208,9 +3205,10 @@ func toolResultPreview(msg domain.Message) (domain.ToolCallID, string, []domain.
 		if strings.TrimSpace(text) == "" && result.Error != nil {
 			text = result.Error.Message
 		}
-		return result.CallID, boundPreviewLines(text, domain.ToolPreviewMaxLines, domain.ToolPreviewMaxBytes), artifacts
+		display.preview = boundPreviewLines(text, domain.ToolPreviewMaxLines, domain.ToolPreviewMaxBytes)
+		return result.CallID, display
 	}
-	return domain.ToolCallID{}, "", nil
+	return domain.ToolCallID{}, toolResultDisplay{}
 }
 
 // boundPreviewLines trims text to at most maxLines lines and maxBytes bytes,

@@ -89,6 +89,8 @@ struct MessageRow: View {
                 switch item {
                 case let .markdown(text):
                     MarkdownText(source: text)
+                case let .answerMarkdown(blocks):
+                    MarkdownText(answerBlocks: blocks, artifactLoader: artifactLoader)
                 case let .reasoning(reasoning):
                     ReasoningBlock(
                         text: reasoning.redacted == true ? "" : (reasoning.text ?? ""),
@@ -919,6 +921,7 @@ enum ToolMeta {
 struct ArtifactBlockView: View {
     let artifact: ContentPart.Artifact
     let loader: (ContentPart.Artifact) async -> (data: Data, mediaType: String?)?
+    var fillsProseWidth = false
 
     @State private var entry: (data: Data, mediaType: String?)?
     @State private var decodedImage: NSImage?
@@ -976,7 +979,7 @@ struct ArtifactBlockView: View {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: 360, maxHeight: 360)
+                    .frame(maxWidth: fillsProseWidth ? .infinity : 360, maxHeight: fillsProseWidth ? nil : 360)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusMd))
                     .overlay(
                         RoundedRectangle(cornerRadius: Theme.radiusMd)
@@ -990,7 +993,8 @@ struct ArtifactBlockView: View {
             // Loading: an empty block, like the WebUI's placeholder.
             RoundedRectangle(cornerRadius: Theme.radiusMd)
                 .fill(Theme.bg1)
-                .frame(width: 240, height: 120)
+                .frame(width: fillsProseWidth ? nil : 240, height: 120)
+                .frame(maxWidth: fillsProseWidth ? .infinity : nil)
                 .overlay(
                     RoundedRectangle(cornerRadius: Theme.radiusMd)
                         .strokeBorder(Theme.bg2, lineWidth: 1),

@@ -3690,7 +3690,7 @@ func TestLoopEmitsApprovalAndSideEffectEventsSafely(t *testing.T) {
 	if resolvedPayload.CallID != callID || resolvedPayload.ArgsHash != "args-hash-123" || resolvedPayload.Decision != domain.DecisionAllow {
 		t.Fatalf("unexpected permission resolution payload: %+v", resolvedPayload)
 	}
-	if completedPayload.CallID != callID || completedPayload.Status != domain.ToolStatusSuccess || completedPayload.ErrorCode != "" {
+	if completedPayload.CallID != callID || completedPayload.ToolName != startedPayload.Tool || completedPayload.Status != domain.ToolStatusSuccess || completedPayload.ErrorCode != "" {
 		t.Fatalf("unexpected completion payload: %+v", completedPayload)
 	}
 	if completedPayload.Metadata["mode"] != "replace" {
@@ -4157,8 +4157,8 @@ func TestLoopBlocksRegistryDefinitionDriftWithSecurityError(t *testing.T) {
 		t.Fatalf("missing tool execution completed event: %v", collectEventTypes(events))
 	}
 	completedPayload := decodeToolExecutionCompletedPayload(t, events[completedIdx].Payload)
-	if completedPayload.ErrorCode != string(domain.ErrSecurity) {
-		t.Fatalf("expected security error code in completion payload, got %+v", completedPayload)
+	if completedPayload.ToolName != "write_note" || completedPayload.ErrorCode != string(domain.ErrSecurity) {
+		t.Fatalf("expected write_note and security error code in completion payload, got %+v", completedPayload)
 	}
 }
 
@@ -6062,7 +6062,7 @@ func TestLoopFoldExternalUsageLedgerRebuiltFromTranscript(t *testing.T) {
 		},
 	}
 	first.foldExternalUsage(result)
-	run.RecordToolResult(result) // persist into the transcript like the live path
+	run.RecordToolResult("subagent", result) // persist into the transcript like the live path
 	if run.Usage.InputTokens != 500 {
 		t.Fatalf("setup: usage = %d, want 500 after first fold", run.Usage.InputTokens)
 	}

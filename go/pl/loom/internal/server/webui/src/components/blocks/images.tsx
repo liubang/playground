@@ -94,7 +94,15 @@ export function InlineImage({ mediaType, data }: { mediaType?: string; data: str
 
 // ArtifactImage renders a user attachment image (artifact reference): loads asynchronously with auth;
 // keeps an empty thumbnail placeholder until loaded, replaced in place by a notice on failure.
-export function ArtifactImage({ artifact }: { artifact: ArtifactRef }) {
+export function ArtifactImage({
+  artifact,
+  alt = 'attachment image',
+  className = 'inline-image',
+}: {
+  artifact: ArtifactRef
+  alt?: string
+  className?: string
+}) {
   const { fetchArtifactURL } = useBlocksIO()
   const [src, setSrc] = useState('')
   const [failed, setFailed] = useState(false)
@@ -115,12 +123,12 @@ export function ArtifactImage({ artifact }: { artifact: ArtifactRef }) {
   if (failed) return <div className="notice is-warn">Image failed to load</div>
   return (
     <img
-      className="inline-image"
+      className={className}
       loading="lazy"
-      alt="attachment image"
+      alt={alt}
       src={src || undefined}
       onError={() => setFailed(true)}
-      onClick={src ? (e) => openImageLightbox((e.target as HTMLImageElement).src) : undefined}
+      onClick={src ? (e) => openImageLightbox(e.currentTarget.src, alt) : undefined}
       onKeyDown={src ? onZoomKeydown : undefined}
       {...(src ? zoomableProps : {})}
     />

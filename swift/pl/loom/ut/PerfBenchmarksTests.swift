@@ -706,7 +706,7 @@ final class PerfBenchmarksTests: XCTestCase {
                         }
                     case let .code(language, code): codeBlocks.append((language ?? "plaintext", code))
                     case let .quote(text): _ = renderInlineMarkdown(text)
-                    case .table, .rule: break
+                    case .answerImage, .table, .rule: break
                     }
                 }
             }

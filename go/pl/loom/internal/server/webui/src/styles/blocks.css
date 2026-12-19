@@ -108,12 +108,14 @@
 /* Streaming wrappers are display:contents, not real content edges. Reset
    only the outermost rendered element, preserving paragraph rhythm at the
    stable/tail seam. :has(> *) ignores whitespace-only HTML wrappers. */
-.md > :first-child:not(.md-stable):not(.md-tail),
+.md > :first-child:not(.md-stable):not(.md-tail):not(.md-answer-text),
+.md > .md-answer-text:first-child > :first-child,
 .md > .md-stable > :first-child,
 .md:not(:has(> .md-stable > *)) > .md-tail > :first-child {
   margin-top: 0;
 }
-.md > :last-child:not(.md-stable):not(.md-tail),
+.md > :last-child:not(.md-stable):not(.md-tail):not(.md-answer-text),
+.md > .md-answer-text:last-child > :last-child,
 .md > .md-tail > :last-child,
 .md:not(:has(> .md-tail > *)) > .md-stable > :last-child {
   margin-bottom: 0;
@@ -178,6 +180,29 @@
 }
 .md img {
   max-width: 100%;
+}
+.md-answer-text {
+  display: contents;
+}
+.md .answer-figure {
+  margin: 16px 0;
+}
+.answer-figure-image {
+  display: block;
+  height: auto;
+  border-radius: var(--radius-md);
+}
+.answer-figure-image[src] {
+  cursor: zoom-in;
+}
+.answer-figure-image:focus-visible {
+  outline: 2px solid var(--accent, var(--muted));
+  outline-offset: 2px;
+}
+.answer-figure figcaption {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: var(--text-sm);
 }
 .md hr {
   border: none;

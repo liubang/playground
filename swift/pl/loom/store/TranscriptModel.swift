@@ -232,7 +232,8 @@ struct TranscriptModel: Equatable {
             source.items.filter { item in
                 switch item {
                 case .image, .artifact: !isFinal
-                case let .tool(tool): tool.hasDelivery(showsReview: showsReview)
+                // A completed presentation is either in the answer or stays in its tool card.
+                case let .tool(tool): tool.name != presentImageTool && tool.hasDelivery(showsReview: showsReview)
                 case let .toolGroup(group): group.tools.contains { $0.hasDelivery(showsReview: showsReview) }
                 default: false
                 }
@@ -244,6 +245,7 @@ struct TranscriptModel: Equatable {
     /// already merged, tool render model precomputed).
     enum Item: Equatable {
         case markdown(String)
+        case answerMarkdown([MarkdownText.Block])
         case reasoning(ContentPart.Reasoning)
         case tool(ToolRenderModel)
         case toolGroup(ToolGroupModel)
@@ -261,6 +263,9 @@ struct TranscriptModel: Equatable {
     var pendingApprovalRows: [String: String] = [:] // approval ID → message ID
     var pendingApprovalRuns: Set<String> = []
     var approvalToolOwners: [String: [ToolApprovalKey: Int]] = [:]
+    var runsWithAnswerImages: Set<String> = []
+
+    private static let presentImageTool = "present_image"
 
     /// An explicit run never falls through to a tool in another run. Untagged
     /// approvals from older servers are safe only when the call has one owner.
@@ -285,7 +290,7 @@ struct TranscriptModel: Equatable {
     private static func isProcessItem(_ item: Item, isFinal: Bool) -> Bool {
         switch item {
         case .reasoning, .tool, .toolGroup: true
-        case .markdown, .image, .artifact, .toolDelivery: !isFinal
+        case .markdown, .answerMarkdown, .image, .artifact, .toolDelivery: !isFinal
         }
     }
 
@@ -299,11 +304,18 @@ struct TranscriptModel: Equatable {
         var anchors: [String: String] = [:]
         var deliveries: [String: [Row]] = [:]
         var summaries: [String: Row] = [:]
+        var summariesBeforeAnswer: [String: Row] = [:]
         for row in rows {
             if case let .turnSummary(summary) = row, let run = summary.runId,
-               processes[run] != nil, !expandedRuns.contains(run), !(summary.changes ?? []).isEmpty
+               processes[run] != nil, !(summary.changes ?? []).isEmpty
             {
-                summaries[run] = row
+                if runsWithAnswerImages.contains(run) {
+                    if expandedRuns.contains(run) {
+                        summariesBeforeAnswer[run] = row
+                    }
+                } else if !expandedRuns.contains(run) {
+                    summaries[run] = row
+                }
             }
             if case let .message(model) = row, let run = model.message.metadata?["run_id"],
                let finals = processes[run], finals.contains(model.message.id)
@@ -317,7 +329,7 @@ struct TranscriptModel: Equatable {
                   !expandedRuns.contains(run)
             else { continue }
             let delivery = DeliveryRowModel(source: model, isFinal: finals.contains(model.message.id),
-                                            showsReview: summaries[run] == nil)
+                                            showsReview: summaries[run] == nil && !runsWithAnswerImages.contains(run))
             if !delivery.items.isEmpty {
                 deliveries[run, default: []].append(.delivery(delivery))
             }
@@ -339,7 +351,9 @@ struct TranscriptModel: Equatable {
                 }
                 continue
             }
-            if case let .turnSummary(summary) = row, let run = summary.runId, summaries[run] != nil {
+            if case let .turnSummary(summary) = row, let run = summary.runId,
+               summaries[run] != nil || runsWithAnswerImages.contains(run)
+            {
                 continue
             }
             guard case let .message(model) = row,
@@ -362,6 +376,9 @@ struct TranscriptModel: Equatable {
                 output.append(.process(runId: run, expanded: expandedRuns.contains(run)))
             }
             if expandedRuns.contains(run) {
+                if isFinal, let summary = summariesBeforeAnswer.removeValue(forKey: run) {
+                    output.append(summary)
+                }
                 output.append(row)
             } else {
                 let items = model.items.filter { !Self.isProcessItem($0, isFinal: isFinal) }
@@ -495,6 +512,13 @@ struct TranscriptModel: Equatable {
         {
             processes.removeValue(forKey: run)
         }
+        var answerImagesByRun: [String: AnswerImageProjection] = [:]
+        for (run, finals) in processes {
+            // Only the terminal record's own answer IDs can select an image.
+            answerImagesByRun[run] = projectAnswerImages(
+                messages: byRun[run] ?? [], finals: finals, results: pairedResults[run] ?? [:],
+            )
+        }
         preserveClosingTaskAnswers(messages: messages, processes: &processes)
         // WebUI closeTurn: the action row attaches to the LAST text
         // segment of a finished turn — settled at the next user message,
@@ -594,6 +618,7 @@ struct TranscriptModel: Equatable {
                 let run = message.metadata?["run_id"]
                 let live = midTurn && (run == nil || activeRunId == nil
                     ? index >= activeTurnStart : run == activeRunId)
+                let images = run.flatMap { answerImagesByRun[$0] }
                 let items = assistantItems(
                     of: message,
                     toolResults: pairedResults[run] ?? [:],
@@ -601,6 +626,8 @@ struct TranscriptModel: Equatable {
                     approvalsByTool: approvalsByTool,
                     groupTools: processes[run ?? ""] == nil && !live && index < activeTurnStart
                         && message.status == .final && !actionIds.contains(message.id),
+                    answerBlocks: images?.blocksByMessage[message.id] ?? [:],
+                    selectedImageIDs: images?.selectedIDs ?? [],
                 )
                 // Pure tool_result carriers fold into their call's block
                 // and leave no row of their own (WebUI parity).
@@ -646,8 +673,130 @@ struct TranscriptModel: Equatable {
         return TranscriptModel(
             rows: rows, processes: processes, processSummaries: processSummaries,
             pendingApprovalRows: pendingApprovalRows, pendingApprovalRuns: pendingApprovalRuns,
-            approvalToolOwners: approvalToolOwners,
+            approvalToolOwners: approvalToolOwners, runsWithAnswerImages: Set(answerImagesByRun.keys),
         )
+    }
+
+    private struct AnswerImageProjection {
+        var blocksByMessage: [String: [Int: [MarkdownText.Block]]] = [:]
+        var selectedIDs: Set<String> = []
+    }
+
+    private static func projectAnswerImages(
+        messages: [Message], finals: Set<String>, results: [String: ContentPart.ToolResult],
+    ) -> AnswerImageProjection? {
+        let presentations = messages.flatMap { message in
+            message.parts.compactMap { part -> ContentPart.ToolResult? in
+                guard case let .toolCall(call) = part, call.name == presentImageTool else { return nil }
+                return results[call.id]
+            }
+        }
+        guard !presentations.isEmpty else { return nil }
+        let successful = presentations.filter { $0.status == "success" && $0.error == nil }
+        guard !successful.isEmpty else { return nil }
+        let firstFinal = messages.first { finals.contains($0.id) }
+        let legacy = legacyAnswerImage(
+            presentations: presentations, successful: successful, messages: messages, finals: finals,
+        )
+        let legacyPlacement = legacy.flatMap { image in
+            firstFinal.flatMap { legacyImagePlacement(in: $0, image: image) }
+        }
+
+        // Do not use the display pairing's global fallback. Both the call and its
+        // successful result must precede the reference in this verified run.
+        var calls: Set<String> = []
+        var available: [String: ContentPart.Artifact] = [:]
+        var projection = AnswerImageProjection()
+        for message in messages {
+            for (index, part) in message.parts.enumerated() {
+                switch part {
+                case let .toolCall(call) where call.name == presentImageTool:
+                    calls.insert(call.id)
+                case let .toolResult(result) where calls.contains(result.callId):
+                    for image in presentationImages(result) {
+                        available[image.id] = image
+                    }
+                case let .text(text) where finals.contains(message.id):
+                    let blocks: [MarkdownText.Block]? = if let legacy, let legacyPlacement, firstFinal?.id == message.id,
+                                                           legacyPlacement.part == index, available[legacy.id] != nil
+                    {
+                        legacyPlacement.blocks
+                    } else if !available.isEmpty {
+                        MarkdownText.projectAnswerImages(in: text) { available[$0] }
+                    } else {
+                        nil
+                    }
+                    if let blocks {
+                        projection.blocksByMessage[message.id, default: [:]][index] = blocks
+                        for case let .answerImage(artifact, _) in blocks {
+                            projection.selectedIDs.insert(artifact.id)
+                        }
+                    }
+                default: break
+                }
+            }
+        }
+        return projection.selectedIDs.isEmpty ? nil : projection
+    }
+
+    private static func presentationImages(_ result: ContentPart.ToolResult) -> [ContentPart.Artifact] {
+        guard result.status == "success", result.error == nil else { return [] }
+        let reference = result.metadata?["image_reference"]
+        return (result.content ?? []).compactMap { part in
+            guard case let .artifact(artifact) = part, !artifact.modelOnly,
+                  MarkdownText.isAnswerImageID(artifact.id), artifact.mediaType?.hasPrefix("image/") == true,
+                  reference == nil || (artifact.presentOnly && reference == artifact.id)
+            else { return nil }
+            return artifact
+        }
+    }
+
+    private static func legacyAnswerImage(
+        presentations: [ContentPart.ToolResult], successful: [ContentPart.ToolResult],
+        messages: [Message], finals: Set<String>,
+    ) -> ContentPart.Artifact? {
+        guard successful.count == 1, let result = successful.first,
+              !presentations.contains(where: { $0.metadata?["image_reference"] != nil }),
+              !(result.content ?? []).contains(where: { part in
+                  if case .image = part {
+                      return true
+                  }
+                  return false
+              })
+        else { return nil }
+        let images = presentationImages(result)
+        guard images.count == 1, let image = images.first else { return nil }
+        for message in messages where finals.contains(message.id) {
+            for part in message.parts {
+                switch part {
+                // Even an unresolved or malformed reference is not a cue to guess.
+                case let .text(text) where MarkdownText.containsAnswerImageReference(text): return nil
+                case .image: return nil
+                case let .artifact(artifact) where !artifact.modelOnly: return nil
+                default: break
+                }
+            }
+        }
+        return image
+    }
+
+    private static func legacyImagePlacement(
+        in message: Message, image: ContentPart.Artifact,
+    ) -> (part: Int, blocks: [MarkdownText.Block])? {
+        let figure = MarkdownText.Block.answerImage(artifact: image, caption: "展示的图片")
+        var firstText: (part: Int, blocks: [MarkdownText.Block])?
+        for (index, part) in message.parts.enumerated() {
+            guard case let .text(text) = part else { continue }
+            var blocks = MarkdownText.blocks(MarkdownText.normalizeAnswerLineEndings(text))
+            if let paragraph = blocks.firstIndex(where: \.isProse) {
+                blocks.insert(figure, at: paragraph + 1)
+                return (index, blocks)
+            }
+            if firstText == nil, !blocks.isEmpty {
+                firstText = (index, [figure] + blocks)
+            }
+        }
+        return firstText
     }
 
     private static func isAnswerPart(_ part: ContentPart) -> Bool {
@@ -778,7 +927,15 @@ struct TranscriptModel: Equatable {
         fallbackToolResults: [String: ContentPart.ToolResult],
         approvalsByTool: [ToolApprovalKey: ToolApprovals],
         groupTools: Bool,
+        answerBlocks: [Int: [MarkdownText.Block]],
+        selectedImageIDs: Set<String>,
     ) -> [Item] {
+        /// The verified Markdown block owns this image for the whole run. An
+        /// untyped copy could also render as an image after fetching its MIME type.
+        func isSelectedImage(_ artifact: ContentPart.Artifact) -> Bool {
+            selectedImageIDs.contains(artifact.id)
+                && (artifact.mediaType == nil || artifact.mediaType?.hasPrefix("image/") == true)
+        }
         var items: [Item] = []
         var pendingTools: [Item] = []
         func flushTools() {
@@ -786,7 +943,7 @@ struct TranscriptModel: Equatable {
                 ? groupReadOnlyTools(pendingTools) : pendingTools)
             pendingTools.removeAll(keepingCapacity: true)
         }
-        for part in message.parts {
+        for (index, part) in message.parts.enumerated() {
             // Even invisible text and model-only media are source boundaries.
             switch part {
             case .toolCall, .toolResult: break
@@ -794,7 +951,9 @@ struct TranscriptModel: Equatable {
             }
             switch part {
             case let .text(text):
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let blocks = answerBlocks[index] {
+                    items.append(.answerMarkdown(blocks))
+                } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     items.append(.markdown(text))
                 }
             case let .reasoning(reasoning):
@@ -807,6 +966,9 @@ struct TranscriptModel: Equatable {
                 if let approvals = approvalsByTool[key] {
                     tool.approvals = approvals
                 }
+                if !selectedImageIDs.isEmpty {
+                    tool.artifacts.removeAll(where: isSelectedImage)
+                }
                 pendingTools.append(.tool(tool))
             case .toolResult:
                 // Consumed by the pairing map; an orphaned result (no
@@ -817,7 +979,7 @@ struct TranscriptModel: Equatable {
             case let .artifact(artifact):
                 // WebUI transcript.ts: model_only artifacts (view_image)
                 // skip the display channel entirely.
-                if !artifact.modelOnly {
+                if !artifact.modelOnly, !isSelectedImage(artifact) {
                     items.append(.artifact(artifact))
                 }
             case .unknown:

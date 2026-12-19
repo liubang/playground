@@ -406,7 +406,7 @@ func TestRecordToolResultNormalizesTimestampsToUTC(t *testing.T) {
 	// rejections with Clock.Now() (UTC). Persistence must carry one
 	// canonical form or string-sorting consumers misalign the streams.
 	local := time.Date(2026, 9, 27, 21, 17, 8, 0, time.FixedZone("CST", 8*3600))
-	run.RecordToolResult(domain.ToolResult{
+	run.RecordToolResult("read_file", domain.ToolResult{
 		CallID: domain.NewToolCallID(), Status: domain.ToolStatusSuccess,
 		Content:    []domain.ContentPart{{Kind: domain.PartText, Text: "ok"}},
 		StartedAt:  local,
@@ -438,7 +438,7 @@ func TestRecordToolResultNormalizesTimestampsToUTC(t *testing.T) {
 func TestRecordToolResultTruncatesOversizedOutput(t *testing.T) {
 	run := NewRun(domain.NewSessionID(), domain.Limits{MaxToolOutputBytes: 1024}, domain.RealClock{})
 	original := strings.Repeat("h", 800) + strings.Repeat("m", 800) + strings.Repeat("t", 800)
-	run.RecordToolResult(domain.ToolResult{
+	run.RecordToolResult("read_file", domain.ToolResult{
 		CallID: domain.NewToolCallID(), Status: domain.ToolStatusSuccess,
 		Content:   []domain.ContentPart{{Kind: domain.PartText, Text: original}},
 		StartedAt: time.Now(), FinishedAt: time.Now(),

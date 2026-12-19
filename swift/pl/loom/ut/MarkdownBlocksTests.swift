@@ -67,6 +67,60 @@ final class MarkdownBlocksTests: XCTestCase {
         ])
     }
 
+    // MARK: Terminal answer images
+
+    func testAnswerImageKeepsMarkdownBlockOrderAndNaturalCaption() {
+        let chart = ContentPart.Artifact(id: "chart_1", size: 42, mediaType: "image/png")
+        let source = "## 标题\n\n第一段。\n\n![趋势图 [℃] &amp; **降雨**](loom-image:chart_1)"
+            + "\n\n| 时段 | 数值 |\n| --- | --- |\n| 明天 | 12 |\n\n末段。"
+        for newline in ["\n", "\r\n", "\r"] {
+            let input = source.replacingOccurrences(of: "\n", with: newline)
+            XCTAssertEqual(MarkdownText.projectAnswerImages(in: input) { $0 == chart.id ? chart : nil }, [
+                .heading(level: 2, text: "标题"), .prose("第一段。"),
+                .answerImage(artifact: chart, caption: "趋势图 [℃] & 降雨"),
+                .table(header: ["时段", "数值"], rows: [["明天", "12"]]), .prose("末段。"),
+            ], newline.debugDescription)
+        }
+        XCTAssertEqual(String(renderInlineMarkdown("![趋势图](loom-image:chart_1)").characters), "趋势图")
+        XCTAssertTrue(renderInlineMarkdown("![趋势图](loom-image:chart_1)").runs.allSatisfy { $0.imageURL == nil })
+    }
+
+    func testOnlyStandaloneTopLevelUntitledAnswerImageSyntaxIsResolved() {
+        let marker = "![图注](loom-image:chart)"
+        let invalid = [
+            "前文 \(marker)", "前文\n\(marker)", "\(marker)\n## 后文", "\(marker)\(marker)",
+            "> \(marker)", "- \(marker)", "- item\n\n  \(marker)", "    \(marker)",
+            "`\(marker)`", "\\\(marker)", "<!--\n\n\(marker)\n\n-->",
+            "[\(marker)](https://example.test)", "[图注](loom-image:chart)",
+            "![图注](loom-image:chart \"标题\")", "![图注](<loom-image:chart>)", "![](loom-image:chart)",
+            "![图注](loom-image:chart/other)", "![图注](loom-image:ch%61rt)", "![图注](https://example.test/chart)",
+        ]
+        for source in invalid {
+            XCTAssertNil(MarkdownText.projectAnswerImages(in: source) { id in
+                XCTFail("invalid syntax attempted to resolve \(id): \(source)")
+                return nil
+            })
+        }
+    }
+
+    func testCodeExamplesStayLiteralEvenBesideAResolvedAnswerImage() {
+        let marker = "![图注](loom-image:chart)"
+        let chart = ContentPart.Artifact(id: "chart", size: 42, mediaType: "image/png")
+        let examples = [("```markdown", "```", ""), ("~~~markdown", "~~~", "```\n\n"),
+                        ("````markdown", "````", "```\n\n")]
+        for (opening, closing, prefix) in examples {
+            let source = "\(opening)\n\(prefix)\(marker)\n\n\(closing)"
+            XCTAssertFalse(MarkdownText.containsAnswerImageReference(source))
+            XCTAssertNil(MarkdownText.projectAnswerImages(in: source) { _ in chart })
+            XCTAssertEqual(MarkdownText.projectAnswerImages(in: source + "\n\n" + marker) { _ in chart }, [
+                .code(language: "markdown", code: prefix + marker + "\n"), .answerImage(artifact: chart, caption: "图注"),
+            ])
+            assertIncrementalMatchesWhole([opening + "\n", prefix, marker, "\n\n", closing + "\n\n", "正文"])
+        }
+        XCTAssertNil(MarkdownText.projectAnswerImages(in: "```\n\n\(marker)") { _ in chart })
+        XCTAssertTrue(MarkdownText.containsAnswerImageReference(marker))
+    }
+
     // MARK: Block-level line structure (headings, lists, paragraphs)
 
     func testHeadings() {
@@ -532,6 +586,10 @@ final class MarkdownBlocksTests: XCTestCase {
                     hash.combine(5); hash.combine(text)
                 case .rule:
                     hash.combine(6)
+                case let .answerImage(artifact, caption):
+                    hash.combine(7); hash.combine(artifact.id); hash.combine(artifact.size)
+                    hash.combine(artifact.mediaType); hash.combine(artifact.modelOnly); hash.combine(artifact.presentOnly)
+                    hash.combine(caption)
                 }
             }
             return hash.finalize()

@@ -70,6 +70,10 @@ export interface ToolCompletion {
   error?: string
   images?: { media_type: string; data: string }[]
   artifacts?: ArtifactRef[]
+  image_reference?: string
+  // Snapshots retain the content flag. Live events emit image_reference only
+  // for a present-only artifact, so they need no separate flag per artifact.
+  snapshotPresentOnlyIds?: string[]
 }
 
 interface PendingApproval {
@@ -125,6 +129,7 @@ interface Base {
   sourceRequestId?: string
   runId?: string
   sourceBodyComplete?: boolean
+  appendOrder?: number
 }
 
 // Distributive Omit: Omit each union member individually (plain Omit would
@@ -150,6 +155,9 @@ export type BlockModel = Base &
         diffArgs?: { name: string; args: unknown }
         approvals?: readonly ToolApproval[]
         completion?: ToolCompletion
+        // The receipt is attached to the call row, which can precede the
+        // receipt itself. Keep the actual boundary for answer image selection.
+        completionOrder?: number
         completionUnverified?: boolean // no unique, final same-run result in the snapshot
       }
     | { kind: 'approval'; approval: PendingApproval } // actionable fallback until the tool arrives
@@ -356,8 +364,9 @@ export class TranscriptController {
   // --- block operations ---
 
   private append(block: DistributiveOmit<BlockModel, 'id' | 'v'>, forceFollow = true): string {
-    const id = 'b' + nextBlockId++
-    block = { ...this.sourceContext, ...block }
+    const appendOrder = nextBlockId++
+    const id = 'b' + appendOrder
+    block = { ...this.sourceContext, ...block, appendOrder }
     if (block.kind === 'notice' && block.queuedPromptId)
       this.queuedPromptBlocks.set(block.queuedPromptId, id)
     if (!this.batchedBlocks && ['assistant', 'stream', 'reasoning', 'tool'].includes(block.kind))
@@ -737,6 +746,7 @@ export class TranscriptController {
               if (id && call) {
                 this.patchBlock(id, {
                   completion: histCompletion(p.tool_result),
+                  completionOrder: nextBlockId,
                   completionUnverified:
                     call.paired ||
                     !call.final ||
@@ -1191,8 +1201,13 @@ export class TranscriptController {
         const payload = p as unknown as ToolCompletedPayload
         const id = this.findTool(payload.call_id, this.sourceContext.runId)
         const tool = id ? this.blocksNow().find((b) => b.id === id) : undefined
-        if (tool?.kind === 'tool' && !tool.completion)
-          this.patchBlock(tool.id, { completion: payload })
+        if (tool?.kind === 'tool' && !tool.completion) {
+          this.patchBlock(tool.id, {
+            completion: payload,
+            completionOrder: nextBlockId,
+            completionUnverified: tool.runId !== this.sourceContext.runId,
+          })
+        }
         // After the tool completes the model keeps thinking about the next step.
         if (!this.hasPendingApprovals) this.showThinking()
         break
@@ -2014,18 +2029,15 @@ export function histCompletion(r: ToolResult): ToolCompletion {
     const ms = new Date(r.finished_at).getTime() - new Date(r.started_at).getTime()
     if (Number.isFinite(ms) && ms >= 0) durationMs = ms
   }
-  const images = content.filter((c) => c.kind === 'image' && c.image).map((c) => c.image) as {
-    media_type: string
-    data: string
-  }[]
-  // model_only artifacts (view_image) skip the display channel: the text
-  // header already carries audit info (path/type/dimensions); the image body
-  // is for the model only (display is present_image's job).
-  const artifacts = content
-    .filter(
-      (c) => c.kind === 'artifact_ref' && c.artifact && !(c as { model_only?: boolean }).model_only,
-    )
-    .map((c) => c.artifact) as ArtifactRef[]
+  // model_only media (view_image) skips the display channel; its text
+  // header already carries the audit information.
+  const visible = content.filter((part) => !part.model_only)
+  const images = visible.flatMap((part) =>
+    part.kind === 'image' && part.image ? [part.image] : [],
+  )
+  const artifactParts = visible.filter((part) => part.kind === 'artifact_ref')
+  const artifacts = artifactParts.flatMap((part) => (part.artifact ? [part.artifact] : []))
+  const imageReference = r.metadata?.image_reference
   return {
     // Preserve unknown statuses: historical rows must not imply a terminal result.
     status: r.status,
@@ -2035,6 +2047,13 @@ export function histCompletion(r: ToolResult): ToolCompletion {
     error_message: r.error ? r.error.message || 'Tool returned an error' : '',
     images,
     artifacts,
+    image_reference: imageReference,
+    snapshotPresentOnlyIds:
+      imageReference === undefined
+        ? undefined
+        : artifactParts.flatMap((part) =>
+            part.present_only && part.artifact ? [part.artifact.id] : [],
+          ),
   }
 }
 

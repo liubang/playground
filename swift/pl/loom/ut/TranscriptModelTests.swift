@@ -448,9 +448,28 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertFalse(unsupported.hasDelivery(showsReview: false))
     }
 
-    private func richResult(_ id: String, _ content: [ContentPart]) -> ContentPart {
-        .toolResult(.init(callId: id, status: "success", content: content, error: nil,
-                          startedAt: nil, finishedAt: nil))
+    private func richResult(
+        _ id: String, _ content: [ContentPart], status: String = "success", imageReference: String? = nil,
+    ) -> ContentPart {
+        .toolResult(.init(callId: id, status: status, content: content, error: nil,
+                          startedAt: nil, finishedAt: nil, metadata: imageReference.map { ["image_reference": $0] }))
+    }
+
+    private func picture(_ id: String) -> ContentPart.Artifact {
+        ContentPart.Artifact(id: id, size: 42, mediaType: "image/png", presentOnly: true)
+    }
+
+    private func presentation(_ image: ContentPart.Artifact, modern: Bool = true) -> Message {
+        runMessage(image.id, [
+            call(image.id, name: "present_image"),
+            richResult(image.id, [.text("Image prepared"), .artifact(image)], imageReference: modern ? image.id : nil),
+        ])
+    }
+
+    private func messageRow(_ id: String, in rows: [TranscriptModel.Row]) throws -> TranscriptModel.MessageRowModel {
+        let row = try XCTUnwrap(rows.first { $0.id == id })
+        guard case let .message(message) = row else { throw XCTSkip("Expected a message row for \(id)") }
+        return message
     }
 
     private func deliveries(_ rows: [TranscriptModel.Row]) -> [TranscriptModel.DeliveryRowModel] {
@@ -559,8 +578,8 @@ final class TranscriptModelTests: XCTestCase {
         }
     }
 
-    func testWeatherWorkflowDeliversChartWithoutPromotingAutomaticCommandLogs() {
-        let chart = ContentPart.Artifact(id: "chart", size: 193_332, mediaType: "image/png")
+    func testWeatherWorkflowPlacesLegacyChartInAnswerWithoutPromotingAutomaticCommandLogs() throws {
+        let chart = ContentPart.Artifact(id: "chart", size: 193_332, mediaType: "image/png", presentOnly: true)
         let commandSteps = [("inspect", "7 2026-10-22 2026-10-28"),
                             ("plot", "Font check passed; chart saved"), ("cleanup", "cleaned")]
         var messages = [user("u", "weather"), runMessage("skill", [call("skill", name: "read_skill")]),
@@ -575,17 +594,28 @@ final class TranscriptModelTests: XCTestCase {
             ])]))
             if id == "plot" {
                 messages.append(runMessage("present", [call("present", name: "present_image")]))
-                messages.append(runMessage("present-result", [richResult("present", [.artifact(chart)])]))
+                messages.append(runMessage("present-result", [richResult("present", [.text("chart.png"), .artifact(chart)])]))
             }
         }
-        messages.append(runMessage("final", [.text("Weather table and key findings")]))
-        let before = messages
+        let answer = "## Weather\r\n\r\nWeather table and key findings\r\n\r\nDetails follow."
+        messages.append(runMessage("final", [.text(answer)]))
         let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
         let folded = model.projectedRows(expandedRuns: [])
-        XCTAssertEqual(folded.map(\.id), ["u", "process-r", "final", "delivery-present"])
-        guard let delivery = deliveries(folded).first, case let .tool(tool) = delivery.items.first
-        else { return XCTFail("missing chart") }
-        XCTAssertEqual(tool.deliveryArtifacts, [chart])
+        XCTAssertEqual(folded.map(\.id), ["u", "process-r", "final"])
+        let final = try messageRow("final", in: folded)
+        XCTAssertEqual(final.items, [.answerMarkdown([
+            .heading(level: 2, text: "Weather"), .prose("Weather table and key findings"),
+            .answerImage(artifact: chart, caption: "展示的图片"), .prose("Details follow."),
+        ])])
+        XCTAssertTrue(final.showActions)
+        XCTAssertEqual(final.message, messages.last)
+        XCTAssertEqual(final.message.copyText, answer)
+        let expanded = model.projectedRows(expandedRuns: ["r"])
+        XCTAssertEqual(try messageRow("final", in: expanded), final)
+        guard case let .tool(presenter) = try messageRow("present", in: expanded).items.first
+        else { return XCTFail("missing presentation tool") }
+        XCTAssertEqual(presenter.fullOutput, "chart.png")
+        XCTAssertTrue(presenter.artifacts.isEmpty)
         for row in model.rows {
             if case let .message(source) = row, case let .tool(command) = source.items.first, command.name == "run_cmd" {
                 XCTAssertEqual(command.outputAttachments.count, 1)
@@ -593,14 +623,150 @@ final class TranscriptModelTests: XCTestCase {
                 XCTAssertTrue(command.deliveryArtifacts.isEmpty)
             }
         }
-        XCTAssertEqual(model.projectedRows(expandedRuns: ["r"]).filter {
-            if case .process = $0 {
-                return false
-            }; return true
-        }, model.rows)
+        XCTAssertEqual(expanded.filter { $0.id != "process-r" }, model.rows)
         let live = TranscriptModel.build(messages: messages, midTurn: true, turnClosures: [successClosure], activeRunId: "r")
         XCTAssertEqual(live.projectedRows(expandedRuns: []), live.rows)
-        XCTAssertEqual(messages, before)
+        guard case let .tool(liveTool) = try messageRow("present", in: live.rows).items.first
+        else { return XCTFail("missing live presentation") }
+        XCTAssertEqual(liveTool.artifacts, [chart])
+    }
+
+    func testModernAnswerChoosesOnePictureAndReviewStaysInExpandedProcess() throws {
+        let rejected = picture("draft-chart")
+        let chosen = picture("final-chart")
+        let answer = "比较两个方案。\n\n![最终结果 **趋势图**](loom-image:final-chart)\n\n## 结论\n正文继续。"
+        let first = runMessage("opening", [.text("先看结论。")])
+        let untypedCopy = ContentPart.Artifact(id: chosen.id, size: chosen.size, mediaType: nil)
+        let final = runMessage("final", [.text(answer), .artifact(untypedCopy)])
+        let closure = TurnClosure(runId: "r", outcome: "succeeded", finalAnswerMessageIds: ["final", "opening"])
+        let model = TranscriptModel.build(messages: [
+            presentation(rejected), presentation(chosen),
+            runMessage("write", [call("write", name: "write"), result("write"), .artifact(chosen)]), first, final,
+        ], midTurn: false, turnSummaries: [summary("r", ["plot.png"])], turnClosures: [closure])
+
+        let folded = model.projectedRows(expandedRuns: [])
+        XCTAssertEqual(folded.map(\.id), ["process-r", "opening", "final"])
+        let answerRow = try messageRow("final", in: folded)
+        XCTAssertEqual(answerRow.message, final)
+        XCTAssertTrue(answerRow.showActions)
+        XCTAssertEqual(answerRow.items, [.answerMarkdown([
+            .prose("比较两个方案。"), .answerImage(artifact: chosen, caption: "最终结果 趋势图"),
+            .heading(level: 2, text: "结论"), .prose("正文继续。"),
+        ])])
+
+        let expanded = model.projectedRows(expandedRuns: ["r"])
+        XCTAssertEqual(expanded.map(\.id), ["process-r", rejected.id, chosen.id, "write", "tsm-r", "opening", "final"])
+        XCTAssertEqual(try messageRow("final", in: expanded), answerRow)
+        guard case let .tool(source) = try messageRow(chosen.id, in: expanded).items.first,
+              case let .tool(unselected) = try messageRow(rejected.id, in: expanded).items.first
+        else { return XCTFail("missing process tools") }
+        XCTAssertEqual(source.name, "present_image")
+        XCTAssertEqual(source.callId, chosen.id)
+        XCTAssertEqual(source.fullOutput, "Image prepared")
+        XCTAssertTrue(source.artifacts.isEmpty)
+        XCTAssertEqual(unselected.artifacts, [rejected])
+        XCTAssertFalse(try messageRow("write", in: expanded).items.contains(.artifact(chosen)))
+        XCTAssertEqual(model.projectedRows(expandedRuns: []), folded)
+    }
+
+    func testPresentationDoesNotGuessWhenLegacyFallbackIsIneligible() throws {
+        let chart = picture("chart")
+        let older = presentation(chart, modern: false)
+        let final = runMessage("final", [.text("Answer")])
+        let image = ContentPart.ImageContent(mediaType: "image/png", data: "inline")
+        let examples = [
+            [presentation(chart), final],
+            [older, presentation(picture("other"), modern: false), final],
+            [older, presentation(picture("modern")), final],
+            [runMessage("chart", [call("chart", name: "present_image"),
+                                  richResult("chart", [.artifact(chart), .artifact(picture("extra"))])]), final],
+            [older, runMessage("final", [.text("![Missing](loom-image:missing)")])],
+            [older, runMessage("final", [.text("Answer"), .image(image)])],
+            [older, runMessage("final", [.text("Answer"), .artifact(picture("native"))])],
+        ]
+        for messages in examples {
+            let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
+            let folded = model.projectedRows(expandedRuns: [])
+            XCTAssertEqual(folded.map(\.id), ["process-r", "final"])
+            XCTAssertTrue(model.runsWithAnswerImages.isEmpty)
+            let expanded = model.projectedRows(expandedRuns: ["r"])
+            guard case let .tool(tool) = try messageRow(chart.id, in: expanded).items.first
+            else { return XCTFail("missing original preview") }
+            XCTAssertTrue(tool.artifacts.contains(chart))
+        }
+    }
+
+    func testLegacyPictureAtBeginningOfFirstFinalWhenThereIsNoParagraph() throws {
+        let chart = picture("chart")
+        let closure = TurnClosure(runId: "r", outcome: "succeeded", finalAnswerMessageIds: ["final", "first"])
+        let model = TranscriptModel.build(messages: [
+            presentation(chart, modern: false), runMessage("first", [.text("## 图表"), .text("- 查看详情")]),
+            runMessage("final", [.text("后记")]),
+        ], midTurn: false, turnClosures: [closure])
+        let rows = model.projectedRows(expandedRuns: [])
+        XCTAssertEqual(try messageRow("first", in: rows).items, [
+            .answerMarkdown([.answerImage(artifact: chart, caption: "展示的图片"), .heading(level: 2, text: "图表")]),
+            .markdown("- 查看详情"),
+        ])
+        XCTAssertEqual(try messageRow("final", in: rows).items, [.markdown("后记")])
+    }
+
+    func testAnswerImageRequiresAPrecedingSuccessfulDisplayArtifactFromTheSameRun() throws {
+        let chart = picture("chart")
+        let answer = "![Final](loom-image:chart)"
+        let final = runMessage("final", [.text(answer)])
+        let hidden = ContentPart.Artifact(id: chart.id, size: chart.size, mediaType: chart.mediaType,
+                                          modelOnly: true, presentOnly: true)
+        let nonImage = ContentPart.Artifact(id: chart.id, size: chart.size, mediaType: "text/plain", presentOnly: true)
+        let examples = [
+            [runMessage("elsewhere", [call("chart", name: "present_image"),
+                                      richResult("chart", [.artifact(chart)], imageReference: chart.id)], run: "other"),
+             runMessage("process", [.text("working")]), final],
+            [runMessage("different-tool", [call("chart", name: "generate_image"),
+                                           richResult("chart", [.artifact(chart)], imageReference: chart.id)]), final],
+            [runMessage("failed-tool", [call("chart", name: "present_image"),
+                                        richResult("chart", [.artifact(chart)], status: "error")]), final],
+            [presentation(hidden), final],
+            [presentation(nonImage), final],
+            [runMessage("mismatched", [call("chart", name: "present_image"),
+                                       richResult("chart", [.artifact(chart)], imageReference: "elsewhere")]), final],
+            [runMessage("raw-id", [call("chart", name: "present_image"),
+                                   richResult("chart", [.text(chart.id)], imageReference: chart.id)]), final],
+            [final, presentation(chart)],
+            [runMessage("source", [call("chart", name: "present_image")]), final,
+             runMessage("received-later", [richResult("chart", [.artifact(chart)], imageReference: chart.id)])],
+        ]
+        for messages in examples {
+            let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
+            XCTAssertTrue(model.runsWithAnswerImages.isEmpty, "\(messages.map(\.id))")
+            XCTAssertEqual(try messageRow("final", in: model.projectedRows(expandedRuns: [])).items, [.markdown(answer)])
+        }
+    }
+
+    func testImageProjectionLeavesIntermediateTextAndUnverifiedTerminalOrderUntouched() throws {
+        let chart = picture("chart")
+        let answer = "![Example](loom-image:chart)"
+        let messages = [presentation(chart), runMessage("progress", [.text(answer)]), runMessage("final", [.text("Done")])]
+        let closed = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
+        XCTAssertEqual(closed.projectedRows(expandedRuns: []).map(\.id), ["process-r", "final"])
+        XCTAssertEqual(try messageRow("progress", in: closed.projectedRows(expandedRuns: ["r"])).items, [.markdown(answer)])
+        XCTAssertTrue(closed.runsWithAnswerImages.isEmpty)
+
+        for (closures, midTurn) in [
+            ([], false), ([successClosure, successClosure], false), ([successClosure], true),
+            ([TurnClosure(runId: "r", outcome: "failed", finalAnswerMessageIds: ["final"])], false),
+            ([TurnClosure(runId: "r", outcome: "cancelled")], false),
+        ] {
+            let model = TranscriptModel.build(messages: [presentation(chart), runMessage("final", [.text(answer)])],
+                                              midTurn: midTurn, turnSummaries: [summary("r", ["plot.png"])],
+                                              turnClosures: closures, activeRunId: midTurn ? "r" : nil)
+            let rows = model.projectedRows(expandedRuns: [])
+            XCTAssertEqual(rows.map(\.id), [chart.id, "final", "tsm-r"])
+            XCTAssertEqual(try messageRow("final", in: rows).items, [.markdown(answer)])
+            guard case let .tool(tool) = try messageRow(chart.id, in: rows).items.first
+            else { return XCTFail("missing original preview") }
+            XCTAssertEqual(tool.artifacts, [chart])
+        }
     }
 
     func testClippedCommandDefersOnlyAmbiguousLogsAndPreservesOriginalRefs() {

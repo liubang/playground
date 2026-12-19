@@ -1,5 +1,13 @@
 import type { BlockModel, ToolCompletion } from '../app/transcript'
+import type { ArtifactRef } from '../protocol/events'
 import type { Message, TurnClosure } from '../protocol/types'
+import {
+  analyzeAnswerMarkdown,
+  isAnswerImageID,
+  projectAnswerMarkdown,
+  type AnswerMarkdown,
+  type AnswerMarkdownPart,
+} from './markdown'
 
 // View-only projection: never replace or mutate the controller's block model.
 export type ToolModel = Extract<BlockModel, { kind: 'tool' }>
@@ -13,7 +21,13 @@ interface ProcessToolSummary {
 }
 
 export type RenderItem =
-  | { kind: 'block'; id: string; block: BlockModel }
+  | {
+      kind: 'block'
+      id: string
+      block: BlockModel
+      answerMarkdown?: readonly AnswerMarkdownPart[]
+      layoutVariant?: string
+    }
   | { kind: 'tool-group'; id: string; firstCallId: string; tools: ToolModel[] }
   | {
       kind: 'process-head'
@@ -439,6 +453,117 @@ export function runCmdResult(text: string): {
   }
 }
 
+const PRESENT_IMAGE_TOOL = 'present_image'
+
+const answerSyntax = new WeakMap<BlockModel, AnswerMarkdown>()
+
+function answerMarkdown(block: Extract<BlockModel, { kind: 'assistant' | 'stream' }>) {
+  let syntax = answerSyntax.get(block)
+  if (!syntax) {
+    syntax = analyzeAnswerMarkdown(block.text)
+    answerSyntax.set(block, syntax)
+  }
+  return syntax
+}
+
+function presentationImages({ completion }: ToolModel): ArtifactRef[] {
+  if (!completion) return []
+  const ref = completion.image_reference
+  return (completion.artifacts ?? []).filter(
+    (artifact) =>
+      isAnswerImageID(artifact.id) &&
+      Number.isSafeInteger(artifact.size) &&
+      artifact.size > 0 &&
+      artifact.media_type?.startsWith('image/') &&
+      (ref === undefined ||
+        (ref === artifact.id && (completion.snapshotPresentOnlyIds?.includes(ref) ?? true))),
+  )
+}
+
+function projectRunAnswerImages(rows: readonly BlockModel[], finalIds: ReadonlySet<string>) {
+  const presentations = rows.flatMap((block, index) =>
+    block.kind === 'tool' && block.toolName === PRESENT_IMAGE_TOOL ? [{ block, index }] : [],
+  )
+  const successful = presentations.filter(({ block }) => toolOutcome(block) === 'success')
+  if (!successful.length) return undefined
+
+  const candidates = successful.flatMap((entry) =>
+    presentationImages(entry.block).map((artifact) => ({ ...entry, artifact })),
+  )
+  if (!candidates.length) return undefined
+  const finals = rows.flatMap((block, index) =>
+    finalIds.has(block.sourceMessageId ?? '') && isFinalContent(block) ? [{ block, index }] : [],
+  )
+  const answers = finals.flatMap(({ block, index }) =>
+    block.kind === 'assistant' || block.kind === 'stream'
+      ? [{ block, index, syntax: answerMarkdown(block) }]
+      : [],
+  )
+  const available = (candidate: (typeof candidates)[number], answer: (typeof answers)[number]) =>
+    candidate.index < answer.index &&
+    (candidate.block.completionOrder === undefined ||
+      (answer.block.appendOrder !== undefined &&
+        candidate.block.completionOrder <= answer.block.appendOrder))
+
+  // Old records did not tell the model about answer references. Show a single
+  // unambiguous result after the first paragraph; never guess among previews or
+  // replace any image the legacy answer already carried in native message parts.
+  let legacyAnchor: (typeof answers)[number] | undefined
+  const legacy = candidates[0]
+  if (
+    successful.length === 1 &&
+    candidates.length === 1 &&
+    !legacy.block.completion?.images?.length &&
+    presentations.every(({ block }) => block.completion?.image_reference === undefined) &&
+    finals.every(({ block }) => block.kind !== 'image' && block.kind !== 'artifact') &&
+    answers.every(({ syntax }) => !syntax.hasImageReference)
+  ) {
+    const opening = answers.filter(
+      ({ block }) => block.sourceMessageId === finals[0]?.block.sourceMessageId,
+    )
+    legacyAnchor =
+      opening.find(({ syntax }) => syntax.tokens.some((token) => token.type === 'paragraph')) ??
+      opening[0]
+  }
+
+  const byBlock = new Map<string, AnswerMarkdownPart[]>()
+  const selected = new Set<string>()
+  for (const answer of answers) {
+    const parts = projectAnswerMarkdown(
+      answer.syntax,
+      (id) =>
+        candidates.find((entry) => entry.artifact.id === id && available(entry, answer))?.artifact,
+      answer === legacyAnchor && available(legacy, answer) ? legacy.artifact : undefined,
+    )
+    if (!parts) continue
+    byBlock.set(answer.block.id, parts)
+    for (const part of parts) if (part.kind === 'image') selected.add(part.artifact.id)
+  }
+  return selected.size ? { byBlock, selected } : undefined
+}
+
+// View-only deduplication. Keep tool headers, output and unrelated artifacts;
+// untyped copies of the selected reference would render as images after fetch.
+function withoutAnswerImages(
+  block: BlockModel,
+  selected?: ReadonlySet<string>,
+): BlockModel | undefined {
+  if (!selected?.size) return block
+  const duplicate = (artifact: ArtifactRef) =>
+    selected.has(artifact.id) && (!artifact.media_type || artifact.media_type.startsWith('image/'))
+  if (block.kind === 'artifact') return duplicate(block.artifact) ? undefined : block
+  if (block.kind === 'tool' && block.completion?.artifacts?.some(duplicate)) {
+    return {
+      ...block,
+      completion: {
+        ...block.completion,
+        artifacts: block.completion.artifacts.filter((a) => !duplicate(a)),
+      },
+    }
+  }
+  return block
+}
+
 export function projectRenderItems(
   blocks: readonly BlockModel[],
   active: boolean,
@@ -462,28 +587,55 @@ export function projectRenderItems(
     const finalIds = new Map(
       process.closures.map((c) => [c.run_id, new Set(c.final_answer_message_ids)]),
     )
+    const firstFinal = new Map<string, BlockModel>()
     const lastFinal = new Map<string, BlockModel>()
-    const reviewRuns = new Set<string>()
+    const review = new Map<string, BlockModel[]>()
+    const imageRows = new Map<string, BlockModel[]>()
+    for (const [runId, rows] of members) {
+      if (rows.some((b) => b.kind === 'tool' && b.toolName === PRESENT_IMAGE_TOOL))
+        imageRows.set(runId, [])
+    }
     for (const b of blocks) {
       if (!b.runId || !members.has(b.runId)) continue
-      if (finalIds.get(b.runId)?.has(b.sourceMessageId || '') && isFinalContent(b))
+      imageRows.get(b.runId)?.push(b)
+      if (finalIds.get(b.runId)?.has(b.sourceMessageId || '') && isFinalContent(b)) {
+        if (!firstFinal.has(b.runId)) firstFinal.set(b.runId, b)
         lastFinal.set(b.runId, b)
-      if (b.kind === 'turn_summary' && b.changes?.length) reviewRuns.add(b.runId)
+      }
+      if (b.kind === 'turn_summary' && b.changes?.length) {
+        const rows = review.get(b.runId) ?? []
+        rows.push(b)
+        review.set(b.runId, rows)
+      }
+    }
+    const imageAnswers = new Map<string, NonNullable<ReturnType<typeof projectRunAnswerImages>>>()
+    for (const [runId, rows] of imageRows) {
+      const answer = projectRunAnswerImages(rows, finalIds.get(runId)!)
+      if (answer) imageAnswers.set(runId, answer)
     }
     for (const [runId, runMembers] of members) {
       if (expanded(runId)) continue
       // Last final body part, not last message or last process member. Preserve
       // final media order and any trailing review summary in the original stream.
       anchors.set(lastFinal.get(runId)!, runId)
-      const hasReview = reviewRuns.has(runId)
+      const images = imageAnswers.get(runId)
+      const hasReview = review.has(runId) || !!images
       const delivery: RenderItem[] = []
-      for (const b of runMembers) {
+      for (const member of runMembers) {
+        const b = withoutAnswerImages(member, images?.selected)
+        if (!b) continue
         if (b.kind === 'image' || b.kind === 'artifact') {
           delivery.push({ kind: 'block', id: b.id, block: b })
-        } else if (b.kind === 'tool') {
-          const review = !hasReview && isReviewTool(b) && toolOutcome(b) === 'success'
-          if (review || hasToolDelivery(b))
-            delivery.push({ kind: 'delivery-tool', id: `delivery:${b.id}`, runId, tool: b, review })
+        } else if (b.kind === 'tool' && b.toolName !== PRESENT_IMAGE_TOOL) {
+          const wantsReview = !hasReview && isReviewTool(b) && toolOutcome(b) === 'success'
+          if (wantsReview || hasToolDelivery(b))
+            delivery.push({
+              kind: 'delivery-tool',
+              id: `delivery:${b.id}`,
+              runId,
+              tool: b,
+              review: wantsReview,
+            })
         }
       }
       deliveries.set(runId, delivery)
@@ -520,7 +672,36 @@ export function projectRenderItems(
         }
         if (hidden) continue
       }
-      result.push({ kind: 'block', id: b.id, block: b })
+      const images = imageAnswers.get(b.runId)
+      if (images && b.kind === 'turn_summary' && b.changes?.length) continue
+      if (images && b === firstFinal.get(b.runId) && expanded(b.runId)) {
+        for (const summary of review.get(b.runId) ?? [])
+          result.push({ kind: 'block', id: summary.id, block: summary })
+      }
+      const projected = withoutAnswerImages(b, images?.selected)
+      if (projected) {
+        const parts = images?.byBlock.get(b.id)
+        if (parts) {
+          const figures = parts.flatMap((p) =>
+            p.kind === 'image' ? [`${p.artifact.id}:${p.artifact.size}`] : [],
+          )
+          result.push({
+            kind: 'block',
+            id: b.id,
+            block: projected.kind === 'stream' ? { ...projected, kind: 'assistant' } : projected,
+            answerMarkdown: parts,
+            layoutVariant: `answer:${b.v}:${figures.join(',')}`,
+          })
+        } else {
+          result.push({
+            kind: 'block',
+            id: b.id,
+            block: projected,
+            layoutVariant:
+              projected !== b ? `filtered:${b.v}:${[...images!.selected].join(',')}` : undefined,
+          })
+        }
+      }
       const deliveryRun = anchors.get(b)
       if (deliveryRun) result.push(...deliveries.get(deliveryRun)!)
     }

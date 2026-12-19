@@ -258,7 +258,7 @@ func ContinueRun(checkpoint domain.Checkpoint, messages []domain.Message, sessio
 	// transcripts with unresolved calls, so close them like crash recovery
 	// does — explicitly marked as never executed and never replayed.
 	for _, call := range unresolvedToolCalls(run.Messages) {
-		run.RecordToolResult(domain.ToolResult{
+		run.RecordToolResult(call.Name, domain.ToolResult{
 			CallID: call.ID, Status: domain.ToolStatusError,
 			Error: &domain.ToolError{
 				Code:      "interrupted",
@@ -423,7 +423,7 @@ func RecoverRun(sessionID domain.SessionID, checkpoint *domain.Checkpoint, messa
 	}{RunID: run.ID, Recovery: true, Interrupted: true})
 	for _, call := range unresolved {
 		if result, ok := reconciled[call.ID]; ok {
-			run.RecordToolResult(result)
+			run.RecordToolResult(call.Name, result)
 			continue
 		}
 		message := "tool call was interrupted before execution; prior approval is invalidated and the call was not replayed"
@@ -434,7 +434,7 @@ func RecoverRun(sessionID domain.SessionID, checkpoint *domain.Checkpoint, messa
 				retryable = true
 			}
 		}
-		run.RecordToolResult(domain.ToolResult{
+		run.RecordToolResult(call.Name, domain.ToolResult{
 			CallID: call.ID, Status: domain.ToolStatusError,
 			Error:     &domain.ToolError{Code: "interrupted", Message: message, Retryable: retryable},
 			StartedAt: clock.Now(), FinishedAt: clock.Now(),
@@ -787,12 +787,13 @@ func (r *Run) addAssistantMessage(msg domain.Message, usage *domain.RequestUsage
 	return evt
 }
 
-// RecordToolResult records a tool result message. Text content is
-// bounded to MaxToolOutputBytes with a head+tail cut — the single final
-// truncation point shared by every tool (docs/CONTEXT_DESIGN.md §4.5),
-// so outsized results cannot swamp the transcript between the tools'
+// RecordToolResult records a tool result message and its completion event.
+// The caller supplies the name from the invocation, not the tool result.
+// Text content is bounded to MaxToolOutputBytes with a head+tail cut — the
+// single final truncation point shared by every tool (docs/CONTEXT_DESIGN.md
+// §4.5), so outsized results cannot swamp the transcript between the tools'
 // own entry-level limits and compaction.
-func (r *Run) RecordToolResult(result domain.ToolResult) domain.Event {
+func (r *Run) RecordToolResult(toolName string, result domain.ToolResult) domain.Event {
 	// Normalize timestamps to UTC: tools stamp results with time.Now()
 	// (local zone) while loop-level rejections use Clock.Now() (UTC);
 	// both paths converge here, so persist one canonical form — consumers
@@ -822,6 +823,7 @@ func (r *Run) RecordToolResult(result domain.ToolResult) domain.Event {
 
 	payload := toolExecutionCompletedPayload{
 		CallID:     result.CallID,
+		ToolName:   toolName,
 		Status:     result.Status,
 		StartedAt:  result.StartedAt,
 		FinishedAt: result.FinishedAt,
@@ -1169,6 +1171,7 @@ type permissionResolvedPayload struct {
 
 type toolExecutionCompletedPayload struct {
 	CallID    domain.ToolCallID `json:"call_id"`
+	ToolName  string            `json:"tool_name"`
 	Status    domain.ToolStatus `json:"status"`
 	ErrorCode string            `json:"error_code,omitempty"`
 	// ErrorMessage carries the human-readable failure reason so frontends
@@ -3122,7 +3125,7 @@ func (l *Loop) executeSegmentParallel(ctx context.Context, segment []preparedExe
 // file-change audit. Runaway accounting (trackExecResult) is the
 // caller's job so it can control ordering and early termination.
 func (l *Loop) recordToolOutcome(ctx context.Context, item preparedExec, result domain.ToolResult) {
-	l.Run.RecordToolResult(result)
+	l.Run.RecordToolResult(item.prepared.Call.Name, result)
 	l.recordTool(ctx, item.prepared, result)
 	l.foldExternalUsage(result)
 	if changed, ok := extractFileChanged(result, item.prepared); ok {
@@ -4100,7 +4103,7 @@ func (l *Loop) recordToolError(ctx context.Context, tc domain.ToolCall, code, me
 
 func (l *Loop) recordToolRejection(ctx context.Context, tc domain.ToolCall, status domain.ToolStatus, code, message string) {
 	now := l.Run.Clock.Now()
-	l.Run.RecordToolResult(domain.ToolResult{
+	l.Run.RecordToolResult(tc.Name, domain.ToolResult{
 		CallID:     tc.ID,
 		Status:     status,
 		Error:      &domain.ToolError{Code: code, Message: message},

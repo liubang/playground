@@ -26,6 +26,8 @@ export interface ToolResultContent {
   text?: string
   image?: { media_type: string; data: string }
   artifact?: ArtifactRef
+  model_only?: boolean
+  present_only?: boolean
 }
 
 export interface ToolResult {
@@ -35,6 +37,7 @@ export interface ToolResult {
   error?: { message?: string }
   started_at?: string
   finished_at?: string
+  metadata?: { image_reference?: string }
 }
 
 export interface MessagePart {

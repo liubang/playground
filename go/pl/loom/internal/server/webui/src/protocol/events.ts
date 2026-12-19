@@ -95,6 +95,7 @@ export interface ToolCompletedPayload {
   error?: string
   images?: ToolImage[]
   artifacts?: ArtifactRef[]
+  image_reference?: string
 }
 
 export type ApprovalDecision = 'allow' | 'deny'

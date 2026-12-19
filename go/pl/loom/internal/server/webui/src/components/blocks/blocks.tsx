@@ -16,6 +16,7 @@ import {
   markdownStableBoundaryCached,
   renderMarkdown,
   renderStreamTail,
+  type AnswerMarkdownPart,
   type BoundaryCache,
 } from '../../lib/markdown'
 import { MarkdownView } from './MarkdownView'
@@ -89,14 +90,16 @@ export const AssistantBlock = memo(function AssistantBlock({
   text,
   actions,
   onFeedback,
+  answerMarkdown,
 }: {
   text: string
   actions?: AssistantActionContext
   onFeedback?: (runId: string, value: 0 | 1) => Promise<unknown>
+  answerMarkdown?: readonly AnswerMarkdownPart[]
 }) {
   return (
     <div className="block block-assistant">
-      <MarkdownView text={text} />
+      <MarkdownView text={text} answerMarkdown={answerMarkdown} />
       {actions && (
         <MessageActions
           role="assistant"

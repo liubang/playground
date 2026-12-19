@@ -398,6 +398,9 @@ type ToolCompletedPayload struct {
 	// without waiting for a snapshot rebuild. References are tiny (id + size);
 	// the blob bytes never travel on the event stream.
 	Artifacts []domain.ArtifactRef `json:"artifacts,omitempty"`
+	// ImageReference identifies the present_image artifact eligible for a
+	// same-run final-answer reference. Empty for legacy previews.
+	ImageReference string `json:"image_reference,omitempty"`
 }
 
 // ToolProgressPayload describes bounded progress.

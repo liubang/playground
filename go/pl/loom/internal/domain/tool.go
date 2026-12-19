@@ -202,6 +202,9 @@ const (
 	// ToolMetaChildSessionID names the external run the usage belongs
 	// to; it is the fold ledger's dedup key.
 	ToolMetaChildSessionID = "child_session_id"
+	// ToolMetaImageReference marks a present_image result that supports explicit
+	// final-answer references. Older results have only a display artifact.
+	ToolMetaImageReference = "image_reference"
 )
 
 // ToolResult represents the outcome of a tool execution.
