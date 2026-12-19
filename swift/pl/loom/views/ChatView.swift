@@ -1257,10 +1257,12 @@ private struct TranscriptView: View {
             startPoint: fromTop ? .top : .bottom,
             endPoint: fromTop ? .bottom : .top,
         )
-        .frame(height: 28)
+        .frame(height: transcriptEdgeFadeHeight)
         .allowsHitTesting(false)
     }
 }
+
+private let transcriptEdgeFadeHeight: CGFloat = 28
 
 private struct TranscriptScrollRequest: Equatable {
     let target: TranscriptScrollTarget.Target
@@ -1278,6 +1280,7 @@ struct TranscriptScrollTarget: ViewModifier {
     enum Target: Equatable {
         case approval(String)
         case bottom
+        case diffPreview
     }
 
     let target: Target
@@ -1288,18 +1291,43 @@ struct TranscriptScrollTarget: ViewModifier {
             if let request, request.target == target {
                 TranscriptScrollMarker(target: target)
                     .id(request.revision)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
             }
         }
     }
 }
 
-private struct TranscriptScrollMarker: NSViewRepresentable {
+extension View {
+    /// A file row can reveal its preview without changing the transcript's
+    /// approval-following state or jumping to the end of a long diff.
+    func revealExpandedTurnDiff(_ expanded: Bool, statsReady: Bool) -> some View {
+        background {
+            if expanded {
+                TranscriptScrollMarker(target: .diffPreview)
+                    .id(statsReady)
+            }
+        }
+    }
+}
+
+private struct TranscriptScrollMarker: View {
+    let target: TranscriptScrollTarget.Target
+
+    var body: some View {
+        TranscriptScrollBridge(target: target)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct TranscriptScrollBridge: NSViewRepresentable {
     let target: TranscriptScrollTarget.Target
 
     func makeNSView(context _: Context) -> TranscriptScrollMarkerView {
-        let view = TranscriptScrollMarkerView()
+        let preview = target == .diffPreview
+        let view = TranscriptScrollMarkerView(
+            revealHeight: preview ? 144 : .infinity,
+            viewportInset: preview ? transcriptEdgeFadeHeight : 0,
+        )
         if case let .approval(id) = target {
             view.identifier = NSUserInterfaceItemIdentifier(id)
         }
@@ -1314,8 +1342,21 @@ private struct TranscriptScrollMarker: NSViewRepresentable {
 }
 
 private final class TranscriptScrollMarkerView: NSView {
+    private let revealHeight: CGFloat
+    private let viewportInset: CGFloat
     private var needsReveal = true
     private var revealTask: Task<Void, Never>?
+
+    init(revealHeight: CGFloat, viewportInset: CGFloat) {
+        self.revealHeight = revealHeight
+        self.viewportInset = viewportInset
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        nil
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -1342,15 +1383,16 @@ private final class TranscriptScrollMarkerView: NSView {
                   let clipView = enclosingScrollView?.contentView, clipView.bounds.height > 0
             else { return }
 
-            // For a card taller than the viewport, start at its title instead
-            // of scrolling directly to the decision buttons.
+            // Reveal from the top of tall content. A diff only needs to
+            // bring its filename and the start of the preview into view.
+            let inset = min(viewportInset, clipView.bounds.height / 4)
             var target = bounds
-            target.size.height = min(target.height, clipView.bounds.height)
+            target.size.height = min(target.height, revealHeight, clipView.bounds.height - 2 * inset)
             if !isFlipped {
                 target.origin.y = bounds.maxY - target.height
             }
             needsReveal = false
-            scrollToVisible(target)
+            scrollToVisible(target.insetBy(dx: 0, dy: -inset))
         }
     }
 }

@@ -1509,9 +1509,6 @@ struct TurnSummaryView: View {
     var reverter: ((_ runId: String) async throws -> RevertOutcome)?
 
     @State private var open = false
-    @State private var openFiles: Set<String> = []
-    /// nil before the fetch resolves (or when it answered no ledger
-    /// data) — rows stay static in both cases; revert is independent.
     @State private var stats: [RunFileStat]?
     @State private var statsReady = false
     @State private var reverting = false
@@ -1526,11 +1523,9 @@ struct TurnSummaryView: View {
         summary.runId.flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    /// Only rows backed by ledger stats offer inline diffs. An empty
-    /// response or failed fetch leaves static rows, but does not prevent
-    /// trying the independent revert endpoint.
+    /// The user can open a row while the ledger is loading and see its status.
     private var expandable: Bool {
-        runId != nil && statsLoader != nil && stats != nil
+        runId != nil && statsLoader != nil
     }
 
     private var canRevert: Bool {
@@ -1606,7 +1601,8 @@ struct TurnSummaryView: View {
         .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.fg.opacity(0.12), lineWidth: 1),
+                .strokeBorder(Theme.fg.opacity(0.12), lineWidth: 1)
+                .allowsHitTesting(false),
         )
         .task(id: open) {
             if open, !statsReady {
@@ -1621,9 +1617,6 @@ struct TurnSummaryView: View {
         Button {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
                 open.toggle()
-                if !open {
-                    openFiles.removeAll()
-                }
             }
         } label: {
             HStack(spacing: 8) {
@@ -1659,6 +1652,7 @@ struct TurnSummaryView: View {
         }
         .buttonStyle(.plain)
         .accessibilityValue(open ? LoomCopy.expanded : LoomCopy.collapsed)
+        .modifier(ObserveTurnChangeLayout(region: .summary(runId)))
         .help("查看本轮写入工具改动的文件")
     }
 
@@ -1684,8 +1678,6 @@ struct TurnSummaryView: View {
                     stat: stats[change.path],
                     expandable: expandable,
                     statsReady: statsReady,
-                    isOpen: openFiles.contains(change.path),
-                    onToggle: { toggleFile(change.path) },
                 )
             }
         }
@@ -1694,16 +1686,7 @@ struct TurnSummaryView: View {
         .overlay(alignment: .top) {
             // Hairline divider between head and list (.tsm-list).
             Rectangle().fill(Theme.fg.opacity(0.09)).frame(height: 1)
-        }
-    }
-
-    private func toggleFile(_ path: String) {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
-            if openFiles.contains(path) {
-                openFiles.remove(path)
-            } else {
-                openFiles.insert(path)
-            }
+                .allowsHitTesting(false)
         }
     }
 
@@ -1741,13 +1724,7 @@ struct TurnSummaryView: View {
 
     private var footnote: String {
         var text = "仅统计 Loom 写入工具的改动；通过 run_cmd 执行 sed 等命令写入的文件不计入。"
-        if !statsReady, statsLoader != nil {
-            text += "正在加载工作区文件差异…"
-        } else {
-            text += expandable
-                ? "点击文件可展开差异。"
-                : "本轮改动无法展开查看差异。"
-        }
+        text += expandable ? "点击文件可展开差异。" : "本轮改动无法展开查看差异。"
         return text
     }
 
@@ -1787,8 +1764,46 @@ struct TurnSummaryView: View {
             statsReady = true
             return
         }
-        stats = await statsLoader(runId, forceRefresh)
+        let loadedStats = await statsLoader(runId, forceRefresh)
+        guard !Task.isCancelled else { return }
+        stats = loadedStats
         statsReady = true
+    }
+}
+
+/// Opt-in geometry for hosts that need to locate the real review controls.
+enum TurnChangeRegion: Hashable {
+    case summary(String?)
+    case file(String)
+    case preview(String)
+}
+
+final class TurnChangeLayoutObserver: Equatable {
+    let report: (TurnChangeRegion, CGRect) -> Void
+
+    init(_ report: @escaping (TurnChangeRegion, CGRect) -> Void) {
+        self.report = report
+    }
+
+    static func == (lhs: TurnChangeLayoutObserver, rhs: TurnChangeLayoutObserver) -> Bool {
+        lhs === rhs
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var turnChangeLayoutObserver: TurnChangeLayoutObserver? = nil
+}
+
+private struct ObserveTurnChangeLayout: ViewModifier {
+    let region: TurnChangeRegion
+    @Environment(\.turnChangeLayoutObserver) private var observer
+
+    func body(content: Content) -> some View {
+        if let observer {
+            content.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { observer.report(region, $0) }
+        } else {
+            content
+        }
     }
 }
 
@@ -1833,15 +1848,14 @@ private struct TurnSummaryRevertButton: View {
 // MARK: - Turn summary file row (.tsm-file / .tsm-row)
 
 /// One file row plus its expandable inline-diff region. The row is a
-/// whole-row click target only when diffs are available (expandable).
+/// whole-row click target when the card can request diffs.
 private struct TurnSummaryFileRow: View {
     let change: TurnFileChange
     let stat: RunFileStat?
     let expandable: Bool
     let statsReady: Bool
-    let isOpen: Bool
-    let onToggle: () -> Void
 
+    @State private var isOpen = false
     @State private var hovering = false
 
     private var deleted: Bool {
@@ -1854,7 +1868,9 @@ private struct TurnSummaryFileRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: onToggle) {
+            Button {
+                isOpen.toggle()
+            } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     badge
                     names
@@ -1871,6 +1887,8 @@ private struct TurnSummaryFileRow: View {
             }
             .buttonStyle(.plain)
             .disabled(!expandable)
+            .accessibilityValue(expandable ? (isOpen ? LoomCopy.expanded : LoomCopy.collapsed) : "")
+            .modifier(ObserveTurnChangeLayout(region: .file(change.path)))
             .onHover { hovering = $0 }
             if isOpen {
                 diffRegion
@@ -1881,6 +1899,7 @@ private struct TurnSummaryFileRow: View {
                     .padding(.bottom, 5)
             }
         }
+        .revealExpandedTurnDiff(isOpen, statsReady: statsReady)
     }
 
     /// .tsm-badge: 20×20 radius 5, bold 11 — A: success on success 18%;
@@ -1961,11 +1980,12 @@ private struct TurnSummaryFileRow: View {
                     note("差异已截断，统计仅覆盖文件开头部分")
                 }
                 TurnSummaryInlineDiff(path: change.path, diffText: diff)
+                    .modifier(ObserveTurnChangeLayout(region: .preview(change.path)))
             }
         } else if stat != nil {
             note("当前内容与改动前一致（改动可能已被后续操作还原）")
         } else {
-            note("本轮没有该文件的修改记录，无法查看差异")
+            note("没有可用的本轮文件差异记录")
         }
     }
 

@@ -1791,7 +1791,7 @@ final class SessionLifecycleTests: XCTestCase {
     }
 
     /// Host the production chat without launching the Loom application.
-    private func hostChat(_ store: SessionStore) -> NSWindow {
+    private func hostChat(_ store: SessionStore, layoutObserver: TurnChangeLayoutObserver? = nil) -> NSWindow {
         _ = NSApplication.shared
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 720, height: 600),
@@ -1800,7 +1800,7 @@ final class SessionLifecycleTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: ChatView(
             store: store, viewMode: .constant(.chat), onReviewRequests: {},
-        ))
+        ).environment(\.turnChangeLayoutObserver, layoutObserver))
         // Order the window for native layout without showing it or taking focus.
         window.alphaValue = 0
         window.orderBack(nil)
@@ -1892,6 +1892,84 @@ final class SessionLifecycleTests: XCTestCase {
         event(sequence, "approval.resolved", #"""
         {"approval_id":"\#(id)","call_id":"\#(callId)","decision":"deny","reviewer":"human"}
         """#, runId: "r")
+    }
+
+    private func click(_ point: NSPoint, in window: NSWindow) throws {
+        for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                pressure: type == .leftMouseDown ? 1 : 0,
+            ))
+            window.sendEvent(event)
+        }
+    }
+
+    func testChatClickTurnChangeRevealsDiffWithoutScrollingPastItsStart() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"idle","session_id":"s","model_name":"test","turn_count":1,"event_seq":1,
+        "messages":[\#(approvalScrollHistory(rowCount: 16)),
+          {"id":"answer","role":"assistant","status":"final","metadata":{"run_id":"r"},
+           "parts":[{"kind":"text","text":"Done"}]}],
+        "turn_summaries":[{"run_id":"r","turn":1,"changes":[{"path":"large.txt","created":true,"edits":2}]}]}
+        """#.utf8))
+        let lines = (1 ... 110).map { "+diff line \($0)" }.joined(separator: #"\n"#)
+        LifecycleURLProtocol.respond(to: "/v1/sessions/s/runs/r/changes", status: 200, json: #"""
+        {"run_id":"r","entries":[{"path":"large.txt","before_size":0,"after_size":1540,"added":110,"removed":0,
+        "diff":"@@ -0,0 +1,110 @@\n\#(lines)"}]}
+        """#)
+        var regions: [TurnChangeRegion: CGRect] = [:]
+        let window = hostChat(store, layoutObserver: TurnChangeLayoutObserver { regions[$0] = $1 })
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        store.start()
+        try await waitFor { store.projectedRows.last?.id == "tsm-r" }
+        let scroll = try XCTUnwrap(transcriptScrollView(in: window))
+        let document = try XCTUnwrap(scroll.documentView)
+        func viewPoint(_ point: CGPoint) -> NSPoint {
+            host.convert(NSPoint(x: point.x, y: host.isFlipped ? point.y : host.bounds.maxY - point.y), to: nil)
+        }
+        func clickRegion(_ region: TurnChangeRegion) throws {
+            let frame = try XCTUnwrap(regions[region])
+            try click(viewPoint(CGPoint(x: frame.midX, y: frame.midY)), in: window)
+        }
+
+        scrollTranscript(scroll, toBottomGap: 0)
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            guard let summary = regions[.summary("r")] else { return false }
+            let center = document.convert(viewPoint(CGPoint(x: summary.midX, y: summary.midY)), from: nil)
+            return scroll.documentVisibleRect.contains(center)
+        }
+        try clickRegion(.summary("r"))
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return LifecycleURLProtocol.commands.contains("GET /v1/sessions/s/runs/r/changes") && regions[.file("large.txt")] != nil
+        }
+        let file = try XCTUnwrap(regions[.file("large.txt")])
+        let center = document.convert(viewPoint(CGPoint(x: file.midX, y: file.midY)), from: nil)
+        let distance = document.isFlipped ? document.bounds.maxY - center.y : center.y - document.bounds.minY
+        // Put the file button just above the fade with its lower edge inside it.
+        scrollTranscript(scroll, toBottomGap: distance - 38)
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            guard let positioned = regions[.file("large.txt")] else { return false }
+            let actual = document.convert(viewPoint(CGPoint(x: positioned.midX, y: positioned.midY)), from: nil)
+            return !store.processState.followingBottom && abs(actual.y - center.y) < 2
+                && scroll.documentVisibleRect.insetBy(dx: 0, dy: 28).contains(actual)
+        }
+        try clickRegion(.file("large.txt"))
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            guard let diff = regions[.preview("large.txt")], diff.height > scroll.bounds.height else { return false }
+            let start = document.convert(viewPoint(CGPoint(x: diff.midX, y: diff.minY + 8)), from: nil)
+            return scroll.documentVisibleRect.insetBy(dx: 0, dy: 28).contains(start)
+        }
     }
 
     private func followEarlierApproval(_ store: SessionStore, frames: LifecycleFrames, window: NSWindow) async throws {

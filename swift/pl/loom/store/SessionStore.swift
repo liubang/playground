@@ -1021,13 +1021,13 @@ final class SessionStore {
                 result = .unavailable
             }
         } catch {
-            // An unavailable result is cached too; otherwise every card
-            // mount retries a failed or empty request.
+            // Cache unavailable responses, but not requests cancelled by a
+            // card closing or moving from the live tail into history.
             result = .unavailable
         }
         // MainActor is reentrant across the await: an older request must
         // neither overwrite a forced refresh nor resurrect pre-revert stats.
-        guard epoch == runStatsEpoch, runStatsRequests[runId] == request else { return nil }
+        guard !Task.isCancelled, epoch == runStatsEpoch, runStatsRequests[runId] == request else { return nil }
         runStatsCache[runId] = result
         return result.value
     }
