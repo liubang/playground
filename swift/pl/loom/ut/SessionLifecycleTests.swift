@@ -1734,6 +1734,62 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(store.draft?.toolModels["h"]?.approvals.pending).isEmpty)
     }
 
+    func testSidebarMoreGlyphIsOnlyVisibleForTheActiveRowAtRest() throws {
+        let summary = try LoomJSON.decoder.decode(SessionSummary.self, from: Data(#"{"id":"s","title":"Session"}"#.utf8))
+        let active = SessionRow(session: summary, isActive: true, onArchive: {}, onDelete: {}, onToggleMark: {}, onSelect: {})
+        let inactive = SessionRow(session: summary, isActive: false, onArchive: {}, onDelete: {}, onToggleMark: {}, onSelect: {})
+        XCTAssertTrue(try sidebarActionsAreDrawn(in: active))
+        XCTAssertFalse(try sidebarActionsAreDrawn(in: inactive))
+    }
+
+    func testSidebarWorkspaceActionsAreHiddenAtRest() throws {
+        // An empty, collapsed registered workspace has both actions but no badge.
+        let group = WorkspaceGroup(
+            name: "Workspace", sessions: [], selection: .constant(nil), isCollapsed: true,
+            onToggle: {}, onNewSession: {}, onDeleteWorkspace: {}, onArchiveSession: { _ in },
+            onDeleteSession: { _ in }, marked: [], onToggleMark: { _ in }, onMarkAll: { _ in }, onClearMarks: {},
+        )
+        XCTAssertFalse(try sidebarActionsAreDrawn(in: group))
+    }
+
+    /// Render the real native Menu, not just its SwiftUI label or visibility flag.
+    private func sidebarActionsAreDrawn(in row: some View) throws -> Bool {
+        _ = NSApplication.shared
+        let size = CGSize(width: 244, height: 36)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless], backing: .buffered, defer: true,
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let hosting = NSHostingView(rootView: row.frame(width: size.width, height: size.height).background(Theme.bg1))
+        window.contentView = hosting
+        window.alphaValue = 0
+        window.orderBack(nil)
+        hosting.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+
+        let scaleX = CGFloat(bitmap.pixelsWide) / size.width
+        let scaleY = CGFloat(bitmap.pixelsHigh) / size.height
+        let centerY = bitmap.pixelsHigh / 2
+        // One or two controls sit in the trailing rail; the matching center
+        // pixel on each scanline is undisturbed by short titles or hover fills.
+        for y in centerY - Int(8 * scaleY) ..< centerY + Int(8 * scaleY) {
+            let background = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: y)?.usingColorSpace(.deviceRGB))
+            for x in Int((size.width - 70) * scaleX) ..< Int((size.width - 7) * scaleX) {
+                guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if abs(pixel.redComponent - background.redComponent)
+                    + abs(pixel.greenComponent - background.greenComponent)
+                    + abs(pixel.blueComponent - background.blueComponent) > 0.25
+                {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// Host the production chat without launching the Loom application.
     private func hostChat(_ store: SessionStore) -> NSWindow {
         _ = NSApplication.shared

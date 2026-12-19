@@ -237,8 +237,8 @@ struct SidebarView: View {
                     if list.isCreatingSession {
                         ProgressView().controlSize(.mini)
                     } else {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .semibold))
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(Theme.primaryText)
                     }
                 }
@@ -649,7 +649,18 @@ private struct BatchActionStyle: ButtonStyle {
 
 // MARK: - Workspace group (.ws-group)
 
-private struct WorkspaceGroup: View {
+/// Workspace names and top-level sessions share one text column.
+private enum SidebarRowLayout {
+    static let horizontalInset: CGFloat = 6
+    static let iconWidth: CGFloat = 16
+    static let labelSpacing: CGFloat = 6
+    static let titleInset = horizontalInset + iconWidth + labelSpacing
+    static let minHeight: CGFloat = 26
+    static let actionSize: CGFloat = 24
+    static let actionSpacing: CGFloat = 2
+}
+
+struct WorkspaceGroup: View {
     let name: String
     let sessions: [SessionSummary]
     @Binding var selection: String?
@@ -670,20 +681,43 @@ private struct WorkspaceGroup: View {
     let onMarkAll: (Bool) -> Void
     let onClearMarks: () -> Void
 
-    @State private var hovered = false
-    @FocusState private var headerFocused: Bool
-    @FocusState private var focusedAction: GroupAction?
+    @State private var headerHovered = false
+    @State private var newSessionHovered = false
+    @FocusState private var focusedControl: HeaderControl?
+    @AccessibilityFocusState private var accessibilityFocusedControl: HeaderControl?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private enum GroupAction: Hashable { case newSession, deleteWorkspace }
+    private enum HeaderControl: Hashable { case disclosure, more, newSession }
 
-    private var hasActive: Bool {
-        sessions.contains { $0.id == selection }
+    private var hasMoreActions: Bool {
+        !archivedView && (onDeleteWorkspace != nil || !sessions.isEmpty)
+    }
+
+    private var actionRailWidth: CGFloat {
+        guard !archivedView, onNewSession != nil else {
+            return hasMoreActions ? SidebarRowLayout.actionSize : 0
+        }
+        return hasMoreActions
+            ? 2 * SidebarRowLayout.actionSize + SidebarRowLayout.actionSpacing
+            : SidebarRowLayout.actionSize
+    }
+
+    private var showsCount: Bool {
+        isCollapsed && !sessions.isEmpty && (!headerEngaged || actionRailWidth == 0)
+    }
+
+    private var highlightsHeader: Bool {
+        // When expanded, the selected session itself carries the highlight.
+        isCollapsed && sessions.contains { $0.id == selection }
     }
 
     private var groupAccessibilityLabel: String {
-        let count = sessions.count
-        return "\(name)，共 \(count) 个会话"
+        "\(name)，共 \(sessions.count) 个会话"
+    }
+
+    private var groupAccessibilityValue: String {
+        let expansion = isCollapsed ? LoomCopy.collapsed : LoomCopy.expanded
+        return highlightsHeader ? "\(expansion)，包含当前会话" : expansion
     }
 
     /// In-group hierarchy (WebUI orderedItems): sub-agent sessions
@@ -723,200 +757,218 @@ private struct WorkspaceGroup: View {
             groupHeader
 
             if !isCollapsed {
-                // .ws-sessions: indented; an always-on faint guide
-                // (bg2, brightening to bg3 on group hover) keeps the
-                // hierarchy readable at rest.
-                HStack(spacing: 0) {
-                    // 11.5pt: centers the guide on the group header's
-                    // chevron column (chevron center = 10 tree padding
-                    // + 6 header padding + 6 half-slot).
-                    Rectangle()
-                        .fill(hovered ? Theme.line : Theme.lineSoft)
-                        .frame(width: 1)
-                        .padding(.leading, 11.5)
-                    VStack(spacing: 1) {
-                        if sessions.isEmpty {
-                            Text(LoomCopy.noSessions)
-                                .font(.system(size: Theme.textXs))
-                                .foregroundStyle(Theme.muted)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                        } else {
-                            ForEach(orderedItems, id: \.session.id) { item in
-                                SessionRow(
-                                    session: item.session,
-                                    isActive: selection == item.session.id,
-                                    isMarked: marked.contains(item.session.id),
-                                    isChild: item.isChild,
-                                    archivedView: archivedView,
-                                    onArchive: { onArchiveSession(item.session) },
-                                    onDelete: { onDeleteSession(item.session) },
-                                    onToggleMark: { onToggleMark(item.session) },
-                                    onSelect: {
-                                        selection = item.session.id
-                                        onClearMarks()
-                                    },
-                                )
-                            }
-                        }
+                if sessions.isEmpty {
+                    Text(LoomCopy.noSessions)
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, SidebarRowLayout.titleInset)
+                        .padding(.trailing, SidebarRowLayout.horizontalInset)
+                        .padding(.vertical, 4)
+                } else {
+                    ForEach(orderedItems, id: \.session.id) { item in
+                        SessionRow(
+                            session: item.session,
+                            isActive: selection == item.session.id,
+                            isMarked: marked.contains(item.session.id),
+                            isChild: item.isChild,
+                            archivedView: archivedView,
+                            onArchive: { onArchiveSession(item.session) },
+                            onDelete: { onDeleteSession(item.session) },
+                            onToggleMark: { onToggleMark(item.session) },
+                            onSelect: {
+                                selection = item.session.id
+                                onClearMarks()
+                            },
+                        )
                     }
-                    .padding(.leading, 8)
                 }
             }
         }
         .padding(.bottom, 6)
-        .onHover { hovered = $0 }
     }
 
-    /// Hover or keyboard focus reveals workspace actions.
+    /// The count and hover actions occupy the same trailing space.
     private var groupHeader: some View {
-        HStack(spacing: 0) {
+        ZStack(alignment: .trailing) {
             headerButton
 
             if !archivedView {
                 headerActions
-                    .opacity(showActions ? 1 : 0)
-                    .accessibilityHidden(!showActions)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: showActions)
+                    .padding(.trailing, SidebarRowLayout.horizontalInset)
+                    // The native Menu can ignore opacity on the hosted label.
+                    .opacity(headerEngaged ? 1 : 0)
+                    .allowsHitTesting(headerEngaged)
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 5)
         .background(
-            hovered ? Theme.bg2 : Color.clear,
+            highlightsHeader ? Theme.bg3.opacity(0.45) : (headerEngaged ? Theme.bg2 : .clear),
             in: RoundedRectangle(cornerRadius: Theme.radiusMd),
         )
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusMd)
+                .strokeBorder(focusedControl == .disclosure ? Theme.primaryText : .clear)
+                .allowsHitTesting(false)
+        }
+        .contentShape(Rectangle())
+        .onHover { headerHovered = $0 }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isCollapsed)
     }
 
     private var headerButton: some View {
         Button(action: onToggle) {
             headerLabel
+                .padding(.horizontal, SidebarRowLayout.horizontalInset)
+                .frame(minHeight: SidebarRowLayout.minHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .focused($headerFocused)
+        .focused($focusedControl, equals: .disclosure)
+        .accessibilityFocused($accessibilityFocusedControl, equals: .disclosure)
         .accessibilityLabel(groupAccessibilityLabel)
-        .accessibilityValue(isCollapsed ? LoomCopy.collapsed : LoomCopy.expanded)
+        .accessibilityValue(groupAccessibilityValue)
         .accessibilityHint(isCollapsed ? "展开工作区" : "收起工作区")
         .accessibilityAction(named: "全选会话") { onMarkAll(true) }
         .accessibilityAction(named: "取消全选") { onMarkAll(false) }
-        .contextMenu {
-            groupContextMenu
-        }
+        .contextMenu { groupMenuActions }
     }
 
     @ViewBuilder
-    private var groupContextMenu: some View {
-        if !archivedView, !sessions.isEmpty {
-            Button("全选会话") { onMarkAll(true) }
-            Button("取消全选") { onMarkAll(false) }
+    private var groupMenuActions: some View {
+        if !archivedView {
+            if !sessions.isEmpty {
+                Button("全选会话") { onMarkAll(true) }
+                Button("取消全选") { onMarkAll(false) }
+            }
+            if let onDeleteWorkspace {
+                if !sessions.isEmpty {
+                    Divider()
+                }
+                Button("删除工作区…", role: .destructive, action: onDeleteWorkspace)
+            }
         }
     }
 
     private var headerActions: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: SidebarRowLayout.actionSpacing) {
+            if hasMoreActions {
+                moreButton
+            }
             if let onNewSession {
                 newSessionButton(onNewSession)
             }
-            if let onDeleteWorkspace {
-                deleteWorkspaceButton(onDeleteWorkspace)
-            }
         }
+    }
+
+    private var moreButton: some View {
+        Menu {
+            groupMenuActions
+        } label: {
+            SidebarActionGlyph(systemName: "ellipsis", focused: focusedControl == .more)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .menuOrder(.fixed)
+        .controlSize(.small)
+        .fixedSize()
+        .focused($focusedControl, equals: .more)
+        .accessibilityFocused($accessibilityFocusedControl, equals: .more)
+        .help("更多工作区操作")
+        .accessibilityLabel("工作区「\(name)」的更多操作")
     }
 
     private func newSessionButton(_ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: "plus")
-                .font(.system(size: 11, weight: .medium))
+            SidebarActionGlyph(
+                systemName: "square.and.pencil",
+                font: .system(size: 13, weight: .medium),
+                focused: focusedControl == .newSession,
+            )
         }
-        .buttonStyle(GroupActionButtonStyle())
+        .buttonStyle(HoverFillButtonStyle(
+            hovered: newSessionHovered && !isCreatingSession,
+            idleBackground: .clear,
+            hoverBackground: Theme.bg3,
+            cornerRadius: Theme.radiusSm,
+        ))
+        .opacity(isCreatingSession ? 0.45 : 1)
+        .onHover { newSessionHovered = $0 }
         .help("在「\(name)」新建会话")
         .accessibilityLabel("在「\(name)」新建会话")
         .disabled(isCreatingSession)
-        .focused($focusedAction, equals: .newSession)
+        .focused($focusedControl, equals: .newSession)
+        .accessibilityFocused($accessibilityFocusedControl, equals: .newSession)
     }
 
-    private func deleteWorkspaceButton(_ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: "xmark")
-                .font(.system(size: 10, weight: .medium))
-        }
-        .buttonStyle(GroupActionButtonStyle(danger: true))
-        .help("删除工作区「\(name)」")
-        .accessibilityLabel("删除工作区「\(name)」")
-        .focused($focusedAction, equals: .deleteWorkspace)
-    }
-
-    private var showActions: Bool {
-        hovered || headerFocused || focusedAction != nil
+    private var headerEngaged: Bool {
+        headerHovered || focusedControl != nil || accessibilityFocusedControl != nil
     }
 
     private var workspaceNameColor: Color {
-        guard isCollapsed else { return Theme.fg }
-        if hasActive {
+        if highlightsHeader {
             return Theme.primaryText
         }
-        return showActions ? Theme.fg : Theme.muted
+        return !isCollapsed || headerEngaged ? Theme.fg : Theme.muted
+    }
+
+    private var disclosureIcon: some View {
+        let symbol = headerEngaged
+            ? (isCollapsed ? "chevron.right" : "chevron.down")
+            : (isCollapsed ? "folder" : "folder.fill")
+        return Image(systemName: symbol)
+            .font(.system(size: headerEngaged ? 9 : 13, weight: headerEngaged ? .semibold : .regular))
+            .foregroundStyle(highlightsHeader ? Theme.primaryText : Theme.muted)
+            .frame(width: SidebarRowLayout.iconWidth, height: SidebarRowLayout.iconWidth)
+            .accessibilityHidden(true)
     }
 
     private var headerLabel: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(Theme.muted)
-                .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                .frame(width: 12)
+        HStack(spacing: SidebarRowLayout.labelSpacing) {
+            disclosureIcon
 
             Text(name)
-                .font(.system(size: Theme.textMd, weight: hasActive ? .semibold : .medium))
+                .font(.system(size: Theme.textMd, weight: highlightsHeader ? .semibold : .medium))
                 .foregroundStyle(workspaceNameColor)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .layoutPriority(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 2)
-
-            // Counts are useful before expanding a group; don't repeat them beside its visible sessions.
-            if !sessions.isEmpty {
+            if actionRailWidth > 0 || showsCount {
                 Text(sessions.count, format: .number)
                     .font(.system(size: Theme.textXs).monospacedDigit())
                     .foregroundStyle(Theme.muted)
                     .fixedSize()
-                    .padding(.trailing, 6)
-                    .opacity(isCollapsed || showActions ? 1 : 0)
+                    .padding(.trailing, SidebarRowLayout.horizontalInset)
+                    .frame(minWidth: actionRailWidth, alignment: .trailing)
+                    .opacity(showsCount ? 1 : 0)
                     .accessibilityHidden(true)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-/// The tiny hover actions on .ws-node rows.
-private struct GroupActionButtonStyle: ButtonStyle {
-    var danger = false
+private struct SidebarActionGlyph: View {
+    let systemName: String
+    var font: Font = .system(size: 12, weight: .semibold)
+    let focused: Bool
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(
-                danger
-                    ? (configuration.isPressed ? Theme.error : Theme.error.opacity(0.8))
-                    : (configuration.isPressed ? Theme.fg : Theme.muted),
-            )
-            .padding(.horizontal, 3)
-            .padding(.vertical, 1)
-            .background(
-                configuration.isPressed ? Theme.bg1 : Color.clear,
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-            )
+    var body: some View {
+        Image(systemName: systemName)
+            .font(font)
+            .foregroundStyle(focused ? Theme.fg : Theme.muted)
+            .frame(width: SidebarRowLayout.actionSize, height: SidebarRowLayout.actionSize)
             .contentShape(Rectangle())
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusSm)
+                    .strokeBorder(focused ? Theme.primaryText : .clear)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
 // MARK: - Session row (.sess-item)
 
-private struct SessionRow: View {
+struct SessionRow: View {
     let session: SessionSummary
     let isActive: Bool
     var isMarked = false
@@ -928,21 +980,17 @@ private struct SessionRow: View {
     let onSelect: () -> Void
 
     @State private var hovered = false
-    @FocusState private var rowFocused: Bool
-    @FocusState private var focusedAction: RowAction?
+    @FocusState private var focusedControl: RowControl?
+    @AccessibilityFocusState private var accessibilityFocusedControl: RowControl?
 
-    private enum RowAction: Hashable { case archive, delete }
+    private enum RowControl: Hashable { case session, more }
 
-    private var showActions: Bool {
-        hovered || rowFocused || focusedAction != nil
-    }
-
-    private var deleteAccessibilityLabel: String {
-        "删除会话「\(title)」"
+    private var showsMenu: Bool {
+        isActive || hovered || focusedControl != nil || accessibilityFocusedControl != nil
     }
 
     private var toggleActionTitle: String {
-        isMarked ? "取消选择" : "选择"
+        isMarked ? "移出批量选择" : "加入批量选择"
     }
 
     private var archiveActionTitle: String {
@@ -970,25 +1018,43 @@ private struct SessionRow: View {
     }
 
     var body: some View {
-        rowButton
-            .accessibilityLabel(title)
-            .accessibilityValue(rowAccessibilityValue)
-            .accessibilityAddTraits(isActive ? .isSelected : [])
-            .accessibilityHint("打开会话。可在操作菜单中选择、归档或删除会话。")
-            .accessibilityAction(named: toggleActionTitle) { onToggleMark() }
-            .accessibilityAction(named: archiveActionTitle) { onArchive() }
-            .accessibilityAction(named: "删除会话") { onDelete() }
-            .contextMenu {
-                rowContextMenu
+        HStack(spacing: 4) {
+            rowButton
+            rowMenu
+        }
+        .padding(.trailing, SidebarRowLayout.horizontalInset)
+        .background(
+            isMarked || isActive ? Theme.bg2 : (hovered ? Theme.bg2.opacity(0.4) : .clear),
+            in: UnevenRoundedRectangle(
+                topLeadingRadius: isChild ? 0 : Theme.radiusSm,
+                bottomLeadingRadius: isChild ? 0 : Theme.radiusSm,
+                bottomTrailingRadius: Theme.radiusSm,
+                topTrailingRadius: Theme.radiusSm,
+            ),
+        )
+        .overlay(alignment: .leading) {
+            if isActive, !isMarked {
+                Capsule()
+                    .fill(Theme.primary)
+                    .frame(width: 2)
+                    .padding(.vertical, 4)
+                    .padding(.leading, 2)
+                    .allowsHitTesting(false)
             }
-            .overlay(alignment: .trailing) {
-                if showActions {
-                    rowActionButtons
-                        .padding(.trailing, 10)
-                }
+        }
+        // Keep the hierarchy guide visible without intercepting clicks.
+        .overlay(alignment: .leading) {
+            if isChild {
+                Rectangle()
+                    .fill(Theme.lineSoft)
+                    .frame(width: 1)
+                    .allowsHitTesting(false)
             }
-            .help(tooltip)
-            .onHover { hovered = $0 }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
+        .contextMenu { rowMenuActions }
+        .padding(.leading, isChild ? 12 : 0)
     }
 
     private var rowButton: some View {
@@ -1006,70 +1072,65 @@ private struct SessionRow: View {
             TapGesture().modifiers(.command).onEnded { _ in onToggleMark() },
             including: .gesture,
         )
-        .focused($rowFocused)
+        .focused($focusedControl, equals: .session)
+        .accessibilityFocused($accessibilityFocusedControl, equals: .session)
+        .accessibilityLabel(title)
+        .accessibilityValue(rowAccessibilityValue)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .accessibilityHint("打开会话。可在更多操作中批量选择、\(archiveActionTitle)或删除会话。")
+        .accessibilityAction(named: toggleActionTitle) { onToggleMark() }
+        .accessibilityAction(named: archiveActionTitle) { onArchive() }
+        .accessibilityAction(named: "删除会话") { onDelete() }
+        .help(tooltip)
+    }
+
+    private var rowMenu: some View {
+        Menu {
+            rowMenuActions
+        } label: {
+            SidebarActionGlyph(systemName: "ellipsis", focused: focusedControl == .more)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .menuOrder(.fixed)
+        .controlSize(.small)
+        .fixedSize()
+        .focused($focusedControl, equals: .more)
+        .accessibilityFocused($accessibilityFocusedControl, equals: .more)
+        .help("更多会话操作")
+        .accessibilityLabel("会话「\(title)」的更多操作")
+        // Hide the native control without changing the space reserved for it.
+        .opacity(showsMenu ? 1 : 0)
+        .allowsHitTesting(showsMenu)
     }
 
     @ViewBuilder
-    private var rowContextMenu: some View {
+    private var rowMenuActions: some View {
         Button(toggleActionTitle, action: onToggleMark)
-        Divider()
         Button(archiveActionTitle, action: onArchive)
         Divider()
         Button("删除会话", role: .destructive, action: onDelete)
     }
 
-    private var rowActionButtons: some View {
-        HStack(spacing: 2) {
-            archiveButton
-            deleteButton
-        }
-    }
-
-    private var archiveButton: some View {
-        Button(action: onArchive) {
-            Image(systemName: archivedView ? "arrow.uturn.left" : "archivebox")
-                .font(.system(size: 11))
-        }
-        .buttonStyle(RowActionButtonStyle())
-        .help(archiveActionTitle)
-        .accessibilityLabel("\(archiveActionTitle)会话「\(title)」")
-        .focused($focusedAction, equals: .archive)
-    }
-
-    private var deleteButton: some View {
-        Button(action: onDelete) {
-            Image(systemName: "trash")
-                .font(.system(size: 11))
-        }
-        .buttonStyle(RowActionButtonStyle(danger: true))
-        .help("删除会话")
-        .accessibilityLabel(deleteAccessibilityLabel)
-        .focused($focusedAction, equals: .delete)
-    }
-
     private var rowLabel: some View {
-        HStack(spacing: 6) {
-            // Fixed-width leading slot: the live-status pulse, else the
-            // subagent glyph, else nothing — reserving the width keeps
-            // every row's title on the same vertical axis. (The
-            // archived glyph was dropped: in the archived view every
-            // row is archived by definition — pure noise.)
-            Group {
-                if isMarked {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.primary)
-                } else if let activity {
-                    PulsingDot(color: activity.color, size: 7)
-                } else if isChild {
-                    // Branch glyph for a subagent-derived session (cpu
-                    // read as "processor", not "child").
-                    Image(systemName: "arrow.turn.down.right")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.muted)
+        HStack(spacing: SidebarRowLayout.labelSpacing) {
+            // Use the workspace icon column even when there is no status to draw.
+            Color.clear
+                .frame(width: SidebarRowLayout.iconWidth, height: SidebarRowLayout.iconWidth)
+                .overlay {
+                    if isMarked {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.primary)
+                    } else if let activity {
+                        PulsingDot(color: activity.color, size: 7)
+                    } else if isChild {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.muted)
+                    }
                 }
-            }
-            .frame(width: 10)
+                .accessibilityHidden(true)
 
             // Middle truncation: sibling sessions often share a long
             // prompt prefix and only differ at the tail.
@@ -1080,39 +1141,8 @@ private struct SessionRow: View {
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 10)
-        // Keep room for archive/delete without retruncating the title on hover.
-        .padding(.trailing, 46)
-        .padding(.vertical, 5)
-        // Quiet selection wash; the thin semantic accent keeps the current
-        // session discoverable in either appearance. Batch marks retain bg2.
-        .background(
-            isMarked ? Theme.bg2 : (isActive ? Theme.bg2 : (hovered ? Theme.bg2.opacity(0.4) : Color.clear)),
-            in: UnevenRoundedRectangle(
-                topLeadingRadius: isChild ? 0 : Theme.radiusSm,
-                bottomLeadingRadius: isChild ? 0 : Theme.radiusSm,
-                bottomTrailingRadius: Theme.radiusSm,
-                topTrailingRadius: Theme.radiusSm,
-            ),
-        )
-        .overlay(alignment: .leading) {
-            if isActive, !isMarked {
-                Capsule()
-                    .fill(Theme.primary)
-                    .frame(width: 2)
-                    .padding(.vertical, 4)
-                    .padding(.leading, 2)
-            }
-        }
-        // .sess-item.is-child: 12px indent + 1px left hierarchy guide.
-        .overlay(alignment: .leading) {
-            if isChild {
-                Rectangle()
-                    .fill(Theme.lineSoft)
-                    .frame(width: 1)
-            }
-        }
-        .padding(.leading, isChild ? 12 : 0)
+        .padding(.leading, SidebarRowLayout.horizontalInset)
+        .frame(minHeight: SidebarRowLayout.minHeight)
     }
 
     /// shortId: the first 8 chars, like the WebUI's title fallback.
@@ -1139,27 +1169,5 @@ private struct SessionRow: View {
             extras.append("更新：\(lastActivityTime)")
         }
         return extras.isEmpty ? title : "\(title) · \(extras.joined(separator: " · "))"
-    }
-}
-
-/// The bare hover-action buttons on .sess-item rows (muted glyph, bg1
-/// wash on press, red for the destructive one).
-private struct RowActionButtonStyle: ButtonStyle {
-    var danger = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(
-                danger
-                    ? (configuration.isPressed ? Theme.error : Theme.muted)
-                    : (configuration.isPressed ? Theme.fg : Theme.muted),
-            )
-            .padding(.horizontal, 4)
-            .padding(.vertical, 2)
-            .background(
-                configuration.isPressed ? Theme.bg1 : Color.clear,
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-            )
-            .contentShape(Rectangle())
     }
 }

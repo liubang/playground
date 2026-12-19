@@ -1145,9 +1145,11 @@ struct CodeBlockView: View {
     /// Skip hljs (live streaming blocks); renders plain mono instead.
     var deferHighlight = false
 
-    @State private var copied = false
-    @State private var hovering = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var copyFeedbackID: UUID?
+
+    private var copied: Bool {
+        copyFeedbackID != nil
+    }
 
     /// hljs-highlighted code (same engine and code.css theme as the
     /// WebUI); plain mono text when the language is unknown or the
@@ -1159,46 +1161,60 @@ struct CodeBlockView: View {
     }
 
     var body: some View {
-        HScrollFade(color: Theme.bg1) {
-            Text(highlightedCode)
-                .lineSpacing(4.5) // ≈ the WebUI's 1.55 line-height (.md pre)
-                .textSelection(.enabled)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+        VStack(spacing: 0) {
+            header
+            Hairline(axis: .horizontal)
+            HScrollFade(color: Theme.bg1) {
+                Text(highlightedCode)
+                    .lineSpacing(4.5) // ≈ the WebUI's 1.55 line-height (.md pre)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            }
         }
         .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-        .overlay(
+        .clipShape(.rect(cornerRadius: Theme.radiusMd))
+        .overlay {
             RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.bg2, lineWidth: 1),
-        )
-        // Keep the language/copy pill mounted for discoverability and
-        // VoiceOver/keyboard access; brighten on hover or copy confirmation.
-        .overlay(alignment: .topTrailing) {
-            Button(action: copy) {
-                Label(copied ? LoomCopy.copied : (language ?? LoomCopy.copy),
-                      systemImage: copied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: Theme.textXs))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Theme.bg2, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(copied ? Theme.successText : Theme.muted)
-            .opacity(hovering || copied ? 1 : 0.55)
-            .padding(6)
-            .accessibilityLabel(copied ? LoomCopy.copied : language.map { "复制 \($0) 代码" } ?? "复制代码")
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: hovering || copied)
+                .strokeBorder(Theme.lineSoft, lineWidth: 1)
+                .allowsHitTesting(false)
         }
-        .onHover { hovering = $0 }
+        .task(id: copyFeedbackID) {
+            guard let feedbackID = copyFeedbackID else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled, copyFeedbackID == feedbackID {
+                copyFeedbackID = nil
+            }
+        }
+    }
+
+    private var header: some View {
+        let copyLabel = language.map { "复制 \($0) 代码" } ?? "复制代码"
+        return HStack(spacing: 8) {
+            Text(language ?? "代码")
+                .font(.system(size: Theme.textXs, weight: .medium))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+
+            GhostButton(size: Theme.textXs, minWidth: 26, minHeight: 24, action: copy) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .foregroundStyle(copied ? Theme.successText : Theme.muted)
+                    .frame(width: 14, height: 14)
+            }
+            .fixedSize()
+            .help(copied ? LoomCopy.copied : copyLabel)
+            .accessibilityLabel(copyLabel)
+            .accessibilityValue(copied ? LoomCopy.copied : "")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 2)
     }
 
     private func copy() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(code, forType: .string)
-        copied = true
-        Task {
-            try? await Task.sleep(for: .seconds(1.5))
-            copied = false
-        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        copyFeedbackID = pasteboard.setString(code, forType: .string) ? UUID() : nil
     }
 }
