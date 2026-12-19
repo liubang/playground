@@ -1,0 +1,405 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+
+<html lang="en">
+
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+  <title>LCOV - coverage_filtered.dat - prism/syntax/cpp/pl/prism/syntax/parser.cpp</title>
+  <link rel="stylesheet" type="text/css" href="../../../../../../gcov.css">
+</head>
+
+<body>
+
+          <table width="100%" border=0 cellspacing=0 cellpadding=0>
+            <tr><td class="title">LCOV - code coverage report</td></tr>
+            <tr><td class="ruler"><img src="../../../../../../glass.png" width=3 height=3 alt=""></td></tr>
+
+            <tr>
+              <td width="100%">
+                <table cellpadding=1 border=0 width="100%">
+          <tr>
+            <td width="10%" class="headerItem">Current view:</td>
+            <td width="10%" class="headerValue"><a href="../../../../../../index.html">top level</a> - <a href="index.html">prism/syntax/cpp/pl/prism/syntax</a> - parser.cpp<span style="font-size: 80%;"> (source / <a href="parser.cpp.func-c.html">functions</a>)</span></td>
+            <td width="5%"></td>
+            <td width="5%"></td>
+            <td width="5%" class="headerCovTableHead">Coverage</td>
+            <td width="5%" class="headerCovTableHead" title="Covered + Uncovered code">Total</td>
+            <td width="5%" class="headerCovTableHead" title="Exercised code only">Hit</td>
+          </tr>
+          <tr>
+            <td class="headerItem">Test:</td>
+            <td class="headerValue">coverage_filtered.dat</td>
+            <td></td>
+            <td class="headerItem">Lines:</td>
+            <td class="headerCovTableEntryHi">97.4&nbsp;%</td>
+            <td class="headerCovTableEntry">156</td>
+            <td class="headerCovTableEntry">152</td>
+          </tr>
+          <tr>
+            <td class="headerItem">Test Date:</td>
+            <td class="headerValue">2026-12-18 22:35:01</td>
+            <td></td>
+            <td class="headerItem">Functions:</td>
+            <td class="headerCovTableEntryHi">100.0&nbsp;%</td>
+            <td class="headerCovTableEntry">23</td>
+            <td class="headerCovTableEntry">23</td>
+          </tr>
+          <tr>
+            <td></td>
+            <td></td>
+            <td></td>
+            <td class="headerItem">Branches:</td>
+            <td class="headerCovTableEntryMed">77.9&nbsp;%</td>
+            <td class="headerCovTableEntry">208</td>
+            <td class="headerCovTableEntry">162</td>
+          </tr>
+                  <tr><td><img src="../../../../../../glass.png" width=3 height=3 alt=""></td></tr>
+                </table>
+              </td>
+            </tr>
+
+            <tr><td class="ruler"><img src="../../../../../../glass.png" width=3 height=3 alt=""></td></tr>
+          </table>
+
+          <table cellpadding=0 cellspacing=0 border=0>
+            <tr>
+              <td><br></td>
+            </tr>
+            <tr>
+              <td>
+<pre class="sourceHeading">             Branch data     Line data    Source code</pre>
+<pre class="source">
+<span id="L1"><span class="lineNum">       1</span>                 :             : // Copyright (c) 2026 The Authors. All rights reserved.</span>
+<span id="L2"><span class="lineNum">       2</span>                 :             : //</span>
+<span id="L3"><span class="lineNum">       3</span>                 :             : // Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);</span>
+<span id="L4"><span class="lineNum">       4</span>                 :             : // you may not use this file except in compliance with the License.</span>
+<span id="L5"><span class="lineNum">       5</span>                 :             : // You may obtain a copy of the License at</span>
+<span id="L6"><span class="lineNum">       6</span>                 :             : //</span>
+<span id="L7"><span class="lineNum">       7</span>                 :             : //      https://www.apache.org/licenses/LICENSE-2.0</span>
+<span id="L8"><span class="lineNum">       8</span>                 :             : //</span>
+<span id="L9"><span class="lineNum">       9</span>                 :             : // Unless required by applicable law or agreed to in writing, software</span>
+<span id="L10"><span class="lineNum">      10</span>                 :             : // distributed under the License is distributed on an &quot;AS IS&quot; BASIS,</span>
+<span id="L11"><span class="lineNum">      11</span>                 :             : // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.</span>
+<span id="L12"><span class="lineNum">      12</span>                 :             : // See the License for the specific language governing permissions and</span>
+<span id="L13"><span class="lineNum">      13</span>                 :             : // limitations under the License.</span>
+<span id="L14"><span class="lineNum">      14</span>                 :             : </span>
+<span id="L15"><span class="lineNum">      15</span>                 :             : // Authors: liubang (it.liubang@gmail.com)</span>
+<span id="L16"><span class="lineNum">      16</span>                 :             : // Created: 2026/09/13 13:24</span>
+<span id="L17"><span class="lineNum">      17</span>                 :             : </span>
+<span id="L18"><span class="lineNum">      18</span>                 :             : // Parser core: token navigation, error handling, AST construction helpers,</span>
+<span id="L19"><span class="lineNum">      19</span>                 :             : // name parsing and the statement/expression entry points. Member functions</span>
+<span id="L20"><span class="lineNum">      20</span>                 :             : // are spread across translation units by grammar domain; parser.h lists the</span>
+<span id="L21"><span class="lineNum">      21</span>                 :             : // file layout and the P1/P2 extension seams.</span>
+<span id="L22"><span class="lineNum">      22</span>                 :             : </span>
+<span id="L23"><span class="lineNum">      23</span>                 :             : #include &quot;cpp/pl/prism/syntax/parser.h&quot;</span>
+<span id="L24"><span class="lineNum">      24</span>                 :             : </span>
+<span id="L25"><span class="lineNum">      25</span>                 :             : #include &lt;utility&gt;</span>
+<span id="L26"><span class="lineNum">      26</span>                 :             : </span>
+<span id="L27"><span class="lineNum">      27</span>                 :             : #include &quot;cpp/pl/prism/syntax/lexer.h&quot;</span>
+<span id="L28"><span class="lineNum">      28</span>                 :             : </span>
+<span id="L29"><span class="lineNum">      29</span>                 :             : namespace pl::prism::syntax {</span>
+<span id="L30"><span class="lineNum">      30</span>                 :             : </span>
+<span id="L31"><span class="lineNum">      31</span>         [<span class="tlaGBC" title="Branch 0 was taken 3830 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC tlaBgGNC">        3830 : Parser::Parser(std::string_view source) : source_(source) {</span></span>
+<span id="L32"><span class="lineNum">      32</span>                 :             :     Lexer lexer(source);</span>
+<span id="L33"><span class="lineNum">      33</span>                 :             :     for (;;) {</span>
+<span id="L34"><span class="lineNum">      34</span>         [<span class="tlaGBC" title="Branch 0 was taken 50544 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       50544 :         Token token = lexer.next_token();</span></span>
+<span id="L35"><span class="lineNum">      35</span>                 :<span class="tlaGNC">       50544 :         const bool done = token.type == TokenType::kEof;</span></span>
+<span id="L36"><span class="lineNum">      36</span>         [<span class="tlaGBC" title="Branch 0 was taken 50544 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       50544 :         tokens_.push_back(token);</span></span>
+<span id="L37"><span class="lineNum">      37</span>         [<span class="tlaGBC" title="Branch 0 was taken 46714 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 3830 times"> + </span>]:<span class="tlaGNC">       50544 :         if (done) {</span></span>
+<span id="L38"><span class="lineNum">      38</span>                 :             :             break;</span>
+<span id="L39"><span class="lineNum">      39</span>                 :             :         }</span>
+<span id="L40"><span class="lineNum">      40</span>                 :<span class="tlaGNC">       46714 :     }</span></span>
+<span id="L41"><span class="lineNum">      41</span>         [<span class="tlaGBC" title="Branch 0 was taken 36 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 3830 times"> + </span>]:<span class="tlaGNC">        3866 :     for (const LexError&amp; error : lexer.errors()) {</span></span>
+<span id="L42"><span class="lineNum">      42</span>         [<span class="tlaGBC" title="Branch 0 was taken 36 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          72 :         errors_.push_back(ParseError{error.offset, error.line, error.column, error.message});</span></span>
+<span id="L43"><span class="lineNum">      43</span>                 :             :     }</span>
+<span id="L44"><span class="lineNum">      44</span>                 :<span class="tlaGNC">        3830 : }</span></span>
+<span id="L45"><span class="lineNum">      45</span>                 :             : </span>
+<span id="L46"><span class="lineNum">      46</span>         [<span class="tlaGBC" title="Branch 0 was taken 11 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1354 times"> + </span>]:<span class="tlaGNC">        1365 : ParseResult Parser::parse_statement() {</span></span>
+<span id="L47"><span class="lineNum">      47</span>         [<span class="tlaGBC" title="Branch 0 was taken 11 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1354 times"> + </span>]:<span class="tlaGNC">        1365 :     if (!errors_.empty()) {</span></span>
+<span id="L48"><span class="lineNum">      48</span>                 :<span class="tlaGNC">          11 :         return ParseResult{nullptr, std::move(errors_)};</span></span>
+<span id="L49"><span class="lineNum">      49</span>                 :             :     }</span>
+<span id="L50"><span class="lineNum">      50</span>                 :             :     try {</span>
+<span id="L51"><span class="lineNum">      51</span>         [<span class="tlaGBC" title="Branch 0 was taken 900 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 454 times"> + </span>]:<span class="tlaGNC">        1354 :         Node* root = parse_statement_node();</span></span>
+<span id="L52"><span class="lineNum">      52</span>   [<span class="tlaGBC" title="Branch 0 was taken 913 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 13 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 900 times"> + </span>]:<span class="tlaGNC">         913 :         while (match(TokenType::kSemicolon)) {</span></span>
+<span id="L53"><span class="lineNum">      53</span>                 :             :         }</span>
+<span id="L54"><span class="lineNum">      54</span>         [<span class="tlaGBC" title="Branch 0 was taken 8 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 892 times"> + </span>]:<span class="tlaGNC">         900 :         if (!at(TokenType::kEof)) {</span></span>
+<span id="L55"><span class="lineNum">      55</span>         [<span class="tlaGBC" title="Branch 0 was taken 8 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           8 :             fail(cur(), &quot;unexpected token after end of statement&quot;);</span></span>
+<span id="L56"><span class="lineNum">      56</span>                 :             :         }</span>
+<span id="L57"><span class="lineNum">      57</span>                 :<span class="tlaGNC">         892 :         return ParseResult{root, {}};</span></span>
+<span id="L58"><span class="lineNum">      58</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 462 times"> + </span>]:<span class="tlaGNC">         462 :     } catch (const ParseAbort&amp;) {</span></span>
+<span id="L59"><span class="lineNum">      59</span>                 :<span class="tlaGNC">         462 :         return ParseResult{nullptr, std::move(errors_)};</span></span>
+<span id="L60"><span class="lineNum">      60</span>                 :<span class="tlaGNC">         462 :     }</span></span>
+<span id="L61"><span class="lineNum">      61</span>                 :             : }</span>
+<span id="L62"><span class="lineNum">      62</span>                 :             : </span>
+<span id="L63"><span class="lineNum">      63</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 22 times"> + </span>]:<span class="tlaGNC">          22 : ParseResult Parser::parse_script() {</span></span>
+<span id="L64"><span class="lineNum">      64</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 22 times"> + </span>]:<span class="tlaGNC">          22 :     if (!errors_.empty()) {</span></span>
+<span id="L65"><span class="lineNum">      65</span>                 :<span class="tlaUNC tlaBgUNC">           0 :         return ParseResult{nullptr, std::move(errors_)};</span></span>
+<span id="L66"><span class="lineNum">      66</span>                 :             :     }</span>
+<span id="L67"><span class="lineNum">      67</span>                 :             :     try {</span>
+<span id="L68"><span class="lineNum">      68</span>   [<span class="tlaGBC" title="Branch 0 was taken 22 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 22 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC tlaBgGNC">          22 :         std::vector&lt;Node*&gt; statements{parse_statement_node()};</span></span>
+<span id="L69"><span class="lineNum">      69</span>                 :             :         for (;;) {</span>
+<span id="L70"><span class="lineNum">      70</span>                 :             :             bool separated = false;</span>
+<span id="L71"><span class="lineNum">      71</span>   [<span class="tlaGBC" title="Branch 0 was taken 61 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 21 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 40 times"> + </span>]:<span class="tlaGNC">          61 :             while (match(TokenType::kSemicolon)) {</span></span>
+<span id="L72"><span class="lineNum">      72</span>                 :             :                 separated = true;</span>
+<span id="L73"><span class="lineNum">      73</span>                 :             :             }</span>
+<span id="L74"><span class="lineNum">      74</span>         [<span class="tlaGBC" title="Branch 0 was taken 21 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 19 times"> + </span>]:<span class="tlaGNC">          40 :             if (at(TokenType::kEof)) {</span></span>
+<span id="L75"><span class="lineNum">      75</span>                 :             :                 break;</span>
+<span id="L76"><span class="lineNum">      76</span>                 :             :             }</span>
+<span id="L77"><span class="lineNum">      77</span>   [<span class="tlaGBC" title="Branch 0 was taken 7 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 14 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 7 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">          21 :             if (!separated &amp;&amp; !at_statement_start()) {</span></span>
+<span class="lineNum">        </span>          <span class="tlaGBC" title="Branch 4 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 5 was taken 6 times"> + </span>]
+<span id="L78"><span class="lineNum">      78</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           1 :                 fail(cur(), &quot;unexpected token after end of statement&quot;);</span></span>
+<span id="L79"><span class="lineNum">      79</span>                 :             :             }</span>
+<span id="L80"><span class="lineNum">      80</span>   [<span class="tlaGBC" title="Branch 0 was taken 18 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 18 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">          20 :             statements.push_back(parse_statement_node());</span></span>
+<span id="L81"><span class="lineNum">      81</span>                 :<span class="tlaGNC">          18 :         }</span></span>
+<span id="L82"><span class="lineNum">      82</span>         [<span class="tlaGBC" title="Branch 0 was taken 18 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaGNC">          19 :         Node* root = statements.front();</span></span>
+<span id="L83"><span class="lineNum">      83</span>         [<span class="tlaGBC" title="Branch 0 was taken 18 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaGNC">          19 :         if (statements.size() &gt; 1) {</span></span>
+<span id="L84"><span class="lineNum">      84</span>         [<span class="tlaGBC" title="Branch 0 was taken 18 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          39 :             root = make&lt;Script&gt;(root-&gt;location, make_list(statements));</span></span>
+<span id="L85"><span class="lineNum">      85</span>                 :             :         }</span>
+<span id="L86"><span class="lineNum">      86</span>                 :<span class="tlaGNC">          19 :         return ParseResult{root, {}};</span></span>
+<span id="L87"><span class="lineNum">      87</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 3 times"> + </span>]:<span class="tlaGNC">           3 :     } catch (const ParseAbort&amp;) {</span></span>
+<span id="L88"><span class="lineNum">      88</span>                 :<span class="tlaGNC">           3 :         return ParseResult{nullptr, std::move(errors_)};</span></span>
+<span id="L89"><span class="lineNum">      89</span>                 :<span class="tlaGNC">           3 :     }</span></span>
+<span id="L90"><span class="lineNum">      90</span>                 :             : }</span>
+<span id="L91"><span class="lineNum">      91</span>                 :             : </span>
+<span id="L92"><span class="lineNum">      92</span>         [<span class="tlaGBC" title="Branch 0 was taken 43 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1353 times"> + </span>]:<span class="tlaGNC">        1396 : Node* Parser::parse_statement_node() {</span></span>
+<span id="L93"><span class="lineNum">      93</span>         [<span class="tlaGBC" title="Branch 0 was taken 43 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1353 times"> + </span>]:<span class="tlaGNC">        1396 :     if (at(TokenType::kKwExplain)) {</span></span>
+<span id="L94"><span class="lineNum">      94</span>                 :<span class="tlaGNC">          43 :         return parse_explain();</span></span>
+<span id="L95"><span class="lineNum">      95</span>                 :             :     }</span>
+<span id="L96"><span class="lineNum">      96</span>   [<span class="tlaGBC" title="Branch 0 was taken 108 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1245 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 63 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 45 times"> + </span>]:<span class="tlaGNC">        1353 :     if (at(TokenType::kKwCreate) &amp;&amp; peek(1).type == TokenType::kKwTable) {</span></span>
+<span id="L97"><span class="lineNum">      97</span>                 :<span class="tlaGNC">          63 :         return parse_create_table();</span></span>
+<span id="L98"><span class="lineNum">      98</span>                 :             :     }</span>
+<span id="L99"><span class="lineNum">      99</span>         [<span class="tlaGBC" title="Branch 0 was taken 74 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1216 times"> + </span>]:<span class="tlaGNC">        1290 :     if (at_soft(&quot;show&quot;)) {</span></span>
+<span id="L100"><span class="lineNum">     100</span>                 :<span class="tlaGNC">          74 :         return parse_show();</span></span>
+<span id="L101"><span class="lineNum">     101</span>                 :             :     }</span>
+<span id="L102"><span class="lineNum">     102</span>                 :<span class="tlaGNC">        1216 :     return parse_query();</span></span>
+<span id="L103"><span class="lineNum">     103</span>                 :             : }</span>
+<span id="L104"><span class="lineNum">     104</span>                 :             : </span>
+<span id="L105"><span class="lineNum">     105</span>         [<span class="tlaGBC" title="Branch 0 was taken 11 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2432 times"> + </span>]:<span class="tlaGNC">        2443 : ParseResult Parser::parse_expression() {</span></span>
+<span id="L106"><span class="lineNum">     106</span>         [<span class="tlaGBC" title="Branch 0 was taken 11 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2432 times"> + </span>]:<span class="tlaGNC">        2443 :     if (!errors_.empty()) {</span></span>
+<span id="L107"><span class="lineNum">     107</span>                 :<span class="tlaGNC">          11 :         return ParseResult{nullptr, std::move(errors_)};</span></span>
+<span id="L108"><span class="lineNum">     108</span>                 :             :     }</span>
+<span id="L109"><span class="lineNum">     109</span>                 :             :     try {</span>
+<span id="L110"><span class="lineNum">     110</span>         [<span class="tlaGBC" title="Branch 0 was taken 2165 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 267 times"> + </span>]:<span class="tlaGNC">        2432 :         Expression* root = parse_expr();</span></span>
+<span id="L111"><span class="lineNum">     111</span>         [<span class="tlaGBC" title="Branch 0 was taken 172 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1993 times"> + </span>]:<span class="tlaGNC">        2165 :         if (!at(TokenType::kEof)) {</span></span>
+<span id="L112"><span class="lineNum">     112</span>         [<span class="tlaGBC" title="Branch 0 was taken 172 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         172 :             fail(cur(), &quot;unexpected token after end of expression&quot;);</span></span>
+<span id="L113"><span class="lineNum">     113</span>                 :             :         }</span>
+<span id="L114"><span class="lineNum">     114</span>                 :<span class="tlaGNC">        1993 :         return ParseResult{root, {}};</span></span>
+<span id="L115"><span class="lineNum">     115</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 439 times"> + </span>]:<span class="tlaGNC">         439 :     } catch (const ParseAbort&amp;) {</span></span>
+<span id="L116"><span class="lineNum">     116</span>                 :<span class="tlaGNC">         439 :         return ParseResult{nullptr, std::move(errors_)};</span></span>
+<span id="L117"><span class="lineNum">     117</span>                 :<span class="tlaGNC">         439 :     }</span></span>
+<span id="L118"><span class="lineNum">     118</span>                 :             : }</span>
+<span id="L119"><span class="lineNum">     119</span>                 :             : </span>
+<span id="L120"><span class="lineNum">     120</span>                 :             : // Token navigation.</span>
+<span id="L121"><span class="lineNum">     121</span>                 :             : </span>
+<span id="L122"><span class="lineNum">     122</span>                 :<span class="tlaGNC">       29518 : const Token&amp; Parser::peek(uint32_t n) const {</span></span>
+<span id="L123"><span class="lineNum">     123</span>         [<span class="tlaGBC" title="Branch 0 was taken 361 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 29157 times"> + </span>]:<span class="tlaGNC">       29518 :     size_t idx = static_cast&lt;size_t&gt;(pos_) + n;</span></span>
+<span id="L124"><span class="lineNum">     124</span>         [<span class="tlaGBC" title="Branch 0 was taken 361 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 29157 times"> + </span>]:<span class="tlaGNC">       29518 :     if (idx &gt;= tokens_.size()) {</span></span>
+<span id="L125"><span class="lineNum">     125</span>                 :<span class="tlaGNC">         361 :         idx = tokens_.size() - 1;</span></span>
+<span id="L126"><span class="lineNum">     126</span>                 :             :     }</span>
+<span id="L127"><span class="lineNum">     127</span>                 :<span class="tlaGNC">       29518 :     return tokens_[idx];</span></span>
+<span id="L128"><span class="lineNum">     128</span>                 :             : }</span>
+<span id="L129"><span class="lineNum">     129</span>                 :             : </span>
+<span id="L130"><span class="lineNum">     130</span>                 :<span class="tlaGNC">       40469 : const Token&amp; Parser::advance() {</span></span>
+<span id="L131"><span class="lineNum">     131</span>         [<span class="tlaGBC" title="Branch 0 was taken 40469 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       40469 :     const Token&amp; token = tokens_[pos_];</span></span>
+<span id="L132"><span class="lineNum">     132</span>         [<span class="tlaGBC" title="Branch 0 was taken 40469 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       40469 :     if (pos_ + 1 &lt; tokens_.size()) {</span></span>
+<span id="L133"><span class="lineNum">     133</span>                 :<span class="tlaGNC">       40469 :         ++pos_;</span></span>
+<span id="L134"><span class="lineNum">     134</span>                 :             :     }</span>
+<span id="L135"><span class="lineNum">     135</span>                 :<span class="tlaGNC">       40469 :     return token;</span></span>
+<span id="L136"><span class="lineNum">     136</span>                 :             : }</span>
+<span id="L137"><span class="lineNum">     137</span>                 :             : </span>
+<span id="L138"><span class="lineNum">     138</span>         [<span class="tlaGBC" title="Branch 0 was taken 7020 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 71580 times"> + </span>]:<span class="tlaGNC">       78600 : bool Parser::match(TokenType type) {</span></span>
+<span id="L139"><span class="lineNum">     139</span>         [<span class="tlaGBC" title="Branch 0 was taken 7020 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 71580 times"> + </span>]:<span class="tlaGNC">       78600 :     if (at(type)) {</span></span>
+<span id="L140"><span class="lineNum">     140</span>                 :<span class="tlaGNC">        7020 :         advance();</span></span>
+<span id="L141"><span class="lineNum">     141</span>                 :<span class="tlaGNC">        7020 :         return true;</span></span>
+<span id="L142"><span class="lineNum">     142</span>                 :             :     }</span>
+<span id="L143"><span class="lineNum">     143</span>                 :             :     return false;</span>
+<span id="L144"><span class="lineNum">     144</span>                 :             : }</span>
+<span id="L145"><span class="lineNum">     145</span>                 :             : </span>
+<span id="L146"><span class="lineNum">     146</span>         [<span class="tlaGBC" title="Branch 0 was taken 57 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 6780 times"> + </span>]:<span class="tlaGNC">        6837 : const Token&amp; Parser::expect(TokenType type, const char* what) {</span></span>
+<span id="L147"><span class="lineNum">     147</span>         [<span class="tlaGBC" title="Branch 0 was taken 57 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 6780 times"> + </span>]:<span class="tlaGNC">        6837 :     if (!at(type)) {</span></span>
+<span id="L148"><span class="lineNum">     148</span>         [<span class="tlaGBC" title="Branch 0 was taken 57 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          57 :         std::string message = &quot;expected &quot;;</span></span>
+<span id="L149"><span class="lineNum">     149</span>                 :             :         message += what;</span>
+<span id="L150"><span class="lineNum">     150</span>                 :             :         message += &quot;, found '&quot;;</span>
+<span id="L151"><span class="lineNum">     151</span>   [<span class="tlaGBC" title="Branch 0 was taken 55 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 55 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">          57 :         message += cur().type == TokenType::kEof ? &quot;end of input&quot; : cur_text();</span></span>
+<span id="L152"><span class="lineNum">     152</span>                 :             :         message += &quot;'&quot;;</span>
+<span id="L153"><span class="lineNum">     153</span>                 :<span class="tlaGNC">         114 :         fail(cur(), std::move(message));</span></span>
+<span id="L154"><span class="lineNum">     154</span>                 :             :     }</span>
+<span id="L155"><span class="lineNum">     155</span>                 :<span class="tlaGNC">        6780 :     return advance();</span></span>
+<span id="L156"><span class="lineNum">     156</span>                 :             : }</span>
+<span id="L157"><span class="lineNum">     157</span>                 :             : </span>
+<span id="L158"><span class="lineNum">     158</span>         [<span class="tlaGBC" title="Branch 0 was taken 51122 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 30373 times"> + </span>]:<span class="tlaGNC">       81495 : bool Parser::at_soft(std::string_view word) const {</span></span>
+<span id="L159"><span class="lineNum">     159</span>   [<span class="tlaGBC" title="Branch 0 was taken 51122 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 30373 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 483 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 50639 times"> + </span>]:<span class="tlaGNC">       81495 :     return (cur().type == TokenType::kIdentifier || is_non_reserved_keyword(cur().type)) &amp;&amp;</span></span>
+<span id="L160"><span class="lineNum">     160</span>         [<span class="tlaGBC" title="Branch 0 was taken 27723 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 3133 times"> + </span>]:<span class="tlaGNC">       30856 :            iequals(cur_text(), word);</span></span>
+<span id="L161"><span class="lineNum">     161</span>                 :             : }</span>
+<span id="L162"><span class="lineNum">     162</span>                 :             : </span>
+<span id="L163"><span class="lineNum">     163</span>                 :<span class="tlaGNC">       11466 : bool Parser::match_soft(std::string_view word) {</span></span>
+<span id="L164"><span class="lineNum">     164</span>         [<span class="tlaGBC" title="Branch 0 was taken 1874 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 9592 times"> + </span>]:<span class="tlaGNC">       11466 :     if (at_soft(word)) {</span></span>
+<span id="L165"><span class="lineNum">     165</span>                 :<span class="tlaGNC">        1874 :         advance();</span></span>
+<span id="L166"><span class="lineNum">     166</span>                 :<span class="tlaGNC">        1874 :         return true;</span></span>
+<span id="L167"><span class="lineNum">     167</span>                 :             :     }</span>
+<span id="L168"><span class="lineNum">     168</span>                 :             :     return false;</span>
+<span id="L169"><span class="lineNum">     169</span>                 :             : }</span>
+<span id="L170"><span class="lineNum">     170</span>                 :             : </span>
+<span id="L171"><span class="lineNum">     171</span>         [<span class="tlaGBC" title="Branch 0 was taken 3569 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 19998 times"> + </span>]:<span class="tlaGNC">       23567 : bool Parser::at_name() const {</span></span>
+<span id="L172"><span class="lineNum">     172</span>         [<span class="tlaGBC" title="Branch 0 was taken 3569 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 19998 times"> + </span>]:<span class="tlaGNC">       23567 :     return is_name_token(cur().type);</span></span>
+<span id="L173"><span class="lineNum">     173</span>                 :             : }</span>
+<span id="L174"><span class="lineNum">     174</span>                 :             : </span>
+<span id="L175"><span class="lineNum">     175</span>                 :<span class="tlaGNC">       36978 : std::string_view Parser::cur_text() const {</span></span>
+<span id="L176"><span class="lineNum">     176</span>                 :<span class="tlaGNC">       36978 :     return cur().text(source_);</span></span>
+<span id="L177"><span class="lineNum">     177</span>                 :             : }</span>
+<span id="L178"><span class="lineNum">     178</span>                 :             : </span>
+<span id="L179"><span class="lineNum">     179</span>                 :<span class="tlaGNC">       33622 : SourceLocation Parser::loc_of(const Token&amp; token) const {</span></span>
+<span id="L180"><span class="lineNum">     180</span>                 :<span class="tlaGNC">       33622 :     return SourceLocation{token.offset, token.line, token.column};</span></span>
+<span id="L181"><span class="lineNum">     181</span>                 :             : }</span>
+<span id="L182"><span class="lineNum">     182</span>                 :             : </span>
+<span id="L183"><span class="lineNum">     183</span>         [<span class="tlaGBC" title="Branch 0 was taken 7 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           7 : bool Parser::at_statement_start() const {</span></span>
+<span id="L184"><span class="lineNum">     184</span>   [<span class="tlaGBC" title="Branch 0 was taken 7 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 7 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">           7 :     if (at(TokenType::kKwExplain) || at_soft(&quot;show&quot;) ||</span></span>
+<span class="lineNum">        </span>          <span class="tlaUNC" title="Branch 4 was not taken"> - </span><span class="tlaGBC" title="Branch 5 was taken 7 times"> + </span>]
+<span id="L185"><span class="lineNum">     185</span>         [<span class="tlaUNC" title="Branch 0 was not executed"> # </span><span class="tlaUNC" title="Branch 1 was not executed"> # </span>]:<span class="tlaUNC tlaBgUNC">           0 :         (at(TokenType::kKwCreate) &amp;&amp; peek(1).type == TokenType::kKwTable)) {</span></span>
+<span id="L186"><span class="lineNum">     186</span>                 :<span class="tlaUNC">           0 :         return true;</span></span>
+<span id="L187"><span class="lineNum">     187</span>                 :             :     }</span>
+<span id="L188"><span class="lineNum">     188</span>                 :<span class="tlaGNC tlaBgGNC">           7 :     return is_query_start(0);</span></span>
+<span id="L189"><span class="lineNum">     189</span>                 :             : }</span>
+<span id="L190"><span class="lineNum">     190</span>                 :             : </span>
+<span id="L191"><span class="lineNum">     191</span>                 :<span class="tlaGNC">         433 : bool Parser::is_query_start(uint32_t n) const {</span></span>
+<span id="L192"><span class="lineNum">     192</span>                 :<span class="tlaGNC">         433 :     const size_t first = static_cast&lt;size_t&gt;(pos_) + n;</span></span>
+<span id="L193"><span class="lineNum">     193</span>                 :             :     size_t idx = first;</span>
+<span id="L194"><span class="lineNum">     194</span>   [<span class="tlaGBC" title="Branch 0 was taken 1500 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 1067 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 433 times"> + </span>]:<span class="tlaGNC">        1500 :     while (idx &lt; tokens_.size() &amp;&amp; tokens_[idx].type == TokenType::kLParen) {</span></span>
+<span id="L195"><span class="lineNum">     195</span>                 :<span class="tlaGNC">        1067 :         ++idx;</span></span>
+<span id="L196"><span class="lineNum">     196</span>                 :             :     }</span>
+<span id="L197"><span class="lineNum">     197</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 433 times"> + </span>]:<span class="tlaGNC">         433 :     if (idx &gt;= tokens_.size()) {</span></span>
+<span id="L198"><span class="lineNum">     198</span>                 :             :         return false;</span>
+<span id="L199"><span class="lineNum">     199</span>                 :             :     }</span>
+<span id="L200"><span class="lineNum">     200</span>                 :<span class="tlaGNC">         433 :     const TokenType type = tokens_[idx].type;</span></span>
+<span id="L201"><span class="lineNum">     201</span>                 :             :     const bool table_query =</span>
+<span id="L202"><span class="lineNum">     202</span>         [<span class="tlaGBC" title="Branch 0 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 431 times"> + </span>]:<span class="tlaGNC">         433 :         type == TokenType::kKwTable &amp;&amp;</span></span>
+<span id="L203"><span class="lineNum">     203</span>   [<span class="tlaGBC" title="Branch 0 was taken 2 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 2 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">           2 :         (idx + 1 &gt;= tokens_.size() || tokens_[idx + 1].type != TokenType::kLParen);</span></span>
+<span id="L204"><span class="lineNum">     204</span>         [<span class="tlaGBC" title="Branch 0 was taken 278 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 155 times"> + </span>]:<span class="tlaGNC">         433 :     if (type != TokenType::kKwSelect &amp;&amp; type != TokenType::kKwWith &amp;&amp;</span></span>
+<span id="L205"><span class="lineNum">     205</span>         [<span class="tlaGBC" title="Branch 0 was taken 250 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 28 times"> + </span>]:<span class="tlaGNC">         278 :         type != TokenType::kKwValues &amp;&amp; !table_query) {</span></span>
+<span id="L206"><span class="lineNum">     206</span>                 :             :         return false;</span>
+<span id="L207"><span class="lineNum">     207</span>                 :             :     }</span>
+<span id="L208"><span class="lineNum">     208</span>         [<span class="tlaGBC" title="Branch 0 was taken 172 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 11 times"> + </span>]:<span class="tlaGNC">         183 :     if (tokens_[first].type != TokenType::kLParen) {</span></span>
+<span id="L209"><span class="lineNum">     209</span>                 :             :         return true;</span>
+<span id="L210"><span class="lineNum">     210</span>                 :             :     }</span>
+<span id="L211"><span class="lineNum">     211</span>                 :             : </span>
+<span id="L212"><span class="lineNum">     212</span>                 :             :     // Distinguish a nested query from an expression/relation that starts with</span>
+<span id="L213"><span class="lineNum">     213</span>                 :             :     // a subquery. For example, ((SELECT ...) = 1) is an expression and</span>
+<span id="L214"><span class="lineNum">     214</span>                 :             :     // ((SELECT ...) a JOIN t ON ...) is a relation, while</span>
+<span id="L215"><span class="lineNum">     215</span>                 :             :     // ((SELECT ...) UNION ALL (SELECT ...)) is still a query.</span>
+<span id="L216"><span class="lineNum">     216</span>                 :             :     uint32_t depth = 0;</span>
+<span id="L217"><span class="lineNum">     217</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 94 times"> + </span>]:<span class="tlaGNC">          94 :     for (size_t i = first; i &lt; tokens_.size(); ++i) {</span></span>
+<span id="L218"><span class="lineNum">     218</span>         [<span class="tlaGBC" title="Branch 0 was taken 17 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 77 times"> + </span>]:<span class="tlaGNC">          94 :         if (tokens_[i].type == TokenType::kLParen) {</span></span>
+<span id="L219"><span class="lineNum">     219</span>                 :<span class="tlaGNC">          17 :             ++depth;</span></span>
+<span id="L220"><span class="lineNum">     220</span>   [<span class="tlaGBC" title="Branch 0 was taken 17 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 60 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 11 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 6 times"> + </span>]:<span class="tlaGNC">          77 :         } else if (tokens_[i].type == TokenType::kRParen &amp;&amp; --depth == 0) {</span></span>
+<span id="L221"><span class="lineNum">     221</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 11 times"> + </span>]:<span class="tlaGNC">          11 :             if (i + 1 &gt;= tokens_.size()) {</span></span>
+<span id="L222"><span class="lineNum">     222</span>                 :             :                 return false;</span>
+<span id="L223"><span class="lineNum">     223</span>                 :             :             }</span>
+<span id="L224"><span class="lineNum">     224</span>                 :             :             const Token&amp; next = tokens_[i + 1];</span>
+<span id="L225"><span class="lineNum">     225</span>         [<span class="tlaGBC" title="Branch 0 was taken 5 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 6 times"> + </span>]:<span class="tlaGNC">          11 :             return next.type == TokenType::kRParen || next.type == TokenType::kKwUnion ||</span></span>
+<span id="L226"><span class="lineNum">     226</span>                 :             :                    next.type == TokenType::kKwIntersect || next.type == TokenType::kKwExcept ||</span>
+<span id="L227"><span class="lineNum">     227</span>                 :<span class="tlaGNC">           6 :                    next.type == TokenType::kKwOrder || next.type == TokenType::kKwLimit ||</span></span>
+<span id="L228"><span class="lineNum">     228</span>   [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 6 times"> + </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaGBC" title="Branch 3 was taken 6 times"> + </span>]:<span class="tlaGNC">          17 :                    iequals(next.text(source_), &quot;offset&quot;) || iequals(next.text(source_), &quot;fetch&quot;);</span></span>
+<span id="L229"><span class="lineNum">     229</span>                 :             :         }</span>
+<span id="L230"><span class="lineNum">     230</span>                 :             :     }</span>
+<span id="L231"><span class="lineNum">     231</span>                 :             :     // Keep malformed nested input on the query path so the parser reports the</span>
+<span id="L232"><span class="lineNum">     232</span>                 :             :     // missing parenthesis at the query boundary.</span>
+<span id="L233"><span class="lineNum">     233</span>                 :             :     return true;</span>
+<span id="L234"><span class="lineNum">     234</span>                 :             : }</span>
+<span id="L235"><span class="lineNum">     235</span>                 :             : </span>
+<span id="L236"><span class="lineNum">     236</span>                 :<span class="tlaGNC">         932 : void Parser::fail(const Token&amp; token, std::string message) {</span></span>
+<span id="L237"><span class="lineNum">     237</span>                 :<span class="tlaGNC">         932 :     errors_.push_back(ParseError{token.offset, token.line, token.column, std::move(message)});</span></span>
+<span id="L238"><span class="lineNum">     238</span>                 :<span class="tlaGNC">         932 :     throw ParseAbort{};</span></span>
+<span id="L239"><span class="lineNum">     239</span>                 :             : }</span>
+<span id="L240"><span class="lineNum">     240</span>                 :             : </span>
+<span id="L241"><span class="lineNum">     241</span>                 :<span class="tlaGNC">          66 : AstList&lt;NamePart&gt; Parser::single_name(std::string_view text) {</span></span>
+<span id="L242"><span class="lineNum">     242</span>                 :<span class="tlaGNC">          66 :     NamePart part{text, false};</span></span>
+<span id="L243"><span class="lineNum">     243</span>                 :             :     AstList&lt;NamePart&gt; out;</span>
+<span id="L244"><span class="lineNum">     244</span>                 :             :     out.size = 1;</span>
+<span id="L245"><span class="lineNum">     245</span>                 :<span class="tlaGNC">          66 :     out.data = static_cast&lt;NamePart*&gt;(arena_.allocate(sizeof(NamePart), alignof(NamePart)));</span></span>
+<span id="L246"><span class="lineNum">     246</span>                 :<span class="tlaGNC">          66 :     out.data[0] = part;</span></span>
+<span id="L247"><span class="lineNum">     247</span>                 :<span class="tlaGNC">          66 :     return out;</span></span>
+<span id="L248"><span class="lineNum">     248</span>                 :             : }</span>
+<span id="L249"><span class="lineNum">     249</span>                 :             : </span>
+<span id="L250"><span class="lineNum">     250</span>                 :<span class="tlaGNC">          66 : AstList&lt;CallArgument*&gt; Parser::make_positional_arguments(</span></span>
+<span id="L251"><span class="lineNum">     251</span>                 :             :     const std::vector&lt;Expression*&gt;&amp; expressions) {</span>
+<span id="L252"><span class="lineNum">     252</span>         [<span class="tlaGBC" title="Branch 0 was taken 66 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          66 :     std::vector&lt;CallArgument*&gt; arguments;</span></span>
+<span id="L253"><span class="lineNum">     253</span>         [<span class="tlaGBC" title="Branch 0 was taken 66 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          66 :     arguments.reserve(expressions.size());</span></span>
+<span id="L254"><span class="lineNum">     254</span>         [<span class="tlaGBC" title="Branch 0 was taken 152 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 66 times"> + </span>]:<span class="tlaGNC">         218 :     for (Expression* expression : expressions) {</span></span>
+<span id="L255"><span class="lineNum">     255</span>                 :             :         arguments.push_back(</span>
+<span id="L256"><span class="lineNum">     256</span>   [<span class="tlaGBC" title="Branch 0 was taken 152 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 152 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">         152 :             make&lt;CallArgument&gt;(expression-&gt;location, NamePart{}, false, expression));</span></span>
+<span id="L257"><span class="lineNum">     257</span>                 :             :     }</span>
+<span id="L258"><span class="lineNum">     258</span>         [<span class="tlaGBC" title="Branch 0 was taken 66 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         132 :     return make_list(arguments);</span></span>
+<span id="L259"><span class="lineNum">     259</span>                 :             : }</span>
+<span id="L260"><span class="lineNum">     260</span>                 :             : </span>
+<span id="L261"><span class="lineNum">     261</span>                 :             : // Names.</span>
+<span id="L262"><span class="lineNum">     262</span>                 :             : </span>
+<span id="L263"><span class="lineNum">     263</span>         [<span class="tlaGBC" title="Branch 0 was taken 2757 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2121 times"> + </span>]:<span class="tlaGNC">        4878 : bool Parser::at_numeric_leading_name() const {</span></span>
+<span id="L264"><span class="lineNum">     264</span>                 :             :     const Token&amp; token = cur();</span>
+<span id="L265"><span class="lineNum">     265</span>         [<span class="tlaGBC" title="Branch 0 was taken 157 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2600 times"> + </span>]:<span class="tlaGNC">        2757 :     if (token.type != TokenType::kNumber || peek(1).type != TokenType::kIdentifier ||</span></span>
+<span id="L266"><span class="lineNum">     266</span>   [<span class="tlaGBC" title="Branch 0 was taken 2757 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2121 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 74 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 83 times"> + </span> :<span class="tlaGNC">        5109 :         token.offset + token.length != peek(1).offset ||</span></span>
+<span class="lineNum">        </span>          <span class="tlaGBC" title="Branch 4 was taken 6 times"> + </span><span class="tlaGBC" title="Branch 5 was taken 68 times"> + </span>]
+<span id="L267"><span class="lineNum">     267</span>                 :<span class="tlaGNC">         148 :         peek(1).text(source_).find_first_not_of('_') == std::string_view::npos) {</span></span>
+<span id="L268"><span class="lineNum">     268</span>                 :<span class="tlaGNC">        4810 :         return false;</span></span>
+<span id="L269"><span class="lineNum">     269</span>                 :             :     }</span>
+<span id="L270"><span class="lineNum">     270</span>                 :<span class="tlaGNC">          68 :     std::string_view number = token.text(source_);</span></span>
+<span id="L271"><span class="lineNum">     271</span>   [<span class="tlaGBC" title="Branch 0 was taken 68 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 6 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 62 times"> + </span>]:<span class="tlaGNC">          68 :     if (!number.empty() &amp;&amp; (number.back() == 'l' || number.back() == 'L' || number.back() == 'd' ||</span></span>
+<span id="L272"><span class="lineNum">     272</span>                 :             :                             number.back() == 'D')) {</span>
+<span id="L273"><span class="lineNum">     273</span>                 :             :         number.remove_suffix(1);</span>
+<span id="L274"><span class="lineNum">     274</span>                 :             :     }</span>
+<span id="L275"><span class="lineNum">     275</span>                 :<span class="tlaGNC">          68 :     return number.find_first_not_of(&quot;0123456789_&quot;) == std::string_view::npos;</span></span>
+<span id="L276"><span class="lineNum">     276</span>                 :             : }</span>
+<span id="L277"><span class="lineNum">     277</span>                 :             : </span>
+<span id="L278"><span class="lineNum">     278</span>                 :<span class="tlaGNC">       11447 : NamePart Parser::parse_name_part() {</span></span>
+<span id="L279"><span class="lineNum">     279</span>                 :             :     const Token&amp; token = cur();</span>
+<span id="L280"><span class="lineNum">     280</span>         [<span class="tlaGBC" title="Branch 0 was taken 11391 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 56 times"> + </span>]:<span class="tlaGNC">       11447 :     if (at_name()) {</span></span>
+<span id="L281"><span class="lineNum">     281</span>                 :<span class="tlaGNC">       11391 :         advance();</span></span>
+<span id="L282"><span class="lineNum">     282</span>                 :<span class="tlaGNC">       11391 :         return NamePart{token.text(source_), token.type == TokenType::kQuotedIdentifier};</span></span>
+<span id="L283"><span class="lineNum">     283</span>                 :             :     }</span>
+<span id="L284"><span class="lineNum">     284</span>                 :             :     // Hive permits identifiers such as 1d_metric_value and 36_window in name</span>
+<span id="L285"><span class="lineNum">     285</span>                 :             :     // positions. The lexer quite correctly sees a number followed by an</span>
+<span id="L286"><span class="lineNum">     286</span>                 :             :     // identifier, so combine only adjacent tokens and only in name positions.</span>
+<span id="L287"><span class="lineNum">     287</span>         [<span class="tlaGBC" title="Branch 0 was taken 42 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 14 times"> + </span>]:<span class="tlaGNC">          56 :     if (at_numeric_leading_name()) {</span></span>
+<span id="L288"><span class="lineNum">     288</span>                 :<span class="tlaGNC">          42 :         const uint32_t start = token.offset;</span></span>
+<span id="L289"><span class="lineNum">     289</span>                 :<span class="tlaGNC">          42 :         advance();</span></span>
+<span id="L290"><span class="lineNum">     290</span>                 :<span class="tlaGNC">          42 :         const Token suffix = advance();</span></span>
+<span id="L291"><span class="lineNum">     291</span>                 :<span class="tlaGNC">          42 :         return NamePart{source_.substr(start, suffix.offset + suffix.length - start), false};</span></span>
+<span id="L292"><span class="lineNum">     292</span>                 :             :     }</span>
+<span id="L293"><span class="lineNum">     293</span>                 :<span class="tlaGNC">          14 :     fail(token, &quot;expected identifier&quot;);</span></span>
+<span id="L294"><span class="lineNum">     294</span>                 :             : }</span>
+<span id="L295"><span class="lineNum">     295</span>                 :             : </span>
+<span id="L296"><span class="lineNum">     296</span>                 :<span class="tlaGNC">         113 : NamePart Parser::parse_method_name() {</span></span>
+<span id="L297"><span class="lineNum">     297</span>                 :             :     const Token&amp; token = cur();</span>
+<span id="L298"><span class="lineNum">     298</span>                 :             :     // Trino permits every keyword, not only non-reserved identifiers, in the</span>
+<span id="L299"><span class="lineNum">     299</span>                 :             :     // method-name position of receiver.method(...) and type::method(...).</span>
+<span id="L300"><span class="lineNum">     300</span>                 :<span class="tlaGNC">         113 :     const bool keyword = token.type &gt;= TokenType::kKwAlter &amp;&amp; token.type &lt;= TokenType::kKwWith;</span></span>
+<span id="L301"><span class="lineNum">     301</span>   [<span class="tlaGBC" title="Branch 0 was taken 19 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 94 times"> + </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaGBC" title="Branch 3 was taken 19 times"> + </span>]:<span class="tlaGNC">         113 :     if (at_name() || keyword) {</span></span>
+<span id="L302"><span class="lineNum">     302</span>                 :<span class="tlaGNC">         113 :         advance();</span></span>
+<span id="L303"><span class="lineNum">     303</span>                 :<span class="tlaGNC">         113 :         return NamePart{token.text(source_), token.type == TokenType::kQuotedIdentifier};</span></span>
+<span id="L304"><span class="lineNum">     304</span>                 :             :     }</span>
+<span id="L305"><span class="lineNum">     305</span>                 :<span class="tlaUNC tlaBgUNC">           0 :     fail(token, &quot;expected method name&quot;);</span></span>
+<span id="L306"><span class="lineNum">     306</span>                 :             : }</span>
+<span id="L307"><span class="lineNum">     307</span>                 :             : </span>
+<span id="L308"><span class="lineNum">     308</span>                 :<span class="tlaGNC tlaBgGNC">        7146 : AstList&lt;NamePart&gt; Parser::parse_qualified_name() {</span></span>
+<span id="L309"><span class="lineNum">     309</span>                 :<span class="tlaGNC">        7146 :     std::vector&lt;NamePart&gt; parts;</span></span>
+<span id="L310"><span class="lineNum">     310</span>         [<span class="tlaGBC" title="Branch 0 was taken 7140 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 6 times"> + </span>]:<span class="tlaGNC">        7146 :     parts.push_back(parse_name_part());</span></span>
+<span id="L311"><span class="lineNum">     311</span>   [<span class="tlaGBC" title="Branch 0 was taken 8131 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 995 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 7136 times"> + </span>]:<span class="tlaGNC">        8131 :     while (match(TokenType::kDot)) {</span></span>
+<span id="L312"><span class="lineNum">     312</span>         [<span class="tlaGBC" title="Branch 0 was taken 991 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 4 times"> + </span>]:<span class="tlaGNC">        1992 :         parts.push_back(parse_name_part());</span></span>
+<span id="L313"><span class="lineNum">     313</span>                 :             :     }</span>
+<span id="L314"><span class="lineNum">     314</span>         [<span class="tlaGBC" title="Branch 0 was taken 7136 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       14272 :     return make_list(parts);</span></span>
+<span id="L315"><span class="lineNum">     315</span>                 :             : }</span>
+<span id="L316"><span class="lineNum">     316</span>                 :             : </span>
+<span id="L317"><span class="lineNum">     317</span>                 :             : } // namespace pl::prism::syntax</span>
+        </pre>
+              </td>
+            </tr>
+          </table>
+          <br>
+
+          <table width="100%" border=0 cellspacing=0 cellpadding=0>
+            <tr><td class="ruler"><img src="../../../../../../glass.png" width=3 height=3 alt=""></td></tr>
+            <tr><td class="versionInfo">Generated by: <a href="https://github.com//linux-test-project/lcov" target="_parent">LCOV version 2.0-1</a></td></tr>
+          </table>
+          <br>
+
+</body>
+</html>
