@@ -13,6 +13,7 @@
 // limitations under the License.
 
 @testable import Loom
+import Observation
 import XCTest
 
 private final class PromptURLProtocol: URLProtocol {
@@ -80,8 +81,12 @@ private final class RunStatsURLProtocol: URLProtocol {
             .queryItems?.compactMap { item in item.value.map { (item.name, $0) } } ?? [])
     }
 
-    static func request(_ path: String) -> URLRequest? {
-        lock.withLock { pending.first { $0.request.url?.path == path }?.request }
+    static func request(_ path: String, method: String? = nil) -> URLRequest? {
+        lock.withLock {
+            pending.first {
+                $0.request.url?.path == path && (method == nil || $0.request.httpMethod == method)
+            }?.request
+        }
     }
 
     static func onRequest(_ callback: (() -> Void)?) {
@@ -90,12 +95,21 @@ private final class RunStatsURLProtocol: URLProtocol {
         lock.unlock()
     }
 
-    static func complete(_ suffix: String, occurrence: Int = 0, body: String, status: Int = 200) {
-        lock.lock()
-        let matches = pending.filter { $0.request.url?.path.hasSuffix(suffix) == true }
-        let target = matches[occurrence]
-        pending.removeAll { $0 === target }
-        lock.unlock()
+    static func complete(
+        _ suffix: String, occurrence: Int = 0, body: String, status: Int = 200,
+        file: StaticString = #filePath, line: UInt = #line,
+    ) {
+        let target = lock.withLock {
+            let matches = pending.filter { $0.request.url?.path.hasSuffix(suffix) == true }
+            guard matches.indices.contains(occurrence) else { return nil as RunStatsURLProtocol? }
+            let target = matches[occurrence]
+            pending.removeAll { $0 === target }
+            return target
+        }
+        guard let target else {
+            XCTFail("No pending request for \(suffix) at index \(occurrence)", file: file, line: line)
+            return
+        }
         target.respond(body, status: status)
     }
 
@@ -701,6 +715,155 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertNotNil(store.loadError)
         XCTAssertFalse(store.isLoading)
         XCTAssertEqual(RunStatsURLProtocol.count(path), 2)
+    }
+
+    func testWorkspaceDraftSuggestsNameWithoutRewritingPaths() {
+        var draft = WorkspaceRegistrationDraft()
+        XCTAssertFalse(draft.canRegister)
+        XCTAssertNil(draft.pathError)
+        XCTAssertEqual(draft.displayName, "")
+        for path in ["~/repos/app", "repos/app", "file:///repos/app", "/srv/repos/alias/../other"] {
+            draft.rootPath = path
+            XCTAssertFalse(draft.canRegister, path)
+            XCTAssertNotNil(draft.pathError, path)
+        }
+
+        draft.rootPath = "/srv/repos/项目 A/"
+        XCTAssertTrue(draft.canRegister)
+        XCTAssertEqual(draft.displayName, "项目 A")
+        XCTAssertEqual(draft.registrationName, "项目 A")
+        draft.displayName = "  Loom Workspace  "
+        draft.rootPath = "/srv/repos/..other /./"
+        XCTAssertEqual(draft.rootPath, "/srv/repos/..other /./")
+        XCTAssertTrue(draft.canRegister)
+        XCTAssertEqual(draft.registrationName, "Loom Workspace")
+        draft.displayName = ""
+        XCTAssertEqual(draft.registrationName, "..other ")
+    }
+
+    func testWorkspacePickerOnlyOfferedForLoopbackEndpoints() throws {
+        for host in ["localhost", "LOCALHOST.", "127.0.0.1", "127.0.0.2", "[::1]", "[::ffff:127.0.0.1]"] {
+            let url = try XCTUnwrap(URL(string: "http://\(host):7850"))
+            XCTAssertTrue(WorkspaceRegistrationDraft.offersLocalPicker(for: url), host)
+        }
+        for host in ["192.168.1.2", "loom.example.test", "localhost.example.test", "[2001:db8::1]"] {
+            let url = try XCTUnwrap(URL(string: "http://\(host):7850"))
+            XCTAssertFalse(WorkspaceRegistrationDraft.offersLocalPicker(for: url), host)
+        }
+    }
+
+    @MainActor
+    func testWorkspaceRegistrationPublishesImmediatelyAndDiscardsOlderList() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (store, session) = try sessionListStore()
+        defer {
+            store.stop()
+            session.invalidateAndCancel()
+        }
+        let path = "/v1/workspaces"
+        var oldList: Task<Void, Never>!
+        await waitForRunRequest { oldList = Task { await store.loadWorkspaces() } }
+        var registration: Task<Workspace?, Error>!
+        await waitForRunRequest {
+            registration = Task { try await store.addWorkspace(rootPath: "/srv/alias/Project ", name: "My Project") }
+        }
+        // The pending GET and POST share a path. Match the registration by method.
+        let request = try XCTUnwrap(RunStatsURLProtocol.request(path, method: "POST"))
+        XCTAssertEqual(try jsonBody(request), .object([
+            "root_path": .string("/srv/alias/Project "), "name": .string("My Project"),
+        ]))
+        let refresh = expectation(description: "workspace metadata refresh")
+        RunStatsURLProtocol.onRequest { refresh.fulfill() }
+        RunStatsURLProtocol.complete(path, occurrence: 1, body: #"{"workspace":{"id":"w","name":"My Project","root_path":"/srv/Project "}}"#)
+        let added = try await registration.value
+        XCTAssertEqual(added?.rootPath, "/srv/Project ")
+        XCTAssertEqual(store.workspaces.map(\.id), ["w"])
+        XCTAssertTrue(store.sessions.isEmpty)
+        XCTAssertEqual(RunStatsURLProtocol.count("/v1/sessions"), 0)
+
+        await fulfillment(of: [refresh], timeout: 5)
+        RunStatsURLProtocol.onRequest(nil)
+        RunStatsURLProtocol.complete(path, body: #"{"workspaces":[]}"#)
+        await oldList.value
+        XCTAssertEqual(store.workspaces.map(\.id), ["w"])
+        let metadataPublished = expectation(description: "latest workspace metadata applied")
+        withObservationTracking {
+            _ = store.workspaces
+        } onChange: {
+            metadataPublished.fulfill()
+        }
+        RunStatsURLProtocol.complete(path, body: #"{"workspaces":[{"id":"w","name":"My Project","root_path":"/srv/Project ","is_default":true}]}"#)
+        await fulfillment(of: [metadataPublished], timeout: 5)
+        XCTAssertEqual(store.defaultWorkspace?.id, "w")
+        XCTAssertNil(store.loadError)
+    }
+
+    @MainActor
+    func testReRegisteringWorkspaceKeepsOneRowAndItsExistingNameAndMetadata() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (store, session) = try sessionListStore()
+        defer {
+            store.stop()
+            session.invalidateAndCancel()
+        }
+        let path = "/v1/workspaces"
+        let workspaceList = #"{"workspaces":[{"id":"w","name":"Original","root_path":"/srv/repo","session_count":4,"is_default":true}]}"#
+        var load: Task<Void, Never>!
+        await waitForRunRequest { load = Task { await store.loadWorkspaces() } }
+        RunStatsURLProtocol.complete(path, body: workspaceList)
+        await load.value
+
+        var registration: Task<Workspace?, Error>!
+        await waitForRunRequest {
+            registration = Task { try await store.addWorkspace(rootPath: "/srv/repo-alias", name: "Proposed Name") }
+        }
+        let refresh = expectation(description: "workspace metadata refresh")
+        RunStatsURLProtocol.onRequest { refresh.fulfill() }
+        RunStatsURLProtocol.complete(path, body: #"{"workspace":{"id":"w","name":"Original","root_path":"/srv/repo"}}"#)
+        let reused = try await registration.value
+        XCTAssertEqual(reused?.id, "w")
+        XCTAssertEqual(reused?.name, "Original")
+        XCTAssertEqual(store.workspaces.map(\.id), ["w"])
+        XCTAssertEqual(store.defaultWorkspace?.id, "w")
+        XCTAssertEqual(store.workspaces.first?.sessionCount, 4)
+        await fulfillment(of: [refresh], timeout: 5)
+        RunStatsURLProtocol.onRequest(nil)
+        let metadataPublished = expectation(description: "workspace count refreshed")
+        withObservationTracking {
+            _ = store.workspaces
+        } onChange: {
+            metadataPublished.fulfill()
+        }
+        RunStatsURLProtocol.complete(path, body: workspaceList.replacingOccurrences(of: "\"session_count\":4", with: "\"session_count\":5"))
+        await fulfillment(of: [metadataPublished], timeout: 5)
+        XCTAssertEqual(store.workspaces.first?.sessionCount, 5)
+    }
+
+    @MainActor
+    func testWorkspaceRegistrationErrorStaysOutOfTheSidebarList() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (store, session) = try sessionListStore()
+        defer { session.invalidateAndCancel() }
+        let path = "/v1/workspaces"
+        var registration: Task<Workspace?, Error>!
+        await waitForRunRequest {
+            registration = Task { try await store.addWorkspace(rootPath: "/missing", name: "Missing") }
+        }
+        RunStatsURLProtocol.complete(path, body: #"{"error":{"code":"invalid_input","message":"directory does not exist"}}"#, status: 400)
+        do {
+            _ = try await registration.value
+            XCTFail("Expected registration to fail")
+        } catch let LoomAPIError.http(status, code, message) {
+            XCTAssertEqual(status, 400)
+            XCTAssertEqual(code, "invalid_input")
+            XCTAssertEqual(message, "directory does not exist")
+        }
+        XCTAssertTrue(store.workspaces.isEmpty)
+        XCTAssertNil(store.loadError)
+        XCTAssertEqual(RunStatsURLProtocol.count(path), 1)
     }
 
     @MainActor

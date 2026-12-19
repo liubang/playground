@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import AppKit
+import Network
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Sidebar (shell.css, tuned for native): a bg1 column holding the
 /// WORKSPACES bar, the New session / filter pair (⌥⌘F focuses the
@@ -47,6 +48,10 @@ struct SidebarView: View {
     @State private var newSessionHovered = false
     @FocusState private var newSessionFocused: Bool
     @State private var archiveToggleHovered = false
+    @State private var showsAddWorkspace = false
+    @State private var addedWorkspace: Workspace?
+    @State private var workspaceToReveal: String?
+    @State private var revealedWorkspaceId: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var filterQuery: String {
@@ -67,12 +72,6 @@ struct SidebarView: View {
         let sessions = list.sessions(for: workspaceId)
         guard filtering else { return sessions }
         return sessions.filter(matchesFilter)
-    }
-
-    /// Any session anywhere survives the filter (drives the empty hint).
-    private var anyMatch: Bool {
-        list.workspaces.contains { !visibleSessions(for: $0.id).isEmpty }
-            || orphanGroups.contains { !$0.sessions.isEmpty }
     }
 
     private var collapsedGroups: Set<String> {
@@ -134,6 +133,11 @@ struct SidebarView: View {
         }
         .onChange(of: list.showArchived) { _, _ in
             markedSessions.removeAll()
+            workspaceToReveal = nil
+            revealedWorkspaceId = nil
+        }
+        .sheet(isPresented: $showsAddWorkspace, onDismiss: revealAddedWorkspace) {
+            AddWorkspaceView(list: list) { addedWorkspace = $0 }
         }
     }
 
@@ -193,10 +197,12 @@ struct SidebarView: View {
             message: "磁盘上的目录和文件不会被删除。",
             confirmTitle: "删除工作区",
         ) {
-            let affectedSessionIds = Set(list.sessions(for: target.id).map(\.id))
+            var affectedSessionIds = Set(list.sessions(for: target.id).map(\.id))
+            if let selection, list.workspaceId(forSession: selection) == target.id {
+                affectedSessionIds.insert(selection)
+            }
             Task {
-                await list.deleteWorkspace(target.id)
-                guard !list.workspaces.contains(where: { $0.id == target.id }) else { return }
+                guard await list.deleteWorkspace(target.id) else { return }
                 if let selected = selection, affectedSessionIds.contains(selected) {
                     selection = nil
                 }
@@ -217,7 +223,11 @@ struct SidebarView: View {
                 .accessibilityAddTraits(.isHeader)
             Spacer()
             if !list.showArchived {
-                GhostButton(action: addWorkspace) {
+                GhostButton {
+                    workspaceToReveal = nil
+                    revealedWorkspaceId = nil
+                    showsAddWorkspace = true
+                } label: {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 11, weight: .medium))
                 }
@@ -283,42 +293,80 @@ struct SidebarView: View {
 
     private var sessionTree: some View {
         let collapsed = collapsedGroups
-        return ScrollView {
-            // WorkspaceGroup owns its bottom spacing, even while collapsed.
-            LazyVStack(spacing: 0) {
-                if let error = list.loadError {
-                    Label(error, systemImage: "exclamationmark.triangle")
-                        .font(.system(size: Theme.textXs))
-                        .foregroundStyle(Theme.errorText)
-                        .padding(8)
-                }
-                if list.isLoading, list.showArchived != list.sessionsAreArchived || list.sessions.isEmpty {
-                    ProgressView(LoomCopy.loadingSessions)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 20)
-                } else if list.showArchived == list.sessionsAreArchived {
-                    ForEach(list.workspaces) { workspace in
-                        let sessions = visibleSessions(for: workspace.id)
-                        if !sessions.isEmpty || (!filtering && !list.showArchived) {
-                            workspaceGroup(for: workspace, sessions: sessions, collapsed: collapsed)
+        let loading = list.isLoading && (list.showArchived != list.sessionsAreArchived || list.sessions.isEmpty)
+        let showsGroups = !loading && list.showArchived == list.sessionsAreArchived
+        let workspaces = showsGroups ? visibleWorkspaces : []
+        let orphans = showsGroups ? orphanGroups : []
+        let revealId = workspaceToReveal.flatMap { id in
+            workspaces.contains { $0.id == id } ? id : nil
+        }
+        return ScrollViewReader { proxy in
+            ScrollView {
+                // WorkspaceGroup owns its bottom spacing, even while collapsed.
+                LazyVStack(spacing: 0) {
+                    if let error = list.loadError {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .font(.system(size: Theme.textXs))
+                            .foregroundStyle(Theme.errorText)
+                            .padding(8)
+                    }
+                    if loading {
+                        ProgressView(LoomCopy.loadingSessions)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 20)
+                    } else if showsGroups {
+                        ForEach(workspaces) { workspace in
+                            workspaceGroup(for: workspace, sessions: visibleSessions(for: workspace.id), collapsed: collapsed)
+                        }
+                        ForEach(orphans, id: \.id) { group in
+                            orphanGroup(group, collapsed: collapsed)
+                        }
+                        if filtering || list.showArchived, workspaces.isEmpty, orphans.isEmpty {
+                            Text(filtering ? "没有匹配的会话" : "暂无已归档会话")
+                                .font(.system(size: Theme.textXs))
+                                .foregroundStyle(Theme.muted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
                         }
                     }
-                    ForEach(orphanGroups, id: \.id) { group in
-                        orphanGroup(group, collapsed: collapsed)
-                    }
-                    if !anyMatch, filtering || list.showArchived {
-                        Text(filtering ? "没有匹配的会话" : "暂无已归档会话")
-                            .font(.system(size: Theme.textXs))
-                            .foregroundStyle(Theme.muted)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
-                    }
                 }
+                .padding(.horizontal, 10)
+                .padding(.top, 6)
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 6)
+            .task(id: revealId) {
+                guard let id = revealId else { return }
+                await Task.yield()
+                guard !Task.isCancelled, workspaceToReveal == id else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    proxy.scrollTo(id, anchor: .top)
+                }
+                workspaceToReveal = nil
+                revealedWorkspaceId = id
+            }
+            .task(id: revealedWorkspaceId) {
+                guard let id = revealedWorkspaceId else { return }
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, revealedWorkspaceId == id else { return }
+                revealedWorkspaceId = nil
+            }
         }
         .frame(maxHeight: .infinity)
+    }
+
+    private var visibleWorkspaces: [Workspace] {
+        guard filtering || list.showArchived else { return list.workspaces }
+        return list.workspaces.filter { workspace in
+            workspace.id == workspaceToReveal || workspace.id == revealedWorkspaceId
+                || !visibleSessions(for: workspace.id).isEmpty
+        }
+    }
+
+    private func revealAddedWorkspace() {
+        guard let workspace = addedWorkspace else { return }
+        addedWorkspace = nil
+        // Show the target briefly even under a session filter, without clearing the query.
+        workspaceToReveal = workspace.id
+        ToastCenter.shared.post("工作区「\(workspace.name)」已就绪", info: true)
     }
 
     /// A registered workspace's group (broken out of the tree builder —
@@ -342,6 +390,8 @@ struct SidebarView: View {
             // re-pins the default to the newest remaining workspace.
             onDeleteWorkspace: { confirmDeleteWorkspace(workspace) },
             archivedView: list.showArchived,
+            isRevealed: revealedWorkspaceId == workspace.id,
+            emptyMessage: filtering ? "没有匹配的会话" : LoomCopy.noSessions,
             onArchiveSession: archiveOrUnarchive,
             onDeleteSession: { confirmDelete($0) },
             marked: markedSessions,
@@ -467,18 +517,6 @@ struct SidebarView: View {
         }
     }
 
-    private func addWorkspace() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "添加工作区"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let path = url.path
-        let name = url.lastPathComponent
-        Task { await list.addWorkspace(rootPath: path, name: name) }
-    }
-
     // MARK: Footer (.sidebar-foot)
 
     /// .sidebar-foot: the Archive/Back view toggle on the left, the
@@ -585,8 +623,266 @@ struct SidebarView: View {
     }
 }
 
-/// Stateless fill-on-hover + dim-on-press style for sidebar buttons
-/// whose hover state lives on the owning View.
+// MARK: - Add workspace
+
+struct WorkspaceRegistrationDraft: Equatable {
+    var rootPath = ""
+    private var customName: String?
+
+    /// Validate the path's shape only; existence and symlinks are server-owned.
+    var pathError: String? {
+        guard !rootPath.isEmpty else { return nil }
+        guard rootPath.hasPrefix("/") else { return "请填写以 / 开头的绝对路径。" }
+        // The server cleans `..` before resolving symlinks, which can select
+        // a different directory than the one the user intended.
+        if rootPath.split(separator: "/").contains("..") {
+            return "请填写不含 .. 的实际目录路径。"
+        }
+        return nil
+    }
+
+    var canRegister: Bool {
+        !rootPath.isEmpty && pathError == nil
+    }
+
+    var suggestedName: String {
+        guard canRegister else { return "" }
+        return rootPath.split(separator: "/").last { $0 != "." }.map(String.init) ?? "/"
+    }
+
+    var displayName: String {
+        get { customName ?? suggestedName }
+        set { customName = newValue }
+    }
+
+    var registrationName: String {
+        let name = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? suggestedName : name
+    }
+
+    /// Only offer Finder for a loopback endpoint. A loopback endpoint may
+    /// still be a tunnel, so the sheet also offers direct server path entry.
+    static func offersLocalPicker(for endpoint: URL) -> Bool {
+        guard let host = endpoint.host(percentEncoded: false)?.lowercased() else { return false }
+        if host == "localhost" || host == "localhost." {
+            return true
+        }
+        let address = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if let ipv4 = IPv4Address(address) {
+            return ipv4.rawValue.first == 127
+        }
+        guard let ipv6 = IPv6Address(address) else { return false }
+        return ipv6.isLoopback || (ipv6.isIPv4Mapped && ipv6.asIPv4?.rawValue.first == 127)
+    }
+}
+
+private struct AddWorkspaceView: View {
+    let list: SessionListStore
+    let onAdded: (Workspace) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedField: Field?
+    @State private var browsesThisMac: Bool?
+    @State private var choosesFolder = false
+    @State private var localDraft = WorkspaceRegistrationDraft()
+    @State private var serverDraft = WorkspaceRegistrationDraft()
+    @State private var isSubmitting = false
+    @State private var errorMessage: String?
+
+    private enum Field: Hashable { case chooseFolder, path, name }
+
+    private var offersLocalPicker: Bool {
+        WorkspaceRegistrationDraft.offersLocalPicker(for: list.api.baseURL)
+    }
+
+    private var usesServerPath: Bool {
+        !offersLocalPicker || !(browsesThisMac ?? list.prefersLocalWorkspacePicker)
+    }
+
+    private var draft: Binding<WorkspaceRegistrationDraft> {
+        usesServerPath ? $serverDraft : $localDraft
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("添加工作区")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(Theme.heading)
+                    .accessibilityAddTraits(.isHeader)
+                Text("关联已有目录，不会创建或复制文件夹。")
+                    .font(.system(size: Theme.textSm))
+                    .foregroundStyle(Theme.muted)
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                directoryField
+
+                VStack(alignment: .leading, spacing: 6) {
+                    fieldLabel("显示名称")
+                    let suggestion = draft.wrappedValue.suggestedName
+                    textField(
+                        "显示名称", prompt: suggestion.isEmpty ? "默认使用目录名" : suggestion,
+                        text: draft.displayName, field: .name,
+                    )
+                }
+            }
+            .disabled(isSubmitting)
+
+            if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.circle")
+                    .font(.system(size: Theme.textSm))
+                    .foregroundStyle(Theme.errorText)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+                    .help(errorMessage)
+            }
+
+            footer
+        }
+        .padding(24)
+        .frame(width: 480)
+        .background(Theme.bg1)
+        .interactiveDismissDisabled(isSubmitting)
+        .defaultFocus($focusedField, usesServerPath ? .path : .chooseFolder)
+        .fileImporter(isPresented: $choosesFolder, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case let .success(url):
+                localDraft.rootPath = url.path
+                errorMessage = nil
+                focusedField = .name
+            case let .failure(error):
+                errorMessage = "无法选择文件夹：\(error.localizedDescription)"
+            }
+        }
+        .onChange(of: draft.wrappedValue) { _, _ in errorMessage = nil }
+    }
+
+    private var directoryField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                fieldLabel(usesServerPath ? "服务器上的目录" : "此 Mac 上的目录")
+                if offersLocalPicker {
+                    Spacer()
+                    Button(usesServerPath ? "改用本机文件夹" : "输入服务器路径") {
+                        let browse = usesServerPath
+                        browsesThisMac = browse
+                        errorMessage = nil
+                        focusedField = browse ? .chooseFolder : .path
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: Theme.textSm))
+                    .tint(Theme.primaryText)
+                    .help(usesServerPath ? "仅在 loom serve 运行于此 Mac 时使用本机文件夹" : "使用服务器上的绝对路径")
+                }
+            }
+            if usesServerPath {
+                textField("服务器上的目录", prompt: "/path/to/project", text: $serverDraft.rootPath, field: .path)
+                let host = list.api.baseURL.host(percentEncoded: false) ?? "当前服务器"
+                let hint = offersLocalPicker
+                    ? "请填写运行 loom serve 的机器上的绝对路径。"
+                    : "请填写 \(host) 上的绝对路径。"
+                Text(serverDraft.pathError ?? hint)
+                    .font(.system(size: Theme.textXs))
+                    .foregroundStyle(serverDraft.pathError == nil ? Theme.muted : Theme.errorText)
+            } else {
+                localDirectoryRow
+                if !list.prefersLocalWorkspacePicker {
+                    Text("仅当 loom serve 运行在此 Mac 上时使用本机文件夹。")
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+        }
+    }
+
+    private var localDirectoryRow: some View {
+        let path = localDraft.rootPath
+        return HStack(spacing: 8) {
+            Image(systemName: "folder")
+                .foregroundStyle(Theme.muted)
+                .accessibilityHidden(true)
+            Text(path.isEmpty ? "尚未选择文件夹" : path)
+                .font(path.isEmpty ? .system(size: Theme.textSm) : Theme.monoSm)
+                .foregroundStyle(path.isEmpty ? Theme.muted : Theme.fg)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(path)
+            Button(path.isEmpty ? "选择文件夹…" : "更改…") { choosesFolder = true }
+                .buttonStyle(OutlineButtonStyle())
+                .fixedSize()
+                .keyboardShortcut(path.isEmpty ? .defaultAction : nil)
+                .focused($focusedField, equals: .chooseFolder)
+                .accessibilityLabel(path.isEmpty ? "选择本机文件夹" : "更改本机文件夹")
+        }
+        .padding(.leading, 10)
+    }
+
+    private func fieldLabel(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: Theme.textSm, weight: .medium))
+            .foregroundStyle(Theme.fg)
+    }
+
+    private func textField(_ label: String, prompt: String, text: Binding<String>, field: Field) -> some View {
+        TextField(label, text: text, prompt: Text(prompt).foregroundStyle(Theme.muted))
+            .textFieldStyle(.plain)
+            .font(field == .path ? Theme.monoSm : .system(size: Theme.textMd))
+            .foregroundStyle(Theme.fg)
+            .autocorrectionDisabled(field == .path)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radiusSm)
+                    .strokeBorder(focusedField == field ? Theme.primary : Theme.line)
+                    .allowsHitTesting(false)
+            }
+            .focused($focusedField, equals: field)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Spacer()
+            Button("取消") { dismiss() }
+                .buttonStyle(OutlineButtonStyle())
+                .keyboardShortcut(.cancelAction)
+                .disabled(isSubmitting)
+            Button(action: submit) {
+                HStack(spacing: 6) {
+                    if isSubmitting {
+                        ProgressView().controlSize(.mini).accessibilityHidden(true)
+                    }
+                    Text(isSubmitting ? "正在添加…" : "添加工作区")
+                }
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .keyboardShortcut(draft.wrappedValue.canRegister ? .defaultAction : nil)
+            .disabled(isSubmitting || choosesFolder || !draft.wrappedValue.canRegister)
+        }
+    }
+
+    private func submit() {
+        let input = draft.wrappedValue
+        guard !isSubmitting, !choosesFolder, input.canRegister else { return }
+        isSubmitting = true
+        errorMessage = nil
+        Task {
+            defer { isSubmitting = false }
+            do {
+                guard let workspace = try await list.addWorkspace(
+                    rootPath: input.rootPath, name: input.registrationName,
+                ) else { return }
+                onAdded(workspace)
+                dismiss()
+            } catch {
+                errorMessage = "无法添加工作区：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
 /// Alternative workspace for the adjacent New Session action. The main
 /// button always states its destination; the menu never changes it silently.
 struct WorkspaceCreationMenu: View {
@@ -615,6 +911,7 @@ struct WorkspaceCreationMenu: View {
     }
 }
 
+/// Stateless fill-on-hover + dim-on-press style for sidebar buttons.
 private struct HoverFillButtonStyle: ButtonStyle {
     let hovered: Bool
     let idleBackground: Color
@@ -672,6 +969,8 @@ struct WorkspaceGroup: View {
     /// Read-only history listing: group actions hide, row archive
     /// becomes unarchive (WebUI archivedView).
     var archivedView = false
+    var isRevealed = false
+    var emptyMessage = LoomCopy.noSessions
     let onArchiveSession: (SessionSummary) -> Void
     let onDeleteSession: (SessionSummary) -> Void
     /// Batch selection: the marked set, ⌘-click toggler, group-level
@@ -758,7 +1057,7 @@ struct WorkspaceGroup: View {
 
             if !isCollapsed {
                 if sessions.isEmpty {
-                    Text(LoomCopy.noSessions)
+                    Text(emptyMessage)
                         .font(.system(size: Theme.textXs))
                         .foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -806,9 +1105,11 @@ struct WorkspaceGroup: View {
             in: RoundedRectangle(cornerRadius: Theme.radiusMd),
         )
         .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(focusedControl == .disclosure ? Theme.primaryText : .clear)
-                .allowsHitTesting(false)
+            if focusedControl == .disclosure || isRevealed {
+                RoundedRectangle(cornerRadius: Theme.radiusMd)
+                    .strokeBorder(Theme.primaryText.opacity(focusedControl == .disclosure ? 1 : 0.65))
+                    .allowsHitTesting(false)
+            }
         }
         .contentShape(Rectangle())
         .onHover { headerHovered = $0 }

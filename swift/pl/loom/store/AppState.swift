@@ -83,7 +83,12 @@ final class AppState {
                 return
             }
             statusDetail = nil
-            beginConnect(generation: generation)
+            let managedLocally = if case .managed = server.mode {
+                true
+            } else {
+                false
+            }
+            beginConnect(generation: generation, prefersLocalWorkspacePicker: managedLocally)
         }
     }
 
@@ -93,7 +98,7 @@ final class AppState {
         beginConnect(generation: connectionGeneration)
     }
 
-    private func beginConnect(generation: UInt64) {
+    private func beginConnect(generation: UInt64, prefersLocalWorkspacePicker: Bool = false) {
         guard let url = URL(string: serverAddress), url.host != nil else {
             status = .failed("服务器地址无效。")
             return
@@ -109,7 +114,7 @@ final class AppState {
                     return
                 }
                 sessionList?.stop()
-                let list = SessionListStore(api: api)
+                let list = SessionListStore(api: api, prefersLocalWorkspacePicker: prefersLocalWorkspacePicker)
                 sessionList = list
                 status = .connected(version: meta.version)
                 await list.load()

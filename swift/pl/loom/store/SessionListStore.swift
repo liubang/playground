@@ -23,6 +23,8 @@ import Foundation
 @Observable
 final class SessionListStore {
     let api: APIClient
+    /// Prefer browsing this Mac only when the app started the server itself.
+    let prefersLocalWorkspacePicker: Bool
 
     /// Right-panel model (workspace explorer: git changes + file tree).
     /// Eagerly created — it is a pure state holder until RootView binds
@@ -49,6 +51,8 @@ final class SessionListStore {
     /// reused across switches so a session keeps streaming in background.
     private var stores: [String: SessionStore] = [:]
     private var stopped = false
+    private var workspacesRequest = 0
+    private var workspacesNeedRefresh = false
     private var sessionsRequest = 0
     private var refreshTask: Task<Void, Never>?
     private var refreshAgain = false
@@ -68,8 +72,9 @@ final class SessionListStore {
         stores.removeAll()
     }
 
-    init(api: APIClient) {
+    init(api: APIClient, prefersLocalWorkspacePicker: Bool = false) {
         self.api = api
+        self.prefersLocalWorkspacePicker = prefersLocalWorkspacePicker
         explorer = WorkspaceExplorerStore(api: api)
     }
 
@@ -83,14 +88,17 @@ final class SessionListStore {
         }
     }
 
-    func loadWorkspaces() async {
+    func loadWorkspaces(reportErrors: Bool = true) async {
         guard !stopped else { return }
+        workspacesRequest += 1
+        let request = workspacesRequest
         do {
             let response = try await api.listWorkspaces()
-            guard !stopped, !Task.isCancelled else { return }
+            guard !stopped, request == workspacesRequest, !Task.isCancelled else { return }
             workspaces = response.workspaces
+            workspacesNeedRefresh = false
         } catch {
-            if !stopped, !Task.isCancelled {
+            if reportErrors, !stopped, request == workspacesRequest, !Task.isCancelled {
                 loadError = error.localizedDescription
             }
         }
@@ -190,6 +198,10 @@ final class SessionListStore {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
                 guard !Task.isCancelled, let self, !self.stopped else { return }
                 await loadSessions()
+                // Retry metadata refresh after an acknowledged workspace mutation.
+                if workspacesNeedRefresh {
+                    await loadWorkspaces(reportErrors: false)
+                }
             }
         }
     }
@@ -389,29 +401,55 @@ final class SessionListStore {
 
     // MARK: Workspace commands
 
-    @discardableResult
-    func addWorkspace(rootPath: String, name: String) async -> Workspace? {
-        do {
-            let workspace = try await api.registerWorkspace(rootPath: rootPath, name: name)
-            await loadWorkspaces()
-            return workspace
-        } catch {
-            loadError = error.localizedDescription
-            return nil
+    func addWorkspace(rootPath: String, name: String) async throws -> Workspace? {
+        guard !stopped else { return nil }
+        // The server canonicalizes the path and reuses an existing registration,
+        // including its original name. The POST response lacks list-only metadata.
+        let workspace = try await api.registerWorkspace(rootPath: rootPath, name: name)
+        guard !stopped else { return nil }
+        if let index = workspaces.firstIndex(where: { $0.id == workspace.id }) {
+            let previous = workspaces[index]
+            workspaces[index] = Workspace(
+                id: workspace.id, name: workspace.name, rootPath: workspace.rootPath,
+                sessionCount: workspace.sessionCount ?? previous.sessionCount,
+                isDefault: workspace.isDefault ?? previous.isDefault,
+            )
+        } else {
+            workspaces.insert(workspace, at: 0)
         }
+        refreshWorkspacesAfterMutation()
+        return workspace
     }
 
-    func deleteWorkspace(_ workspaceId: String) async {
+    private func refreshWorkspacesAfterMutation() {
+        // A listing started before a successful mutation can otherwise undo it.
+        workspacesRequest += 1
+        workspacesNeedRefresh = true
+        Task { await loadWorkspaces(reportErrors: false) }
+    }
+
+    func deleteWorkspace(_ workspaceId: String) async -> Bool {
+        guard !stopped else { return false }
         do {
             try await api.deleteWorkspace(workspaceId)
+            guard !stopped else { return false }
+            workspaces.removeAll { $0.id == workspaceId }
+            // The server cascades the deletion to the workspace's sessions.
+            sessionsRequest += 1
+            isLoading = false
+            sessions.removeAll { $0.workspaceId == workspaceId }
             for (id, store) in stores where store.workspaceId == workspaceId {
                 store.stop()
                 stores[id] = nil
             }
-            await loadWorkspaces()
-            await loadSessions()
+            refreshWorkspacesAfterMutation()
+            scheduleSessionsRefresh()
+            return true
         } catch {
-            loadError = error.localizedDescription
+            if !stopped {
+                loadError = error.localizedDescription
+            }
+            return false
         }
     }
 }
