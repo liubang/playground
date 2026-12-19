@@ -42,12 +42,13 @@ extension Notification.Name {
 @MainActor
 final class StatusItemController: NSObject {
     private let autosaveName: String
-    private let visibilityKey: String
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
-    private var defaultsSubscription: AnyCancellable?
-    private var labelSubscription: AnyCancellable?
-    private var replayLabel: ((NSStatusBarButton) -> Void)?
+    private let viewport = PopoverViewport()
+    private var reading: StatusItemReading?
+
+    /// Reset any nested navigation before presenting the popover again.
+    var onPopoverWillShow: (() -> Void)?
     private var observers: [NSObjectProtocol] = []
     private var clickGuard = PopoverClickGuard()
     /// Global mouse-down monitor, installed only while the popover shows.
@@ -63,21 +64,6 @@ final class StatusItemController: NSObject {
     /// the listener's open-count.
     var onPopoverVisibilityChange: ((Bool) -> Void)?
 
-    /// Called when the status item is inserted into / removed from the
-    /// menu bar (i.e. the module's visibility toggle flips). Distinct
-    /// from onPopoverVisibilityChange: the item can be removed while no
-    /// popover ever opened. Stores that only serve their own module
-    /// pause background sampling while the item is absent.
-    private var statusItemVisibilityHandler: ((Bool) -> Void)?
-
-    /// Subscribes to the status item's insertion state: the handler
-    /// fires immediately with the current state (covering a module
-    /// that launched hidden) and then on every flip.
-    func observeStatusItemVisibility(_ handler: @escaping (Bool) -> Void) {
-        statusItemVisibilityHandler = handler
-        handler(statusItem != nil)
-    }
-
     private var popoverOpen = false
 
     private func reportVisibility(_ open: Bool) {
@@ -86,23 +72,19 @@ final class StatusItemController: NSObject {
         onPopoverVisibilityChange?(open)
     }
 
-    /// The status item is inserted while `visibilityKey` is true in
-    /// UserDefaults (absent = true) and removed when it flips to false;
-    /// changes apply live via the defaults-did-change notification.
-    init(autosaveName: String, visibilityKey: String, content: some View) {
+    init(autosaveName: String, content: some View) {
         self.autosaveName = autosaveName
-        self.visibilityKey = visibilityKey
         super.init()
 
-        let host = NSHostingController(rootView: content)
+        let root = StatusPopoverRoot(viewport: viewport, content: content) { [weak popover] scheme in
+            // SwiftUI's preferred scheme also styles its content, but AppKit
+            // owns the actual window material and chevron.
+            popover?.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        }
+        let host = NSHostingController(rootView: root)
         host.sizingOptions = .preferredContentSize
         popover.behavior = .applicationDefined
         popover.contentViewController = host
-
-        defaultsSubscription = NotificationCenter.default
-            .publisher(for: UserDefaults.didChangeNotification)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.applyVisibility() }
 
         let center = NotificationCenter.default
         // Another module's popover is opening — close ours.
@@ -149,8 +131,17 @@ final class StatusItemController: NSObject {
                 self.reportVisibility(false)
             }
         }
-        observers = [willShow, closeRequest, focusLoss, didClose]
-        applyVisibility()
+        let screensChanged = center.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main,
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.popover.isShown else { return }
+                self.updateHeightBudget()
+            }
+        }
+        observers = [willShow, closeRequest, focusLoss, didClose, screensChanged]
     }
 
     deinit {
@@ -159,47 +150,28 @@ final class StatusItemController: NSObject {
         }
     }
 
-    /// Keep the last display frame even while hidden, so reinserting an
-    /// item paints it immediately without forcing an extra sampling tick.
-    func bindLabel<P: Publisher>(
-        to publisher: P,
-        update: @escaping (NSStatusBarButton, P.Output) -> Void,
-    ) where P.Failure == Never, P.Output: Equatable {
-        labelSubscription = publisher
-            .removeDuplicates()
-            .receive(on: RunLoop.main)
-            .sink { [weak self] output in
-                guard let self else { return }
-                replayLabel = { update($0, output) }
-                if let button = statusItem?.button {
-                    update(button, output)
-                }
-            }
+    func setReading(_ reading: StatusItemReading) {
+        self.reading = reading
+        if let button = statusItem?.button {
+            reading.apply(to: button)
+        }
     }
 
-    // MARK: - Visibility
-
-    private var isVisible: Bool {
-        UserDefaults.standard.object(forKey: visibilityKey) as? Bool ?? true
-    }
-
-    private func applyVisibility() {
-        if isVisible, statusItem == nil {
+    func setItemVisible(_ visible: Bool) {
+        if visible, statusItem == nil {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             item.autosaveName = autosaveName
             item.button?.target = self
             item.button?.action = #selector(togglePopover)
             statusItem = item
             if let button = item.button {
-                replayLabel?(button)
+                reading?.apply(to: button)
             }
-            statusItemVisibilityHandler?(true)
-        } else if !isVisible, let item = statusItem {
+        } else if !visible, let item = statusItem {
             closePopover()
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
             clickGuard = PopoverClickGuard()
-            statusItemVisibilityHandler?(false)
         }
     }
 
@@ -214,6 +186,8 @@ final class StatusItemController: NSObject {
             let number = event?.type == .leftMouseUp ? Self.mouseEventNumber(event) : nil
             guard !clickGuard.consumeMouseUp(number: number, at: event?.timestamp ?? 0) else { return }
             NotificationCenter.default.post(name: .statusItemPopoverWillShow, object: self)
+            onPopoverWillShow?()
+            updateHeightBudget()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             // The modern NSApp.activate() honors the user-activation
             // policy and silently refuses here: the status-item click
@@ -239,6 +213,17 @@ final class StatusItemController: NSObject {
         }
         stopMonitors()
         reportVisibility(false)
+    }
+
+    private func updateHeightBudget() {
+        guard let frame = buttonScreenFrame else { return }
+        let anchor = CGPoint(x: frame.midX, y: frame.midY)
+        // NSScreen.frame contains the menu bar, unlike visibleFrame.
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? statusItem?.button?.window?.screen else { return }
+        let next = PanelMetrics.heightBudget(anchorBottom: frame.minY, visibleBottom: screen.visibleFrame.minY)
+        if viewport.heightBudget != next {
+            viewport.heightBudget = next
+        }
     }
 
     private var buttonScreenFrame: CGRect? {
@@ -310,6 +295,37 @@ final class StatusItemController: NSObject {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
+    }
+}
+
+struct StatusItemReading {
+    let image: NSImage
+    let description: String
+
+    @MainActor
+    func apply(to button: NSStatusBarButton) {
+        button.image = image
+        button.imagePosition = .imageOnly
+        button.title = ""
+        button.toolTip = description
+        button.setAccessibilityLabel(description)
+    }
+}
+
+@MainActor
+private final class PopoverViewport: ObservableObject {
+    @Published var heightBudget = PanelMetrics.maximumHeight
+}
+
+private struct StatusPopoverRoot<Content: View>: View {
+    @ObservedObject var viewport: PopoverViewport
+    let content: Content
+    let onColorSchemeChange: (ColorScheme) -> Void
+
+    var body: some View {
+        content
+            .environment(\.panelHeightBudget, viewport.heightBudget)
+            .modifier(ThemedAppearance(onColorSchemeChange: onColorSchemeChange))
     }
 }
 

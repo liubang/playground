@@ -1,5 +1,25 @@
 import AppKit
 
+/// Presentation data, deliberately independent of live stores. Settings feeds
+/// this same renderer with fixed samples.
+enum MenuBarValue: Equatable {
+    struct Memory: Equatable {
+        let used: UInt64
+        let total: UInt64
+
+        var fraction: Double? {
+            total == 0 ? nil : Double(used) / Double(total)
+        }
+    }
+
+    case clock(String)
+    case weather(symbol: String, temperature: String?, summary: String)
+    case load(Int?, MetricState, device: String? = nil)
+    case memory(Memory?, MetricState)
+    case transfer(TransferReadings.Rates?, MetricState)
+    case charge(Int?, MetricState, charging: Bool)
+}
+
 /// Compact vector glyphs with a shared optical box. Only alpha encodes emphasis;
 /// the system supplies the ink color for the actual menu-bar background.
 enum StatsGlyphs {
@@ -13,6 +33,134 @@ enum StatsGlyphs {
     private static let iconRect = NSRect(x: edgeMargin, y: (height - iconBox) / 2, width: iconBox, height: iconBox)
     /// Rounding just below a unit boundary can produce four digits.
     private static let widestCompactAmount = "1024M"
+    private static let overviewGlyph = makeSymbol(MenuBarModule.overview.symbol)
+    private static let clockGlyph = MenuBarGlyph.make()
+
+    // MARK: - Shared runtime and preview renderer
+
+    static func reading(
+        for module: MenuBarModule,
+        value: MenuBarValue?,
+        style: MenuBarStyle,
+        grouped: Bool = false,
+    ) -> StatusItemReading {
+        let showsReadings = style == .readings
+        func label(_ image: NSImage, detail: String? = nil) -> StatusItemReading {
+            StatusItemReading(image: image, description: detail.map { "\(module.title)：\($0)" } ?? module.title)
+        }
+
+        switch module {
+        case .overview:
+            return label(overviewGlyph)
+        case .calendar:
+            let text: String? = if case let .clock(value) = value {
+                value
+            } else {
+                nil
+            }
+            if showsReadings, let text, !text.isEmpty {
+                return label(makeClock(text), detail: text)
+            }
+            return label(clockGlyph)
+        case .weather:
+            let (symbol, temperature, summary): (String, String?, String) = if case let .weather(symbol, temperature, summary) = value {
+                (symbol, temperature, summary)
+            } else {
+                ("cloud", nil, "待更新")
+            }
+            let icon = makeSymbol(symbol)
+            let image = showsReadings ? makeLabeled(caption: nil, value: temperature, widestValue: "−100°") { rect in
+                icon.draw(in: rect.insetBy(dx: -edgeMargin, dy: -1))
+            } : icon
+            return label(image, detail: summary)
+        case .cpu, .gpu:
+            guard showsReadings else { return label(makeSymbol(module.symbol)) }
+            let (percent, state, device): (Int?, MetricState, String?) = if case let .load(percent, state, device) = value {
+                (percent, state, device)
+            } else {
+                (nil, .collecting, nil)
+            }
+            let detail = percent.map { "\($0)%" + (device.map { " · \($0)" } ?? "") }
+            let image = if grouped {
+                makeStacked(caption: module.title, value: percent.map { "\($0)%" }, widestValue: "100%")
+            } else {
+                module == .cpu ? makeCPU(percent: percent) : makeGPU(percent: percent)
+            }
+            return label(image, detail: state.describe(detail))
+        case .memory:
+            guard showsReadings else { return label(makeSymbol(module.symbol)) }
+            let (memory, state): (MenuBarValue.Memory?, MetricState) = if case let .memory(memory, state) = value {
+                (memory, state)
+            } else {
+                (nil, .collecting)
+            }
+            let image = if grouped {
+                makeStacked(caption: "MEM", value: memory.map { Formatters.bytes($0.used) }, widestValue: widestCompactAmount)
+            } else {
+                makeMemory(used: memory?.used, fraction: memory?.fraction)
+            }
+            return label(image, detail: state.describe(memory.map { Formatters.usagePair($0.used, $0.total) }))
+        case .network, .disk:
+            guard showsReadings else { return label(makeSymbol(module.symbol)) }
+            let (rates, state): (TransferReadings.Rates?, MetricState) = if case let .transfer(rates, state) = value {
+                (rates, state)
+            } else {
+                (nil, .collecting)
+            }
+            let detail = rates.map {
+                "\(module == .network ? "上行" : "写入") \(Formatters.rate($0.outgoing, expanded: true)) · " +
+                    "\(module == .network ? "下行" : "读取") \(Formatters.rate($0.incoming, expanded: true))"
+            }
+            let image = makeTransfer(rates: rates, isDisk: module == .disk, showsDrive: module == .disk && !grouped)
+            return label(image, detail: state.describe(detail))
+        case .battery:
+            guard showsReadings else { return label(makeSymbol(module.symbol)) }
+            let (percent, state, charging): (Int?, MetricState, Bool) = if case let .charge(percent, state, charging) = value {
+                (percent, state, charging)
+            } else {
+                (nil, .collecting, false)
+            }
+            let detail = percent.map { "\($0)%" + (charging ? " · 充电中" : "") }
+            return label(makeBattery(percent: percent, charging: charging), detail: state.describe(detail))
+        }
+    }
+
+    /// Combine the readings visually, but expose only one status-bar action.
+    static func composite(layout: ResolvedMenuBarLayout, values: [MenuBarModule: MenuBarValue]) -> StatusItemReading {
+        let overview = reading(for: .overview, value: nil, style: layout.style)
+        guard !layout.grouped.isEmpty else { return overview }
+        let chips = layout.grouped.map { reading(for: $0, value: values[$0], style: layout.style, grouped: true) }
+        let separatorX = overview.image.size.width + 2
+        let spacing: CGFloat = 5
+        let chipsStart = separatorX + spacing
+        let chipsWidth = chips.reduce(CGFloat.zero) { $0 + $1.image.size.width }
+        let width = chipsStart + chipsWidth + CGFloat(chips.count - 1) * spacing + 2
+        let image = templateImage(width: width) {
+            overview.image.draw(at: .zero, from: .zero, operation: .sourceOver, fraction: 1)
+            NSColor.black.withAlphaComponent(0.28).setFill()
+            NSRect(x: separatorX, y: 3, width: 1, height: 12).fill()
+            var x = chipsStart
+            for chip in chips {
+                chip.image.draw(at: NSPoint(x: x, y: 0), from: .zero, operation: .sourceOver, fraction: 1)
+                x += chip.image.size.width + spacing
+            }
+        }
+        let description = ([overview.description] + chips.map(\.description)).joined(separator: " · ")
+        return StatusItemReading(image: image, description: description)
+    }
+
+    private static func makeClock(_ text: String) -> NSImage {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+            .foregroundColor: NSColor.black,
+        ]
+        let size = (text as NSString).size(withAttributes: attrs)
+        let x = clockGlyph.size.width + gap
+        return templateImage(width: ceil(x + size.width + edgeMargin)) {
+            clockGlyph.draw(at: .zero, from: .zero, operation: .sourceOver, fraction: 1)
+            drawText(text, x: x, y: (height - size.height) / 2, attributes: attrs)
+        }
+    }
 
     // MARK: - Utilization and charge
 
@@ -40,7 +188,11 @@ enum StatsGlyphs {
     }
 
     static func makeMemory(_ memory: SystemSampler.MemoryBreakdown?) -> NSImage {
-        makeLabeled(caption: "MEM", value: memory.map { Formatters.bytes($0.used) }, widestValue: widestCompactAmount) { rect in
+        makeMemory(used: memory?.used, fraction: memory?.fraction)
+    }
+
+    private static func makeMemory(used: UInt64?, fraction: Double?) -> NSImage {
+        makeLabeled(caption: "MEM", value: used.map { Formatters.bytes($0) }, widestValue: widestCompactAmount) { rect in
             // A wide memory module and four contacts, not another generic gauge.
             let body = NSRect(x: rect.minX + 1.5, y: rect.midY - 3, width: 13, height: 8)
             let module = NSBezierPath(roundedRect: body, xRadius: 1.5, yRadius: 1.5)
@@ -49,8 +201,8 @@ enum StatsGlyphs {
                 module.move(to: NSPoint(x: x, y: body.minY))
                 module.line(to: NSPoint(x: x, y: body.minY - 2))
             }
-            stroke(module, opacity: memory == nil ? 0.58 : 1)
-            drawLevel(memory?.fraction, in: body.insetBy(dx: 1.8, dy: 2.5))
+            stroke(module, opacity: used == nil ? 0.58 : 1)
+            drawLevel(fraction, in: body.insetBy(dx: 1.8, dy: 2.5))
         }
     }
 
@@ -129,11 +281,11 @@ enum StatsGlyphs {
     // MARK: - Transfer rates
 
     static func makeNetwork(rates: TransferReadings.Rates?) -> NSImage {
-        makeTransfer(rates: rates, showsDrive: false)
+        makeTransfer(rates: rates, isDisk: false, showsDrive: false)
     }
 
     static func makeDisk(rates: TransferReadings.Rates?) -> NSImage {
-        makeTransfer(rates: rates, showsDrive: true)
+        makeTransfer(rates: rates, isDisk: true, showsDrive: true)
     }
 
     private static let driveGlyph = makeSymbol("internaldrive")
@@ -141,13 +293,12 @@ enum StatsGlyphs {
     private static let transferValueWidth = textWidth(widestCompactAmount, transferAttributes)
     private static let diskMarkerWidth = ceil(max(textWidth("W", transferAttributes), textWidth("R", transferAttributes)))
 
-    private static func makeTransfer(rates: TransferReadings.Rates?, showsDrive: Bool) -> NSImage {
+    private static func makeTransfer(rates: TransferReadings.Rates?, isDisk: Bool, showsDrive: Bool) -> NSImage {
         let outgoing = transferText(rates?.outgoing)
         let incoming = transferText(rates?.incoming)
         let markerX = showsDrive ? edgeMargin + iconBox + gap : edgeMargin
-        let markerWidth = showsDrive ? diskMarkerWidth : 7
-        let columnWidth = ceil(max(transferValueWidth, textWidth(outgoing, transferAttributes), textWidth(incoming, transferAttributes)))
-        let valueRight = markerX + markerWidth + 2 + columnWidth
+        let markerWidth = isDisk ? diskMarkerWidth : 7
+        let valueRight = markerX + markerWidth + 2 + ceil(transferValueWidth)
         return templateImage(width: valueRight + edgeMargin) {
             if showsDrive {
                 driveGlyph.draw(in: NSRect(origin: .zero, size: driveGlyph.size))
@@ -160,7 +311,7 @@ enum StatsGlyphs {
                 let opacity: CGFloat = (rate ?? 0) > 0 ? 1 : 0.62
                 let y: CGFloat = isOutgoing ? 9.35 : 0.2
                 let attributes = textAttributes(size: 9, opacity: opacity)
-                if showsDrive {
+                if isDisk {
                     drawText(isOutgoing ? "W" : "R", x: markerX, y: y, attributes: attributes)
                 } else {
                     drawArrow(up: isOutgoing, at: NSPoint(x: markerX + markerWidth / 2, y: y + 4.75), opacity: opacity)
@@ -171,7 +322,7 @@ enum StatsGlyphs {
     }
 
     private static func transferText(_ rate: Double?) -> String {
-        guard let rate else { return "—" }
+        guard let rate, rate.isFinite, rate >= 0 else { return "—" }
         return rate > 0 && rate < 1 ? "<1" : Formatters.rate(rate)
     }
 
@@ -258,11 +409,15 @@ enum StatsGlyphs {
         .kern: 0.3,
     ]
 
+    private static func makeStacked(caption: String, value: String?, widestValue: String) -> NSImage {
+        makeLabeled(caption: caption, value: value, widestValue: widestValue, drawIcon: nil)
+    }
+
     private static func makeLabeled(
         caption: String?,
         value: String?,
         widestValue: String,
-        drawIcon: @escaping (NSRect) -> Void,
+        drawIcon: ((NSRect) -> Void)?,
     ) -> NSImage {
         let valueAttrs = textAttributes(size: caption == nil ? 11 : 9.5, opacity: value == nil ? 0.62 : 1)
         let text = value ?? "—"
@@ -271,9 +426,9 @@ enum StatsGlyphs {
         // Reserve a column for normal readings, rather than moving the menu
         // bar on every digit change. Grow only if necessary to avoid clipping.
         let columnWidth = ceil(max(textWidth(widestValue, valueAttrs), valueWidth, captionWidth))
-        let textX = edgeMargin + iconBox + gap
+        let textX = drawIcon == nil ? edgeMargin : edgeMargin + iconBox + gap
         return templateImage(width: textX + columnWidth + edgeMargin) {
-            drawIcon(iconRect)
+            drawIcon?(iconRect)
             let valueX = textX + (columnWidth - valueWidth) / 2
             if let caption {
                 drawText(caption, x: textX + (columnWidth - captionWidth) / 2, y: 9.8, attributes: captionAttributes)

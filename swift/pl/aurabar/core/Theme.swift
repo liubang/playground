@@ -39,6 +39,118 @@ extension Color {
     }
 }
 
+/// Shared contrast math for small text, chart marks and calendar selection.
+struct PaletteContrast {
+    private let backgrounds: [Float]
+    private let environment: EnvironmentValues
+
+    init(against surfaces: [Color]) {
+        let environment = EnvironmentValues()
+        self.environment = environment
+        backgrounds = surfaces.map { Self.luminance($0.resolve(in: environment)) }
+    }
+
+    func text(_ color: Color) -> Color {
+        adjusted(color, ratio: 4.5)
+    }
+
+    func mark(_ color: Color) -> Color {
+        // Leave a little headroom for antialiasing on thin strokes.
+        adjusted(color, ratio: 3.2)
+    }
+
+    private func adjusted(_ color: Color, ratio: Float) -> Color {
+        let foreground = color.resolve(in: environment)
+        guard contrast(foreground) < ratio else { return color }
+        let black = Color.black.resolve(in: environment)
+        let white = Color.white.resolve(in: environment)
+        let darken = contrast(black) > contrast(white)
+        var start = foreground
+        var end = darken ? black : white
+        let peak = max(foreground.linearRed, foreground.linearGreen, foreground.linearBlue)
+        if !darken, peak > 0, peak < 1 {
+            // Raise luminance at constant linear RGB proportions first. Mix in
+            // white only if the brightest in-gamut shade still cannot pass.
+            var vivid = foreground
+            vivid.linearRed /= peak
+            vivid.linearGreen /= peak
+            vivid.linearBlue /= peak
+            if contrast(vivid) >= ratio {
+                end = vivid
+            } else {
+                start = vivid
+            }
+        }
+        var low: Float = 0
+        var high: Float = 1
+        for _ in 0 ..< 12 {
+            let middle = (low + high) / 2
+            if contrast(Self.blend(start, toward: end, by: middle)) >= ratio {
+                high = middle
+            } else {
+                low = middle
+            }
+        }
+        return Color(Self.blend(start, toward: end, by: high))
+    }
+
+    func contrast(_ color: Color.Resolved) -> Float {
+        Self.contrast(color, against: backgrounds)
+    }
+
+    static func blend(_ color: Color.Resolved, toward target: Color.Resolved, by fraction: Float) -> Color.Resolved {
+        var result = color
+        result.linearRed += (target.linearRed - color.linearRed) * fraction
+        result.linearGreen += (target.linearGreen - color.linearGreen) * fraction
+        result.linearBlue += (target.linearBlue - color.linearBlue) * fraction
+        return result
+    }
+
+    static func blend(_ color: Color, toward target: Color, by fraction: Float) -> Color {
+        let environment = EnvironmentValues()
+        return Color(blend(color.resolve(in: environment), toward: target.resolve(in: environment), by: fraction))
+    }
+
+    /// Channel-wise bounds cover every gradient stop and both encoded- and
+    /// linear-sRGB alpha compositing. The latter is always the brighter mix.
+    struct SurfaceBounds {
+        var darkest: Color.Resolved
+        var lightest: Color.Resolved
+
+        var colors: [Color] {
+            [Color(darkest), Color(lightest)]
+        }
+
+        func tinted(from start: Color, to end: Color, opacity: Double) -> Self {
+            let environment = EnvironmentValues()
+            let first = start.resolve(in: environment)
+            let last = end.resolve(in: environment)
+            let alpha = Float(opacity)
+            var lower = darkest
+            lower.red += (min(first.red, last.red) - darkest.red) * alpha
+            lower.green += (min(first.green, last.green) - darkest.green) * alpha
+            lower.blue += (min(first.blue, last.blue) - darkest.blue) * alpha
+            var upper = lightest
+            upper.linearRed += (max(first.linearRed, last.linearRed) - lightest.linearRed) * alpha
+            upper.linearGreen += (max(first.linearGreen, last.linearGreen) - lightest.linearGreen) * alpha
+            upper.linearBlue += (max(first.linearBlue, last.linearBlue) - lightest.linearBlue) * alpha
+            return Self(darkest: lower, lightest: upper)
+        }
+    }
+
+    static func luminance(_ color: Color.Resolved) -> Float {
+        0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
+    }
+
+    static func contrast(_ color: Color.Resolved, against backgrounds: [Float]) -> Float {
+        let foreground = luminance(color)
+        guard !backgrounds.isEmpty else { return 1 }
+        return backgrounds.reduce(.infinity) { minimum, background in
+            min(minimum, (max(foreground, background) + 0.05) / (min(foreground, background) + 0.05))
+        }
+    }
+}
+
 /// The accent-color override persisted by the settings UI. An empty
 /// string means "theme default". Top-level views subscribe the key via
 /// @AppStorage and pass the parsed color explicitly into
@@ -49,10 +161,8 @@ enum AccentColor {
     static let key = "accentColorHex"
 }
 
-/// An 11-slot semantic palette. Slots are filled by the bundled
-/// community schemes (Everforest, Catppuccin, Tokyo Night, …), each in
-/// dark and (mostly) light variants, following the system appearance
-/// or pinned to either side.
+/// Semantic inks and derived surfaces for Aura and the bundled community
+/// schemes, following the system appearance or pinned to either side.
 ///
 /// Color language: teal marks "today"/accent, red marks rest (holidays,
 /// weekends, errors), yellow marks warnings (shifted workdays, the sun),
@@ -76,6 +186,105 @@ struct Theme: Sendable, Equatable {
     var ok: Color
     /// Aqua — cold/wet accent (snow, sleet).
     var aqua: Color
+
+    var rule: Color {
+        cardBorder.opacity(0.75)
+    }
+
+    var isDark: Bool {
+        PaletteContrast.luminance(background.resolve(in: EnvironmentValues())) < 0.3
+    }
+
+    var panelHighlight: Color {
+        let base = PaletteContrast.blend(background, toward: cardBackground, by: 0.55)
+        return PaletteContrast.blend(base, toward: accent, by: isDark ? 0.045 : 0.08)
+    }
+
+    var cardHighlight: Color {
+        PaletteContrast.blend(cardBackground, toward: .white, by: isDark ? 0.018 : 0.32)
+    }
+
+    var insetSurface: Color {
+        PaletteContrast.blend(cardBackground, toward: .black, by: isDark ? 0.26 : 0.055)
+    }
+
+    var track: Color {
+        // Opaque so a gauge has the same track under both card finishes.
+        PaletteContrast.blend(insetSurface, toward: textPrimary, by: isDark ? 0.065 : 0.12)
+    }
+
+    func badgeFill(_ color: Color) -> Color {
+        PaletteContrast.blend(insetSurface, toward: color, by: isDark ? 0.11 : 0.13)
+    }
+
+    func textInk(_ color: Color, on surface: Color? = nil) -> Color {
+        PaletteContrast(against: surface.map { [$0] } ?? inkSurfaces).text(color)
+    }
+
+    func markInk(_ color: Color, on surface: Color? = nil) -> Color {
+        PaletteContrast(against: surface.map { [$0] } ?? inkSurfaces).mark(color)
+    }
+
+    func gaugeInk(_ color: Color) -> Color {
+        PaletteContrast(against: cardSurfaces(over: materialPanel) + [track]).mark(color)
+    }
+
+    private var chartFillOpacity: Double {
+        isDark ? 0.20 : 0.16
+    }
+
+    func chartFill(_ color: Color) -> Gradient {
+        Gradient(stops: [
+            .init(color: color.opacity(chartFillOpacity), location: 0),
+            .init(color: color.opacity(0.075), location: 0.55),
+            .init(color: color.opacity(0.015), location: 1),
+        ])
+    }
+
+    func chartInk(_ color: Color, over fill: Color?) -> (mark: Color, line: Gradient) {
+        var surfaces = [insetSurface]
+        if let fill {
+            let well = insetSurface.resolve(in: EnvironmentValues())
+            surfaces += PaletteContrast.SurfaceBounds(darkest: well, lightest: well)
+                .tinted(from: fill, to: fill, opacity: chartFillOpacity).colors
+        }
+        let contrast = PaletteContrast(against: surfaces)
+        let mark = contrast.mark(color)
+        let soft = contrast.mark(PaletteContrast.blend(color, toward: insetSurface, by: 0.18))
+        return (mark, Gradient(colors: [soft, mark]))
+    }
+
+    /// Contrast targets for the light and dark *material*, not raw wallpaper.
+    /// AppKit chooses the actual backdrop; our tint goes over its tonal wash.
+    private var materialPanel: PaletteContrast.SurfaceBounds {
+        let environment = EnvironmentValues()
+        let backdrop = PaletteContrast.SurfaceBounds(
+            darkest: (isDark ? .black : Color(hex: 0xA6A6A6)).resolve(in: environment),
+            lightest: (isDark ? Color(hex: 0x666666) : .white).resolve(in: environment),
+        )
+        return backdrop.tinted(from: panelHighlight, to: background, opacity: PanelSurface.material.tintOpacity(isDark: isDark))
+    }
+
+    private func cardSurfaces(over panel: PaletteContrast.SurfaceBounds) -> [Color] {
+        let card = panel.tinted(from: cardHighlight, to: cardBackground, opacity: PanelSurface.material.cardOpacity)
+        return [cardBackground, cardHighlight] + card.colors
+    }
+
+    /// Consider both finishes so toggling transparency doesn't recolor text.
+    var inkSurfaces: [Color] {
+        let panel = materialPanel
+        return [background, panelHighlight, insetSurface] + panel.colors + cardSurfaces(over: panel)
+    }
+
+    /// Keep the seed colors intact for swatches and data graphics. A view
+    /// using a semantic color as text resolves it against that text's surface.
+    fileprivate func withReadableText() -> Self {
+        let contrast = PaletteContrast(against: inkSurfaces)
+        var theme = self
+        theme.textPrimary = contrast.text(textPrimary)
+        theme.textSecondary = contrast.text(textSecondary)
+        return theme
+    }
 
     /// Everforest Dark Hard.
     static let dark = Theme(
@@ -108,9 +317,9 @@ struct Theme: Sendable, Equatable {
     )
 }
 
-// MARK: - Community palettes
+// MARK: - Bundled palettes
 
-/// Bundled community color schemes, mapped onto the same 11 semantic
+/// Bundled color schemes, mapped onto the same 11 semantic
 /// slots the UI uses. Mapping is judgment, not transcription: an
 /// "accent" in another palette's language may not be its headline
 /// color (e.g. Catppuccin's signature is mauve, not its teal).
@@ -118,6 +327,36 @@ struct Theme: Sendable, Equatable {
 /// Sources (all MIT): everforest-vim, catppuccin, tokyonight.nvim,
 /// nordtheme, solarized, dracula, material-theme.
 extension Theme {
+    /// Cool slate, periwinkle and mint against a deep blue neutral.
+    static let auraDark = Theme(
+        background: Color(hex: 0x171D2B),
+        cardBackground: Color(hex: 0x222B3B),
+        cardBorder: Color(hex: 0x46536A),
+        textPrimary: Color(hex: 0xF2F5FC),
+        textSecondary: Color(hex: 0xB6C3D8),
+        accent: Color(hex: 0xAABEFF),
+        rest: Color(hex: 0xFF9FAE),
+        warning: Color(hex: 0xF4CC85),
+        orange: Color(hex: 0xF3B38D),
+        ok: Color(hex: 0x94D6B2),
+        aqua: Color(hex: 0x88D6E7),
+    )
+
+    /// A cool pearl backdrop with high-contrast inks, not a washed-out dark palette.
+    static let auraLight = Theme(
+        background: Color(hex: 0xEDF1F8),
+        cardBackground: Color(hex: 0xFAFCFF),
+        cardBorder: Color(hex: 0xC3CEDF),
+        textPrimary: Color(hex: 0x1A2335),
+        textSecondary: Color(hex: 0x505D71),
+        accent: Color(hex: 0x3E55AF),
+        rest: Color(hex: 0x9D3456),
+        warning: Color(hex: 0x805316),
+        orange: Color(hex: 0x9A482D),
+        ok: Color(hex: 0x236851),
+        aqua: Color(hex: 0x146C85),
+    )
+
     /// Catppuccin Mocha.
     static let catppuccinDark = Theme(
         background: Color(hex: 0x1E1E2E),
@@ -277,6 +516,7 @@ extension Theme {
 /// an honest dark theme beats an invented light one.
 enum ThemeKind: String, CaseIterable, Sendable {
     case everforest
+    case aura
     case catppuccin
     case tokyoNight
     case nord
@@ -286,9 +526,11 @@ enum ThemeKind: String, CaseIterable, Sendable {
 
     /// UserDefaults key; every popover subscribes it for re-rendering.
     static let key = "themeKind"
+    static let defaultKind: Self = .everforest
 
     var label: String {
         switch self {
+        case .aura: "Aura"
         case .everforest: "Everforest"
         case .catppuccin: "Catppuccin"
         case .tokyoNight: "Tokyo Night"
@@ -301,6 +543,7 @@ enum ThemeKind: String, CaseIterable, Sendable {
 
     var darkTheme: Theme {
         switch self {
+        case .aura: .auraDark
         case .everforest: .dark
         case .catppuccin: .catppuccinDark
         case .tokyoNight: .tokyoNightDark
@@ -314,6 +557,7 @@ enum ThemeKind: String, CaseIterable, Sendable {
     /// nil for kinds with no official light palette.
     var lightTheme: Theme? {
         switch self {
+        case .aura: .auraLight
         case .everforest: .light
         case .catppuccin: .catppuccinLight
         case .tokyoNight: .tokyoNightLight
@@ -331,6 +575,9 @@ enum ThemePreference: String, CaseIterable, Sendable {
     case dark
     case light
 
+    static let key = "themePreference"
+    static let defaultPreference: Self = .dark
+
     var label: String {
         switch self {
         case .system: "跟随系统"
@@ -343,24 +590,19 @@ enum ThemePreference: String, CaseIterable, Sendable {
     /// override applied on top. Callers subscribe each @AppStorage key
     /// that feeds it (preference, kind, accent) so the popovers
     /// re-render on change.
-    func theme(for colorScheme: ColorScheme, kind: ThemeKind, accentOverride: Color?) -> Theme {
-        let wantsDark = switch self {
-        case .dark: true
-        case .system: colorScheme == .dark
-        case .light: false
-        }
-        var theme = wantsDark ? kind.darkTheme : (kind.lightTheme ?? kind.darkTheme)
+    func theme(for systemColorScheme: ColorScheme, kind: ThemeKind, accentOverride: Color?) -> Theme {
+        let scheme = pinnedColorScheme(for: kind) ?? systemColorScheme
+        var theme = scheme == .dark ? kind.darkTheme : (kind.lightTheme ?? kind.darkTheme)
         if let accentOverride {
             theme.accent = accentOverride
         }
-        return theme
+        return theme.withReadableText()
     }
 
-    /// Pinned appearance for system-rendered controls, which follow the
-    /// *system* appearance rather than our custom theme. nil = follow the
-    /// system.
-    var pinnedColorScheme: ColorScheme? {
-        switch self {
+    /// Keep the native controls on the same side as the resolved palette.
+    func pinnedColorScheme(for kind: ThemeKind) -> ColorScheme? {
+        guard kind.lightTheme != nil else { return .dark }
+        return switch self {
         case .dark: .dark
         case .light: .light
         case .system: nil
@@ -369,5 +611,65 @@ enum ThemePreference: String, CaseIterable, Sendable {
 }
 
 extension EnvironmentValues {
-    @Entry var theme: Theme = .dark
+    @Entry var theme: Theme = ThemeKind.defaultKind.darkTheme.withReadableText()
+    @Entry var systemColorScheme: ColorScheme = .light
+}
+
+/// Read the application's appearance, not a window's pinned appearance.
+@MainActor
+private final class SystemAppearance: ObservableObject {
+    static let shared = SystemAppearance()
+
+    @Published private(set) var colorScheme: ColorScheme
+    private var observation: NSKeyValueObservation?
+
+    private init() {
+        colorScheme = Self.currentColorScheme
+        observation = NSApplication.shared.observe(\.effectiveAppearance) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let scheme = Self.currentColorScheme
+                if colorScheme != scheme {
+                    colorScheme = scheme
+                }
+            }
+        }
+    }
+
+    private static var currentColorScheme: ColorScheme {
+        NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
+    }
+}
+
+/// Resolves appearance at the window boundary; embedded detail pages and
+/// previews consume the same theme instead of subscribing to it again.
+struct ThemedAppearance: ViewModifier {
+    @AppStorage(ThemePreference.key) private var preference = ThemePreference.defaultPreference
+    @AppStorage(ThemeKind.key) private var kind = ThemeKind.defaultKind
+    @AppStorage(AccentColor.key) private var accentHex = ""
+    @AppStorage(PanelSurface.key) private var surfaceRaw = PanelSurface.material.rawValue
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ObservedObject private var system = SystemAppearance.shared
+    private let onColorSchemeChange: ((ColorScheme) -> Void)?
+
+    init(onColorSchemeChange: ((ColorScheme) -> Void)? = nil) {
+        self.onColorSchemeChange = onColorSchemeChange
+    }
+
+    func body(content: Content) -> some View {
+        let pinnedScheme = preference.pinnedColorScheme(for: kind)
+        let resolvedScheme = pinnedScheme ?? system.colorScheme
+        let theme = preference.theme(for: system.colorScheme, kind: kind, accentOverride: Color(hexString: accentHex))
+        let surface = (PanelSurface(rawValue: surfaceRaw) ?? .material).effective(reduceTransparency: reduceTransparency)
+        content
+            .foregroundStyle(theme.textPrimary)
+            .tint(theme.markInk(theme.accent))
+            .environment(\.theme, theme)
+            .environment(\.panelSurface, surface)
+            .environment(\.systemColorScheme, system.colorScheme)
+            .preferredColorScheme(pinnedScheme)
+            .onChange(of: resolvedScheme, initial: true) { _, scheme in
+                onColorSchemeChange?(scheme)
+            }
+    }
 }

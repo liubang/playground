@@ -1,23 +1,17 @@
 import SwiftUI
 
-struct BatteryPopover: View, StatsPopoverContent {
+struct BatteryPopover: View {
     @ObservedObject var store: BatteryStore
-    @AppStorage("themePreference") var themePreference = ThemePreference.system.rawValue
-    @AppStorage(ThemeKind.key) var themeKind = ThemeKind.everforest.rawValue
-    @AppStorage(AccentColor.key) var accentHex = ""
-    @Environment(\.colorScheme) var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.theme) private var theme
 
     var body: some View {
-        PerformancePopover(title: "电池", subtitle: "电量与电源管理", symbol: "battery.100", destination: .battery) {
+        PerformancePopover(module: .battery, subtitle: "电量与电源管理", destination: .battery) {
             statusCard
-            sleepCard
+            PanelCard { KeepAwakeRow(store: store) }
             if store.presence == .present {
                 healthCard
             }
         }
-        .environment(\.theme, theme)
-        .preferredColorScheme(pinnedColorScheme)
     }
 
     private var statusCard: some View {
@@ -25,15 +19,15 @@ struct BatteryPopover: View, StatsPopoverContent {
         let info = charge.value
         let (status, symbol, color, detail) = charge.liveValue.map(chargePresentation) ?? (
             charge.state.title, charge.state == .stale ? "clock" : "battery.0",
-            charge.state == .stale ? theme.warning : theme.statsSecondary,
+            charge.state == .stale ? theme.warning : theme.textSecondary,
             charge.state == .stale ? "电源状态与续航待更新" : "等待 macOS 电池数据",
         )
-        return PerformanceOverview {
+        return PanelCard {
             HStack(alignment: .bottom) {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(charge.state == .stale ? "上次电量" : "当前电量")
                         .font(.caption)
-                        .foregroundStyle(theme.statsSecondary)
+                        .foregroundStyle(theme.textSecondary)
                         .accessibilityHidden(true)
                     PerformanceReading(value: info.map { "\($0.percentage)" }, suffix: "%", state: charge.state)
                         .accessibilityLabel("电池电量")
@@ -41,18 +35,17 @@ struct BatteryPopover: View, StatsPopoverContent {
                 }
                 Spacer(minLength: 8)
                 VStack(alignment: .trailing, spacing: 5) {
-                    PerformanceBadge(title: status, symbol: symbol, color: color)
+                    PanelBadge(title: status, symbol: symbol, color: color)
                     Text(detail)
                         .font(.caption)
                         .monospacedDigit()
-                        .foregroundStyle(theme.statsSecondary)
+                        .foregroundStyle(theme.textSecondary)
                         .multilineTextAlignment(.trailing)
-                        .lineLimit(2, reservesSpace: true)
                 }
-                .padding(.bottom, 5)
+                .padding(.bottom, 4)
                 .accessibilityElement(children: .combine)
             }
-            PerformanceBar(fraction: Double(info?.percentage ?? 0) / 100, color: color)
+            PerformanceBar(fraction: info.map { Double($0.percentage) / 100 }, color: color)
         }
     }
 
@@ -69,7 +62,7 @@ struct BatteryPopover: View, StatsPopoverContent {
             (
                 info.percentage <= 20 ? "低电量" : "电池供电",
                 info.percentage <= 20 ? "battery.25" : "battery.50",
-                info.percentage <= 20 ? theme.rest : theme.accent,
+                info.percentage <= 20 ? theme.rest : MenuBarModule.battery.panelColor(in: theme),
                 estimate.map { "预计可用 \($0)" } ?? "暂无续航估算",
             )
         }
@@ -78,16 +71,12 @@ struct BatteryPopover: View, StatsPopoverContent {
     private var healthCard: some View {
         let health = store.health
         let cycles = store.charge.value?.cycleCount
-        return PerformanceOverview {
+        return PanelCard {
             HStack {
-                Text("电池健康")
-                    .font(.subheadline.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
+                PanelSectionTitle("电池健康")
                 Spacer()
-                if health.state != .live {
-                    MetricStatusBadge(state: health.state)
-                        .help("此状态对应最大容量读数。")
-                }
+                MetricStatusBadge(state: health.state)
+                    .help("此状态对应最大容量读数。")
             }
             HStack {
                 PerformanceDetail(title: "最大容量", value: health.value.map { "\($0)%" } ?? "—")
@@ -102,38 +91,6 @@ struct BatteryPopover: View, StatsPopoverContent {
         }
     }
 
-    private var sleepCard: some View {
-        PerformanceOverview {
-            HStack(spacing: 9) {
-                Image(systemName: "moon.zzz")
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(width: 30, height: 30)
-                    .background(
-                        (store.preventSleep ? theme.warning : theme.textPrimary).opacity(store.preventSleep ? 0.22 : 0.08),
-                        in: RoundedRectangle(cornerRadius: 8),
-                    )
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("防休眠")
-                        .font(.subheadline.weight(.semibold))
-                        .accessibilityHidden(true)
-                    Text("阻止自动休眠，锁屏后可熄屏")
-                        .font(.caption)
-                        .foregroundStyle(theme.statsSecondary)
-                        .accessibilityHidden(true)
-                }
-                Spacer(minLength: 6)
-                Toggle("防休眠", isOn: $store.preventSleep)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .tint(theme.accent)
-                    .accessibilityHint("开启后阻止系统自动休眠，屏幕在未锁屏时保持常亮。")
-            }
-            .help("开启后阻止系统自动休眠；屏幕在未锁屏时保持常亮，锁屏后可熄屏。")
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: store.preventSleep)
-        }
-    }
-
     private static func minutesText(_ minutes: Int) -> String {
         if minutes == 0 {
             return "不到 1 分钟"
@@ -144,5 +101,43 @@ struct BatteryPopover: View, StatsPopoverContent {
             return "\(remainder) 分钟"
         }
         return remainder == 0 ? "\(hours) 小时" : "\(hours) 小时 \(remainder) 分"
+    }
+}
+
+struct KeepAwakeRow: View {
+    @ObservedObject var store: BatteryStore
+
+    var body: some View {
+        KeepAwakeControl(isOn: $store.preventSleep)
+    }
+}
+
+struct KeepAwakeControl: View {
+    @Binding var isOn: Bool
+    var isPreview = false
+    @Environment(\.theme) private var theme
+
+    private var hint: String {
+        isPreview ? "只预览开关样式，不改变系统状态。" : "开启后阻止系统自动休眠；屏幕在未锁屏时保持常亮，锁屏后可熄屏。"
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            PanelSymbolBadge(symbol: isOn ? "moon.zzz.fill" : "moon.zzz", color: isOn ? theme.warning : theme.textSecondary, size: 26)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("防休眠")
+                    .font(PanelTypography.label)
+                Text("阻止自动休眠，锁屏后可熄屏")
+                    .font(PanelTypography.caption)
+                    .foregroundStyle(theme.textSecondary)
+            }
+            .accessibilityHidden(true)
+            Spacer(minLength: 6)
+            Toggle("防休眠", isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .accessibilityHint(hint)
+        }
+        .help(hint)
     }
 }

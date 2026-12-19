@@ -60,65 +60,27 @@ struct CalendarPalette: Equatable {
         let environment = EnvironmentValues()
         let surface = theme.background.resolve(in: environment)
         let customAccent = theme.accent.resolve(in: environment)
-        let tint = Self.blend(surface, toward: customAccent, by: 0.06)
-        let backgrounds = [surface, tint, theme.cardBackground.resolve(in: environment)].map(Self.luminance)
+        let tint = PaletteContrast.blend(surface, toward: customAccent, by: 0.06)
+        let contrast = PaletteContrast(against: theme.inkSurfaces + [Color(tint)])
         let black = Color.black.resolve(in: environment)
         let white = Color.white.resolve(in: environment)
-        let anchor = Self.contrast(black, against: backgrounds) > Self.contrast(white, against: backgrounds) ? black : white
 
-        func ink(_ color: Color) -> Color {
-            let resolved = color.resolve(in: environment)
-            guard Self.contrast(resolved, against: backgrounds) < 4.5 else { return color }
-            var low: Float = 0
-            var high: Float = 1
-            for _ in 0 ..< 8 {
-                let middle = (low + high) / 2
-                let candidate = Self.blend(resolved, toward: anchor, by: middle)
-                if Self.contrast(candidate, against: backgrounds) >= 4.5 {
-                    high = middle
-                } else {
-                    low = middle
-                }
-            }
-            return Color(Self.blend(resolved, toward: anchor, by: high))
-        }
-
-        primary = ink(theme.textPrimary)
-        let annotationInk = ink(theme.textSecondary)
+        primary = contrast.text(theme.textPrimary)
+        let annotationInk = contrast.text(theme.textSecondary)
         annotation = annotationInk
-        secondary = Color(Self.blend(annotationInk.resolve(in: environment), toward: primary.resolve(in: environment), by: 0.18))
-        let accentInk = ink(theme.accent)
-        accent = accentInk
-        rest = ink(theme.rest)
-        work = ink(theme.warning)
+        secondary = Color(PaletteContrast.blend(annotationInk.resolve(in: environment), toward: primary.resolve(in: environment), by: 0.18))
+        accent = contrast.text(theme.accent)
+        rest = contrast.text(theme.rest)
+        work = contrast.text(theme.warning)
         monthSelection = Color(tint)
 
-        let fill = Self.contrast(customAccent, against: [Self.luminance(surface)]) >= 3
-            ? customAccent : accentInk.resolve(in: environment)
-        let fillLuminance = [Self.luminance(fill)]
-        selectedFill = Color(fill)
-        if Self.contrast(surface, against: fillLuminance) >= 4.5 {
+        selectedFill = contrast.mark(theme.accent)
+        let fillContrast = PaletteContrast(against: [selectedFill])
+        if fillContrast.contrast(surface) >= 4.5 {
             selectedInk = theme.background
         } else {
-            selectedInk = Self.contrast(black, against: fillLuminance) > Self.contrast(white, against: fillLuminance) ? .black : .white
+            selectedInk = fillContrast.contrast(black) > fillContrast.contrast(white) ? .black : .white
         }
-    }
-
-    private static func blend(_ color: Color.Resolved, toward target: Color.Resolved, by fraction: Float) -> Color.Resolved {
-        var result = color
-        result.linearRed += (target.linearRed - color.linearRed) * fraction
-        result.linearGreen += (target.linearGreen - color.linearGreen) * fraction
-        result.linearBlue += (target.linearBlue - color.linearBlue) * fraction
-        return result
-    }
-
-    private static func luminance(_ color: Color.Resolved) -> Float {
-        0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
-    }
-
-    private static func contrast(_ color: Color.Resolved, against backgrounds: [Float]) -> Float {
-        let foreground = luminance(color)
-        return backgrounds.map { (max(foreground, $0) + 0.05) / (min(foreground, $0) + 0.05) }.min() ?? 1
     }
 }
 
@@ -147,7 +109,7 @@ struct DayCell: View, Equatable {
             return palette.accent
         }
         if !data.day.isInDisplayedMonth {
-            return data.holiday == nil ? palette.secondary.opacity(0.7) : palette.secondary
+            return data.holiday == nil ? palette.annotation : palette.secondary
         }
         if let holiday = data.holiday {
             return holiday.kind == .rest ? palette.rest : palette.primary
@@ -189,34 +151,34 @@ struct DayCell: View, Equatable {
         Button(action: action) {
             VStack(spacing: 1) {
                 Text("\(data.day.day)")
-                    .font(.system(size: 14, weight: data.day.isToday || isSelected ? .semibold : .medium, design: .rounded))
-                    .monospacedDigit()
+                    .font(PanelTypography.number(15, weight: data.day.isToday || isSelected ? .semibold : .medium))
                     .foregroundStyle(numberColor)
                     .frame(width: 24, height: 24)
                     .background {
                         if isSelected {
                             Circle().fill(palette.selectedFill)
                         } else if data.day.isToday {
-                            Circle().strokeBorder(palette.accent, lineWidth: 1)
+                            Circle().strokeBorder(palette.selectedFill, lineWidth: 1)
                         }
                     }
                 Text(data.annotation?.text ?? "")
-                    .font(.system(size: 9))
+                    .font(.system(size: 10))
                     .foregroundStyle(annotationColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
-                    .frame(height: 11)
+                    .frame(height: 12)
                 Circle()
-                    .fill(palette.accent)
+                    .fill(palette.selectedFill)
                     .frame(width: 3, height: 3)
                     .opacity(hasEvent ? 1 : 0)
             }
             .frame(maxWidth: .infinity)
             .frame(height: Self.height)
-            .background {
+            .overlay {
                 RoundedRectangle(cornerRadius: 7)
-                    .fill(palette.primary.opacity(hovering && !isSelected ? 0.08 : 0))
+                    .strokeBorder(palette.accent.opacity(hovering && !isSelected ? 0.55 : 0), lineWidth: 1)
                     .padding(1)
+                    .allowsHitTesting(false)
             }
             .overlay(alignment: .topTrailing) {
                 if let holiday = data.holiday {

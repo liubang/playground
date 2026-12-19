@@ -361,6 +361,7 @@ final class BatteryStore: ObservableObject {
     private var discoveryRetry: Task<Void, Never>?
     private var healthLookup: Task<Void, Never>?
     private var healthLookupAt: ContinuousClock.Instant?
+    private var demand: PanelDemand = .none
     /// Refreshes only matter while the module is visible (status item
     /// inserted or popover open). The 30s fallback timer follows this;
     /// the power-source run loop source stays registered but no-ops —
@@ -375,7 +376,7 @@ final class BatteryStore: ObservableObject {
     )
 
     private var needsRead: Bool {
-        presence == .unknown || sampler.isActive
+        presence == .unknown || (presence == .present && sampler.isActive)
     }
 
     func statusItemVisibilityChanged(_ visible: Bool) {
@@ -385,9 +386,11 @@ final class BatteryStore: ObservableObject {
         }
     }
 
-    func popoverVisibilityChanged(_ open: Bool) {
-        sampler.popoverVisibilityChanged(open)
-        if open, presence == .present {
+    func panelDemandChanged(_ next: PanelDemand) {
+        guard demand != next else { return }
+        demand = next
+        sampler.popoverVisibilityChanged(next.isVisible)
+        if next.needsDetails, presence == .present {
             refreshHealthIfNeeded()
         }
         if !needsRead {
@@ -529,7 +532,7 @@ final class BatteryStore: ObservableObject {
             if presence != .present {
                 presence = .present
             }
-            if sampler.popoverOpen {
+            if demand.needsDetails {
                 refreshHealthIfNeeded()
             }
         case .notPresent where presence != .present:

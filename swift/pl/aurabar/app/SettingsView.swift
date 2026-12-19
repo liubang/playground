@@ -5,12 +5,13 @@ import SwiftUI
 /// an icon sidebar on the left, themed section cards with icon-badge
 /// rows on the right. Replaces the cramped per-popover gear menus.
 struct SettingsView: View {
-    /// The single source of truth for the window's content size —
-    /// SettingsWindowController sizes the window from this too.
-    static let preferredSize = NSSize(width: 640, height: 520)
+    /// Content sizes used by SettingsWindowController, excluding the title bar.
+    static let preferredSize = NSSize(width: 864, height: 620)
+    static let minimumSize = NSSize(width: 600, height: 420)
 
     enum Tab: String, CaseIterable {
         case general
+        case menuBar
         case calendar
         case weather
         case about
@@ -18,6 +19,7 @@ struct SettingsView: View {
         var label: String {
             switch self {
             case .general: "通用"
+            case .menuBar: "菜单栏"
             case .calendar: "日历"
             case .weather: "天气"
             case .about: "关于"
@@ -27,6 +29,7 @@ struct SettingsView: View {
         var icon: String {
             switch self {
             case .general: "gearshape"
+            case .menuBar: "menubar.rectangle"
             case .calendar: "calendar"
             case .weather: "cloud.sun"
             case .about: "info.circle"
@@ -37,34 +40,17 @@ struct SettingsView: View {
     @State private var selected: Tab = .general
     @State private var hoveredTab: Tab?
 
-    @AppStorage("themePreference") private var themePreference = ThemePreference.system.rawValue
-    @AppStorage(ThemeKind.key) private var themeKind = ThemeKind.everforest.rawValue
-    @AppStorage(AccentColor.key) private var accentHex = ""
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var theme: Theme {
-        (ThemePreference(rawValue: themePreference) ?? .system).theme(
-            for: colorScheme,
-            kind: ThemeKind(rawValue: themeKind) ?? .everforest,
-            accentOverride: Color(hexString: accentHex),
-        )
-    }
-
-    private var pinnedColorScheme: ColorScheme? {
-        (ThemePreference(rawValue: themePreference) ?? .system).pinnedColorScheme
-    }
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-            Divider().overlay(theme.cardBorder)
+            Rectangle().fill(theme.rule).frame(width: 1).accessibilityHidden(true)
             content
         }
-        .frame(width: Self.preferredSize.width, height: Self.preferredSize.height)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.background)
-        .foregroundStyle(theme.textPrimary)
-        .environment(\.theme, theme)
-        .preferredColorScheme(pinnedColorScheme)
     }
 
     // MARK: - Sidebar
@@ -82,17 +68,16 @@ struct SettingsView: View {
                         Text(tab.label)
                             .font(.callout)
                     }
-                    .foregroundStyle(selected == tab ? theme.accent : theme.textPrimary)
+                    .foregroundStyle(selected == tab ? theme.textInk(theme.accent, on: theme.background) : theme.textPrimary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background {
-                        if selected == tab {
+                    .background(selected == tab ? theme.background : .clear, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay {
+                        if selected == tab || hoveredTab == tab {
                             RoundedRectangle(cornerRadius: 6)
-                                .fill(theme.accent.opacity(0.15))
-                        } else if hoveredTab == tab {
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(theme.textPrimary.opacity(0.06))
+                                .strokeBorder(selected == tab ? theme.markInk(theme.accent, on: theme.background).opacity(0.55) : theme.textPrimary.opacity(0.30), lineWidth: 1)
+                                .allowsHitTesting(false)
                         }
                     }
                     .contentShape(Rectangle())
@@ -101,7 +86,7 @@ struct SettingsView: View {
                 .onHover { hovering in
                     hoveredTab = hovering ? tab : nil
                 }
-                .animation(.easeOut(duration: 0.12), value: hoveredTab)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveredTab)
                 .accessibilityAddTraits(selected == tab ? .isSelected : [])
             }
             Spacer()
@@ -123,22 +108,20 @@ struct SettingsView: View {
         // not take the page's identity with it.
         VStack(alignment: .leading, spacing: 0) {
             Text(selected.label)
-                .font(.system(.title3, design: .rounded).weight(.semibold))
+                .font(PanelTypography.title)
+                .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, 18)
                 .padding(.top, 16)
                 .padding(.bottom, 10)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch selected {
-                    case .general: GeneralTab()
-                    case .calendar: CalendarTab()
-                    case .weather: WeatherTab()
-                    case .about: AboutTab()
-                    }
+            switch selected {
+            case .general: GeneralTab()
+            case .menuBar: MenuBarTab()
+            case .calendar: SettingsScroll { CalendarTab() }
+            case .weather:
+                if let store = AppRegistry.weather {
+                    SettingsScroll { WeatherTab(store: store) }
                 }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 18)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            case .about: SettingsScroll { AboutTab() }
             }
         }
         .background(theme.background)
@@ -152,6 +135,21 @@ private func appVersion() -> String {
 
 // MARK: - Shared components
 
+private struct SettingsScroll<Content: View>: View {
+    var horizontalInset: CGFloat = 18
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) { content }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, horizontalInset)
+                .padding(.bottom, 18)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+    }
+}
+
 /// A card grouping related rows, with a small caption above it.
 private struct SettingsSection<Content: View>: View {
     let title: String
@@ -162,34 +160,17 @@ private struct SettingsSection<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
-                .font(.caption)
+                .font(.caption.weight(.medium))
                 .foregroundStyle(theme.textSecondary)
+                .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, 4)
             VStack(alignment: .leading, spacing: 0) {
                 content
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, PanelMetrics.cardInset)
             .padding(.vertical, 4)
-            .background(theme.cardBackground, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(theme.cardBorder, lineWidth: 1),
-            )
+            .panelCardSurface()
         }
-    }
-}
-
-/// Colored rounded-square icon for a settings row, System Settings style.
-private struct IconBadge: View {
-    let systemName: String
-    let color: Color
-
-    var body: some View {
-        Image(systemName: systemName)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 22, height: 22)
-            .background(color, in: RoundedRectangle(cornerRadius: 5))
     }
 }
 
@@ -200,58 +181,15 @@ private struct SettingsRow<Control: View>: View {
     let label: String
     @ViewBuilder let control: Control
 
-    @Environment(\.theme) private var theme
-
     var body: some View {
         HStack(spacing: 10) {
-            IconBadge(systemName: icon, color: color)
+            PanelSymbolBadge(symbol: icon, color: color, size: 22)
             Text(label)
-                .font(.callout)
+                .font(PanelTypography.label)
             Spacer()
             control
         }
         .padding(.vertical, 7)
-    }
-}
-
-/// A themed segmented control. SwiftUI's `.segmented` Picker ignores
-/// tint on macOS and always renders the system accent blue, which
-/// clashes with the active palette — this one follows theme.accent,
-/// matching the sidebar's selection styling.
-private struct ThemedSegmented<Option: Hashable>: View {
-    let options: [Option]
-    let label: (Option) -> String
-    @Binding var selection: Option
-
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.self) { option in
-                Button {
-                    selection = option
-                } label: {
-                    Text(label(option))
-                        .font(.callout)
-                        .foregroundStyle(selection == option ? theme.accent : theme.textPrimary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                        .frame(maxWidth: .infinity)
-                        .background {
-                            if selection == option {
-                                RoundedRectangle(cornerRadius: 5)
-                                    .fill(theme.accent.opacity(0.2))
-                            }
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selection == option ? .isSelected : [])
-            }
-        }
-        .padding(2)
-        .background(theme.textPrimary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
-        .animation(.easeInOut(duration: 0.15), value: selection)
     }
 }
 
@@ -260,10 +198,9 @@ private struct ThemedSegmented<Option: Hashable>: View {
 /// ThemePreference.theme(for:) applies it to every popover.
 private struct AccentSwatches: View {
     @AppStorage(AccentColor.key) private var accentHex = ""
-    @AppStorage(ThemeKind.key) private var themeKind = ThemeKind.everforest.rawValue
-    /// The environment theme may already carry the override; the
-    /// default swatch needs the palette's pristine accent.
-    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(ThemeKind.key) private var kind = ThemeKind.defaultKind
+    @AppStorage(ThemePreference.key) private var preference = ThemePreference.defaultPreference
+    @Environment(\.systemColorScheme) private var systemColorScheme
     @Environment(\.theme) private var theme
 
     private static let presets = [
@@ -271,11 +208,9 @@ private struct AccentSwatches: View {
         "#FF6482", "#FF9F0A", "#FFD60A", "#A7C080",
     ]
 
-    /// The selected palette's pristine accent for the first swatch.
+    /// The palette's default ink, without the user's accent override.
     private var defaultAccent: Color {
-        let kind = ThemeKind(rawValue: themeKind) ?? .everforest
-        let pristine = colorScheme == .dark ? kind.darkTheme : (kind.lightTheme ?? kind.darkTheme)
-        return pristine.accent
+        preference.theme(for: systemColorScheme, kind: kind, accentOverride: nil).accent
     }
 
     private var isCustom: Bool {
@@ -297,11 +232,12 @@ private struct AccentSwatches: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            swatchButton(color: defaultAccent, selected: accentHex.isEmpty) {
+            swatchButton("主题默认强调色", color: defaultAccent, selected: accentHex.isEmpty) {
                 accentHex = ""
             }
             ForEach(Self.presets, id: \.self) { hex in
                 swatchButton(
+                    "强调色 \(hex)",
                     color: Color(hexString: hex) ?? .gray,
                     selected: accentHex.caseInsensitiveCompare(hex) == .orderedSame,
                 ) {
@@ -327,7 +263,7 @@ private struct AccentSwatches: View {
                             selectionRing
                         }
                     }
-                ColorPicker("", selection: customColor, supportsOpacity: false)
+                ColorPicker("自定义强调色", selection: customColor, supportsOpacity: false)
                     .labelsHidden()
                     .frame(width: 16, height: 16)
                     .clipped()
@@ -338,6 +274,7 @@ private struct AccentSwatches: View {
     }
 
     private func swatchButton(
+        _ title: String,
         color: Color,
         selected: Bool,
         action: @escaping () -> Void,
@@ -354,37 +291,32 @@ private struct AccentSwatches: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(title)
     }
 
     private var selectionRing: some View {
         Circle()
-            .stroke(theme.textPrimary.opacity(0.55), lineWidth: 1.5)
+            .stroke(theme.textPrimary, lineWidth: 1.5)
             .padding(-3)
     }
 }
 
-/// Palette picker: one mini card per bundled theme, showing its five
-/// signature colors over the palette's own dark background so each
-/// swatch previews its own character rather than the live theme's.
+/// Show each theme in the appearance it will actually use when selected.
 private struct ThemeSwatches: View {
-    @AppStorage(ThemeKind.key) private var kindRaw = ThemeKind.everforest.rawValue
+    @AppStorage(ThemeKind.key) private var kind = ThemeKind.defaultKind
+    @AppStorage(ThemePreference.key) private var preference = ThemePreference.defaultPreference
     @Environment(\.theme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.systemColorScheme) private var systemColorScheme
 
-    private var kind: ThemeKind {
-        ThemeKind(rawValue: kindRaw) ?? .everforest
-    }
-
-    /// Preview each palette on the side of the appearance the user is
-    /// actually looking at; palettes without a light variant fall back
-    /// to their dark theme.
     private func palette(for candidate: ThemeKind) -> Theme {
-        colorScheme == .dark ? candidate.darkTheme : (candidate.lightTheme ?? candidate.darkTheme)
+        preference.theme(for: systemColorScheme, kind: candidate, accentOverride: nil)
     }
 
     var body: some View {
         LazyVGrid(
-            columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 3),
+            columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 2),
             spacing: 8,
         ) {
             ForEach(ThemeKind.allCases, id: \.rawValue) { candidate in
@@ -397,23 +329,26 @@ private struct ThemeSwatches: View {
     private func card(_ candidate: ThemeKind) -> some View {
         let palette = palette(for: candidate)
         return Button {
-            kindRaw = candidate.rawValue
+            kind = candidate
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 4) {
-                    let signature = [palette.accent, palette.orange, palette.ok, palette.rest, palette.aqua]
+                    let signature = [palette.accent, palette.aqua, palette.orange]
                     ForEach(Array(signature.enumerated()), id: \.offset) { _, color in
                         Circle().fill(color).frame(width: 10, height: 10)
                     }
                     Spacer()
                     Text("Aa")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary.opacity(0.85))
+                        .font(PanelTypography.chartLabel.weight(.semibold))
+                        .foregroundStyle(palette.textPrimary)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.background, in: RoundedRectangle(cornerRadius: 6))
+                .background(
+                    LinearGradient(colors: [palette.panelHighlight, palette.background], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 6),
+                )
                 Text(candidate.label)
                     .font(.caption)
                     .foregroundStyle(theme.textPrimary)
@@ -424,137 +359,450 @@ private struct ThemeSwatches: View {
             .overlay {
                 if candidate == kind {
                     RoundedRectangle(cornerRadius: 8)
-                        .stroke(theme.accent, lineWidth: 2)
+                        .strokeBorder(theme.markInk(theme.accent, on: theme.cardBackground), lineWidth: 2)
                 }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(candidate.label)
+        .accessibilityAddTraits(candidate == kind ? .isSelected : [])
     }
 }
 
 /// Shared layout metrics for the settings rows.
 private enum SettingsMetrics {
-    /// IconBadge width (22) + SettingsRow spacing (10): the indent
+    /// Symbol badge width (22) + SettingsRow spacing (10): the indent
     /// aligning dividers and sub-content with the row's label.
     static let rowIndent: CGFloat = 32
 }
 
 /// Divider between rows inside a section card.
 private struct RowDivider: View {
-    @Environment(\.theme) private var theme
-
     var body: some View {
-        Divider()
-            .overlay(theme.cardBorder)
-            .padding(.leading, SettingsMetrics.rowIndent)
+        PanelRule().padding(.leading, SettingsMetrics.rowIndent)
     }
 }
 
 // MARK: - 通用
 
 private struct GeneralTab: View {
-    @ObservedObject private var registry = AppRegistry.shared
-    @AppStorage("themePreference") private var themePreference = ThemePreference.system.rawValue
-    @AppStorage(ModuleVisibility.calendarKey) private var calendar = true
-    @AppStorage(ModuleVisibility.weatherKey) private var weather = true
-    @AppStorage(ModuleVisibility.cpuKey) private var cpu = true
-    @AppStorage(ModuleVisibility.memoryKey) private var memory = true
-    @AppStorage(ModuleVisibility.networkKey) private var network = true
-    @AppStorage(ModuleVisibility.gpuKey) private var gpu = true
-    @AppStorage(ModuleVisibility.diskKey) private var disk = true
-    @AppStorage(ModuleVisibility.batteryKey) private var battery = true
+    @AppStorage(ThemePreference.key) private var themePreference = ThemePreference.defaultPreference
+    @AppStorage(PanelSurface.key) private var surface = PanelSurface.material.rawValue
 
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var launchError: String?
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 16) {
+                SettingsScroll(horizontalInset: 0) { controls }
+                    .frame(minWidth: 236, idealWidth: 240)
+                PanelAppearancePreview(scrollable: true)
+            }
+            .padding(.horizontal, 18)
+            SettingsScroll {
+                appearance
+                SettingsSection(title: "主题配色") { ThemeSwatches() }
+                ViewThatFits(in: .horizontal) {
+                    PanelAppearancePreview(scrollable: false)
+                        .frame(maxWidth: .infinity)
+                    ScrollView(.horizontal) {
+                        PanelAppearancePreview(scrollable: false)
+                    }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                }
+                system
+            }
+        }
+    }
+
+    private var controls: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SettingsSection(title: "外观") {
-                SettingsRow(icon: "paintpalette", color: theme.accent, label: "外观") {
+            appearance
+            SettingsSection(title: "主题配色") { ThemeSwatches() }
+            system
+        }
+    }
+
+    private var appearance: some View {
+        SettingsSection(title: "外观") {
+            appearanceControl("深浅模式", symbol: "paintpalette", color: theme.accent) {
+                ThemedSegmented(
+                    options: ThemePreference.allCases,
+                    label: { $0.label },
+                    selection: $themePreference,
+                )
+                .accessibilityLabel("深浅模式")
+            }
+            PanelRule()
+            appearanceControl("弹窗背景", symbol: "square.stack", color: theme.aqua) {
+                ThemedSegmented(
+                    options: PanelSurface.allCases,
+                    label: { $0.title },
+                    selection: Binding(
+                        get: { PanelSurface(rawValue: surface) ?? .material },
+                        set: { surface = $0.rawValue },
+                    ),
+                )
+                .accessibilityLabel("弹窗背景")
+                if reduceTransparency {
+                    Text("系统已开启「减少透明度」，弹窗将以不透明方式显示。")
+                        .font(PanelTypography.caption)
+                        .foregroundStyle(theme.textSecondary)
+                }
+            }
+            PanelRule()
+            appearanceControl("强调色", symbol: "paintbrush.fill", color: theme.orange) { AccentSwatches() }
+        }
+    }
+
+    private var system: some View {
+        SettingsSection(title: "系统") {
+            SettingsRow(icon: "power", color: theme.ok, label: "开机自启") {
+                Toggle("开机自启", isOn: LaunchAtLogin.binding { launchError = $0 })
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+            if let launchError {
+                Text(launchError)
+                    .font(PanelTypography.caption)
+                    .foregroundStyle(theme.textInk(theme.rest, on: theme.cardBackground))
+                    .padding(.bottom, 6)
+            }
+            if let battery = AppRegistry.battery {
+                PanelRule()
+                KeepAwakeRow(store: battery)
+                    .padding(.vertical, 7)
+            }
+        }
+    }
+
+    private func appearanceControl(
+        _ title: String, symbol: String, color: Color, @ViewBuilder control: () -> some View,
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                PanelSymbolBadge(symbol: symbol, color: color, size: 22)
+                Text(title).font(PanelTypography.label)
+            }
+            control()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 8)
+    }
+}
+
+private struct PanelAppearancePreview: View {
+    let scrollable: Bool
+    @Environment(\.theme) private var theme
+    @State private var previewKeepAwake = false
+
+    var body: some View {
+        let frame = RoundedRectangle(cornerRadius: 15)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                PanelSectionTitle("弹窗实时预览")
+                Spacer(minLength: 4)
+                Text("原尺寸 · 示例")
+                    .font(PanelTypography.caption)
+                    .foregroundStyle(theme.textSecondary)
+            }
+            .padding(.horizontal, 4)
+            Group {
+                if scrollable {
+                    ScrollView { panel(in: frame) }
+                        .scrollContentBackground(.hidden)
+                        .scrollBounceBehavior(.basedOnSize)
+                } else {
+                    panel(in: frame)
+                }
+            }
+            .background {
+                // A known backdrop makes the material/solid difference visible
+                // without depending on the user's desktop wallpaper.
+                LinearGradient(
+                    colors: [theme.aqua, theme.background, theme.accent],
+                    startPoint: .topLeading, endPoint: .bottomTrailing,
+                )
+                .opacity(0.55)
+                .background(theme.insetSurface)
+            }
+            .clipShape(frame)
+        }
+        .frame(width: PanelMetrics.width + 18)
+        .padding(.bottom, scrollable ? 18 : 0)
+    }
+
+    private func panel(in frame: RoundedRectangle) -> some View {
+        SystemOverviewSummary(readings: Self.sample, embedded: true) {
+            KeepAwakeControl(isOn: $previewKeepAwake, isPreview: true)
+        }
+        .clipShape(frame)
+        .overlay { frame.strokeBorder(theme.cardBorder, lineWidth: 1).allowsHitTesting(false) }
+        .padding(9)
+    }
+
+    private static let sample: SystemOverviewReadings = {
+        let now = ContinuousClock.now
+        var network = MetricSnapshot<TransferReadings.Rates>()
+        network.record(.init(incoming: 1_572_864, outgoing: 131_072), at: now)
+        var diskIO = MetricSnapshot<TransferReadings.Rates>()
+        diskIO.record(.init(incoming: 5_242_880, outgoing: 524_288), at: now)
+        var battery = MetricSnapshot<BatteryInfo>()
+        battery.record(.init(percentage: 82, powerState: .batteryPower), at: now)
+        return SystemOverviewReadings(
+            cpu: .init(fraction: 0.28, caption: "12 个逻辑核心", state: .live),
+            gpu: .init(fraction: 0.12, caption: "Apple GPU", state: .live),
+            memory: .init(fraction: 0.66, caption: "已用 10.5 / 16 GiB", state: .live),
+            memoryPressure: .level(.normal),
+            disk: .init(fraction: 0.49, caption: "可用 512 GB", state: .live),
+            network: network,
+            diskIO: diskIO,
+            battery: battery,
+        )
+    }()
+}
+
+// MARK: - 菜单栏
+
+private struct MenuBarTab: View {
+    @ObservedObject private var registry = AppRegistry.shared
+    @Environment(\.theme) private var theme
+
+    private var layout: MenuBarLayout {
+        registry.layout
+    }
+
+    private var resolved: ResolvedMenuBarLayout {
+        layout.resolve(hasBattery: registry.hasBattery)
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            MenuBarPreview(layout: resolved)
+                .padding(.horizontal, 18)
+            SettingsScroll { controls }
+        }
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                PanelSectionTitle("监控布局预设")
+                HStack(spacing: 8) {
+                    ForEach(MenuBarPreset.allCases, id: \.self, content: presetButton)
+                }
+                note("预设只调整系统监控，不改变日历和天气入口。")
+            }
+
+            SettingsSection(title: "显示样式") {
+                SettingsRow(icon: "textformat.123", color: theme.accent, label: "菜单栏样式") {
                     ThemedSegmented(
-                        options: ThemePreference.allCases,
-                        label: { $0.label },
+                        options: MenuBarStyle.allCases,
+                        label: { $0.title },
                         selection: Binding(
-                            get: { ThemePreference(rawValue: themePreference) ?? .system },
-                            set: { themePreference = $0.rawValue },
+                            get: { layout.style },
+                            set: { style in registry.updateLayout { $0.style = style } },
                         ),
                     )
                     .frame(width: 220)
-                }
-                RowDivider()
-                SettingsRow(icon: "paintbrush.fill", color: theme.orange, label: "强调色") {
-                    AccentSwatches()
+                    .accessibilityLabel("菜单栏样式")
                 }
             }
-            SettingsSection(title: "主题配色") {
-                ThemeSwatches()
-            }
-            SettingsSection(title: "菜单栏模块") {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 3),
-                    spacing: 8,
-                ) {
-                    moduleToggle("日历", $calendar, ModuleVisibility.calendarKey)
-                    moduleToggle("天气", $weather, ModuleVisibility.weatherKey)
-                    moduleToggle("CPU", $cpu, ModuleVisibility.cpuKey)
-                    moduleToggle("内存", $memory, ModuleVisibility.memoryKey)
-                    moduleToggle("网络", $network, ModuleVisibility.networkKey)
-                    moduleToggle("GPU", $gpu, ModuleVisibility.gpuKey)
-                    moduleToggle("磁盘", $disk, ModuleVisibility.diskKey)
-                    // On machines without an internal battery the module
-                    // simply doesn't exist as an option.
-                    if registry.hasBattery {
-                        moduleToggle("电池", $battery, ModuleVisibility.batteryKey)
+
+            SettingsSection(title: "系统监控") {
+                SettingsRow(icon: MenuBarModule.overview.symbol, color: theme.accent, label: MenuBarModule.overview.title) {
+                    ThemedSegmented(
+                        options: [MenuBarPlacement.standalone, .hidden],
+                        label: { $0 == .standalone ? "始终显示" : "自动" },
+                        selection: placement(.overview),
+                        compact: true,
+                    )
+                    .accessibilityLabel("系统概览显示方式")
+                }
+                ForEach(resolved.availableMonitors) { module in
+                    RowDivider()
+                    SettingsRow(icon: module.symbol, color: theme.accent, label: module.title) {
+                        ThemedSegmented(
+                            options: MenuBarPlacement.allCases,
+                            label: { $0.title },
+                            selection: placement(module),
+                            compact: true,
+                        )
+                        .accessibilityLabel("\(module.title)摆放方式")
                     }
                 }
-                .padding(.vertical, 8)
+                note("「自动」会在有并入项时显示概览。隐藏的指标仍可通过系统概览查看。")
+                    .padding(.leading, SettingsMetrics.rowIndent)
+                    .padding(.vertical, 7)
             }
-            SettingsSection(title: "系统") {
-                SettingsRow(icon: "power", color: theme.ok, label: "开机自启") {
-                    Toggle("", isOn: LaunchAtLogin.binding { launchError = $0 })
+
+            SettingsSection(title: "日历与天气") {
+                ForEach(MenuBarModule.utilities) { module in
+                    if module != MenuBarModule.utilities.first {
+                        RowDivider()
+                    }
+                    SettingsRow(icon: module.symbol, color: theme.aqua, label: module.title) {
+                        Toggle("显示\(module.title)", isOn: Binding(
+                            get: { layout.placement(for: module) == .standalone },
+                            set: { placement(module).wrappedValue = $0 ? .standalone : .hidden },
+                        ))
                         .labelsHidden()
                         .toggleStyle(.switch)
-                        .tint(theme.accent)
+                    }
                 }
-                if let launchError {
-                    Text(launchError)
-                        .font(.caption)
-                        .foregroundStyle(theme.rest)
-                        .padding(.bottom, 6)
+            }
+            note("按住 ⌘ 在系统菜单栏拖动，可调整各独立项目的位置。")
+                .padding(.horizontal, 4)
+        }
+    }
+
+    private func placement(_ module: MenuBarModule) -> Binding<MenuBarPlacement> {
+        Binding(
+            get: { layout.placement(for: module) },
+            set: { placement in registry.updateLayout { $0.placements[module] = placement } },
+        )
+    }
+
+    private func presetButton(_ preset: MenuBarPreset) -> some View {
+        let (symbol, detail) = switch preset {
+        case .compact: ("rectangle.split.3x1", "CPU、内存、网络合在一起")
+        case .standalone: ("square.grid.2x2", "各项监控独立显示")
+        case .overviewOnly: (MenuBarModule.overview.symbol, "只保留概览入口")
+        }
+        let selected = layout.matches(preset, hasBattery: registry.hasBattery)
+        return Button {
+            registry.updateLayout { $0.apply(preset) }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: symbol)
+                        .foregroundStyle(theme.markInk(theme.accent, on: theme.cardBackground))
+                    Spacer(minLength: 0)
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(theme.markInk(theme.accent, on: theme.cardBackground))
+                    }
+                }
+                .font(.callout)
+                .accessibilityHidden(true)
+                Text(preset.title)
+                    .font(.callout.weight(.semibold))
+                note(detail)
+                    .lineLimit(2, reservesSpace: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .overlay {
+                if selected {
+                    RoundedRectangle(cornerRadius: PanelMetrics.cardRadius)
+                        .strokeBorder(theme.markInk(theme.accent, on: theme.cardBackground), lineWidth: 1.5)
+                        .allowsHitTesting(false)
                 }
             }
         }
+        .buttonStyle(.panelCard)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(preset.title)
+        .accessibilityHint(detail)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
 
-    private func moduleToggle(_ label: String, _ binding: Binding<Bool>, _ key: String) -> some View {
-        Toggle(label, isOn: binding)
-            .font(.callout)
-            .toggleStyle(.switch)
-            .tint(theme.accent)
-            .disabled(othersAllOff(key))
+    private func note(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(theme.textSecondary)
     }
+}
 
-    /// At least one module must stay visible, otherwise there'd be no
-    /// status item left to reopen settings from.
-    private func othersAllOff(_ except: String) -> Bool {
-        var all: [String: Bool] = [
-            ModuleVisibility.calendarKey: calendar,
-            ModuleVisibility.weatherKey: weather,
-            ModuleVisibility.cpuKey: cpu,
-            ModuleVisibility.memoryKey: memory,
-            ModuleVisibility.networkKey: network,
-            ModuleVisibility.gpuKey: gpu,
-            ModuleVisibility.diskKey: disk,
-            ModuleVisibility.batteryKey: battery,
-        ]
-        // On battery-less machines the module never exists — counting
-        // its (default-true) flag would defeat the guard entirely.
-        if !registry.hasBattery {
-            all[ModuleVisibility.batteryKey] = nil
+private struct MenuBarPreview: View {
+    let layout: ResolvedMenuBarLayout
+
+    @AppStorage(MenuBarClock.formatKey) private var clockFormat = ClockFormat.full.rawValue
+    @AppStorage(MenuBarClock.secondTimeZoneKey) private var secondTimeZone = SecondTimeZone.off.rawValue
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        PanelCard {
+            HStack {
+                PanelSectionTitle("菜单栏预览")
+                Spacer(minLength: 4)
+                Text("原尺寸图标 · 默认顺序 · 示例数据")
+                    .font(PanelTypography.caption)
+                    .foregroundStyle(theme.textSecondary)
+            }
+            let strip = previewStrip
+            ViewThatFits(in: .horizontal) {
+                strip
+                ScrollView(.horizontal) { strip }
+                    .defaultScrollAnchor(.trailing)
+                    .scrollBounceBehavior(.basedOnSize)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.horizontal, 4)
+            .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(theme.rule, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            Text(previewNote)
+                .font(.caption)
+                .foregroundStyle(layout.usesFallback ? theme.textInk(theme.accent, on: theme.cardBackground) : theme.textSecondary)
         }
-        return all.filter { $0.key != except }.allSatisfy { !$0.value }
     }
+
+    private var previewStrip: some View {
+        let values = sampleValues
+        return HStack(spacing: 0) {
+            // Items are inserted from the right. The system can remember
+            // a different order when the user moves them in the menu bar.
+            ForEach(layout.entries.reversed()) { module in
+                let reading = module == .overview
+                    ? StatsGlyphs.composite(layout: layout, values: values)
+                    : StatsGlyphs.reading(for: module, value: values[module], style: layout.style)
+                Image(nsImage: reading.image)
+                    .renderingMode(.template)
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .frame(width: reading.image.size.width, height: reading.image.size.height)
+                    .padding(.horizontal, 6)
+                    .help(reading.description)
+                    .accessibilityLabel(reading.description)
+            }
+        }
+        .frame(height: NSStatusBar.system.thickness)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var previewNote: String {
+        if layout.usesFallback {
+            return "所有项目已隐藏，系统概览保留为设置入口。"
+        }
+        if !layout.grouped.isEmpty {
+            return "点击组合中的任意位置打开系统概览；再点概览卡片查看详情。"
+        }
+        return "用固定样本预览图标与读数，不启动监控采样。"
+    }
+
+    private var sampleValues: [MenuBarModule: MenuBarValue] {
+        let gibibyte: UInt64 = 1024 * 1024 * 1024
+        let clock = ClockLabelFormatter(format: ClockFormat(rawValue: clockFormat) ?? .full)
+        let clockLabel = clock.text(at: Self.sampleDate, secondTimeZone: SecondTimeZone(rawValue: secondTimeZone) ?? .off)
+        return [
+            .calendar: .clock(clockLabel),
+            .weather: .weather(symbol: "cloud.sun", temperature: "23°", summary: "北京 · 多云 23°"),
+            .cpu: .load(28, .live),
+            .gpu: .load(12, .live),
+            .memory: .memory(.init(used: 10 * gibibyte + gibibyte / 2, total: 16 * gibibyte), .live),
+            .network: .transfer(.init(incoming: 1_572_864, outgoing: 131_072), .live),
+            .disk: .transfer(.init(incoming: 5_242_880, outgoing: 524_288), .live),
+            .battery: .charge(82, .live, charging: false),
+        ]
+    }
+
+    private static let sampleDate = CalendarModel.calendar.date(from: DateComponents(
+        year: 2026, month: 8, day: 23, hour: 14, minute: 32, second: 5,
+    )) ?? Date(timeIntervalSince1970: 0)
 }
 
 // MARK: - 日历
@@ -575,7 +823,7 @@ private struct CalendarTab: View {
                         }
                     }
                     .labelsHidden()
-                    .tint(theme.accent)
+                    .tint(theme.markInk(theme.accent, on: theme.cardBackground))
                 }
                 RowDivider()
                 SettingsRow(icon: "globe", color: theme.aqua, label: "第二时区") {
@@ -585,7 +833,7 @@ private struct CalendarTab: View {
                         }
                     }
                     .labelsHidden()
-                    .tint(theme.accent)
+                    .tint(theme.markInk(theme.accent, on: theme.cardBackground))
                 }
             }
             SettingsSection(title: "日历") {
@@ -596,14 +844,14 @@ private struct CalendarTab: View {
                         }
                     }
                     .labelsHidden()
-                    .tint(theme.accent)
+                    .tint(theme.markInk(theme.accent, on: theme.cardBackground))
                 }
                 RowDivider()
                 SettingsRow(icon: "moon.stars", color: theme.accent, label: "显示农历与节气") {
-                    Toggle("", isOn: $showLunar)
+                    Toggle("显示农历与节气", isOn: $showLunar)
                         .labelsHidden()
                         .toggleStyle(.switch)
-                        .tint(theme.accent)
+                        .tint(theme.markInk(theme.accent, on: theme.cardBackground))
                 }
             }
             if let holidaySync = AppRegistry.holidaySync {
@@ -705,16 +953,16 @@ private struct HolidaySyncSettings: View {
                             .controlSize(.small)
                             .frame(width: 10, height: 10)
                     } else {
-                        Circle().fill(statusColor).frame(width: 6, height: 6)
+                        Circle().fill(theme.markInk(statusColor, on: theme.cardBackground)).frame(width: 6, height: 6)
                     }
                     Text(statusText)
                 }
                 .font(.caption)
-                .foregroundStyle(statusColor)
+                .foregroundStyle(theme.textInk(statusColor, on: theme.cardBackground))
                 Button(isSyncing ? "同步中…" : "立即同步", action: startManualSync)
                     .font(.callout)
                     .buttonStyle(.hoverablePlain)
-                    .foregroundStyle(theme.accent)
+                    .foregroundStyle(theme.textInk(theme.accent, on: theme.cardBackground))
                     .opacity(isSyncing ? 0.55 : 1)
                     .disabled(isSyncing)
             }
@@ -728,14 +976,14 @@ private struct HolidaySyncSettings: View {
         } else if let errorMessage {
             Text(errorMessage)
                 .font(.caption)
-                .foregroundStyle(errorColor)
+                .foregroundStyle(theme.textInk(errorColor, on: theme.cardBackground))
                 .textSelection(.enabled)
                 .padding(.leading, SettingsMetrics.rowIndent)
                 .padding(.bottom, 7)
         } else if showManualResult, sync.status == .success {
             Label("本次操作已完成，节假日数据已更新。", systemImage: "checkmark.circle.fill")
                 .font(.caption)
-                .foregroundStyle(theme.ok)
+                .foregroundStyle(theme.textInk(theme.ok, on: theme.cardBackground))
                 .padding(.leading, SettingsMetrics.rowIndent)
                 .padding(.bottom, 7)
         }
@@ -743,7 +991,7 @@ private struct HolidaySyncSettings: View {
         SettingsRow(icon: "link", color: theme.aqua, label: "数据源") {
             Link("NateScarlet/holiday-cn", destination: HolidaySync.sourceURL)
                 .font(.callout)
-                .foregroundStyle(theme.accent)
+                .foregroundStyle(theme.textInk(theme.accent, on: theme.cardBackground))
         }
         RowDivider()
         SettingsRow(icon: "calendar", color: theme.orange, label: "远程数据年份") {
@@ -779,109 +1027,108 @@ private struct HolidaySyncSettings: View {
 // MARK: - 天气
 
 private struct WeatherTab: View {
+    @ObservedObject var store: WeatherStore
     @Environment(\.theme) private var theme
     @State private var cityDraft = ""
     @State private var keyDraft = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if let store = AppRegistry.weather {
-                SettingsSection(title: "数据源") {
-                    SettingsRow(icon: "cloud.sun", color: theme.warning, label: "数据源") {
-                        ThemedSegmented(
-                            options: WeatherProviderKind.allCases,
-                            label: { $0.label },
-                            selection: Binding(
-                                get: { store.providerKind },
-                                set: { store.providerKind = $0 },
-                            ),
-                        )
-                        .frame(width: 280)
-                    }
-                    if store.providerKind == .apple {
-                        Text("需 Apple Developer 账号为 App ID 开启 WeatherKit capability 并用开发者证书签名后生效。")
-                            .font(.caption)
-                            .foregroundStyle(theme.textSecondary)
-                            .padding(.leading, SettingsMetrics.rowIndent)
-                            .padding(.vertical, 7)
-                    }
-                    if store.providerKind == .qweather {
-                        RowDivider()
-                        SettingsRow(icon: "key", color: theme.orange, label: "和风 Key") {
-                            // Return and the button both commit — an
-                            // explicit affordance, since a draft is
-                            // otherwise lost silently on window close.
-                            HStack(spacing: 6) {
-                                SettingsField(prompt: "API Key", text: $keyDraft) {
-                                    store.qweatherKey = keyDraft
-                                }
-                                .frame(width: 150)
-                                Button("保存") {
-                                    store.qweatherKey = keyDraft
-                                }
-                                .font(.callout)
-                                .buttonStyle(.hoverablePlain)
-                                .foregroundStyle(theme.accent)
-                                .disabled(keyDraft == store.qweatherKey)
-                            }
-                        }
-                    }
+            SettingsSection(title: "数据源") {
+                SettingsRow(icon: "cloud.sun", color: theme.warning, label: "数据源") {
+                    ThemedSegmented(
+                        options: WeatherProviderKind.allCases,
+                        label: { $0.label },
+                        selection: Binding(
+                            get: { store.providerKind },
+                            set: { store.providerKind = $0 },
+                        ),
+                    )
+                    .frame(width: 280)
                 }
-                SettingsSection(title: "位置") {
-                    SettingsRow(icon: "location", color: theme.accent, label: "自动定位") {
-                        Toggle("", isOn: Binding(
-                            get: { store.autoLocation },
-                            set: { store.setAutoLocation($0) },
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .tint(theme.accent)
-                    }
-                    if store.autoLocation {
-                        RowDivider()
-                        HStack(spacing: 6) {
-                            Image(systemName: "location")
-                            Text(store.location.map { "当前：\($0.name)" } ?? "待定位")
-                            if let source = store.locationService.source {
-                                Text(source == .coreLocation ? "· 系统定位" : "· IP 粗定位")
-                                    .foregroundStyle(
-                                        source == .coreLocation ? theme.textSecondary : theme.warning,
-                                    )
-                            }
-                        }
+                if store.providerKind == .apple {
+                    Text("需 Apple Developer 账号为 App ID 开启 WeatherKit capability 并用开发者证书签名后生效。")
                         .font(.caption)
                         .foregroundStyle(theme.textSecondary)
                         .padding(.leading, SettingsMetrics.rowIndent)
                         .padding(.vertical, 7)
-                    } else {
-                        RowDivider()
-                        SettingsRow(icon: "plus.circle", color: theme.ok, label: "添加城市") {
-                            HStack(spacing: 6) {
-                                SettingsField(prompt: "如 北京 / 上海", text: $cityDraft) {
-                                    addCity(store)
-                                }
-                                .frame(width: 120)
-                                Button("添加") {
-                                    addCity(store)
-                                }
-                                .font(.callout)
-                                .buttonStyle(.hoverablePlain)
-                                .foregroundStyle(theme.accent)
-                                .disabled(cityDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                if store.providerKind == .qweather {
+                    RowDivider()
+                    SettingsRow(icon: "key", color: theme.orange, label: "和风 Key") {
+                        // Return and the button both commit — an
+                        // explicit affordance, since a draft is
+                        // otherwise lost silently on window close.
+                        HStack(spacing: 6) {
+                            SettingsField(prompt: "API Key", text: $keyDraft) {
+                                store.qweatherKey = keyDraft
                             }
+                            .frame(width: 150)
+                            Button("保存") {
+                                store.qweatherKey = keyDraft
+                            }
+                            .font(.callout)
+                            .buttonStyle(.hoverablePlain)
+                            .foregroundStyle(theme.textInk(theme.accent, on: theme.cardBackground))
+                            .disabled(keyDraft == store.qweatherKey)
                         }
-                        if !store.savedLocations.isEmpty {
-                            RowDivider()
-                            savedLocationList(store)
-                                .padding(.leading, SettingsMetrics.rowIndent)
-                                .padding(.vertical, 7)
+                    }
+                }
+            }
+            SettingsSection(title: "位置") {
+                SettingsRow(icon: "location", color: theme.accent, label: "自动定位") {
+                    Toggle("自动定位", isOn: Binding(
+                        get: { store.autoLocation },
+                        set: { store.setAutoLocation($0) },
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(theme.markInk(theme.accent, on: theme.cardBackground))
+                }
+                if store.autoLocation {
+                    RowDivider()
+                    HStack(spacing: 6) {
+                        Image(systemName: "location")
+                        Text(store.location.map { "当前：\($0.name)" } ?? "待定位")
+                        if let source = store.locationService.source {
+                            Text(source == .coreLocation ? "· 系统定位" : "· IP 粗定位")
+                                .foregroundStyle(
+                                    source == .coreLocation ? theme.textSecondary : theme.textInk(theme.warning, on: theme.cardBackground),
+                                )
                         }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(theme.textSecondary)
+                    .padding(.leading, SettingsMetrics.rowIndent)
+                    .padding(.vertical, 7)
+                } else {
+                    RowDivider()
+                    SettingsRow(icon: "plus.circle", color: theme.ok, label: "添加城市") {
+                        HStack(spacing: 6) {
+                            SettingsField(prompt: "如 北京 / 上海", text: $cityDraft) {
+                                addCity(store)
+                            }
+                            .frame(width: 120)
+                            Button("添加") {
+                                addCity(store)
+                            }
+                            .font(.callout)
+                            .buttonStyle(.hoverablePlain)
+                            .foregroundStyle(theme.textInk(theme.accent, on: theme.cardBackground))
+                            .disabled(cityDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                    }
+                    if !store.savedLocations.isEmpty {
+                        RowDivider()
+                        savedLocationList(store)
+                            .padding(.leading, SettingsMetrics.rowIndent)
+                            .padding(.vertical, 7)
                     }
                 }
             }
         }
         .onAppear {
-            keyDraft = AppRegistry.weather?.qweatherKey ?? ""
+            keyDraft = store.qweatherKey
         }
     }
 
@@ -902,7 +1149,7 @@ private struct WeatherTab: View {
                         HStack(spacing: 4) {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(theme.accent)
+                                .foregroundStyle(theme.markInk(theme.accent, on: theme.cardBackground))
                                 .opacity(loc == store.location && !store.autoLocation ? 1 : 0)
                             Text(loc.name)
                                 .foregroundStyle(theme.textPrimary)

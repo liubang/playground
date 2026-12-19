@@ -1,40 +1,15 @@
 import AppKit
 import SwiftUI
 
-/// Shared theme plumbing for the stats popovers.
-protocol StatsPopoverContent: View {
-    var themePreference: String { get }
-    var themeKind: String { get }
-    var accentHex: String { get }
-    var colorScheme: ColorScheme { get }
-}
-
-extension StatsPopoverContent {
-    var theme: Theme {
-        (ThemePreference(rawValue: themePreference) ?? .system).theme(
-            for: colorScheme,
-            kind: ThemeKind(rawValue: themeKind) ?? .everforest,
-            accentOverride: Color(hexString: accentHex),
-        )
-    }
-
-    var pinnedColorScheme: ColorScheme? {
-        (ThemePreference(rawValue: themePreference) ?? .system).pinnedColorScheme
-    }
-}
-
-struct CPUPopover: View, StatsPopoverContent {
+struct CPUPopover: View {
     @ObservedObject var store: SystemStatsStore
-    @AppStorage("themePreference") var themePreference = ThemePreference.system.rawValue
-    @AppStorage(ThemeKind.key) var themeKind = ThemeKind.everforest.rawValue
-    @AppStorage(AccentColor.key) var accentHex = ""
-    @Environment(\.colorScheme) var colorScheme
+    @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsCores = false
 
     var body: some View {
-        PerformancePopover(title: "CPU", subtitle: "处理器负载", symbol: "cpu") {
-            PerformanceOverview {
+        PerformancePopover(module: .cpu, subtitle: "处理器负载") {
+            PanelCard {
                 UtilizationHeadline(
                     title: "整机使用率",
                     accessibilityTitle: "整机 CPU 使用率",
@@ -59,8 +34,6 @@ struct CPUPopover: View, StatsPopoverContent {
             }
             ProcessLeaderboard(metric: .cpu, ranking: store.topCPU)
         }
-        .environment(\.theme, theme)
-        .preferredColorScheme(pinnedColorScheme)
     }
 
     private var coreDisclosure: some View {
@@ -82,7 +55,7 @@ struct CPUPopover: View, StatsPopoverContent {
                     .accessibilityHidden(true)
             }
             .font(.caption)
-            .foregroundStyle(theme.statsSecondary)
+            .foregroundStyle(theme.textSecondary)
             .padding(.vertical, 1)
         }
         .buttonStyle(.hoverablePlain)
@@ -93,16 +66,11 @@ struct CPUPopover: View, StatsPopoverContent {
     private var coreGrid: some View {
         let usages = store.cpu.perCore
         let columns = 4
-        let rows = (usages.count + columns - 1) / columns
-        return ScrollView {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
-                ForEach(usages.indices, id: \.self) { index in
-                    coreTile(index: index, usage: usages[index])
-                }
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
+            ForEach(usages.indices, id: \.self) { index in
+                coreTile(index: index, usage: usages[index])
             }
         }
-        .frame(height: CGFloat(min(rows, 3) * 38 - 6))
-        .scrollBounceBehavior(.basedOnSize)
     }
 
     private func coreTile(index: Int, usage: Double) -> some View {
@@ -110,70 +78,55 @@ struct CPUPopover: View, StatsPopoverContent {
         return VStack(spacing: 4) {
             HStack(spacing: 3) {
                 Text("\(index + 1)")
-                    .foregroundStyle(theme.statsSecondary)
+                    .foregroundStyle(theme.textSecondary)
                 Spacer(minLength: 0)
                 Text(value).fontWeight(.medium)
             }
-            .font(.caption2)
-            .monospacedDigit()
-            GeometryReader { geo in
-                Capsule()
-                    .fill(theme.accent)
-                    .frame(width: geo.size.width * usage)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(theme.cardBorder, in: Capsule())
-            }
-            .frame(height: 3)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: usage)
+            .font(PanelTypography.chartLabel)
+            PerformanceBar(fraction: usage, color: theme.accent, height: 3)
         }
         .padding(.horizontal, 6)
-        .frame(height: 32)
-        .background(theme.background, in: RoundedRectangle(cornerRadius: 6))
+        .frame(minHeight: 32)
+        .background(theme.insetSurface, in: RoundedRectangle(cornerRadius: PanelMetrics.insetRadius))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("逻辑核心 \(index + 1)")
         .accessibilityValue(value)
     }
 }
 
-struct MemoryPopover: View, StatsPopoverContent {
+struct MemoryPopover: View {
     @ObservedObject var store: SystemStatsStore
-    @AppStorage("themePreference") var themePreference = ThemePreference.system.rawValue
-    @AppStorage(ThemeKind.key) var themeKind = ThemeKind.everforest.rawValue
-    @AppStorage(AccentColor.key) var accentHex = ""
-    @Environment(\.colorScheme) var colorScheme
+    @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        PerformancePopover(title: "内存", subtitle: "压力与内存组成", symbol: "memorychip") {
-            PerformanceOverview {
+        PerformancePopover(module: .memory, subtitle: "压力与内存组成") {
+            PanelCard {
                 pressureHeader
                 usageReading
                 memoryComposition
             }
             ProcessLeaderboard(metric: .memory, ranking: store.topMemory)
         }
-        .environment(\.theme, theme)
-        .preferredColorScheme(pinnedColorScheme)
     }
 
     private var pressureHeader: some View {
         let (status, symbol, color, explanation) = switch store.memoryPressure {
-        case .level(.normal): ("正常", "checkmark.circle.fill", theme.ok, "系统目前可以满足内存需求。")
+        case .level(.normal): ("正常", "checkmark.circle", theme.ok, "系统目前可以满足内存需求。")
         case .level(.warning): ("偏高", "exclamationmark.circle.fill", theme.warning, "内存吃紧，可查看下方占用较高的进程。")
         case .level(.critical): ("严重", "exclamationmark.triangle.fill", theme.rest, "内存严重吃紧，建议关闭不用的应用。")
-        case .sampling: ("采样中", "waveform.path", theme.statsSecondary, "正在读取 macOS 内存压力。")
-        case .unavailable: ("不可用", "minus.circle", theme.statsSecondary, "未读到 macOS 内存压力。")
+        case .sampling: ("采样中", "waveform.path", theme.textSecondary, "正在读取 macOS 内存压力。")
+        case .unavailable: ("不可用", "minus.circle", theme.textSecondary, "未读到 macOS 内存压力。")
         }
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("内存压力")
-                    .font(.subheadline.weight(.semibold))
+                PanelSectionTitle("内存压力")
                 Spacer()
-                PerformanceBadge(title: status, symbol: symbol, color: color)
+                PanelBadge(title: status, symbol: symbol, color: color)
             }
             Text(explanation)
                 .font(.caption)
-                .foregroundStyle(theme.statsSecondary)
+                .foregroundStyle(theme.textSecondary)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("内存压力")
@@ -189,7 +142,7 @@ struct MemoryPopover: View, StatsPopoverContent {
             HStack {
                 Text("已用内存")
                     .font(.caption)
-                    .foregroundStyle(theme.statsSecondary)
+                    .foregroundStyle(theme.textSecondary)
                     .accessibilityHidden(true)
                 Spacer()
                 MetricStatusBadge(state: reading.state)
@@ -212,13 +165,18 @@ struct MemoryPopover: View, StatsPopoverContent {
                 HStack(spacing: 0) {
                     ForEach(segments, id: \.title) { segment in
                         Rectangle()
-                            .fill(segment.color)
+                            .fill(theme.gaugeInk(segment.color))
                             .frame(width: geo.size.width * Double(segment.bytes ?? 0) / Double(memory?.total ?? 1))
                     }
                     Spacer(minLength: 0)
                 }
-                .background(theme.background)
+                .background(theme.track)
                 .clipShape(Capsule())
+                .overlay {
+                    if memory == nil {
+                        Capsule().strokeBorder(theme.textSecondary.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                    }
+                }
             }
             .frame(height: 8)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: segments.map(\.bytes))
@@ -230,14 +188,13 @@ struct MemoryPopover: View, StatsPopoverContent {
                     let value = segment.bytes.map { Formatters.bytes($0, expanded: true) } ?? "—"
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
-                            Circle().fill(segment.color).frame(width: 6, height: 6)
+                            Circle().fill(theme.gaugeInk(segment.color)).frame(width: 6, height: 6)
                             Text(segment.title)
                                 .font(.caption2)
-                                .foregroundStyle(theme.statsSecondary)
+                                .foregroundStyle(theme.textSecondary)
                         }
                         Text(value)
-                            .font(.system(.callout, design: .rounded).weight(.medium))
-                            .monospacedDigit()
+                            .font(PanelTypography.rowValue)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityElement(children: .ignore)
@@ -249,24 +206,20 @@ struct MemoryPopover: View, StatsPopoverContent {
     }
 }
 
-struct NetworkPopover: View, StatsPopoverContent {
+struct NetworkPopover: View {
     @ObservedObject var store: SystemStatsStore
-    @AppStorage("themePreference") var themePreference = ThemePreference.system.rawValue
-    @AppStorage(ThemeKind.key) var themeKind = ThemeKind.everforest.rawValue
-    @AppStorage(AccentColor.key) var accentHex = ""
-    @Environment(\.colorScheme) var colorScheme
-    @ScaledMetric(relativeTo: .callout) private var interfaceRowHeight: CGFloat = 44
+    @Environment(\.theme) private var theme
+    @ScaledMetric(relativeTo: .callout) private var interfaceRowHeight: CGFloat = 42
     @State private var sortByUpload = false
+    @State private var showsAllInterfaces = false
     private let visibleInterfaceCount = 3
 
     var body: some View {
-        PerformancePopover(title: "网络", subtitle: "吞吐与连接", symbol: "network", destination: .network) {
+        PerformancePopover(module: .network, subtitle: "吞吐与连接", destination: .network) {
             TransferOverview(metric: .network, readings: store.networkTransfer)
             connectionCard
             processLeaderboard
         }
-        .environment(\.theme, theme)
-        .preferredColorScheme(pinnedColorScheme)
     }
 
     private var processLeaderboard: some View {
@@ -278,22 +231,14 @@ struct NetworkPopover: View, StatsPopoverContent {
             attributionHelp: "仅在面板打开时采样。按进程统计 TCP/UDP 连接（含本机连接）的收发字节；与网卡总速率口径不同。",
             formatRate: { Formatters.rate($0, expanded: true) },
         ) {
-            Picker("排序方向", selection: $sortByUpload) {
-                Text("下行").tag(false)
-                Text("上行").tag(true)
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .fixedSize()
+            ThemedSegmented(options: [false, true], label: { $0 ? "上行" : "下行" }, selection: $sortByUpload, compact: true)
+                .accessibilityLabel("排序方向")
         }
     }
 
     private var connectionCard: some View {
-        PerformanceOverview {
-            Text("网络连接")
-                .font(.subheadline.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
+        PanelCard {
+            PanelSectionTitle("网络连接")
             switch store.interfaces {
             case .sampling:
                 connectionMessage("正在读取网络接口…", symbol: "ellipsis.circle")
@@ -310,7 +255,7 @@ struct NetworkPopover: View, StatsPopoverContent {
             HStack {
                 Label("公网 IPv4", systemImage: "globe")
                     .font(.caption)
-                    .foregroundStyle(theme.statsSecondary)
+                    .foregroundStyle(theme.textSecondary)
                     .help("由外部服务探测；经 VPN 或代理时，可能显示其出口地址。")
                 Spacer()
                 if case let .ready(infos) = store.interfaces, !infos.isEmpty, let ip = store.publicIP {
@@ -318,7 +263,7 @@ struct NetworkPopover: View, StatsPopoverContent {
                 } else {
                     Text("—")
                         .font(.caption)
-                        .foregroundStyle(theme.statsSecondary)
+                        .foregroundStyle(theme.textSecondary)
                         .accessibilityLabel("暂无公网 IPv4")
                 }
             }
@@ -329,33 +274,28 @@ struct NetworkPopover: View, StatsPopoverContent {
     private func connectionMessage(_ title: String, symbol: String) -> some View {
         Label(title, systemImage: symbol)
             .font(.caption)
-            .foregroundStyle(theme.statsSecondary)
+            .foregroundStyle(theme.textSecondary)
             .frame(maxWidth: .infinity, minHeight: interfaceRowHeight)
     }
 
     private func interfaceList(_ infos: [SystemSampler.InterfaceInfo]) -> some View {
-        let scrollable = infos.count > visibleInterfaceCount
-        return ScrollView {
-            VStack(spacing: 0) {
-                ForEach(infos) { info in
-                    interfaceRow(info)
-                }
+        VStack(spacing: 2) {
+            ForEach(infos.prefix(showsAllInterfaces ? infos.count : visibleInterfaceCount)) { info in
+                interfaceRow(info)
             }
-            .padding(.horizontal, 2)
+            if infos.count > visibleInterfaceCount {
+                PanelDisclosureButton(
+                    title: "还有 \(infos.count - visibleInterfaceCount) 个接口",
+                    expandedTitle: "收起其他接口",
+                    isExpanded: $showsAllInterfaces,
+                )
+            }
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .scrollIndicators(scrollable ? .automatic : .hidden)
-        .scrollDisabled(!scrollable)
-        .frame(height: interfaceRowHeight * CGFloat(min(infos.count, visibleInterfaceCount)))
     }
 
     private func interfaceRow(_ info: SystemSampler.InterfaceInfo) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: info.kind == .wifi ? "wifi" : "cable.connector")
-                .font(.callout.weight(.medium))
-                .frame(width: 26, height: 26)
-                .background(theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
-                .accessibilityHidden(true)
+            PanelSymbolBadge(symbol: info.kind == .wifi ? "wifi" : "cable.connector", color: theme.accent, size: 26)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(info.title)
@@ -365,12 +305,7 @@ struct NetworkPopover: View, StatsPopoverContent {
                         .help(info.title)
                     Spacer(minLength: 0)
                     if info.isPrimary {
-                        Text("默认路由")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(theme.accent.opacity(0.14), in: Capsule())
-                            .fixedSize()
+                        PanelBadge(title: "默认路由", color: theme.accent).fixedSize()
                     }
                 }
                 HStack(spacing: 4) {
@@ -394,12 +329,12 @@ struct NetworkPopover: View, StatsPopoverContent {
             ("较弱", theme.rest)
         }
         return HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
+            Circle().fill(theme.markInk(color)).frame(width: 6, height: 6)
             Text("\(rssi) dBm · \(label)")
                 .monospacedDigit()
         }
         .font(.caption2)
-        .foregroundStyle(theme.statsSecondary)
+        .foregroundStyle(theme.textSecondary)
         .fixedSize()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Wi-Fi 信号\(label)")
@@ -422,10 +357,10 @@ private struct CopyableIPText: View {
             HStack(spacing: 5) {
                 Text(ip)
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(hovering ? theme.accent : theme.textPrimary)
+                    .foregroundStyle(hovering ? theme.textInk(theme.accent) : theme.textPrimary)
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(copied ? theme.ok : theme.statsSecondary)
+                    .foregroundStyle(copied ? theme.markInk(theme.ok) : theme.textSecondary)
                     .frame(width: 12)
                     .accessibilityHidden(true)
             }
@@ -442,7 +377,7 @@ private struct CopyableIPText: View {
         .overlay {
             if focused {
                 RoundedRectangle(cornerRadius: 3)
-                    .stroke(theme.accent.opacity(0.6), lineWidth: 1)
+                    .stroke(theme.markInk(theme.accent).opacity(0.6), lineWidth: 1)
                     .padding(-2)
                     .allowsHitTesting(false)
             }
@@ -470,14 +405,6 @@ private struct CopyableIPText: View {
 }
 
 // MARK: - Monitoring popover components
-
-extension Theme {
-    /// Use the primary ink at lower emphasis: some palettes' secondary color
-    /// is too faint for small labels on a tinted surface.
-    var statsSecondary: Color {
-        textPrimary.opacity(0.9)
-    }
-}
 
 enum PerformanceDestination {
     case activityMonitor
@@ -514,83 +441,22 @@ enum PerformanceDestination {
 }
 
 struct PerformancePopover<Content: View>: View {
-    let title: String
+    let module: MenuBarModule
     let subtitle: String
-    let symbol: String
     var destination: PerformanceDestination = .activityMonitor
     @ViewBuilder let content: Content
     @Environment(\.theme) private var theme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 9) {
-                Image(systemName: symbol)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(theme.accent)
-                    .frame(width: 36, height: 36)
-                    .background(theme.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.title3.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(theme.statsSecondary)
-                }
-                Spacer()
-            }
+        PopoverPanel {
+            PanelHeader(title: module.title, subtitle: subtitle, symbol: module.symbol, color: module.panelColor(in: theme))
+        } content: {
             content
-            Divider().overlay(theme.cardBorder.opacity(0.65))
-            HStack(spacing: 10) {
-                Button(action: destination.open) {
-                    HStack(spacing: 5) {
-                        Text(destination.title)
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 8, weight: .semibold))
-                            .accessibilityHidden(true)
-                    }
-                    .font(.caption)
-                    .foregroundStyle(theme.statsSecondary)
-                }
-                .buttonStyle(.hoverablePlain)
-                .help("打开 macOS \(destination.title)")
-                Spacer()
-                SettingsGearMenu()
+        } footer: {
+            PanelFooter {
+                PanelFooterLink(title: destination.title, action: destination.open)
+                    .help("打开 macOS \(destination.title)")
             }
-            .padding(.horizontal, 2)
-        }
-        .padding(14)
-        .frame(width: 344)
-        .foregroundStyle(theme.textPrimary)
-        .background {
-            if reduceTransparency {
-                theme.background
-            } else {
-                Rectangle()
-                    .fill(.regularMaterial)
-                    .overlay(theme.background.opacity(0.9))
-            }
-        }
-    }
-}
-
-struct PerformanceOverview<Content: View>: View {
-    @ViewBuilder let content: Content
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            content
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(theme.cardBackground, in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(theme.cardBorder.opacity(0.7), lineWidth: 1)
-                .allowsHitTesting(false)
         }
     }
 }
@@ -598,26 +464,24 @@ struct PerformanceOverview<Content: View>: View {
 struct PerformanceReading: View {
     let value: String?
     let suffix: String
-    var size: CGFloat = 40
+    var size: CGFloat = 38
     var state: MetricState = .live
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: size < 20 ? 2 : 4) {
             Text(value ?? "—")
-                .font(.system(size: size, weight: .semibold, design: .rounded))
+                .font(PanelTypography.number(size))
                 .minimumScaleFactor(0.75)
-                .monospacedDigit()
-                .foregroundStyle(state == .live ? theme.textPrimary : theme.statsSecondary)
+                .foregroundStyle(state == .live ? theme.textPrimary : theme.textSecondary)
                 .contentTransition(reduceMotion ? .identity : .numericText())
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: value)
             if value != nil, !suffix.isEmpty {
                 Text(suffix)
-                    .font(.system(size: size * 0.4, weight: .medium, design: .rounded))
-                    .monospacedDigit()
-                    .minimumScaleFactor(0.8)
-                    .foregroundStyle(theme.statsSecondary)
+                    .font(PanelTypography.number(max(10, size * 0.4), weight: .medium))
+                    .minimumScaleFactor(0.85)
+                    .foregroundStyle(theme.textSecondary)
                     .layoutPriority(1)
             }
         }
@@ -640,7 +504,7 @@ struct UtilizationHeadline: View {
             HStack {
                 Text(title)
                     .font(.caption)
-                    .foregroundStyle(theme.statsSecondary)
+                    .foregroundStyle(theme.textSecondary)
                     .accessibilityHidden(true)
                 Spacer()
                 MetricStatusBadge(state: state)
@@ -666,6 +530,10 @@ struct TransferOverview: View {
     enum Metric {
         case network
         case disk
+
+        var module: MenuBarModule {
+            self == .network ? .network : .disk
+        }
 
         var incomingLabel: String {
             self == .network ? "下行" : "读取"
@@ -693,26 +561,25 @@ struct TransferOverview: View {
     var body: some View {
         let state = readings.snapshot.state
         let rates = readings.snapshot.value
-        PerformanceOverview {
+        let incomingColor = metric.module.panelColor(in: theme)
+        PanelCard {
             HStack {
-                Text(metric == .network ? "网口吞吐" : "设备读写")
-                    .font(.subheadline.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
+                PanelSectionTitle(metric == .network ? "网口吞吐" : "设备读写")
                     .help(metric.help)
                 Spacer()
                 MetricStatusBadge(state: state)
             }
             HStack(spacing: 12) {
-                rateReading(metric.incomingLabel, rate: rates?.incoming, color: theme.accent, dashed: false)
+                rateReading(metric.incomingLabel, rate: rates?.incoming, color: incomingColor, dashed: false)
                 Rectangle()
-                    .fill(theme.cardBorder.opacity(0.65))
+                    .fill(theme.rule)
                     .frame(width: 1, height: 34)
                     .accessibilityHidden(true)
                 rateReading(metric.outgoingLabel, rate: rates?.outgoing, color: theme.orange, dashed: true)
             }
             TimeSeriesChart(
                 series: [
-                    .init(label: metric.incomingLabel, color: theme.accent, points: readings.history.trend(\.incoming), fill: true),
+                    .init(label: metric.incomingLabel, color: incomingColor, points: readings.history.trend(\.incoming), fill: true),
                     .init(label: metric.outgoingLabel, color: theme.orange, points: readings.history.trend(\.outgoing), dashed: true),
                 ],
                 maxY: readings.maxY,
@@ -744,14 +611,8 @@ struct TransferOverview: View {
                     .font(.caption.weight(.medium))
                     .help(explanation)
                 Spacer()
-                Picker("统计范围", selection: $showsInterfaceTotals) {
-                    Text("本次运行").tag(false)
-                    Text("当前网口").tag(true)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .fixedSize()
+                ThemedSegmented(options: [false, true], label: { $0 ? "当前网口" : "本次运行" }, selection: $showsInterfaceTotals, compact: true)
+                    .accessibilityLabel("统计范围")
             }
             HStack {
                 PerformanceDetail(title: "累计接收", value: bytes.map { Formatters.bytes($0.incoming, expanded: true) } ?? "—")
@@ -771,12 +632,12 @@ struct TransferOverview: View {
                         path.move(to: CGPoint(x: 1, y: size.height / 2))
                         path.addLine(to: CGPoint(x: size.width - 1, y: size.height / 2))
                     }
-                    context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: dashed ? [3, 3] : []))
+                    context.stroke(line, with: .color(theme.markInk(color)), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: dashed ? [3, 3] : []))
                 }
                 .frame(width: 14, height: 8)
                 Text(title)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(theme.statsSecondary)
+                    .foregroundStyle(theme.textSecondary)
             }
             PerformanceReading(value: amount?.number, suffix: amount?.unit ?? "", size: 28, state: readings.snapshot.state)
         }
@@ -797,10 +658,9 @@ struct PerformanceDetail: View {
         VStack(alignment: alignment, spacing: 3) {
             Text(title)
                 .font(.caption)
-                .foregroundStyle(theme.statsSecondary)
+                .foregroundStyle(theme.textSecondary)
             Text(value)
-                .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                .monospacedDigit()
+                .font(PanelTypography.rowValue)
         }
         .lineLimit(1)
         .accessibilityElement(children: .ignore)
@@ -827,57 +687,42 @@ extension MetricState {
 
 struct MetricStatusBadge: View {
     let state: MetricState
-    var liveTitle = "实时"
     @Environment(\.theme) private var theme
 
     var body: some View {
-        let (symbol, color) = switch state {
-        case .collecting: ("ellipsis.circle", theme.statsSecondary)
-        case .live: ("circle.fill", theme.ok)
-        case .stale: ("clock", theme.warning)
-        case .unavailable: ("exclamationmark.circle", theme.statsSecondary)
+        if state != .live {
+            let (symbol, color) = switch state {
+            case .collecting: ("ellipsis.circle", theme.textSecondary)
+            case .stale: ("clock", theme.warning)
+            case .live, .unavailable: ("exclamationmark.circle", theme.textSecondary)
+            }
+            PanelBadge(title: state.title, symbol: symbol, color: color)
+                .fixedSize()
         }
-        PerformanceBadge(title: state == .live ? liveTitle : state.title, symbol: symbol, color: color)
-            .fixedSize()
-    }
-}
-
-struct PerformanceBadge: View {
-    let title: String
-    let symbol: String
-    let color: Color
-
-    var body: some View {
-        Label {
-            Text(title)
-        } icon: {
-            Image(systemName: symbol)
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(color)
-        }
-        .font(.caption.weight(.semibold))
-        .lineLimit(1)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(color.opacity(0.16), in: Capsule())
     }
 }
 
 struct PerformanceBar: View {
-    let fraction: Double
+    let fraction: Double?
     let color: Color
+    var height: CGFloat = 7
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geo in
-            Capsule()
-                .fill(color)
-                .frame(width: geo.size.width * min(max(fraction, 0), 1))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(theme.textPrimary.opacity(0.09), in: Capsule())
+            ZStack(alignment: .leading) {
+                Capsule().fill(theme.track)
+                if let fraction, fraction.isFinite {
+                    Capsule()
+                        .fill(theme.gaugeInk(color))
+                        .frame(width: geo.size.width * min(max(fraction, 0), 1))
+                } else {
+                    Capsule().strokeBorder(theme.gaugeInk(theme.textSecondary), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                }
+            }
         }
-        .frame(height: 8)
+        .frame(height: height)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: fraction)
         .accessibilityHidden(true)
     }
@@ -895,12 +740,9 @@ struct ProcessRateLeaderboard<Accessory: View>: View {
     @ScaledMetric(relativeTo: .callout) private var rowHeight = ProcessLeaderboardRow.defaultHeight
 
     var body: some View {
-        PerformanceOverview {
+        PanelCard {
             HStack(spacing: 8) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
-                    .help(attributionHelp)
+                PanelSectionTitle(title).help(attributionHelp)
                 Spacer(minLength: 0)
                 accessory
             }
@@ -937,14 +779,14 @@ struct ProcessRateLeaderboard<Accessory: View>: View {
     private func placeholder(_ text: String, symbol: String) -> some View {
         Label(text, systemImage: symbol)
             .font(.caption)
-            .foregroundStyle(theme.statsSecondary)
+            .foregroundStyle(theme.textSecondary)
             .frame(maxWidth: .infinity)
             .frame(height: listHeight)
     }
 }
 
 private struct ProcessLeaderboardRow: View {
-    static let defaultHeight: CGFloat = 22
+    static let defaultHeight: CGFloat = 25
 
     let rank: Int
     let name: String
@@ -955,10 +797,10 @@ private struct ProcessLeaderboardRow: View {
     @ScaledMetric(relativeTo: .caption2) private var rankWidth: CGFloat = 14
 
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Text("\(rank)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(theme.statsSecondary)
+                .font(PanelTypography.chartLabel.weight(rank == 1 ? .semibold : .regular))
+                .foregroundStyle(rank == 1 ? theme.textInk(theme.accent, on: theme.insetSurface) : theme.textSecondary)
                 .frame(width: rankWidth, alignment: .trailing)
             Text(name)
                 .font(.callout)
@@ -966,13 +808,12 @@ private struct ProcessLeaderboardRow: View {
                 .truncationMode(.middle)
             Spacer(minLength: 7)
             Text(value)
-                .font(.system(.callout, design: .rounded).weight(.medium))
-                .monospacedDigit()
+                .font(PanelTypography.rowValue)
                 .fixedSize()
         }
         .padding(.horizontal, 6)
         .frame(height: height)
-        .background(theme.accent.opacity(rank == 1 ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
+        .background(rank == 1 ? theme.insetSurface : .clear, in: RoundedRectangle(cornerRadius: PanelMetrics.insetRadius))
         .contentShape(Rectangle())
         .help("\(name) · PID \(pid)")
         .accessibilityElement(children: .ignore)
@@ -1018,12 +859,9 @@ private struct ProcessLeaderboard: View {
             []
         }
         let shown = Array(showsMore ? processes[...] : processes.prefix(previewCount))
-        return PerformanceOverview {
+        return PanelCard {
             HStack(spacing: 8) {
-                Text(metric.title)
-                    .font(.subheadline.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
-                    .help(metric.help)
+                PanelSectionTitle(metric.title).help(metric.help)
                 Spacer(minLength: 0)
                 if processes.count > previewCount || showsMore {
                     Button {
@@ -1036,22 +874,16 @@ private struct ProcessLeaderboard: View {
                                 .accessibilityHidden(true)
                         }
                         .font(.caption)
-                        .foregroundStyle(theme.statsSecondary)
+                        .foregroundStyle(theme.textSecondary)
                     }
                     .buttonStyle(.hoverablePlain)
                     .accessibilityLabel(showsMore ? "收起进程列表" : "显示更多进程")
                 }
             }
             .frame(minHeight: 22)
-            ScrollView {
-                processRows(shown)
-            }
-            .scrollIndicators(showsMore ? .automatic : .hidden)
-            .scrollBounceBehavior(.basedOnSize)
-            .scrollDisabled(!showsMore)
-            // Keep the first result and changing row counts from resizing the popover.
-            .frame(height: rowHeight * CGFloat(showsMore ? 8 : previewCount))
-            .accessibilityLabel(metric.title)
+            processRows(shown)
+                .frame(minHeight: rowHeight * CGFloat(previewCount), alignment: .top)
+                .accessibilityLabel(metric.title)
         }
     }
 
@@ -1084,7 +916,7 @@ private struct ProcessLeaderboard: View {
         }
         return Label(text, systemImage: symbol)
             .font(.caption)
-            .foregroundStyle(theme.statsSecondary)
+            .foregroundStyle(theme.textSecondary)
             .frame(maxWidth: .infinity)
     }
 }

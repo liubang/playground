@@ -11,6 +11,7 @@ final class DiskStore: ObservableObject {
     private var capacityReadings = DiskCapacityReadings()
     private var capacityDeadline: Task<Void, Never>?
     private var processSampleTask: Task<Void, Never>?
+    private var demand: PanelDemand = .none
     private lazy var sampler = SamplingController(
         interval: StatsTrend.sampleInterval,
         onStart: { [weak self] in self?.restartSampling() },
@@ -19,8 +20,9 @@ final class DiskStore: ObservableObject {
     private lazy var capacitySampler = SamplingController(
         interval: DiskCapacityReadings.refreshSeconds,
         tolerance: 10,
-        onStart: { [weak self] in self?.refreshCapacity() },
+        onStart: { [weak self] in self?.refreshCapacity(reusingFreshReading: true) },
         onTick: { [weak self] in self?.refreshCapacity() },
+        firstTickDelay: { [weak self] in self?.capacityReadings.nextRefreshDelay(at: .now) },
     )
 
     deinit {
@@ -32,11 +34,12 @@ final class DiskStore: ObservableObject {
         sampler.statusItemVisibilityChanged(visible)
     }
 
-    func popoverVisibilityChanged(_ open: Bool) {
-        guard sampler.popoverOpen != open else { return }
-        sampler.popoverVisibilityChanged(open)
-        capacitySampler.popoverVisibilityChanged(open)
-        if open, sampler.isActive {
+    func panelDemandChanged(_ next: PanelDemand) {
+        guard demand != next else { return }
+        demand = next
+        sampler.popoverVisibilityChanged(next.isVisible)
+        capacitySampler.popoverVisibilityChanged(next.isVisible)
+        if next.needsDetails, sampler.isActive {
             startProcessSampling()
         } else {
             stopProcessSampling()
@@ -54,8 +57,8 @@ final class DiskStore: ObservableObject {
         // cumulative counters from before sleep.
         sampler.systemDidWake()
         capacitySampler.systemDidWake()
-        if sampler.popoverOpen {
-            stopProcessSampling()
+        stopProcessSampling()
+        if demand.needsDetails {
             startProcessSampling()
         }
     }
@@ -70,8 +73,8 @@ final class DiskStore: ObservableObject {
         transfer.sample(counters, at: .now)
     }
 
-    private func refreshCapacity() {
-        let shouldStart = capacityReadings.begin(at: .now)
+    private func refreshCapacity(reusingFreshReading: Bool = false) {
+        let shouldStart = capacityReadings.begin(at: .now, reusingFreshReading: reusingFreshReading)
         publishCapacity()
         guard shouldStart else { return }
         capacityDeadline = Task { [weak self] in
@@ -139,7 +142,7 @@ final class DiskStore: ObservableObject {
     }
 
     private func ingestProcesses(_ ranking: DiskProcessRanking) {
-        guard !Task.isCancelled, sampler.isActive, sampler.popoverOpen, topProcesses != ranking else { return }
+        guard !Task.isCancelled, sampler.isActive, demand.needsDetails, topProcesses != ranking else { return }
         topProcesses = ranking
     }
 }
@@ -154,9 +157,19 @@ struct DiskCapacityReadings {
     private(set) var snapshot = MetricSnapshot<DiskSampler.VolumeInfo>()
     private var startedAt: ContinuousClock.Instant?
 
-    mutating func begin(at time: ContinuousClock.Instant) -> Bool {
+    /// Reopening a page reuses its last good reading without postponing
+    /// the next refresh by another full interval.
+    func nextRefreshDelay(at time: ContinuousClock.Instant) -> TimeInterval? {
+        guard startedAt == nil, snapshot.state == .live, let sampledAt = snapshot.sampledAt else { return nil }
+        return max(0, Self.refreshSeconds - sampledAt.duration(to: time) / .seconds(1))
+    }
+
+    mutating func begin(at time: ContinuousClock.Instant, reusingFreshReading: Bool = false) -> Bool {
         expireIfNeeded(at: time)
         guard startedAt == nil else { return false }
+        if reusingFreshReading, (nextRefreshDelay(at: time) ?? 0) > 0 {
+            return false
+        }
         let age = snapshot.sampledAt?.duration(to: time) ?? .zero
         if snapshot.state != .live || age >= Self.staleAfter {
             snapshot.invalidate(.collecting, at: time, keepFor: Self.keepFor)

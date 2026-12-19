@@ -25,26 +25,27 @@ struct TimeSeriesChart: View {
     var body: some View {
         let points = series.first(where: { !$0.points.isEmpty })?.points ?? []
         let selected = hoverPosition.flatMap { StatsTrend.nearestPoint(to: $0, in: points) }
+        let areaTint = series.first(where: \.fill)?.color
+        let inks = series.map { theme.chartInk($0.color, over: areaTint) }
+        let shape = RoundedRectangle(cornerRadius: PanelMetrics.insetRadius)
         VStack(spacing: 5) {
             Canvas { context, size in
                 let plot = CGRect(origin: .zero, size: size).insetBy(dx: plotInset, dy: plotInset)
+                guard plot.width > 0, plot.height > 0 else { return }
                 drawGrid(context, in: plot)
-                for item in series {
-                    drawSeries(item, context: context, plot: plot)
+                for (item, ink) in zip(series, inks) {
+                    drawSeries(item, mark: ink.mark, stroke: ink.line, context: context, plot: plot)
                 }
                 if let selected {
-                    drawSelection(at: selected.position, context: context, plot: plot)
+                    drawSelection(at: selected.position, colors: inks.map(\.mark), context: context, plot: plot)
                 }
             }
-            .frame(height: 68)
-            .background(theme.background.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+            .frame(height: 72)
+            .background(theme.insetSurface, in: shape)
+            .overlay { shape.strokeBorder(theme.rule, lineWidth: 1).allowsHitTesting(false) }
             .overlay {
                 if points.isEmpty {
-                    Text(emptyMessage)
-                        .font(.caption)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(theme.cardBackground, in: Capsule())
+                    PanelBadge(title: emptyMessage, symbol: "waveform.path", color: theme.textSecondary)
                 } else {
                     GeometryReader { proxy in
                         Color.clear
@@ -68,11 +69,11 @@ struct TimeSeriesChart: View {
                     axisLabels(hasSamples: !points.isEmpty)
                 }
             }
-            .font(.caption2)
+            .font(PanelTypography.chartLabel)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
         }
-        .foregroundStyle(theme.statsSecondary)
+        .foregroundStyle(theme.textSecondary)
         .onDisappear { hoverPosition = nil }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
@@ -99,7 +100,7 @@ struct TimeSeriesChart: View {
                 let item = series[index]
                 if let point = item.points.first(where: { $0.position == position }) {
                     HStack(spacing: 4) {
-                        Circle().fill(item.color).frame(width: 5, height: 5)
+                        Circle().fill(theme.markInk(item.color)).frame(width: 5, height: 5)
                         Text("\(item.label) \(formatValue(point.value))")
                             .foregroundStyle(theme.textPrimary)
                     }
@@ -128,8 +129,13 @@ struct TimeSeriesChart: View {
                 path.move(to: CGPoint(x: plot.minX, y: y))
                 path.addLine(to: CGPoint(x: plot.maxX, y: y))
             }
+            for fraction in [0.25, 0.5, 0.75] {
+                let x = plot.minX + plot.width * fraction
+                path.move(to: CGPoint(x: x, y: plot.minY))
+                path.addLine(to: CGPoint(x: x, y: plot.maxY))
+            }
         }
-        context.stroke(grid, with: .color(theme.cardBorder), style: StrokeStyle(lineWidth: 0.75, dash: [3, 3]))
+        context.stroke(grid, with: .color(theme.rule), style: StrokeStyle(lineWidth: 0.75, dash: [2, 4]))
     }
 
     private func location(of point: StatsTrend.Point, in plot: CGRect) -> CGPoint {
@@ -137,25 +143,30 @@ struct TimeSeriesChart: View {
         return CGPoint(x: plot.minX + plot.width * point.position, y: plot.maxY - plot.height * fraction)
     }
 
-    private func drawSeries(_ item: Series, context: GraphicsContext, plot: CGRect) {
+    private func drawSeries(_ item: Series, mark: Color, stroke: Gradient, context: GraphicsContext, plot: CGRect) {
+        let shading = GraphicsContext.Shading.linearGradient(
+            stroke,
+            startPoint: CGPoint(x: plot.minX, y: 0),
+            endPoint: CGPoint(x: plot.maxX, y: 0),
+        )
         var segment: [CGPoint] = []
         for point in item.points {
             if point.startsSegment {
-                drawSegment(segment, for: item, context: context, plot: plot)
+                drawSegment(segment, for: item, mark: mark, stroke: shading, context: context, plot: plot)
                 segment.removeAll(keepingCapacity: true)
             }
             segment.append(location(of: point, in: plot))
         }
-        drawSegment(segment, for: item, context: context, plot: plot)
+        drawSegment(segment, for: item, mark: mark, stroke: shading, context: context, plot: plot)
         if segment.count > 1, let last = segment.last {
-            drawDot(at: last, radius: item.dashed ? 1.8 : 2.4, color: item.color, context: context)
+            drawDot(at: last, radius: item.dashed ? 1.8 : 2.4, color: mark, context: context)
         }
     }
 
-    private func drawSegment(_ points: [CGPoint], for item: Series, context: GraphicsContext, plot: CGRect) {
+    private func drawSegment(_ points: [CGPoint], for item: Series, mark: Color, stroke: GraphicsContext.Shading, context: GraphicsContext, plot: CGRect) {
         guard let first = points.first, let last = points.last else { return }
         guard points.count > 1 else {
-            drawDot(at: first, radius: item.dashed ? 1.8 : 2.4, color: item.color, context: context)
+            drawDot(at: first, radius: item.dashed ? 1.8 : 2.4, color: mark, context: context)
             return
         }
         let line = Path { $0.addLines(points) }
@@ -165,31 +176,31 @@ struct TimeSeriesChart: View {
             area.addLine(to: CGPoint(x: first.x, y: plot.maxY))
             area.closeSubpath()
             context.fill(area, with: .linearGradient(
-                Gradient(colors: [item.color.opacity(0.28), item.color.opacity(0.03)]),
+                theme.chartFill(item.color),
                 startPoint: CGPoint(x: 0, y: plot.minY),
                 endPoint: CGPoint(x: 0, y: plot.maxY),
             ))
         }
-        context.stroke(line, with: .color(item.color), style: StrokeStyle(
-            lineWidth: 1.7, lineCap: .round, lineJoin: .round, dash: item.dashed ? [3, 3] : [],
+        context.stroke(line, with: stroke, style: StrokeStyle(
+            lineWidth: item.dashed ? 1.6 : 1.9, lineCap: .round, lineJoin: .round, dash: item.dashed ? [4, 3] : [],
         ))
     }
 
-    private func drawSelection(at position: Double, context: GraphicsContext, plot: CGRect) {
+    private func drawSelection(at position: Double, colors: [Color], context: GraphicsContext, plot: CGRect) {
         let x = plot.minX + plot.width * position
         let line = Path {
             $0.move(to: CGPoint(x: x, y: plot.minY))
             $0.addLine(to: CGPoint(x: x, y: plot.maxY))
         }
-        context.stroke(line, with: .color(theme.textPrimary.opacity(0.45)), lineWidth: 1)
+        context.stroke(line, with: .color(theme.textSecondary), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
         // A smaller marker stays visible when both series have the same reading.
-        for item in series {
+        for (item, color) in zip(series, colors) {
             if let point = item.points.first(where: { $0.position == position }) {
                 let center = location(of: point, in: plot)
                 if !item.dashed {
-                    drawDot(at: center, radius: 5, color: theme.cardBackground, context: context)
+                    drawDot(at: center, radius: 5, color: theme.insetSurface, context: context)
                 }
-                drawDot(at: center, radius: item.dashed ? 2 : 3.5, color: item.color, context: context)
+                drawDot(at: center, radius: item.dashed ? 2 : 3.5, color: color, context: context)
             }
         }
     }

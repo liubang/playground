@@ -70,6 +70,33 @@ enum SecondTimeZone: String, CaseIterable, Sendable {
     }
 }
 
+/// Both the live clock and the settings sample use these exact label rules.
+@MainActor
+final class ClockLabelFormatter {
+    var format: ClockFormat {
+        didSet { local.dateFormat = format.rawValue }
+    }
+
+    private let local = DateFormatter()
+    private let secondary = DateFormatter()
+
+    init(format: ClockFormat) {
+        self.format = format
+        local.locale = Locale(identifier: "zh_CN")
+        local.timeZone = .autoupdatingCurrent
+        local.dateFormat = format.rawValue
+        secondary.locale = local.locale
+        secondary.dateFormat = "HH:mm"
+    }
+
+    func text(at date: Date, secondTimeZone: SecondTimeZone) -> String {
+        let main = local.string(from: date)
+        guard let zone = secondTimeZone.timeZone else { return main }
+        secondary.timeZone = zone
+        return "\(main) \(secondTimeZone.code) \(secondary.string(from: date))"
+    }
+}
+
 /// Owns the menu bar text: a formatted clock refreshed on a timer.
 ///
 /// Two measures keep the label from lagging the wall clock:
@@ -94,7 +121,7 @@ final class MenuBarClock: ObservableObject {
     @Published var format: ClockFormat {
         didSet {
             UserDefaults.standard.set(format.rawValue, forKey: Self.formatKey)
-            formatter.dateFormat = format.rawValue
+            formatter.format = format
             restart()
         }
     }
@@ -107,8 +134,8 @@ final class MenuBarClock: ObservableObject {
         }
     }
 
-    private static let formatKey = "AuraBar.calendar.clockFormat"
-    private static let secondTimeZoneKey = "AuraBar.calendar.secondTimeZone"
+    static let formatKey = "AuraBar.calendar.clockFormat"
+    static let secondTimeZoneKey = "AuraBar.calendar.secondTimeZone"
     private var timer: Timer?
     /// Ticking only matters while the calendar status item is inserted;
     /// a hidden clock doesn't need a minute-aligned timer.
@@ -129,20 +156,7 @@ final class MenuBarClock: ObservableObject {
         }
     }
 
-    private let formatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        return f
-    }()
-
-    private let secondFormatter: DateFormatter = {
-        let f = DateFormatter()
-        // Same pinned locale as `formatter`: the app's copy is
-        // Chinese-first, so both formatters follow one policy.
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "HH:mm"
-        return f
-    }()
+    private lazy var formatter = ClockLabelFormatter(format: format)
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.formatKey) ?? ""
@@ -150,7 +164,6 @@ final class MenuBarClock: ObservableObject {
         secondTimeZone = SecondTimeZone(
             rawValue: UserDefaults.standard.string(forKey: Self.secondTimeZoneKey) ?? "",
         ) ?? .off
-        formatter.dateFormat = format.rawValue
 
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main,
@@ -173,8 +186,8 @@ final class MenuBarClock: ObservableObject {
         let now = Date().timeIntervalSince1970
         let delay = max(interval - now.truncatingRemainder(dividingBy: interval), 0.05)
         let t = Timer(fire: Date(timeIntervalSinceNow: delay), interval: 0, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.samplingActive else { return }
                 self.update()
                 self.scheduleNext()
             }
@@ -185,13 +198,9 @@ final class MenuBarClock: ObservableObject {
     }
 
     private func update() {
-        var text = formatter.string(from: Date())
-        if let timeZone = secondTimeZone.timeZone {
-            secondFormatter.timeZone = timeZone
-            text += " \(secondTimeZone.code) \(secondFormatter.string(from: Date()))"
-        }
-        labelText = text
-        let today = CalendarModel.calendar.startOfDay(for: Date())
+        let now = Date()
+        labelText = formatter.text(at: now, secondTimeZone: secondTimeZone)
+        let today = CalendarModel.calendar.startOfDay(for: now)
         if today != lastDay {
             lastDay = today
             dayChanged.send(today)

@@ -1,8 +1,6 @@
 import AppKit
 import SwiftUI
 
-let calendarModuleAutosaveName = "AuraBar.calendar"
-
 /// Month grid and the selected date's agenda. Only the visible agenda
 /// for today needs minute updates; the grid follows local-day rollovers.
 struct CalendarPopover: View {
@@ -10,18 +8,16 @@ struct CalendarPopover: View {
     @ObservedObject var eventStore: EventStore
     @ObservedObject var holidaySync: HolidaySync
 
-    @AppStorage("themePreference") private var themePreference = ThemePreference.system.rawValue
-    @AppStorage(ThemeKind.key) private var themeKind = ThemeKind.everforest.rawValue
-    @AppStorage(AccentColor.key) private var accentHex = ""
     @AppStorage("AuraBar.calendar.weekStart") private var weekStartRaw = WeekStart.monday.rawValue
     @AppStorage("AuraBar.calendar.showLunar") private var showLunar = true
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.theme) private var theme
     @FocusState private var gridFocused: Bool
 
     @State private var selection = CalendarSelection(date: .now)
     @State private var today = CalendarModel.calendar.startOfDay(for: .now)
     @State private var timeZone = TimeZone.current
     @State private var pickerYear: Int?
+    @State private var showsAllEvents = false
     @State private var annotations: (input: AnnotationInput, cells: [DayCellData])?
     @State private var agenda: (input: AgendaInput, days: [Date: [CalendarEvent]])?
 
@@ -33,14 +29,16 @@ struct CalendarPopover: View {
         let holidayRevision: Int
     }
 
+    private enum ScrollAnchor { case month }
+
     private struct AgendaInput: Equatable {
         let month: YearMonth
         let timeZone: TimeZone
         let revision: Int
     }
 
-    private static let weekdayHeight: CGFloat = 16
-    private static let weekdaySpacing: CGFloat = 4
+    private static let weekdayHeight: CGFloat = 17
+    private static let weekdaySpacing: CGFloat = 6
     private static let monthHeight = 6 * DayCell.height + weekdayHeight + weekdaySpacing
     private static let dayColumns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 7)
     private static let monthColumns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
@@ -57,16 +55,7 @@ struct CalendarPopover: View {
         WeekStart(rawValue: weekStartRaw) ?? .monday
     }
 
-    private var appearance: ThemePreference {
-        ThemePreference(rawValue: themePreference) ?? .system
-    }
-
     var body: some View {
-        let theme = appearance.theme(
-            for: colorScheme,
-            kind: ThemeKind(rawValue: themeKind) ?? .everforest,
-            accentOverride: Color(hexString: accentHex),
-        )
         let palette = CalendarPalette(theme: theme)
         let annotationInput = AnnotationInput(
             month: displayed,
@@ -93,35 +82,40 @@ struct CalendarPopover: View {
                 .map { DayCellData(day: $0) }
         }
 
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 7) {
-                header(palette)
-                Group {
-                    if let pickerYear {
-                        monthPicker(year: pickerYear, palette: palette)
-                    } else {
-                        monthGrid(cells: cells, events: days ?? [:], palette: palette)
+        ScrollViewReader { scroll in
+            PopoverPanel {
+                header(palette) { scroll.scrollTo(ScrollAnchor.month, anchor: .top) }
+            } content: {
+                PanelCard {
+                    Group {
+                        if let pickerYear {
+                            monthPicker(year: pickerYear, palette: palette)
+                        } else {
+                            monthGrid(cells: cells, events: days ?? [:], palette: palette)
+                        }
                     }
+                    .frame(height: Self.monthHeight)
                 }
-                .frame(height: Self.monthHeight)
+                .id(ScrollAnchor.month)
+                PanelCard {
+                    selectedDay(palette)
+                    PanelRule()
+                    agendaSection(events: days.map { $0[selection.date] ?? [] }, palette: palette)
+                }
+                holidayCard(palette)
+            } footer: {
+                PanelFooter {
+                    PanelFooterLink(title: "打开系统日历", action: openCalendarApp)
+                }
             }
-
-            Divider().overlay(theme.cardBorder.opacity(0.6))
-
-            VStack(alignment: .leading, spacing: 5) {
-                selectedDay(palette)
-                agendaSection(events: days.map { $0[selection.date] ?? [] }, palette: palette)
+            .onChange(of: eventStore.isPopoverOpen) { _, open in
+                if open {
+                    scroll.scrollTo(ScrollAnchor.month, anchor: .top)
+                }
             }
-            .padding(.horizontal, 2)
-
-            footer(palette)
         }
-        .padding(12)
-        .frame(width: 316)
         .foregroundStyle(palette.primary)
-        .background(theme.background)
-        .environment(\.theme, theme)
-        .preferredColorScheme(appearance.pinnedColorScheme)
+        .onChange(of: selection.date) { showsAllEvents = false }
         .task(id: eventStore.isPopoverOpen ? annotationInput : nil) {
             guard eventStore.isPopoverOpen else { return }
             let build = Task.detached(priority: .userInitiated) {
@@ -177,6 +171,7 @@ struct CalendarPopover: View {
         timeZone = .current
         today = calendar.startOfDay(for: .now)
         select(today)
+        showsAllEvents = false
         if eventStore.isPopoverOpen {
             gridFocused = true
         }
@@ -194,10 +189,11 @@ struct CalendarPopover: View {
 
     // MARK: - Month navigation
 
-    private func header(_ palette: CalendarPalette) -> some View {
+    private func header(_ palette: CalendarPalette, revealMonth: @escaping () -> Void) -> some View {
         let title = pickerYear.map { "\($0)年" } ?? displayed.title
-        let canReturn = selection.date != today || pickerYear != nil
-        return HStack(spacing: 6) {
+        let canReturn = selection.date != today || pickerYear != nil || showsAllEvents
+        return HStack(spacing: 5) {
+            PanelSymbolBadge(symbol: MenuBarModule.calendar.symbol, color: palette.accent, size: 32)
             Button {
                 if pickerYear == nil {
                     pickerYear = displayed.year
@@ -205,12 +201,13 @@ struct CalendarPopover: View {
                     pickerYear = nil
                     gridFocused = true
                 }
+                revealMonth()
             } label: {
                 HStack(spacing: 5) {
                     Text(title)
-                        .font(.system(size: 16, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
+                        .font(PanelTypography.title.monospacedDigit())
                         .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                     Image(systemName: pickerYear == nil ? "chevron.down" : "chevron.up")
                         .font(.system(size: 8, weight: .semibold))
                         .foregroundStyle(palette.secondary)
@@ -222,9 +219,14 @@ struct CalendarPopover: View {
             .help(pickerYear == nil ? "选择年月" : "返回月历")
             .accessibilityLabel(pickerYear == nil ? "选择年月" : "返回月历")
             .accessibilityValue(title)
+            .accessibilityAddTraits(.isHeader)
+            .layoutPriority(1)
 
-            Spacer(minLength: 6)
-            Button(action: resetToToday) {
+            Spacer(minLength: 2)
+            Button {
+                resetToToday()
+                revealMonth()
+            } label: {
                 Text("今天")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(canReturn ? palette.accent : palette.secondary)
@@ -238,20 +240,21 @@ struct CalendarPopover: View {
             .accessibilityLabel("回到今天")
 
             HStack(spacing: 2) {
-                navButton("chevron.left", label: pickerYear == nil ? "上个月" : "上一年", delta: -1)
-                navButton("chevron.right", label: pickerYear == nil ? "下个月" : "下一年", delta: 1)
+                navButton("chevron.left", label: pickerYear == nil ? "上个月" : "上一年", delta: -1, revealMonth: revealMonth)
+                navButton("chevron.right", label: pickerYear == nil ? "下个月" : "下一年", delta: 1, revealMonth: revealMonth)
             }
             .foregroundStyle(palette.secondary)
         }
     }
 
-    private func navButton(_ symbol: String, label: String, delta: Int) -> some View {
+    private func navButton(_ symbol: String, label: String, delta: Int, revealMonth: @escaping () -> Void) -> some View {
         Button {
             if let year = pickerYear {
                 pickerYear = year + delta
             } else {
                 showMonth(displayed.shifted(by: delta))
             }
+            revealMonth()
         } label: {
             Image(systemName: symbol)
                 .font(.caption.weight(.semibold))
@@ -273,8 +276,7 @@ struct CalendarPopover: View {
                     gridFocused = true
                 } label: {
                     Text("\(month)月")
-                        .font(.system(.callout, design: .rounded).weight(selected ? .semibold : .regular))
-                        .monospacedDigit()
+                        .font(PanelTypography.number(13, weight: selected ? .semibold : .regular))
                         .foregroundStyle(selected || target == current ? palette.accent : palette.primary)
                         .frame(maxWidth: .infinity, minHeight: 36)
                         .background(selected ? palette.monthSelection : .clear, in: RoundedRectangle(cornerRadius: 7))
@@ -292,7 +294,7 @@ struct CalendarPopover: View {
             LazyVGrid(columns: Self.dayColumns) {
                 ForEach(CalendarModel.weekdaySymbols(weekStart: weekStart), id: \.self) { symbol in
                     Text(symbol)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(PanelTypography.caption.weight(.medium))
                         .foregroundStyle(palette.secondary)
                         .frame(maxWidth: .infinity, minHeight: Self.weekdayHeight)
                 }
@@ -338,8 +340,7 @@ struct CalendarPopover: View {
             HStack(spacing: 6) {
                 HStack(spacing: 6) {
                     Text("\(fields.month ?? 0)月\(fields.day ?? 0)日 · \(CalendarModel.weekdayName(date))")
-                        .font(.callout.weight(.semibold))
-                        .monospacedDigit()
+                        .font(PanelTypography.section.monospacedDigit())
                     if date == today {
                         Text("今天")
                             .font(.caption2.weight(.semibold))
@@ -351,21 +352,6 @@ struct CalendarPopover: View {
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
-
-                Spacer(minLength: 4)
-
-                Button(action: openCalendarApp) {
-                    HStack(spacing: 4) {
-                        Text("打开系统日历")
-                        Image(systemName: "arrow.up.right")
-                            .font(.caption2.weight(.semibold))
-                            .accessibilityHidden(true)
-                    }
-                    .font(.caption)
-                    .foregroundStyle(palette.secondary)
-                }
-                .buttonStyle(.hoverablePlain)
-                .help("打开 macOS 日历")
             }
 
             if lunar != nil || holiday != nil {
@@ -430,28 +416,19 @@ struct CalendarPopover: View {
     }
 
     private func eventList(_ rows: [CalendarAgenda.Row], day: Date, palette: CalendarPalette) -> some View {
-        let visible = min(rows.count, 4)
-        let overflowCount = rows.count - visible
-        let scrollable = overflowCount > 0
+        let previewCount = 3
         return VStack(alignment: .leading, spacing: 3) {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(rows) { row in
-                        CalendarEventRow(event: row.event, day: day, highlight: row.highlight, palette: palette)
-                    }
-                }
+            if rows.count > previewCount {
+                PanelDisclosureButton(
+                    title: "查看全部 \(rows.count) 项日程",
+                    expandedTitle: "收起其他日程",
+                    isExpanded: $showsAllEvents,
+                )
             }
-            // Leave room for the native overlay scroller without moving it inward.
-            .contentMargins(.trailing, scrollable ? 18 : 0, for: .scrollContent)
-            .scrollBounceBehavior(.basedOnSize)
-            .scrollDisabled(!scrollable)
-            .scrollIndicators(scrollable ? .automatic : .hidden)
-            .frame(height: CGFloat(visible) * CalendarEventRow.height)
-            .id(day)
-            if scrollable {
-                Text("还有 \(overflowCount) 项 · 滚动查看")
-                    .font(.caption2)
-                    .foregroundStyle(palette.secondary)
+            LazyVStack(spacing: 0) {
+                ForEach(rows.prefix(showsAllEvents ? rows.count : previewCount)) { row in
+                    CalendarEventRow(event: row.event, day: day, highlight: row.highlight, palette: palette)
+                }
             }
         }
     }
@@ -535,37 +512,27 @@ struct CalendarPopover: View {
         return "\(fields.month ?? 0).\(fields.day ?? 0)"
     }
 
-    private func footer(_ palette: CalendarPalette) -> some View {
+    private func holidayCard(_ palette: CalendarPalette) -> some View {
         let holiday = Holidays.nextHoliday(from: today)
         let workdays = Holidays.upcomingWorkdays(from: today, for: holiday)
-        return VStack(alignment: .trailing, spacing: 5) {
-            VStack(alignment: .leading, spacing: 5) {
-                if let holiday {
-                    holidaySummary(holiday, palette: palette)
-                } else if workdays.isEmpty {
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        summaryIcon("calendar", color: palette.secondary)
-                        Text("暂无已知的假期安排")
-                            .font(.caption)
-                            .foregroundStyle(palette.secondary)
-                    }
-                }
-                if !workdays.isEmpty {
-                    workdaySummary(workdays, holiday: holiday, palette: palette)
-                }
+        return PanelCard {
+            if let holiday {
+                holidaySummary(holiday, palette: palette)
+            } else if workdays.isEmpty {
+                Label("暂无已知的假期安排", systemImage: "calendar")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .monospacedDigit()
-            .cardStyle()
-
-            SettingsGearMenu()
-                .padding(.trailing, 2)
+            if !workdays.isEmpty {
+                workdaySummary(workdays, holiday: holiday, palette: palette)
+            }
         }
+        .monospacedDigit()
     }
 }
 
 private struct CalendarEventRow: View {
-    static let height: CGFloat = 24
+    static let height: CGFloat = 27
 
     let event: CalendarEvent
     let day: Date
@@ -609,7 +576,7 @@ private struct CalendarEventRow: View {
                 .monospacedDigit()
                 .foregroundStyle(palette.secondary)
                 .lineLimit(1)
-                .frame(width: 76, alignment: .leading)
+                .frame(width: 82, alignment: .leading)
             Text(title)
                 .fontWeight(.medium)
                 .lineLimit(1)

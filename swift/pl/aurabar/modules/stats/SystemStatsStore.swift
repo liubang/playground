@@ -10,7 +10,7 @@ import Foundation
 /// off the main actor.
 @MainActor
 final class SystemStatsStore: ObservableObject {
-    enum Metric: Hashable {
+    enum Metric: CaseIterable, Hashable {
         case cpu, memory, network
     }
 
@@ -18,6 +18,7 @@ final class SystemStatsStore: ObservableObject {
         var cpu: () -> [SystemSampler.CPUTicks]? = SystemSampler.cpuTicks
         var memory: () -> SystemSampler.MemoryBreakdown? = SystemSampler.memory
         var network: () -> TransferCounters? = SystemSampler.networkBytes
+        var memoryPressure: () -> SystemSampler.MemoryPressure? = SystemSampler.memoryPressure
     }
 
     // MARK: - CPU
@@ -50,19 +51,30 @@ final class SystemStatsStore: ObservableObject {
 
     private let readers: Readers
     private var visibleItems: Set<Metric> = []
-    private var openPopovers: Set<Metric> = []
+    private var overviewOpen = false
+    private var detail: Metric?
     private var processSampleTask: Task<Void, Never>?
 
     private var activeMetrics: Set<Metric> {
-        visibleItems.union(openPopovers)
+        if overviewOpen {
+            return Set(Metric.allCases)
+        }
+        if let detail {
+            return visibleItems.union([detail])
+        }
+        return visibleItems
     }
 
     private var needsProcessSampling: Bool {
-        openPopovers.contains(.cpu) || openPopovers.contains(.memory)
+        detail == .cpu || detail == .memory
+    }
+
+    private var needsMemoryPressure: Bool {
+        overviewOpen || detail == .memory
     }
 
     private var networkPopoverOpen: Bool {
-        openPopovers.contains(.network)
+        detail == .network
     }
 
     private let networkProcessMonitor = NetworkProcessMonitor()
@@ -94,42 +106,35 @@ final class SystemStatsStore: ObservableObject {
         publicIPTask?.cancel()
     }
 
-    func statusItemVisibilityChanged(_ visible: Bool, for metric: Metric) {
-        guard visibleItems.contains(metric) != visible else { return }
-        let previous = activeMetrics
-        if visible {
-            visibleItems.insert(metric)
-        } else {
-            visibleItems.remove(metric)
-        }
-        updateSampling(previous: previous)
-    }
-
-    func popoverVisibilityChanged(_ open: Bool, for metric: Metric) {
-        guard openPopovers.contains(metric) != open else { return }
+    /// Apply both consumers together so moving a visible reading into a
+    /// group or opening its detail page does not restart its baseline.
+    func setDemand(menuBar: Set<Metric>, overviewOpen: Bool = false, detail: Metric? = nil) {
+        guard visibleItems != menuBar || self.overviewOpen != overviewOpen || self.detail != detail else { return }
         let previous = activeMetrics
         let hadProcessPopover = needsProcessSampling
-        if open {
-            openPopovers.insert(metric)
-        } else {
-            openPopovers.remove(metric)
-        }
+        let hadNetworkPopover = networkPopoverOpen
+        let hadMemoryPressure = needsMemoryPressure
+        visibleItems = menuBar
+        self.overviewOpen = overviewOpen
+        self.detail = detail
         updateSampling(previous: previous)
 
-        if metric == .memory {
-            if open, sampler.isActive {
+        if hadMemoryPressure != needsMemoryPressure {
+            if needsMemoryPressure, sampler.isActive {
                 sampleMemoryPressure()
             } else if memoryPressure != .sampling {
                 memoryPressure = .sampling
             }
         }
-        if !hadProcessPopover, needsProcessSampling, sampler.isActive {
-            startProcessSampling()
-        } else if hadProcessPopover, !needsProcessSampling {
-            stopProcessSampling()
+        if hadProcessPopover != needsProcessSampling {
+            if needsProcessSampling, sampler.isActive {
+                startProcessSampling()
+            } else {
+                stopProcessSampling()
+            }
         }
-        if metric == .network {
-            if open, sampler.isActive {
+        if hadNetworkPopover != networkPopoverOpen {
+            if networkPopoverOpen, sampler.isActive {
                 startNetworkDetails()
             } else {
                 stopNetworkDetails()
@@ -156,7 +161,7 @@ final class SystemStatsStore: ObservableObject {
         publicIPRoute = nil
         lastPublicIPLookup = nil
         sampler.systemDidWake()
-        if openPopovers.contains(.memory) {
+        if needsMemoryPressure {
             sampleMemoryPressure()
         }
         if needsProcessSampling {
@@ -186,8 +191,7 @@ final class SystemStatsStore: ObservableObject {
             memory.invalidate(.collecting, at: now, keepFor: StatsTrend.keepLastRate)
         }
 
-        sampler.statusItemVisibilityChanged(!visibleItems.isEmpty)
-        sampler.popoverVisibilityChanged(!openPopovers.isEmpty)
+        sampler.statusItemVisibilityChanged(!current.isEmpty)
         // onStart already primes all metrics on the first consumer; adding a
         // consumer while running must only prime the newly needed ones.
         if !previous.isEmpty, sampler.isActive {
@@ -234,7 +238,7 @@ final class SystemStatsStore: ObservableObject {
     }
 
     private func sampleMemoryPressure() {
-        let reading = SystemSampler.memoryPressure().map(MemoryPressureReading.level) ?? .unavailable
+        let reading = readers.memoryPressure().map(MemoryPressureReading.level) ?? .unavailable
         if memoryPressure != reading {
             memoryPressure = reading
         }
@@ -242,7 +246,7 @@ final class SystemStatsStore: ObservableObject {
 
     private func tick() {
         sample(activeMetrics)
-        if openPopovers.contains(.memory) {
+        if needsMemoryPressure {
             sampleMemoryPressure()
         }
         if networkPopoverOpen, (lastInterfaceRefresh?.duration(to: .now) ?? .seconds(10)) >= .seconds(10) {
@@ -787,7 +791,7 @@ enum Formatters {
         if value == 0 {
             return ("0", expanded ? "B" : "")
         }
-        let units = ["B", "K", "M", "G", "T"]
+        let units = ["B", "K", "M", "G", "T", "P", "E"]
         var v = Double(value)
         var i = 0
         while v >= base, i < units.count - 1 {

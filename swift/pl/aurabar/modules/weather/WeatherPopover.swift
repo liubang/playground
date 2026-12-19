@@ -49,53 +49,33 @@ struct WeatherPopover: View {
     @ObservedObject var store: WeatherStore
     @State private var showsDetails = false
 
-    @AppStorage("themePreference") private var themePreference = ThemePreference.system.rawValue
-    @AppStorage(ThemeKind.key) private var themeKind = ThemeKind.everforest.rawValue
-    // Feeds the theme accent override; subscribing re-renders on change.
-    @AppStorage(AccentColor.key) private var accentHex = ""
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var theme: Theme {
-        (ThemePreference(rawValue: themePreference) ?? .system).theme(
-            for: colorScheme,
-            kind: ThemeKind(rawValue: themeKind) ?? .everforest,
-            accentOverride: Color(hexString: accentHex),
-        )
-    }
-
-    private var pinnedColorScheme: ColorScheme? {
-        (ThemePreference(rawValue: themePreference) ?? .system).pinnedColorScheme
-    }
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        PopoverPanel {
+            PanelHeader(
+                title: MenuBarModule.weather.title, subtitle: "实时天气与预报",
+                symbol: MenuBarModule.weather.symbol, color: MenuBarModule.weather.panelColor(in: theme),
+            )
+        } content: {
             if let snapshot = store.snapshot {
                 TimelineView(.everyMinute) { context in
-                    VStack(alignment: .leading, spacing: 12) {
-                        currentCard(snapshot, now: context.date)
+                    VStack(alignment: .leading, spacing: PanelMetrics.sectionGap) {
                         if let error = store.lastError {
-                            staleForecastNotice(error)
+                            PanelCard { staleForecastNotice(error) }
                         }
+                        currentCard(snapshot, now: context.date)
                         hourlySection(snapshot, now: context.date)
-                        Rectangle()
-                            .fill(theme.cardBorder)
-                            .frame(height: 1)
-                            .padding(.horizontal, 10)
                         dailySection(snapshot, now: context.date)
                     }
                 }
             } else {
-                placeholder
+                PanelCard { placeholder }
             }
+        } footer: {
             footer
         }
-        .padding(12)
-        .frame(width: 316)
-        .foregroundStyle(theme.textPrimary)
-        .background(theme.background)
-        .environment(\.theme, theme)
-        .preferredColorScheme(pinnedColorScheme)
-        .animation(.easeInOut(duration: 0.25), value: store.snapshot != nil)
     }
 
     // MARK: - Current conditions
@@ -103,48 +83,34 @@ struct WeatherPopover: View {
     private func currentCard(_ snapshot: WeatherSnapshot, now: Date) -> some View {
         let current = snapshot.current
         let today = snapshot.dayForecast(on: now)
-        return VStack(alignment: .leading, spacing: 8) {
+        return PanelCard {
             HStack(spacing: 4) {
                 locationMenu(snapshot)
                 Spacer(minLength: 8)
-                Button {
-                    showsDetails.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("详情")
-                            .font(.caption)
-                        Image(systemName: showsDetails ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                    }
-                    .frame(minHeight: 18)
-                }
-                .buttonStyle(.hoverablePlain)
-                .help(showsDetails ? "收起天气详情" : "展开天气详情")
-                .accessibilityLabel(showsDetails ? "收起天气详情" : "展开天气详情")
+                PanelDisclosureButton(title: "天气详情", expandedTitle: "收起详情", isExpanded: $showsDetails)
             }
 
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(snapshot.displayTemperature)
-                        .font(.system(size: 48, weight: .medium, design: .rounded))
-                        .contentTransition(.numericText())
+                        .font(PanelTypography.number(46))
+                        .contentTransition(reduceMotion ? .identity : .numericText())
                         .accessibilityLabel("当前气温 \(snapshot.displayTemperature)")
                     Text("体感 \(Int(current.apparentTemperature.rounded()))°")
-                        .font(.callout)
+                        .font(PanelTypography.caption)
+                        .foregroundStyle(theme.textSecondary)
                 }
                 Spacer(minLength: 4)
                 VStack(alignment: .trailing, spacing: 6) {
                     HStack(spacing: 7) {
                         Text(current.condition.label)
-                            .font(.callout.weight(.semibold))
-                        Image(systemName: current.condition.symbolName)
-                            .font(.system(size: 27))
-                            .foregroundStyle(current.condition.color(theme))
-                            .accessibilityHidden(true)
+                            .font(PanelTypography.label)
+                        PanelSymbolBadge(symbol: current.condition.symbolName, color: current.condition.color(theme), size: 40)
                     }
                     if let today {
                         Text("高 \(Int(today.tempMax.rounded()))° · 低 \(Int(today.tempMin.rounded()))°")
-                            .font(.caption)
+                            .font(PanelTypography.caption)
+                            .foregroundStyle(theme.textSecondary)
                             .accessibilityLabel("今日最高 \(Int(today.tempMax.rounded()))°，最低 \(Int(today.tempMin.rounded()))°")
                     }
                 }
@@ -157,8 +123,6 @@ struct WeatherPopover: View {
                 conditionsToNote(snapshot)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cardStyle()
     }
 
     @ViewBuilder
@@ -182,9 +146,7 @@ struct WeatherPopover: View {
 
     private func weatherDetails(_ snapshot: WeatherSnapshot, today: DayForecast?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Rectangle()
-                .fill(theme.cardBorder)
-                .frame(height: 1)
+            PanelRule()
             HStack(spacing: 12) {
                 Label("湿度 \(Int(snapshot.current.humidity.rounded()))%", systemImage: "humidity")
                 Label("风速 \(Int(snapshot.current.windSpeedKmh.rounded())) km/h", systemImage: "wind")
@@ -210,7 +172,7 @@ struct WeatherPopover: View {
     private func airQualityLabel(_ airQuality: AirQuality) -> some View {
         HStack(spacing: 4) {
             Circle()
-                .fill(airQuality.color(theme))
+                .fill(theme.markInk(airQuality.color(theme)))
                 .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
             Text("AQI \(airQuality.aqi) · \(airQuality.category)")
@@ -249,7 +211,7 @@ struct WeatherPopover: View {
         } label: {
             HStack(spacing: 3) {
                 Text(snapshot.location.name)
-                    .font(.system(.headline, design: .rounded))
+                    .font(PanelTypography.section)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Image(systemName: "chevron.up.chevron.down")
@@ -266,10 +228,9 @@ struct WeatherPopover: View {
 
     private func hourlySection(_ snapshot: WeatherSnapshot, now: Date) -> some View {
         let hours = snapshot.hourly.filter { $0.date >= now }
-        return VStack(alignment: .leading, spacing: 7) {
+        return PanelCard {
             HStack {
-                Text("未来 24 小时")
-                    .font(.callout.weight(.semibold))
+                PanelSectionTitle("未来 24 小时")
                 Spacer()
                 if snapshot.timeZone.secondsFromGMT(for: now) != TimeZone.current.secondsFromGMT(for: now) {
                     Text("当地时间")
@@ -278,16 +239,7 @@ struct WeatherPopover: View {
                 }
             }
             if let hint = snapshot.precipitationHint(relativeTo: now) {
-                Label {
-                    Text(hint)
-                } icon: {
-                    Image(systemName: "drop.fill")
-                        .foregroundStyle(theme.accent)
-                }
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+                PanelBadge(title: hint, symbol: "drop.fill", color: theme.accent)
             }
             if hours.isEmpty {
                 Text("暂无小时预报")
@@ -297,12 +249,12 @@ struct WeatherPopover: View {
                 temperatureChart(hours, snapshot: snapshot)
             }
         }
-        .padding(.horizontal, 10)
     }
 
     private func temperatureChart(_ hours: [HourPoint], snapshot: WeatherSnapshot) -> some View {
         let high = hours.max { $0.temperature < $1.temperature }
         let low = hours.min { $0.temperature < $1.temperature }
+        let line = theme.chartInk(theme.accent, over: theme.accent)
         return Chart {
             ForEach(hours) { point in
                 AreaMark(
@@ -312,7 +264,7 @@ struct WeatherPopover: View {
                 .interpolationMethod(.catmullRom)
                 .foregroundStyle(
                     LinearGradient(
-                        colors: [theme.accent.opacity(0.30), theme.accent.opacity(0.02)],
+                        gradient: theme.chartFill(theme.accent),
                         startPoint: .top,
                         endPoint: .bottom,
                     ),
@@ -322,20 +274,23 @@ struct WeatherPopover: View {
                     y: .value("温度", point.temperature),
                 )
                 .interpolationMethod(.catmullRom)
-                .foregroundStyle(theme.accent)
-                .lineStyle(StrokeStyle(lineWidth: 1.6))
+                .foregroundStyle(LinearGradient(gradient: line.line, startPoint: .leading, endPoint: .trailing))
+                .alignsMarkStylesWithPlotArea()
+                .lineStyle(StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
             }
             if let high {
                 PointMark(
                     x: .value("时间", high.date),
                     y: .value("温度", high.temperature),
                 )
-                .foregroundStyle(theme.orange)
+                .foregroundStyle(theme.chartInk(theme.orange, over: theme.accent).mark)
                 .symbolSize(18)
                 .annotation(position: .top, spacing: 1) {
                     Text("\(Int(high.temperature.rounded()))°")
-                        .font(.caption2)
+                        .font(PanelTypography.chartLabel)
                         .foregroundStyle(theme.textPrimary)
+                        .padding(.horizontal, 3)
+                        .background(theme.insetSurface, in: Capsule())
                 }
             }
             if let low, low.temperature != high?.temperature {
@@ -343,12 +298,14 @@ struct WeatherPopover: View {
                     x: .value("时间", low.date),
                     y: .value("温度", low.temperature),
                 )
-                .foregroundStyle(theme.aqua)
+                .foregroundStyle(theme.chartInk(theme.aqua, over: theme.accent).mark)
                 .symbolSize(18)
                 .annotation(position: .bottom, spacing: 1) {
                     Text("\(Int(low.temperature.rounded()))°")
-                        .font(.caption2)
+                        .font(PanelTypography.chartLabel)
                         .foregroundStyle(theme.textPrimary)
+                        .padding(.horizontal, 3)
+                        .background(theme.insetSurface, in: Capsule())
                 }
             }
         }
@@ -358,13 +315,15 @@ struct WeatherPopover: View {
                 AxisValueLabel {
                     if let date = value.as(Date.self) {
                         Text(snapshot.hourLabel(for: date))
-                            .font(.caption2)
-                            .foregroundStyle(theme.textPrimary)
+                            .font(PanelTypography.chartLabel)
+                            .foregroundStyle(theme.textSecondary)
                     }
                 }
             }
         }
-        .frame(height: 78)
+        .frame(height: 84)
+        .padding(7)
+        .background(theme.insetSurface, in: RoundedRectangle(cornerRadius: PanelMetrics.insetRadius))
     }
 
     // MARK: - 7-day outlook
@@ -374,9 +333,8 @@ struct WeatherPopover: View {
         let days = snapshot.daily.filter { $0.date >= localDayStart }
         let weekMin = days.map(\.tempMin).min() ?? 0
         let weekMax = days.map(\.tempMax).max() ?? 1
-        return VStack(alignment: .leading, spacing: 7) {
-            Text("未来 7 天")
-                .font(.callout.weight(.semibold))
+        return PanelCard {
+            PanelSectionTitle("未来 7 天")
             if days.isEmpty {
                 Text("暂无每日预报")
                     .font(.caption)
@@ -385,16 +343,17 @@ struct WeatherPopover: View {
             ForEach(days) { day in
                 HStack(spacing: 8) {
                     Text(snapshot.dayLabel(for: day.date, relativeTo: now))
-                        .frame(width: 34, alignment: .leading)
+                        .font(PanelTypography.label)
+                        .frame(width: 38, alignment: .leading)
                     Image(systemName: day.condition.symbolName)
-                        .foregroundStyle(day.condition.color(theme))
+                        .foregroundStyle(theme.markInk(day.condition.color(theme)))
                         .frame(width: 18)
                         .accessibilityLabel(day.condition.label)
                     HStack(spacing: 2) {
                         if let probability = day.precipProbability, (30 ... 100).contains(probability) {
                             Image(systemName: "drop.fill")
                                 .font(.system(size: 7))
-                                .foregroundStyle(theme.accent)
+                                .foregroundStyle(theme.markInk(theme.accent))
                                 .accessibilityHidden(true)
                             Text("\(probability)%")
                                 .accessibilityLabel("降水概率 \(probability)%")
@@ -403,18 +362,21 @@ struct WeatherPopover: View {
                     .font(.caption2)
                     .frame(width: 36, alignment: .leading)
                     Text("\(Int(day.tempMin.rounded()))°")
+                        .font(PanelTypography.rowValue)
+                        .foregroundStyle(theme.textSecondary)
                         .frame(width: 35, alignment: .trailing)
                         .accessibilityLabel("最低 \(Int(day.tempMin.rounded()))°")
                     rangeBar(day, weekMin: weekMin, weekMax: weekMax)
                     Text("\(Int(day.tempMax.rounded()))°")
+                        .font(PanelTypography.rowValue)
                         .frame(width: 35, alignment: .trailing)
                         .accessibilityLabel("最高 \(Int(day.tempMax.rounded()))°")
                 }
                 .font(.callout)
                 .monospacedDigit()
+                .frame(minHeight: 17)
             }
         }
-        .padding(.horizontal, 10)
     }
 
     /// iOS-Weather-style temperature range bar: the day's [min, max]
@@ -425,11 +387,11 @@ struct WeatherPopover: View {
         let length = max((day.tempMax - day.tempMin) / span, 0.06)
         return GeometryReader { geo in
             ZStack(alignment: .leading) {
-                Capsule().fill(theme.cardBorder)
+                Capsule().fill(theme.track)
                 Capsule()
                     .fill(
                         LinearGradient(
-                            colors: [theme.aqua, theme.orange],
+                            colors: [theme.gaugeInk(theme.aqua), theme.gaugeInk(theme.orange)],
                             startPoint: .leading,
                             endPoint: .trailing,
                         ),
@@ -449,10 +411,9 @@ struct WeatherPopover: View {
             Text("正在显示上次天气")
         } icon: {
             Image(systemName: "exclamationmark.triangle")
-                .foregroundStyle(theme.warning)
+                .foregroundStyle(theme.markInk(theme.warning))
         }
         .font(.caption)
-        .padding(.horizontal, 10)
         .help(error)
         .accessibilityHint(error)
     }
@@ -476,11 +437,11 @@ struct WeatherPopover: View {
     // MARK: - Footer
 
     private var footer: some View {
-        HStack(spacing: 10) {
+        PanelFooter {
             Text(store.snapshot.map { "更新于 \($0.clockTime(for: $0.fetchedAt))" } ?? "未更新")
                 .font(.caption)
                 .foregroundStyle(theme.textSecondary)
-                .contentTransition(.numericText())
+                .contentTransition(reduceMotion ? .identity : .numericText())
                 .help("更新时间按预报地当地时间显示")
             // WeatherKit's terms require visible attribution with a link
             // to the legal attribution page while its data is shown.
@@ -491,12 +452,10 @@ struct WeatherPopover: View {
                     .font(.caption2)
                     .foregroundStyle(theme.textSecondary)
             }
-            Spacer()
+            Spacer(minLength: 4)
             RefreshButton(isLoading: store.isLoading, justRefreshed: store.justRefreshed) {
                 Task { await store.refresh() }
             }
-            SettingsGearMenu()
         }
-        .padding(.horizontal, 2)
     }
 }

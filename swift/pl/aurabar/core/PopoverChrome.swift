@@ -65,34 +65,9 @@ enum LaunchAtLogin {
     }
 }
 
-// MARK: - Module visibility
-
-/// Status-item visibility keys shared by the StatusItemControllers and
-/// the settings window, plus the autosave names that persist each
-/// item's menu-bar position.
-enum ModuleVisibility {
-    static let calendarKey = "AuraBar.module.calendar"
-    static let weatherKey = "AuraBar.module.weather"
-    static let cpuKey = "AuraBar.module.cpu"
-    static let memoryKey = "AuraBar.module.memory"
-    static let networkKey = "AuraBar.module.network"
-    static let gpuKey = "AuraBar.module.gpu"
-    static let diskKey = "AuraBar.module.disk"
-    static let batteryKey = "AuraBar.module.battery"
-
-    static let weatherAutosave = "AuraBar.weather"
-    static let cpuAutosave = "AuraBar.cpu"
-    static let memoryAutosave = "AuraBar.memory"
-    static let networkAutosave = "AuraBar.network"
-    static let gpuAutosave = "AuraBar.gpu"
-    static let diskAutosave = "AuraBar.disk"
-    static let batteryAutosave = "AuraBar.battery"
-}
-
 // MARK: - Themed settings field
 
-/// Theme-aware text field: plain style with explicitly drawn Everforest
-/// background/border, text, caret and placeholder colors.
+/// Theme-aware text field with an explicit surface, border, caret and placeholder.
 struct SettingsField: View {
     let prompt: String
     @Binding var text: String
@@ -101,7 +76,7 @@ struct SettingsField: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
-        TextField(text: $text, prompt: Text(prompt).foregroundStyle(theme.textSecondary.opacity(0.65))) {
+        TextField(text: $text, prompt: Text(prompt).foregroundStyle(theme.textSecondary)) {
             EmptyView()
         }
         .labelsHidden()
@@ -130,6 +105,7 @@ struct RefreshButton: View {
     let action: () -> Void
 
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hover = false
 
     var body: some View {
@@ -141,7 +117,7 @@ struct RefreshButton: View {
                         .transition(.opacity)
                 } else if justRefreshed {
                     Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(theme.ok)
+                        .foregroundStyle(theme.markInk(theme.ok))
                         .transition(.scale.combined(with: .opacity))
                 } else {
                     Image(systemName: "arrow.clockwise")
@@ -156,9 +132,10 @@ struct RefreshButton: View {
         .buttonStyle(.plain)
         .disabled(isLoading)
         .onHover { hover = $0 }
-        .animation(.easeOut(duration: 0.15), value: hover)
-        .animation(.easeInOut(duration: 0.2), value: isLoading)
-        .animation(.easeInOut(duration: 0.2), value: justRefreshed)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hover)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isLoading)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: justRefreshed)
+        .accessibilityLabel("刷新")
         .help("刷新")
     }
 }
@@ -174,6 +151,7 @@ struct SettingsGearMenu: View {
     var body: some View {
         Menu {
             Button("设置…") {
+                NotificationCenter.default.post(name: .statusItemPopoverCloseRequest, object: nil)
                 SettingsWindowController.shared.show()
             }
             Divider()
@@ -185,6 +163,7 @@ struct SettingsGearMenu: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
+        .accessibilityLabel("设置")
         .help("设置")
     }
 }
@@ -193,24 +172,15 @@ struct SettingsGearMenu: View {
 
 /// SwiftUI's .plain button style gives no hover feedback, but native
 /// macOS popovers (Control Center, the calendar) highlight clickable
-/// rows under the cursor. This style closes that gap with a subtle
-/// themed wash — use it on text/icon buttons that don't draw their own
-/// background.
+/// rows under the cursor. Give text and icon buttons a subtle outline
+/// without changing the contrast of their contents.
 struct HoverablePlainButtonStyle: ButtonStyle {
-    @Environment(\.theme) private var theme
-    @State private var hover = false
-
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .background {
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(theme.textPrimary.opacity(hover ? 0.08 : 0))
-            }
-            .contentShape(Rectangle())
-            .animation(.easeOut(duration: 0.12), value: hover)
-            .onHover { hover = $0 }
+        PanelControlState(pressed: configuration.isPressed) {
+            configuration.label
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+        }
     }
 }
 
@@ -220,26 +190,465 @@ extension ButtonStyle where Self == HoverablePlainButtonStyle {
     }
 }
 
-// MARK: - Card style
+// MARK: - Shared panel and surfaces
 
-/// The standard popover card: Everforest card background, 10pt corners,
-/// 1pt border.
-private struct CardStyle: ViewModifier {
+enum PanelSurface: String, CaseIterable {
+    case material, solid
+
+    static let key = "AuraBar.appearance.panelSurface"
+
+    var title: String {
+        self == .material ? "磨砂半透明" : "不透明"
+    }
+
+    func effective(reduceTransparency: Bool) -> Self {
+        reduceTransparency ? .solid : self
+    }
+
+    func tintOpacity(isDark: Bool) -> Double {
+        // NSPopover already tones the backdrop. This wash only carries
+        // the theme's hue; it must not replace the native material.
+        self == .solid ? 1 : (isDark ? 0.36 : 0.26)
+    }
+
+    var cardOpacity: Double {
+        self == .solid ? 1 : 0.58
+    }
+}
+
+enum PanelMetrics {
+    static let width: CGFloat = 368
+    static let inset: CGFloat = 16
+    static let sectionGap: CGFloat = 13
+    static let gridGap: CGFloat = 8
+    static let cardInset: CGFloat = 12
+    static let cardRadius: CGFloat = 14
+    static let insetRadius: CGFloat = 8
+    static let maximumHeight: CGFloat = 640
+
+    static func heightBudget(anchorBottom: CGFloat, visibleBottom: CGFloat) -> CGFloat {
+        min(maximumHeight, max(0, anchorBottom - visibleBottom - 20))
+    }
+}
+
+enum PanelTypography {
+    static let title = Font.system(.title2, design: .rounded).weight(.semibold)
+    static let section = Font.subheadline.weight(.semibold)
+    static let label = Font.callout.weight(.medium)
+    static let caption = Font.caption
+    static let badge = Font.caption.weight(.semibold)
+    static let chartLabel = Font.caption2.monospacedDigit()
+    static let rowValue = Font.system(.callout, design: .rounded).weight(.semibold).monospacedDigit()
+
+    static func number(_ size: CGFloat, weight: Font.Weight = .semibold) -> Font {
+        .system(size: size, weight: weight, design: .rounded).monospacedDigit()
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var panelHeightBudget: CGFloat = PanelMetrics.maximumHeight
+    @Entry var panelSurface: PanelSurface = .material
+    @Entry var cardSurface: PanelSurface = .solid
+    @Entry var overviewRoute: OverviewRoute? = nil
+}
+
+/// A single native scroll surface between a fixed header and footer. Short
+/// content hugs its natural height without replacing the ScrollView on overflow.
+struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
+    let header: Header
+    let content: Content
+    let footer: Footer
+    let embedded: Bool
+
+    @Environment(\.panelHeightBudget) private var heightBudget
+    @Environment(\.panelSurface) private var surface
+    @State private var headerHeight: CGFloat = 0
+    @State private var contentHeight: CGFloat?
+    @State private var footerHeight: CGFloat = 0
+
+    private var availableHeight: CGFloat {
+        max(0, heightBudget - headerHeight - footerHeight)
+    }
+
+    init(
+        embedded: Bool = false,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder footer: () -> Footer,
+    ) {
+        self.embedded = embedded
+        self.header = header()
+        self.content = content()
+        self.footer = footer()
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, PanelMetrics.inset)
+                .padding(.top, PanelMetrics.inset)
+                .padding(.bottom, 12)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { headerHeight = $0 }
+
+            if embedded {
+                sections
+            } else {
+                ScrollView {
+                    sections.onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { contentHeight = $0 }
+                }
+                .scrollContentBackground(.hidden)
+                .frame(height: contentHeight.map { min($0, availableHeight) })
+                .frame(maxHeight: availableHeight)
+                .scrollBounceBehavior(.basedOnSize)
+            }
+
+            VStack(spacing: 0) {
+                PanelRule()
+                footer
+                    .frame(minHeight: 32)
+                    .padding(.vertical, 3)
+            }
+            .padding(.horizontal, PanelMetrics.inset)
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { footerHeight = $0 }
+        }
+        .frame(width: PanelMetrics.width)
+        .background { PanelBackdrop(embedded: embedded) }
+        .environment(\.cardSurface, surface)
+    }
+
+    private var sections: some View {
+        VStack(alignment: .leading, spacing: PanelMetrics.sectionGap) { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, PanelMetrics.inset)
+            .padding(.bottom, 10)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct PanelBackdrop: View {
+    let embedded: Bool
+    @Environment(\.theme) private var theme
+    @Environment(\.panelSurface) private var surface
+
+    var body: some View {
+        ZStack {
+            // Only the settings sample needs an in-window material. Live
+            // popovers reveal AppKit's own behind-window blur and chrome.
+            if embedded, surface == .material {
+                Rectangle().fill(.thinMaterial)
+            }
+            LinearGradient(colors: [theme.panelHighlight, theme.background], startPoint: .topLeading, endPoint: .bottomTrailing)
+                .opacity(surface.tintOpacity(isDark: theme.isDark))
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+struct PanelHeader: View {
+    let title: String
+    let subtitle: String
+    let symbol: String
+    var color: Color?
+
+    @Environment(\.theme) private var theme
+    @Environment(\.overviewRoute) private var route
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let route {
+                Button {
+                    route.showSummary()
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.markInk(theme.accent))
+                        .frame(width: 16, height: 28)
+                }
+                .buttonStyle(.hoverablePlain)
+                .accessibilityLabel("返回系统概览")
+                .help("返回系统概览")
+            }
+            PanelSymbolBadge(symbol: symbol, color: color ?? theme.accent, size: 36)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(PanelTypography.title)
+                    .accessibilityAddTraits(.isHeader)
+                Text(subtitle)
+                    .font(PanelTypography.caption)
+                    .foregroundStyle(theme.textSecondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+extension MenuBarModule {
+    func panelColor(in theme: Theme) -> Color {
+        switch self {
+        case .gpu: theme.aqua
+        case .memory: theme.orange
+        case .disk, .battery: theme.ok
+        case .weather: theme.warning
+        default: theme.accent
+        }
+    }
+}
+
+struct PanelSymbolBadge: View {
+    let symbol: String
+    let color: Color
+    var size: CGFloat = 24
+
     @Environment(\.theme) private var theme
 
+    var body: some View {
+        let fill = theme.badgeFill(color)
+        let ink = theme.markInk(color, on: fill)
+        let shape = RoundedRectangle(cornerRadius: size * 0.27)
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.46, weight: .semibold))
+            .foregroundStyle(ink)
+            .frame(width: size, height: size)
+            .background(fill, in: shape)
+            .overlay { shape.strokeBorder(ink.opacity(0.22), lineWidth: 1).allowsHitTesting(false) }
+            .accessibilityHidden(true)
+    }
+}
+
+struct PanelBadge: View {
+    let title: String
+    var symbol: String?
+    let color: Color
+
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let fill = theme.badgeFill(color)
+        HStack(spacing: 4) {
+            if let symbol {
+                Image(systemName: symbol).accessibilityHidden(true)
+            }
+            Text(title)
+        }
+        .font(PanelTypography.badge)
+        .lineLimit(1)
+        .foregroundStyle(theme.textInk(color, on: fill))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(fill, in: Capsule())
+    }
+}
+
+struct PanelFooter<Leading: View>: View {
+    @ViewBuilder let leading: Leading
+
+    var body: some View {
+        HStack(spacing: 8) {
+            leading
+            Spacer(minLength: 4)
+            SettingsGearMenu()
+        }
+    }
+}
+
+struct PanelFooterLink: View {
+    let title: String
+    var symbol = "arrow.up.right"
+    let action: () -> Void
+
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text(title)
+                Image(systemName: symbol)
+                    .font(.system(size: 9, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .font(PanelTypography.caption.weight(.medium))
+            .foregroundStyle(theme.textSecondary)
+            .frame(minHeight: 22)
+        }
+        .buttonStyle(.hoverablePlain)
+    }
+}
+
+struct PanelRule: View {
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        Rectangle().fill(theme.rule).frame(height: 1)
+            .accessibilityHidden(true)
+    }
+}
+
+struct PanelSectionTitle: View {
+    let title: String
+
+    init(_ title: String) {
+        self.title = title
+    }
+
+    var body: some View {
+        Text(title)
+            .font(PanelTypography.section)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+struct PanelDisclosureButton: View {
+    let title: String
+    let expandedTitle: String
+    @Binding var isExpanded: Bool
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { isExpanded.toggle() }
+        } label: {
+            HStack(spacing: 5) {
+                Text(isExpanded ? expandedTitle : title)
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(theme.textSecondary)
+        }
+        .buttonStyle(.hoverablePlain)
+        .accessibilityValue(isExpanded ? "已展开" : "已折叠")
+    }
+}
+
+struct ThemedSegmented<Option: Hashable>: View {
+    let options: [Option]
+    let label: (Option) -> String
+    @Binding var selection: Option
+    var compact = false
+
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                Button {
+                    selection = option
+                } label: {
+                    Text(label(option))
+                        .font(compact ? .caption.weight(.medium) : .callout.weight(.medium))
+                        .foregroundStyle(selection == option ? theme.textInk(theme.accent, on: theme.cardBackground) : theme.textPrimary)
+                        .padding(.horizontal, compact ? 7 : 10)
+                        .padding(.vertical, compact ? 3 : 4)
+                        .frame(maxWidth: compact ? nil : .infinity)
+                        .background(selection == option ? theme.cardBackground : .clear, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay {
+                            if selection == option {
+                                RoundedRectangle(cornerRadius: 5)
+                                    .strokeBorder(theme.markInk(theme.accent, on: theme.cardBackground).opacity(0.55), lineWidth: 1)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selection == option ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(theme.background, in: RoundedRectangle(cornerRadius: 7))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7).strokeBorder(theme.rule, lineWidth: 1).allowsHitTesting(false)
+        }
+        .fixedSize(horizontal: compact, vertical: false)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: selection)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+struct PanelCard<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(PanelMetrics.cardInset)
+            .panelCardSurface()
+    }
+}
+
+private struct PanelControlState<Content: View>: View {
+    let pressed: Bool
+    var card = false
+    @ViewBuilder let content: Content
+
+    @Environment(\.theme) private var theme
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: card ? PanelMetrics.cardRadius : 6)
+        let highlight = enabled ? (pressed ? 0.82 : hovered ? 0.55 : 0) : 0
+        Group {
+            if card {
+                content.panelCardSurface()
+            } else {
+                content
+            }
+        }
+        // A wash over the whole card would reduce the contrast of its small labels.
+        .overlay {
+            if highlight > 0 {
+                shape.strokeBorder(theme.markInk(theme.accent).opacity(highlight), lineWidth: pressed ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(shape)
+        .onHover { hovered = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+    }
+}
+
+struct PanelCardButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        PanelControlState(pressed: configuration.isPressed, card: true) {
+            configuration.label
+        }
+    }
+}
+
+extension ButtonStyle where Self == PanelCardButtonStyle {
+    static var panelCard: PanelCardButtonStyle {
+        PanelCardButtonStyle()
+    }
+}
+
+private struct CardSurfaceModifier: ViewModifier {
+    @Environment(\.theme) private var theme
+    @Environment(\.cardSurface) private var surface
+
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: PanelMetrics.cardRadius)
         content
-            .padding(10)
-            .background(theme.cardBackground, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(theme.cardBorder, lineWidth: 1),
-            )
+            .background {
+                shape.fill(LinearGradient(colors: [theme.cardHighlight, theme.cardBackground], startPoint: .top, endPoint: .bottom))
+                    .opacity(surface.cardOpacity)
+            }
+            .overlay {
+                shape.strokeBorder(LinearGradient(colors: [theme.cardBorder, theme.rule], startPoint: .top, endPoint: .bottom), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
 extension View {
-    func cardStyle() -> some View {
-        modifier(CardStyle())
+    func panelCardSurface() -> some View {
+        modifier(CardSurfaceModifier())
     }
 }

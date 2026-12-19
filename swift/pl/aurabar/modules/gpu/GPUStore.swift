@@ -2,6 +2,7 @@ import Foundation
 
 struct GPUReadings {
     private(set) var devices: [GPUInfo] = []
+    private(set) var state: MetricState = .collecting
     private var histories: [UInt64: StatsHistory<Double>] = [:]
 
     var busiest: GPUInfo? {
@@ -14,17 +15,18 @@ struct GPUReadings {
         histories[id] ?? StatsHistory()
     }
 
-    mutating func sample(_ devices: [GPUInfo], at time: ContinuousClock.Instant) {
+    mutating func sample(_ devices: [GPUInfo], at time: ContinuousClock.Instant, resuming: Bool = false) {
         var next: [UInt64: StatsHistory<Double>] = [:]
         for device in devices {
             var history = history(for: device.id)
-            if let previous = history.latestTime, previous.duration(to: time) > StatsTrend.maximumGap {
-                history = StatsHistory()
+            if resuming {
+                history.markGap(at: time)
             }
             history.append(device.utilization, at: time)
             next[device.id] = history
         }
         self.devices = devices
+        state = devices.isEmpty ? .unavailable : .live
         histories = next
     }
 }
@@ -36,9 +38,10 @@ final class GPUStore: ObservableObject {
     @Published private(set) var topProcesses: ProcessRateReading = .sampling
 
     private var processSampleTask: Task<Void, Never>?
+    private var demand: PanelDemand = .none
     private lazy var sampler = SamplingController(
         interval: StatsTrend.sampleInterval,
-        onStart: { [weak self] in self?.restartSampling() },
+        onStart: { [weak self] in self?.sample(resuming: true) },
         onTick: { [weak self] in self?.sample() },
     )
 
@@ -50,26 +53,41 @@ final class GPUStore: ObservableObject {
         sampler.statusItemVisibilityChanged(visible)
     }
 
-    func popoverVisibilityChanged(_ open: Bool) {
-        guard sampler.popoverOpen != open else { return }
-        sampler.popoverVisibilityChanged(open)
-        if open {
+    func panelDemandChanged(_ next: PanelDemand) {
+        guard demand != next else { return }
+        demand = next
+        sampler.popoverVisibilityChanged(next.isVisible)
+        if next.needsDetails, sampler.isActive {
             startProcessSampling()
         } else {
-            processSampleTask?.cancel()
-            processSampleTask = nil
+            stopProcessSampling()
+        }
+    }
+
+    func systemWillSleep() {
+        sampler.systemWillSleep()
+        stopProcessSampling()
+    }
+
+    func systemDidWake() {
+        stopProcessSampling()
+        sampler.systemDidWake()
+        if demand.needsDetails {
+            startProcessSampling()
+        }
+    }
+
+    private func stopProcessSampling() {
+        processSampleTask?.cancel()
+        processSampleTask = nil
+        if topProcesses != .sampling {
             topProcesses = .sampling
         }
     }
 
-    private func restartSampling() {
-        readings = GPUReadings()
-        sample()
-    }
-
-    private func sample() {
+    private func sample(resuming: Bool = false) {
         let devices = GPUSampler.devices()
-        readings.sample(devices, at: .now)
+        readings.sample(devices, at: .now, resuming: resuming)
     }
 
     private func startProcessSampling() {
@@ -93,7 +111,7 @@ final class GPUStore: ObservableObject {
     }
 
     private func ingestProcesses(_ ranking: ProcessRateReading) {
-        guard !Task.isCancelled, sampler.popoverOpen, topProcesses != ranking else { return }
+        guard !Task.isCancelled, sampler.isActive, demand.needsDetails, topProcesses != ranking else { return }
         topProcesses = ranking
     }
 }

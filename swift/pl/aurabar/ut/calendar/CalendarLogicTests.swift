@@ -1,3 +1,4 @@
+import AppKit
 @testable import AuraBar
 import SwiftUI
 import XCTest
@@ -351,18 +352,220 @@ final class CalendarLogicTests: XCTestCase {
                 let inks = [palette.primary, palette.secondary, palette.annotation, palette.accent, palette.rest, palette.work]
                 for ink in inks {
                     let foreground = luminance(ink.resolve(in: environment))
-                    for color in [theme.background, palette.monthSelection, theme.cardBackground] {
+                    for color in theme.inkSurfaces + [palette.monthSelection] {
                         let background = luminance(color.resolve(in: environment))
                         XCTAssertGreaterThanOrEqual(contrast(foreground, background), 4.5)
                     }
                 }
                 let fill = luminance(palette.selectedFill.resolve(in: environment))
                 let ink = luminance(palette.selectedInk.resolve(in: environment))
-                let background = luminance(theme.background.resolve(in: environment))
                 XCTAssertGreaterThanOrEqual(contrast(ink, fill), 4.5)
-                XCTAssertGreaterThanOrEqual(contrast(fill, background), 3)
+                for surface in theme.inkSurfaces {
+                    XCTAssertGreaterThanOrEqual(contrast(fill, luminance(surface.resolve(in: environment))), 3)
+                }
             }
         }
+    }
+
+    func testPanelInkContrastOnSolidAndMaterialSurfaces() {
+        let environment = EnvironmentValues()
+        for kind in ThemeKind.allCases {
+            for preference in [ThemePreference.light, .dark] {
+                for custom in [nil as Color?, .white, .black, Color(hex: 0x808080)] {
+                    let theme = preference.theme(for: .light, kind: kind, accentOverride: custom)
+                    let semantic = [theme.accent, theme.rest, theme.warning, theme.orange, theme.ok, theme.aqua]
+                    let text = [theme.textPrimary, theme.textSecondary] + semantic.map { theme.textInk($0) }
+                    let marks = semantic.map { theme.markInk($0) }
+                    let drawnSurfaces = panelSurfaces(theme, in: environment)
+                    let message = "\(kind.label), \(preference.label), \(String(describing: custom))"
+                    for surface in drawnSurfaces {
+                        let background = luminance(surface)
+                        for ink in text {
+                            XCTAssertGreaterThanOrEqual(contrast(luminance(ink.resolve(in: environment)), background), 4.5, message)
+                        }
+                        for ink in marks {
+                            XCTAssertGreaterThanOrEqual(contrast(luminance(ink.resolve(in: environment)), background), 3, message)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testThemeSelectionKeepsPaletteColorsAndTheCustomAccentIntact() {
+        let custom = Color(hex: 0xB200FF)
+        for kind in ThemeKind.allCases {
+            let variants: [(ColorScheme, Theme)] = [(.light, kind.lightTheme ?? kind.darkTheme), (.dark, kind.darkTheme)]
+            for (scheme, base) in variants {
+                for accent in [nil, custom, .black, .white] as [Color?] {
+                    let theme = ThemePreference.system.theme(for: scheme, kind: kind, accentOverride: accent)
+                    XCTAssertEqual(theme.accent, accent ?? base.accent, kind.label)
+                    XCTAssertEqual(
+                        [theme.rest, theme.warning, theme.orange, theme.ok, theme.aqua],
+                        [base.rest, base.warning, base.orange, base.ok, base.aqua],
+                        kind.label,
+                    )
+                }
+            }
+        }
+    }
+
+    func testGraphicInkKeepsChromaticChannelsWhileRaisingContrast() {
+        let environment = EnvironmentValues()
+        let base = Color(hex: 0x008800)
+        let backdrop = Color(hex: 0x444444)
+        let contrast = PaletteContrast(against: [backdrop])
+        let mark = contrast.mark(base).resolve(in: environment)
+        XCTAssertGreaterThan(mark.linearGreen, base.resolve(in: environment).linearGreen)
+        XCTAssertEqual(mark.linearRed, 0, accuracy: 0.0001)
+        XCTAssertEqual(mark.linearBlue, 0, accuracy: 0.0001)
+        XCTAssertGreaterThanOrEqual(contrast.contrast(mark), 3)
+        XCTAssertGreaterThanOrEqual(contrast.contrast(contrast.text(base).resolve(in: environment)), 4.5)
+    }
+
+    func testReduceTransparencyOverridesThePanelAndCardFinish() {
+        XCTAssertEqual(PanelSurface.material.effective(reduceTransparency: false), .material)
+        XCTAssertEqual(PanelSurface.material.effective(reduceTransparency: true), .solid)
+        XCTAssertEqual(PanelSurface.solid.effective(reduceTransparency: false), .solid)
+        let solid = PanelSurface.solid.effective(reduceTransparency: true)
+        XCTAssertEqual(solid.tintOpacity(isDark: true), 1)
+        XCTAssertEqual(solid.tintOpacity(isDark: false), 1)
+        XCTAssertEqual(solid.cardOpacity, 1)
+        XCTAssertLessThan(PanelSurface.material.tintOpacity(isDark: true), 0.5)
+        XCTAssertLessThan(PanelSurface.material.tintOpacity(isDark: false), 0.5)
+        XCTAssertLessThan(PanelSurface.material.cardOpacity, 0.7)
+    }
+
+    func testLivePanelTintLeavesTheNativeBackdropUncoveredInMaterialMode() async throws {
+        try await MainActor.run {
+            @MainActor func panelAlpha(theme: Theme, surface: PanelSurface) throws -> CGFloat {
+                let panel = PopoverPanel {
+                    Color.clear.frame(height: 12)
+                } content: {
+                    Color.clear.frame(height: 40)
+                } footer: {
+                    Color.clear.frame(height: 12)
+                }
+                .environment(\.theme, theme)
+                .environment(\.panelSurface, surface)
+                .environment(\.panelHeightBudget, 160)
+                let renderer = ImageRenderer(content: panel)
+                renderer.proposedSize = ProposedViewSize(width: PanelMetrics.width, height: 160)
+                let image = try XCTUnwrap(renderer.cgImage)
+                let bitmap = NSBitmapImageRep(cgImage: image)
+                // Sample the top inset, away from any content or card fill.
+                return try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 4)).alphaComponent
+            }
+
+            for theme in [Theme.dark, .light, .auraDark, .auraLight] {
+                let material = try panelAlpha(theme: theme, surface: .material)
+                XCTAssertGreaterThan(material, 0.15)
+                XCTAssertLessThan(material, 0.5)
+                XCTAssertEqual(try panelAlpha(theme: theme, surface: .solid), 1, accuracy: 0.01)
+            }
+        }
+    }
+
+    func testPanelBadgesAndChartMarksRetainContrast() {
+        let environment = EnvironmentValues()
+        for kind in ThemeKind.allCases {
+            for preference in [ThemePreference.light, .dark] {
+                for custom in [nil as Color?, .white, .black, Color(hex: 0xB200FF)] {
+                    let theme = preference.theme(for: .light, kind: kind, accentOverride: custom)
+                    let description = "\(kind.label), \(preference.label), \(String(describing: custom))"
+                    let track = luminance(theme.track.resolve(in: environment))
+                    let well = theme.insetSurface.resolve(in: environment)
+                    let chartFill = theme.chartFill(theme.accent).stops[0].color.resolve(in: environment)
+                    let tintedWell = composite(chartFill, over: well, opacity: chartFill.opacity, linear: true)
+                    let encodedWell = composite(chartFill, over: well, opacity: chartFill.opacity, linear: false)
+                    for color in [theme.accent, theme.aqua, theme.warning, theme.orange, theme.ok, theme.rest, theme.textSecondary] {
+                        let fill = theme.badgeFill(color)
+                        let background = luminance(fill.resolve(in: environment))
+                        let text = theme.textInk(color, on: fill).resolve(in: environment)
+                        let icon = theme.markInk(color, on: fill).resolve(in: environment)
+                        XCTAssertGreaterThanOrEqual(contrast(luminance(text), background), 4.5, description)
+                        XCTAssertGreaterThanOrEqual(contrast(luminance(icon), background), 3, description)
+                        XCTAssertGreaterThanOrEqual(contrast(luminance(theme.gaugeInk(color).resolve(in: environment)), track), 3, description)
+                        let chartInk = theme.chartInk(color, over: theme.accent)
+                        for ink in chartInk.line.stops.map(\.color) + [chartInk.mark] {
+                            let foreground = luminance(ink.resolve(in: environment))
+                            for surface in [well, tintedWell, encodedWell] {
+                                XCTAssertGreaterThanOrEqual(contrast(foreground, luminance(surface)), 3, description)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testDefaultAppearanceUsesEverforestDarkHardInEitherSystemMode() {
+        let kind = ThemeKind.defaultKind
+        let preference = ThemePreference.defaultPreference
+        XCTAssertEqual(kind, .everforest)
+        XCTAssertEqual(preference.pinnedColorScheme(for: kind), .dark)
+        for systemScheme in [ColorScheme.light, .dark] {
+            let theme = preference.theme(for: systemScheme, kind: kind, accentOverride: nil)
+            XCTAssertEqual(theme.background, Color(hex: 0x1E2326))
+            XCTAssertEqual(theme.accent, Color(hex: 0x7FBBB3))
+        }
+    }
+
+    func testThemeAppearanceUsesTheSystemOrExplicitSettingForEachCandidate() {
+        let system = ThemePreference.system
+        XCTAssertEqual(system.theme(for: .light, kind: .aura, accentOverride: nil).background, Theme.auraLight.background)
+        XCTAssertEqual(system.theme(for: .dark, kind: .aura, accentOverride: nil).background, Theme.auraDark.background)
+        XCTAssertEqual(system.pinnedColorScheme(for: .nord), .dark)
+        XCTAssertNil(system.pinnedColorScheme(for: .everforest))
+        XCTAssertEqual(system.theme(for: .light, kind: .nord, accentOverride: nil).background, ThemeKind.nord.darkTheme.background)
+        XCTAssertEqual(system.theme(for: .light, kind: .everforest, accentOverride: nil).background, Theme.light.background)
+        XCTAssertEqual(system.theme(for: .dark, kind: .everforest, accentOverride: nil).background, Theme.dark.background)
+        XCTAssertEqual(ThemePreference.light.theme(for: .dark, kind: .everforest, accentOverride: nil).background, Theme.light.background)
+        XCTAssertEqual(ThemePreference.dark.theme(for: .light, kind: .everforest, accentOverride: nil).background, Theme.dark.background)
+    }
+
+    /// Independently composite the stops over light/dark material samples.
+    /// The system material tones wallpaper before the app's washes are drawn.
+    private func panelSurfaces(_ theme: Theme, in environment: EnvironmentValues) -> [Color.Resolved] {
+        let panelStops = [theme.background, theme.panelHighlight].map { $0.resolve(in: environment) }
+        let cardStops = [theme.cardBackground, theme.cardHighlight].map { $0.resolve(in: environment) }
+        let samples = theme.isDark ? [Color.black, Color(hex: 0x666666), Color(hex: 0x2B465E)]
+            : [Color(hex: 0xA6A6A6), .white, Color(hex: 0xB6DFC5)]
+        let backdrops = samples.map { $0.resolve(in: environment) }
+        var surfaces = panelStops + cardStops + [theme.insetSurface.resolve(in: environment)]
+        for profile in PanelSurface.allCases {
+            let panelOpacity = Float(profile.tintOpacity(isDark: theme.isDark))
+            let cardOpacity = Float(profile.cardOpacity)
+            for backdrop in backdrops {
+                for tint in panelStops {
+                    for linear in [false, true] {
+                        let panel = composite(tint, over: backdrop, opacity: panelOpacity, linear: linear)
+                        surfaces.append(panel)
+                        for stop in cardStops {
+                            for cardLinear in [false, true] {
+                                surfaces.append(composite(stop, over: panel, opacity: cardOpacity, linear: cardLinear))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return surfaces
+    }
+
+    private func composite(_ color: Color.Resolved, over background: Color.Resolved, opacity: Float, linear: Bool) -> Color.Resolved {
+        var result = background
+        let transmission = 1 - opacity
+        if linear {
+            result.linearRed = color.linearRed * opacity + background.linearRed * transmission
+            result.linearGreen = color.linearGreen * opacity + background.linearGreen * transmission
+            result.linearBlue = color.linearBlue * opacity + background.linearBlue * transmission
+        } else {
+            result.red = color.red * opacity + background.red * transmission
+            result.green = color.green * opacity + background.green * transmission
+            result.blue = color.blue * opacity + background.blue * transmission
+        }
+        return result
     }
 
     private func contrast(_ first: Float, _ second: Float) -> Float {
@@ -375,6 +578,35 @@ final class CalendarLogicTests: XCTestCase {
 
     private func event(_ identifier: String, start: Date, end: Date, allDay: Bool = false) -> CalendarEvent {
         CalendarEvent(identifier: identifier, title: identifier, calendarTitle: nil, color: nil, start: start, end: end, isAllDay: allDay)
+    }
+}
+
+final class SettingsWindowLayoutTests: XCTestCase {
+    private let minimum = CGSize(width: 600, height: 450)
+
+    func testWindowKeepsItsSizeOnASecondaryDisplay() {
+        let visible = CGRect(x: -1200, y: 40, width: 1160, height: 800)
+        let size = CGSize(width: 720, height: 500)
+        let frame = SettingsWindowController.fittedFrame(for: size, minimum: minimum, in: visible)
+        XCTAssertEqual(frame, CGRect(x: -980, y: 190, width: 720, height: 500))
+    }
+
+    func testWindowClampsOnlyTheDimensionThatDoesNotFit() {
+        let visible = CGRect(x: 48, y: 52, width: 710, height: 480)
+        let wide = SettingsWindowController.fittedFrame(for: CGSize(width: 864, height: 460), minimum: minimum, in: visible)
+        let tall = SettingsWindowController.fittedFrame(for: CGSize(width: 600, height: 650), minimum: minimum, in: visible)
+        XCTAssertEqual(wide, CGRect(x: 48, y: 62, width: 710, height: 460))
+        XCTAssertEqual(tall, CGRect(x: 103, y: 52, width: 600, height: 480))
+    }
+
+    func testWindowCanFitBelowThePreferredMinimumAndRecoverIt() {
+        let smallDisplay = CGRect(x: 0, y: 20, width: 500, height: 360)
+        let small = SettingsWindowController.fittedFrame(for: minimum, minimum: minimum, in: smallDisplay)
+        XCTAssertEqual(small, smallDisplay)
+
+        let largeDisplay = CGRect(x: 500, y: 20, width: 1000, height: 700)
+        let restored = SettingsWindowController.fittedFrame(for: small.size, minimum: minimum, in: largeDisplay)
+        XCTAssertEqual(restored, CGRect(x: 700, y: 145, width: 600, height: 450))
     }
 }
 

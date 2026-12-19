@@ -245,26 +245,89 @@ final class StatsSamplingTests: XCTestCase {
                     return nil
                 },
             ))
-            store.statusItemVisibilityChanged(false, for: .cpu)
+            store.setDemand(menuBar: [])
             store.systemDidWake()
             XCTAssertEqual([cpuReads, memoryReads, networkReads], [0, 0, 0])
 
-            store.statusItemVisibilityChanged(true, for: .cpu)
-            store.statusItemVisibilityChanged(true, for: .cpu)
+            store.setDemand(menuBar: [.cpu])
+            store.setDemand(menuBar: [.cpu])
             XCTAssertEqual([cpuReads, memoryReads, networkReads], [1, 0, 0])
-            store.statusItemVisibilityChanged(true, for: .network)
+            store.setDemand(menuBar: [.cpu, .network])
             XCTAssertEqual([cpuReads, memoryReads, networkReads], [1, 0, 1])
 
             store.systemWillSleep()
-            store.statusItemVisibilityChanged(false, for: .cpu)
-            store.statusItemVisibilityChanged(true, for: .memory)
+            store.setDemand(menuBar: [.memory, .network])
             XCTAssertEqual([cpuReads, memoryReads, networkReads], [1, 0, 1])
             store.systemDidWake()
             XCTAssertEqual([cpuReads, memoryReads, networkReads], [1, 1, 2])
-            store.statusItemVisibilityChanged(false, for: .memory)
-            store.statusItemVisibilityChanged(false, for: .network)
+            store.setDemand(menuBar: [])
             store.systemDidWake()
             XCTAssertEqual([cpuReads, memoryReads, networkReads], [1, 1, 2])
+        }
+    }
+
+    func testSummaryPrimesOnlyNewConsumersAndReleasesThemWhenClosed() async {
+        await MainActor.run {
+            var cpuReads = 0
+            var memoryReads = 0
+            var networkReads = 0
+            var pressureReads = 0
+            let store = SystemStatsStore(readers: .init(
+                cpu: { cpuReads += 1; return nil },
+                memory: { memoryReads += 1; return nil },
+                network: { networkReads += 1; return nil },
+                memoryPressure: { pressureReads += 1; return .normal },
+            ))
+            store.setDemand(menuBar: [.cpu])
+            XCTAssertEqual([cpuReads, memoryReads, networkReads, pressureReads], [1, 0, 0, 0])
+
+            store.setDemand(menuBar: [.cpu], overviewOpen: true)
+            XCTAssertEqual([cpuReads, memoryReads, networkReads, pressureReads], [1, 1, 1, 1])
+            XCTAssertEqual(store.memoryPressure, .level(.normal))
+            XCTAssertEqual(store.topCPU, .sampling)
+            XCTAssertEqual(store.topMemory, .sampling)
+            XCTAssertEqual(store.interfaces, .sampling)
+            XCTAssertNil(store.publicIP)
+
+            // Hand a running metric to the menu bar as the overview closes.
+            store.setDemand(menuBar: [.network])
+            XCTAssertEqual([cpuReads, memoryReads, networkReads, pressureReads], [1, 1, 1, 1])
+            XCTAssertEqual(store.memoryPressure, .sampling)
+            store.systemDidWake()
+            XCTAssertEqual([cpuReads, memoryReads, networkReads, pressureReads], [1, 1, 2, 1])
+            store.setDemand(menuBar: [])
+        }
+    }
+
+    func testOverviewOpeningResetsDetailAndRestoresSummaryDemand() async {
+        await MainActor.run {
+            var configuration = MenuBarLayout()
+            configuration.placements[.gpu] = .grouped
+            let layout = configuration.resolve(hasBattery: true)
+            let route = OverviewRoute()
+            var changes: [MenuBarModule?] = []
+            route.onChange = { [weak route] in changes.append(route?.detail) }
+
+            route.showSummary()
+            XCTAssertNil(route.detail)
+            XCTAssertEqual(layout.panelDemand(for: .gpu, openItem: .overview, overviewDetail: route.detail), .summary)
+            route.showDetail(.gpu)
+            XCTAssertEqual(route.detail, .gpu)
+            XCTAssertEqual(layout.panelDemand(for: .gpu, openItem: .overview, overviewDetail: route.detail), .detail)
+            XCTAssertEqual(layout.panelDemand(for: .disk, openItem: .overview, overviewDetail: route.detail), .none)
+            route.showDetail(.calendar)
+            XCTAssertEqual(route.detail, .gpu)
+
+            // The status item starts a new presentation at the summary, even
+            // when the previous one was closed with a detail still selected.
+            route.showSummary()
+            XCTAssertNil(route.detail)
+            XCTAssertEqual(layout.panelDemand(for: .gpu, openItem: .overview, overviewDetail: route.detail), .summary)
+            configuration.placements[.gpu] = .standalone
+            let standalone = configuration.resolve(hasBattery: true)
+            XCTAssertTrue(standalone.entries.contains(.gpu))
+            XCTAssertEqual(standalone.panelDemand(for: .gpu, openItem: .gpu, overviewDetail: route.detail), .detail)
+            XCTAssertEqual(changes, [.gpu, nil])
         }
     }
 
@@ -284,6 +347,22 @@ final class StatsSamplingTests: XCTestCase {
         XCTAssertTrue(capacity.begin(at: deadline + .seconds(32)))
         capacity.finish(volume, at: deadline + .seconds(33))
         XCTAssertEqual(capacity.snapshot.liveValue, volume)
+    }
+
+    func testReopeningCapacityReusesFreshResultWithoutRestartingItsRefreshInterval() {
+        let now = ContinuousClock.now
+        let volume = DiskSampler.VolumeInfo(name: "Boot", total: 100, available: 23)
+        var capacity = DiskCapacityReadings()
+        XCTAssertTrue(capacity.begin(at: now, reusingFreshReading: true))
+        capacity.finish(volume, at: now + .seconds(1))
+
+        let reopened = now + .seconds(30)
+        XCTAssertFalse(capacity.begin(at: reopened, reusingFreshReading: true))
+        XCTAssertEqual(capacity.nextRefreshDelay(at: reopened), 31)
+        XCTAssertEqual(capacity.snapshot.liveValue, volume)
+
+        XCTAssertTrue(capacity.begin(at: now + .seconds(61), reusingFreshReading: true))
+        XCTAssertNil(capacity.nextRefreshDelay(at: now + .seconds(61)))
     }
 
     func testCapacityReadFailureRetainsLastGoodValueOnlyForItsTTL() {
@@ -432,6 +511,37 @@ final class StatsGlyphTests: XCTestCase {
                 XCTAssertEqual(batteryInk[0], 0)
                 XCTAssertGreaterThan(batteryInk[1], batteryInk[0])
                 XCTAssertGreaterThan(batteryInk[2], batteryInk[1])
+            }
+        }
+    }
+
+    func testCompositeKeepsItsGlyphAndGroupedReadingsWhenSamplesChange() async throws {
+        try await MainActor.run {
+            var configuration = MenuBarLayout()
+            configuration.placements[.gpu] = .grouped
+            let layout = configuration.resolve(hasBattery: true)
+            let values: [MenuBarModule: MenuBarValue] = [
+                .cpu: .load(100, .live),
+                .gpu: .load(12, .live),
+                .memory: .memory(.init(used: 8 * 1024 * 1024 * 1024, total: 16 * 1024 * 1024 * 1024), .live),
+                .network: .transfer(.init(incoming: 0, outgoing: 1024 * 1024), .live),
+            ]
+            let waiting = StatsGlyphs.composite(layout: layout, values: [:])
+            let live = StatsGlyphs.composite(layout: layout, values: values)
+            XCTAssertTrue(live.image.isTemplate)
+            XCTAssertEqual(live.image.size, waiting.image.size)
+            let overview = StatsGlyphs.reading(for: .overview, value: nil, style: layout.style)
+            let chips = layout.grouped.map { StatsGlyphs.reading(for: $0, value: values[$0], style: layout.style, grouped: true) }
+            XCTAssertEqual(live.description, ([overview] + chips).map(\.description).joined(separator: " · "))
+
+            let bitmap = try rasterize(live.image, at: 2)
+            let rows = 0 ..< bitmap.pixelsHigh
+            XCTAssertGreaterThan(ink(in: bitmap, columns: 0 ..< Int(overview.image.size.width * 2), rows: rows), 0)
+            var x = overview.image.size.width + 7
+            for chip in chips {
+                let end = x + chip.image.size.width
+                XCTAssertGreaterThan(ink(in: bitmap, columns: Int(x * 2) ..< Int(end * 2), rows: rows), 0)
+                x = end + 5
             }
         }
     }
@@ -837,7 +947,7 @@ final class SystemSamplerTests: XCTestCase {
         XCTAssertNil(StatsTrend.nearestPoint(to: 0.1, in: []))
     }
 
-    func testGPUHistoryKeepsDevicesSeparateAndResetsAfterGaps() {
+    func testGPUHistoryKeepsDevicesSeparateAndDropsAbsentDevices() {
         let start = ContinuousClock.now
         let primary = GPUInfo(id: 1, name: "GPU", utilization: 0.8, memoryUsed: 4096)
         let secondary = GPUInfo(id: 2, name: "GPU", utilization: 0.2, memoryUsed: nil)
@@ -852,8 +962,23 @@ final class SystemSamplerTests: XCTestCase {
         readings.sample([], at: start + .seconds(4))
         XCTAssertNil(readings.busiest)
         XCTAssertTrue(readings.history(for: 2).trend(\.self).isEmpty)
-        readings.sample([primary], at: start + .seconds(6))
-        readings.sample([.init(id: 1, name: "GPU", utilization: 0.1)], at: start + .seconds(24))
+    }
+
+    func testGPUHistoryPreservesRecentPeaksAndBreaksAtSamplingInterruptions() {
+        let start = ContinuousClock.now
+        let peak = GPUInfo(id: 1, name: "GPU", utilization: 0.8)
+        let lower = GPUInfo(id: 1, name: "GPU", utilization: 0.1)
+        var readings = GPUReadings()
+        readings.sample([peak], at: start)
+        readings.sample([lower], at: start + .seconds(2), resuming: true)
+        readings.sample([lower], at: start + .seconds(12))
+
+        let history = readings.history(for: 1)
+        XCTAssertEqual(history.peak(\.self), 0.8)
+        XCTAssertEqual(history.trend(\.self).map(\.startsSegment), [false, true, true])
+        XCTAssertEqual(history.trend(\.self).last?.position, 1)
+
+        readings.sample([lower], at: start + StatsTrend.window + .seconds(13), resuming: true)
         XCTAssertEqual(readings.history(for: 1).trend(\.self), [.init(position: 1, value: 0.1)])
     }
 

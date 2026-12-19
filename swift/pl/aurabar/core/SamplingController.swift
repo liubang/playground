@@ -34,19 +34,19 @@ struct MetricSnapshot<Value: Equatable>: Equatable {
     }
 }
 
-/// A store whose background work follows module visibility. Every
-/// module store already exposes these two methods; the protocol lets
-/// AppDelegate wire both visibility streams generically.
-@MainActor
-protocol VisibilityDriven: AnyObject {
-    func statusItemVisibilityChanged(_ visible: Bool)
-    func popoverVisibilityChanged(_ open: Bool)
-}
+/// The overview requests basic readings but never starts detail-only work
+/// such as the process rankings, public IP lookup or battery health query.
+enum PanelDemand: Equatable {
+    case none, summary, detail
 
-extension BatteryStore: VisibilityDriven {}
-extension DiskStore: VisibilityDriven {}
-extension GPUStore: VisibilityDriven {}
-extension WeatherStore: VisibilityDriven {}
+    var isVisible: Bool {
+        self != .none
+    }
+
+    var needsDetails: Bool {
+        self == .detail
+    }
+}
 
 /// Shared "sample only while visible" driver for the module stores.
 ///
@@ -58,7 +58,8 @@ extension WeatherStore: VisibilityDriven {}
 /// - `onStart`: once per inactive→active transition, before the timer
 ///   is created — immediate sample, history backfill, stale-data
 ///   refetch, whatever the store needs on wake.
-/// - `onTick`: every `interval` while active.
+/// - `onTick`: every `interval` while active. `firstTickDelay` can align
+///   the first tick with an existing cached reading's refresh deadline.
 /// - `onVisibilityEvent`: every visibility *change* while active (even
 ///   when the timer keeps running) — a catch-up hook for stores whose
 ///   timer is only a fallback, e.g. the event-driven battery store.
@@ -69,6 +70,7 @@ final class SamplingController {
     private let onStart: () -> Void
     private let onTick: () -> Void
     private let onVisibilityEvent: () -> Void
+    private let firstTickDelay: () -> TimeInterval?
 
     private var timer: Timer?
     private var statusItemVisible = false
@@ -81,12 +83,14 @@ final class SamplingController {
         onStart: @escaping () -> Void = {},
         onTick: @escaping () -> Void,
         onVisibilityEvent: @escaping () -> Void = {},
+        firstTickDelay: @escaping () -> TimeInterval? = { nil },
     ) {
         self.interval = interval
         self.tolerance = tolerance
         self.onStart = onStart
         self.onTick = onTick
         self.onVisibilityEvent = onVisibilityEvent
+        self.firstTickDelay = firstTickDelay
     }
 
     var isActive: Bool {
@@ -144,6 +148,9 @@ final class SamplingController {
             MainActor.assumeIsolated { self?.onTick() }
         }
         t.tolerance = tolerance
+        if let delay = firstTickDelay() {
+            t.fireDate = Date(timeIntervalSinceNow: delay)
+        }
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }

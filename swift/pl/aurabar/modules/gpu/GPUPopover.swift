@@ -1,14 +1,11 @@
 import SwiftUI
 
-struct GPUPopover: View, StatsPopoverContent {
+struct GPUPopover: View {
     @ObservedObject var store: GPUStore
-    @AppStorage("themePreference") var themePreference = ThemePreference.system.rawValue
-    @AppStorage(ThemeKind.key) var themeKind = ThemeKind.everforest.rawValue
-    @AppStorage(AccentColor.key) var accentHex = ""
-    @Environment(\.colorScheme) var colorScheme
+    @Environment(\.theme) private var theme
 
     var body: some View {
-        PerformancePopover(title: "GPU", subtitle: "图形设备负载", symbol: "display") {
+        PerformancePopover(module: .gpu, subtitle: "图形设备负载") {
             if store.readings.devices.isEmpty {
                 deviceCard(nil)
             } else {
@@ -28,19 +25,16 @@ struct GPUPopover: View, StatsPopoverContent {
             ) {
                 Text("ms/s")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(theme.statsSecondary)
+                    .foregroundStyle(theme.textSecondary)
             }
         }
-        .environment(\.theme, theme)
-        .preferredColorScheme(pinnedColorScheme)
     }
 
     private func deviceCard(_ info: GPUInfo?) -> some View {
         let history = info.map { store.readings.history(for: $0.id) } ?? StatsHistory()
-        let emptyMessage = "暂时无法读取 GPU 使用率"
-        return PerformanceOverview {
-            Text(info?.name ?? "图形设备")
-                .font(.subheadline.weight(.semibold))
+        let emptyMessage = store.readings.state == .collecting ? "正在采样 GPU…" : "暂时无法读取 GPU 使用率"
+        return PanelCard {
+            PanelSectionTitle(info?.name ?? "图形设备")
                 .lineLimit(1)
                 .help(info?.name ?? emptyMessage)
             UtilizationHeadline(
@@ -48,10 +42,10 @@ struct GPUPopover: View, StatsPopoverContent {
                 accessibilityTitle: "\(info?.name ?? "GPU") 使用率",
                 usage: info?.utilization,
                 peak: history.peak(\.self),
-                state: info == nil ? .unavailable : .live,
+                state: info == nil ? store.readings.state : .live,
             )
             TimeSeriesChart(
-                series: [.init(label: "使用率", color: theme.accent, points: history.trend(\.self), fill: true)],
+                series: [.init(label: "使用率", color: MenuBarModule.gpu.panelColor(in: theme), points: history.trend(\.self), fill: true)],
                 maxY: 1,
                 scaleLabel: "100%",
                 accessibilityLabel: "最近 \(StatsTrend.windowMinutes) 分钟 \(info?.name ?? "GPU") 使用率趋势",
@@ -59,7 +53,7 @@ struct GPUPopover: View, StatsPopoverContent {
                 formatValue: { Formatters.percent($0 * 100) },
             )
             .help("显示此设备由驱动报告的 GPU 负载，约每 2 秒采样。")
-            Divider().overlay(theme.cardBorder.opacity(0.65))
+            PanelRule()
             memoryRow(info)
         }
     }
@@ -69,12 +63,11 @@ struct GPUPopover: View, StatsPopoverContent {
         return HStack {
             Label("GPU 已用内存", systemImage: "memorychip")
                 .font(.caption)
-                .foregroundStyle(theme.statsSecondary)
+                .foregroundStyle(theme.textSecondary)
             Spacer()
             Text(bytes.map { Formatters.bytes($0, expanded: true) } ?? (info == nil ? "暂无读数" : "驱动未报告"))
-                .font(.system(.callout, design: .rounded).weight(.semibold))
-                .monospacedDigit()
-                .foregroundStyle(bytes == nil ? theme.statsSecondary : theme.textPrimary)
+                .font(PanelTypography.rowValue)
+                .foregroundStyle(bytes == nil ? theme.textSecondary : theme.textPrimary)
         }
         .accessibilityElement(children: .combine)
         .help("驱动报告的已用内存，不是已分配总量。Apple 芯片使用统一内存，并不代表独立显存。")
