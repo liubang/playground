@@ -33,21 +33,22 @@ struct CPUPopover: View, StatsPopoverContent {
     @State private var showsCores = false
 
     var body: some View {
-        PerformancePopover(title: "CPU", symbol: "cpu") {
+        PerformancePopover(title: "CPU", subtitle: "处理器负载", symbol: "cpu") {
             PerformanceOverview {
                 UtilizationHeadline(
                     title: "整机使用率",
                     accessibilityTitle: "整机 CPU 使用率",
-                    usage: store.cpu.usage,
+                    usage: store.cpu.snapshot.value,
                     peak: store.cpu.peak,
-                    emptyMessage: "正在采样 CPU…",
+                    state: store.cpu.snapshot.state,
                 )
                 TimeSeriesChart(
-                    series: [.init(color: theme.accent, points: store.cpu.trend, fill: true)],
+                    series: [.init(label: "使用率", color: theme.accent, points: store.cpu.trend, fill: true)],
                     maxY: 1,
                     scaleLabel: "100%",
                     accessibilityLabel: "最近 \(StatsTrend.windowMinutes) 分钟 CPU 使用率趋势",
-                    emptyMessage: "正在采样 CPU…",
+                    emptyMessage: store.cpu.snapshot.state.title,
+                    formatValue: { Formatters.percent($0 * 100) },
                 )
                 .help("整机使用率约每 2 秒采样，纵轴固定为 0–100%。")
                 Divider().overlay(theme.cardBorder.opacity(0.65))
@@ -143,7 +144,7 @@ struct MemoryPopover: View, StatsPopoverContent {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        PerformancePopover(title: "内存", symbol: "memorychip") {
+        PerformancePopover(title: "内存", subtitle: "压力与内存组成", symbol: "memorychip") {
             PerformanceOverview {
                 pressureHeader
                 usageReading
@@ -182,20 +183,25 @@ struct MemoryPopover: View, StatsPopoverContent {
     }
 
     private var usageReading: some View {
-        let amounts = store.memory.map { Formatters.capacityAmounts($0.used, $0.total) }
-        return HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("已用")
-                .font(.caption)
-                .foregroundStyle(theme.statsSecondary)
-            PerformanceReading(value: amounts?.used, suffix: amounts.map { "/ \($0.total)" } ?? "")
+        let reading = store.memory
+        let amounts = reading.value.map { Formatters.capacityAmounts($0.used, $0.total) }
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack {
+                Text("已用内存")
+                    .font(.caption)
+                    .foregroundStyle(theme.statsSecondary)
+                    .accessibilityHidden(true)
+                Spacer()
+                MetricStatusBadge(state: reading.state)
+            }
+            PerformanceReading(value: amounts?.used, suffix: amounts.map { "/ \($0.total)" } ?? "", state: reading.state)
+                .accessibilityLabel("已用内存")
+                .accessibilityValue(reading.state.describe(amounts.map { "\($0.used) / \($0.total)" }))
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("已用内存")
-        .accessibilityValue(amounts.map { "\($0.used) / \($0.total)" } ?? "暂无读数")
     }
 
     private var memoryComposition: some View {
-        let memory = store.memory
+        let memory = store.memory.value
         let segments: [(title: String, color: Color, bytes: UInt64?)] = [
             ("应用内存", theme.aqua, memory?.app),
             ("固定内存", theme.accent, memory?.wired),
@@ -254,7 +260,7 @@ struct NetworkPopover: View, StatsPopoverContent {
     private let visibleInterfaceCount = 3
 
     var body: some View {
-        PerformancePopover(title: "网络", symbol: "network", destination: .network) {
+        PerformancePopover(title: "网络", subtitle: "吞吐与连接", symbol: "network", destination: .network) {
             TransferOverview(metric: .network, readings: store.networkTransfer)
             connectionCard
             processLeaderboard
@@ -509,22 +515,30 @@ enum PerformanceDestination {
 
 struct PerformancePopover<Content: View>: View {
     let title: String
+    let subtitle: String
     let symbol: String
     var destination: PerformanceDestination = .activityMonitor
     @ViewBuilder let content: Content
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 9) {
                 Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .medium))
-                    .frame(width: 30, height: 30)
-                    .background(theme.accent.opacity(0.17), in: RoundedRectangle(cornerRadius: 8))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 36, height: 36)
+                    .background(theme.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
                     .accessibilityHidden(true)
-                Text(title)
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.title3.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(theme.statsSecondary)
+                }
                 Spacer()
             }
             content
@@ -548,9 +562,17 @@ struct PerformancePopover<Content: View>: View {
             .padding(.horizontal, 2)
         }
         .padding(14)
-        .frame(width: 332)
+        .frame(width: 344)
         .foregroundStyle(theme.textPrimary)
-        .background(theme.background)
+        .background {
+            if reduceTransparency {
+                theme.background
+            } else {
+                Rectangle()
+                    .fill(.regularMaterial)
+                    .overlay(theme.background.opacity(0.9))
+            }
+        }
     }
 }
 
@@ -577,6 +599,7 @@ struct PerformanceReading: View {
     let value: String?
     let suffix: String
     var size: CGFloat = 40
+    var state: MetricState = .live
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -586,6 +609,7 @@ struct PerformanceReading: View {
                 .font(.system(size: size, weight: .semibold, design: .rounded))
                 .minimumScaleFactor(0.75)
                 .monospacedDigit()
+                .foregroundStyle(state == .live ? theme.textPrimary : theme.statsSecondary)
                 .contentTransition(reduceMotion ? .identity : .numericText())
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: value)
             if value != nil, !suffix.isEmpty {
@@ -607,29 +631,33 @@ struct UtilizationHeadline: View {
     let accessibilityTitle: String
     let usage: Double?
     let peak: Double?
-    let emptyMessage: String
+    let state: MetricState
     @Environment(\.theme) private var theme
 
     var body: some View {
         let formatted = usage.map { Formatters.percent($0 * 100) }
-        HStack(alignment: .bottom) {
-            VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack {
                 Text(title)
                     .font(.caption)
                     .foregroundStyle(theme.statsSecondary)
                     .accessibilityHidden(true)
-                PerformanceReading(value: formatted.map { String($0.dropLast()) }, suffix: "%")
-                    .accessibilityLabel(accessibilityTitle)
-                    .accessibilityValue(formatted ?? emptyMessage)
+                Spacer()
+                MetricStatusBadge(state: state)
             }
-            Spacer(minLength: 12)
-            PerformanceDetail(
-                title: "近 \(StatsTrend.windowMinutes) 分钟峰值",
-                value: peak.map { Formatters.percent($0 * 100) } ?? "—",
-                alignment: .trailing,
-            )
-            .padding(.bottom, 5)
-            .help("最近 \(StatsTrend.windowMinutes) 分钟内测得的最高使用率")
+            HStack(alignment: .bottom) {
+                PerformanceReading(value: formatted.map { String($0.dropLast()) }, suffix: "%", state: state)
+                    .accessibilityLabel(accessibilityTitle)
+                    .accessibilityValue(state.describe(formatted))
+                Spacer(minLength: 12)
+                PerformanceDetail(
+                    title: "近 \(StatsTrend.windowMinutes) 分钟峰值",
+                    value: peak.map { Formatters.percent($0 * 100) } ?? "—",
+                    alignment: .trailing,
+                )
+                .padding(.bottom, 5)
+                .help("最近 \(StatsTrend.windowMinutes) 分钟内测得的最高使用率")
+            }
         }
     }
 }
@@ -663,47 +691,78 @@ struct TransferOverview: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
-        let emptyMessage = readings.isUnavailable ? "暂时无法读取速率" : "正在采样速率…"
+        let state = readings.snapshot.state
+        let rates = readings.snapshot.value
         PerformanceOverview {
+            HStack {
+                Text(metric == .network ? "网口吞吐" : "设备读写")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .help(metric.help)
+                Spacer()
+                MetricStatusBadge(state: state)
+            }
             HStack(spacing: 12) {
-                rateReading(metric.incomingLabel, rate: readings.rates?.incoming, color: theme.accent, dashed: false, emptyMessage: emptyMessage)
+                rateReading(metric.incomingLabel, rate: rates?.incoming, color: theme.accent, dashed: false)
                 Rectangle()
                     .fill(theme.cardBorder.opacity(0.65))
                     .frame(width: 1, height: 34)
                     .accessibilityHidden(true)
-                rateReading(metric.outgoingLabel, rate: readings.rates?.outgoing, color: theme.orange, dashed: true, emptyMessage: emptyMessage)
+                rateReading(metric.outgoingLabel, rate: rates?.outgoing, color: theme.orange, dashed: true)
             }
             TimeSeriesChart(
                 series: [
-                    .init(color: theme.accent, points: readings.history.trend(\.incoming), fill: true),
-                    .init(color: theme.orange, points: readings.history.trend(\.outgoing), dashed: true),
+                    .init(label: metric.incomingLabel, color: theme.accent, points: readings.history.trend(\.incoming), fill: true),
+                    .init(label: metric.outgoingLabel, color: theme.orange, points: readings.history.trend(\.outgoing), dashed: true),
                 ],
                 maxY: readings.maxY,
                 scaleLabel: Formatters.rate(readings.maxY, expanded: true),
                 accessibilityLabel: "最近 \(StatsTrend.windowMinutes) 分钟\(metric.trendLabel)",
-                emptyMessage: emptyMessage,
+                emptyMessage: state.title,
+                formatValue: { Formatters.rate($0, expanded: true) },
             )
-            .help(metric.help)
+            .help("移动指针可查看实际采样值。断线处没有有效样本。")
             if metric == .network {
                 Divider().overlay(theme.cardBorder.opacity(0.65))
-                HStack {
-                    PerformanceDetail(
-                        title: "网口累计接收",
-                        value: readings.counters.map { Formatters.bytes($0.incoming, expanded: true) } ?? "—",
-                    )
-                    Spacer()
-                    PerformanceDetail(
-                        title: "网口累计发送",
-                        value: readings.counters.map { Formatters.bytes($0.outgoing, expanded: true) } ?? "—",
-                        alignment: .trailing,
-                    )
-                }
-                .help("当前 Wi-Fi 和有线网口的累计计数之和。接口增减或计数器重置会改变总量。")
+                networkTotals
             }
         }
     }
 
-    private func rateReading(_ title: String, rate: Double?, color: Color, dashed: Bool, emptyMessage: String) -> some View {
+    @State private var showsInterfaceTotals = false
+
+    private var networkTotals: some View {
+        let bytes = showsInterfaceTotals
+            ? readings.counters.map { TransferCounters.Bytes(incoming: $0.incoming, outgoing: $0.outgoing) }
+            : readings.sessionBytes
+        let explanation = showsInterfaceTotals
+            ? "当前 Wi-Fi 和有线网口累计计数之和；接口变化可能改变总量。"
+            : "AuraBar 本次运行期间只累计有效采样区间；没有采样、睡眠或计数重置的区间不计入。"
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("流量累计", systemImage: "sum")
+                    .font(.caption.weight(.medium))
+                    .help(explanation)
+                Spacer()
+                Picker("统计范围", selection: $showsInterfaceTotals) {
+                    Text("本次运行").tag(false)
+                    Text("当前网口").tag(true)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .fixedSize()
+            }
+            HStack {
+                PerformanceDetail(title: "累计接收", value: bytes.map { Formatters.bytes($0.incoming, expanded: true) } ?? "—")
+                Spacer(minLength: 8)
+                PerformanceDetail(title: "累计发送", value: bytes.map { Formatters.bytes($0.outgoing, expanded: true) } ?? "—", alignment: .trailing)
+            }
+            .help(explanation)
+        }
+    }
+
+    private func rateReading(_ title: String, rate: Double?, color: Color, dashed: Bool) -> some View {
         let amount = rate.map(Formatters.rateAmount)
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
@@ -719,12 +778,12 @@ struct TransferOverview: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(theme.statsSecondary)
             }
-            PerformanceReading(value: amount?.number, suffix: amount?.unit ?? "", size: 28)
+            PerformanceReading(value: amount?.number, suffix: amount?.unit ?? "", size: 28, state: readings.snapshot.state)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(title)速率")
-        .accessibilityValue(amount.map { "\($0.number) \($0.unit)" } ?? emptyMessage)
+        .accessibilityValue(readings.snapshot.state.describe(amount.map { "\($0.number) \($0.unit)" }))
     }
 }
 
@@ -747,6 +806,39 @@ struct PerformanceDetail: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityValue(value == "—" ? "暂无读数" : value)
+    }
+}
+
+extension MetricState {
+    var title: String {
+        switch self {
+        case .collecting: "采样中"
+        case .live: "实时"
+        case .stale: "上次读数"
+        case .unavailable: "暂不可用"
+        }
+    }
+
+    func describe(_ value: String?) -> String {
+        guard let value else { return title }
+        return self == .live ? value : "\(title)，\(value)"
+    }
+}
+
+struct MetricStatusBadge: View {
+    let state: MetricState
+    var liveTitle = "实时"
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let (symbol, color) = switch state {
+        case .collecting: ("ellipsis.circle", theme.statsSecondary)
+        case .live: ("circle.fill", theme.ok)
+        case .stale: ("clock", theme.warning)
+        case .unavailable: ("exclamationmark.circle", theme.statsSecondary)
+        }
+        PerformanceBadge(title: state == .live ? liveTitle : state.title, symbol: symbol, color: color)
+            .fixedSize()
     }
 }
 

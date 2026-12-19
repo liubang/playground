@@ -4,9 +4,9 @@ import Darwin
 import Foundation
 import IOKit
 import IOKit.ps
+import OSLog
 
-/// Battery snapshot from IOKit power sources plus the smart-battery
-/// registry entry (cycle count, design vs. max capacity).
+/// Live charge from IOPowerSources and the cycle count from AppleSmartBattery.
 struct BatteryInfo: Equatable, Sendable {
     enum PowerState {
         case charging
@@ -26,24 +26,24 @@ struct BatteryInfo: Equatable, Sendable {
     }
 }
 
+enum BatteryProbe: Equatable, Sendable {
+    case notPresent
+    case unreadable
+    case reading(BatteryInfo)
+}
+
 /// Live charge and cycle count are independent of the system health report.
 enum BatterySampler {
-    static func info() -> BatteryInfo? {
+    /// IOPowerSources can block in synchronous IPC to powerd. Call on a worker.
+    static func read() -> BatteryProbe {
         guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef]
-        else {
-            return nil
-        }
+        else { return .unreadable }
 
-        var battery: BatteryInfo?
-        for source in sources {
-            guard let description = IOPSGetPowerSourceDescription(blob, source)?.takeUnretainedValue() as? [String: Any],
-                  let snapshot = powerSource(description)
-            else { continue }
-            battery = snapshot
-            break
-        }
-        guard var info = battery else { return nil }
+        let probe = classify(sources.lazy.map { source in
+            IOPSGetPowerSourceDescription(blob, source)?.takeUnretainedValue() as? [String: Any]
+        })
+        guard case var .reading(info) = probe else { return probe }
 
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         if service != 0 {
@@ -54,7 +54,23 @@ enum BatterySampler {
                 info.cycleCount = cycles
             }
         }
-        return info
+        return .reading(info)
+    }
+
+    static func classify(_ descriptions: some Sequence<[String: Any]?>) -> BatteryProbe {
+        var unreadable = false
+        for description in descriptions {
+            guard let description, let type = description[kIOPSTypeKey] as? String else {
+                unreadable = true
+                continue
+            }
+            guard type == kIOPSInternalBatteryType, (description[kIOPSIsPresentKey] as? Bool) != false else { continue }
+            if let info = powerSource(description) {
+                return .reading(info)
+            }
+            unreadable = true
+        }
+        return unreadable ? .unreadable : .notPresent
     }
 
     /// Use the maximum capacity reported by macOS, not a ratio of raw
@@ -94,7 +110,7 @@ enum BatterySampler {
                 continue
             }
             guard ready > 0 else { return nil }
-            let count = buffer.withUnsafeMutableBytes { read(pollFD.fd, $0.baseAddress, $0.count) }
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(pollFD.fd, $0.baseAddress, $0.count) }
             if count == 0 {
                 guard finished.wait(timeout: deadline) == .success, process.terminationStatus == 0 else { return nil }
                 return maximumCapacity(from: report)
@@ -248,6 +264,55 @@ final class BatterySleepPrevention {
     }
 }
 
+/// Coalesces requests while keeping a hard limit on the actual blocking calls.
+/// A deadline revokes publication rights, not the outstanding worker's slot.
+struct BatteryReadGate {
+    private static let limit = 2
+    private var outstanding: Set<UInt64> = []
+    private var sequence: UInt64 = 0
+    private var pending = false
+    private var timeouts = 0
+    private(set) var current: UInt64?
+
+    var timeout: Duration {
+        .seconds(min(60, 2 << timeouts))
+    }
+
+    mutating func request() -> UInt64? {
+        pending = true
+        return takePending()
+    }
+
+    mutating func takePending() -> UInt64? {
+        guard pending, current == nil, outstanding.count < Self.limit else { return nil }
+        pending = false
+        sequence &+= 1
+        current = sequence
+        outstanding.insert(sequence)
+        return sequence
+    }
+
+    mutating func finish(_ token: UInt64) -> Bool {
+        guard outstanding.remove(token) != nil, token == current else { return false }
+        current = nil
+        timeouts = 0
+        return true
+    }
+
+    mutating func expire(_ token: UInt64) -> Bool {
+        guard token == current else { return false }
+        current = nil
+        pending = true
+        timeouts = min(timeouts + 1, 5)
+        return true
+    }
+
+    mutating func invalidate() {
+        current = nil
+        pending = false
+    }
+}
+
 /// Owns the battery module's state. Refreshes are event-driven via the
 /// IOPowerSources run loop source (AC attach/detach, capacity ticks and
 /// charging-state changes all fire it — that's how the system menu bar
@@ -260,8 +325,17 @@ final class BatterySleepPrevention {
 /// `caffeinate` so no helper process is needed.
 @MainActor
 final class BatteryStore: ObservableObject {
-    @Published private(set) var info: BatteryInfo?
-    @Published private(set) var maximumCapacity: Int?
+    enum Presence: Equatable {
+        case unknown
+        case absent
+        case present
+    }
+
+    @Published private(set) var presence: Presence = .unknown
+    @Published private(set) var charge = MetricSnapshot<BatteryInfo>()
+    @Published private(set) var health = MetricSnapshot<Int>()
+
+    private static let logger = Logger(subsystem: "cc.liubang.aurabar", category: "battery")
 
     /// UserDefaults key persisting the sleep-prevention toggle.
     static let preventSleepKey = "AuraBar.battery.preventSleep"
@@ -281,10 +355,12 @@ final class BatteryStore: ObservableObject {
     private let sleepPrevention: BatterySleepPrevention
     private var sessionObservers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var readQueue = DispatchQueue(label: "AuraBar.battery.read", qos: .utility)
+    private var readGate = BatteryReadGate()
+    private var readDeadline: Task<Void, Never>?
+    private var discoveryRetry: Task<Void, Never>?
     private var healthLookup: Task<Void, Never>?
     private var healthLookupAt: ContinuousClock.Instant?
-    private var healthReadAt: ContinuousClock.Instant?
-
     /// Refreshes only matter while the module is visible (status item
     /// inserted or popover open). The 30s fallback timer follows this;
     /// the power-source run loop source stays registered but no-ops —
@@ -298,16 +374,25 @@ final class BatteryStore: ObservableObject {
         onVisibilityEvent: { [weak self] in self?.refresh() },
     )
 
-    private var samplingActive: Bool {
-        sampler.isActive
+    private var needsRead: Bool {
+        presence == .unknown || sampler.isActive
     }
 
     func statusItemVisibilityChanged(_ visible: Bool) {
         sampler.statusItemVisibilityChanged(visible)
+        if !needsRead {
+            invalidateRead()
+        }
     }
 
     func popoverVisibilityChanged(_ open: Bool) {
         sampler.popoverVisibilityChanged(open)
+        if open, presence == .present {
+            refreshHealthIfNeeded()
+        }
+        if !needsRead {
+            invalidateRead()
+        }
     }
 
     init() {
@@ -320,10 +405,9 @@ final class BatteryStore: ObservableObject {
         observeSessionChanges()
         sleepPrevention.updateSessionState(.current())
         sleepPrevention.setEnabled(preventSleep)
-        // One upfront read regardless of visibility: AppRegistry's
-        // hasBattery check (and the popover's empty state) need it.
-        refresh()
         observePowerSourceChanges()
+        // Discovery is asynchronous and independent of menu-bar visibility.
+        refresh()
         // Sleep may span a power-state change whose notification never
         // replays on wake — refresh immediately so the label catches up
         // without waiting for the next timer tick.
@@ -336,15 +420,16 @@ final class BatteryStore: ObservableObject {
                 guard let self else { return }
                 // Power policy must update even when battery sampling is hidden.
                 self.sleepPrevention.updateSessionState(.current())
-                if self.samplingActive {
-                    self.refresh()
-                }
+                self.invalidateRead()
+                self.refresh()
             }
         }
         workspaceObservers.append(wakeObserver)
     }
 
     deinit {
+        readDeadline?.cancel()
+        discoveryRetry?.cancel()
         healthLookup?.cancel()
         for observer in sessionObservers {
             DistributedNotificationCenter.default().removeObserver(observer)
@@ -366,33 +451,137 @@ final class BatteryStore: ObservableObject {
         guard let source = IOPSNotificationCreateRunLoopSource({ context in
             guard let context else { return }
             let store = Unmanaged<BatteryStore>.fromOpaque(context).takeUnretainedValue()
-            Task { @MainActor in
-                guard store.samplingActive else { return }
-                store.refresh()
-            }
+            Task { @MainActor [weak store] in store?.refresh() }
         }, context)?.takeRetainedValue() else { return }
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         powerSourceRunLoopSource = source
     }
 
     private func refresh() {
-        // A newly reinserted status item also needs the unchanged snapshot.
-        info = BatterySampler.info()
-        if sampler.popoverOpen, info != nil {
-            refreshHealthIfNeeded()
+        guard needsRead else { return }
+        if let sampledAt = charge.sampledAt, sampledAt.duration(to: .now) > .seconds(90) {
+            markCharge(.unavailable)
+        }
+        if let token = readGate.request() {
+            startRead(token)
+        }
+    }
+
+    private func startRead(_ token: UInt64) {
+        let timeout = readGate.timeout
+        readDeadline = Task { [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            self?.readTimedOut(token)
+        }
+        readQueue.async { [weak self] in
+            let probe = BatterySampler.read()
+            Task { @MainActor [weak self] in self?.finishRead(token, with: probe) }
+        }
+    }
+
+    private func finishRead(_ token: UInt64, with probe: BatteryProbe) {
+        if readGate.finish(token) {
+            readDeadline?.cancel()
+            readDeadline = nil
+            if needsRead {
+                apply(probe)
+            }
+        }
+        startPendingRead()
+    }
+
+    private func readTimedOut(_ token: UInt64) {
+        guard readGate.expire(token) else { return }
+        readDeadline = nil
+        replaceReadQueue()
+        Self.logger.error("Battery read timed out")
+        markCharge(.unavailable)
+        startPendingRead()
+    }
+
+    private func invalidateRead() {
+        if readGate.current != nil {
+            replaceReadQueue()
+        }
+        readGate.invalidate()
+        readDeadline?.cancel()
+        readDeadline = nil
+        markCharge(.collecting)
+    }
+
+    private func replaceReadQueue() {
+        readQueue = DispatchQueue(label: "AuraBar.battery.read", qos: .utility)
+    }
+
+    private func startPendingRead() {
+        guard needsRead, let token = readGate.takePending() else { return }
+        startRead(token)
+    }
+
+    private func apply(_ probe: BatteryProbe) {
+        switch probe {
+        case let .reading(info):
+            charge.record(info, at: .now)
+            if presence != .present {
+                presence = .present
+            }
+            if sampler.popoverOpen {
+                refreshHealthIfNeeded()
+            }
+        case .notPresent where presence != .present:
+            presence = .absent
+        case .unreadable, .notPresent:
+            // An internal battery is not hot-pluggable. An empty read after
+            // successful discovery is not a reason to remove its menu item.
+            markCharge(.unavailable)
+            if presence == .unknown {
+                scheduleDiscoveryRetry()
+            }
+            return
+        }
+        discoveryRetry?.cancel()
+        discoveryRetry = nil
+    }
+
+    private func scheduleDiscoveryRetry() {
+        guard discoveryRetry == nil else { return }
+        discoveryRetry = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(30), tolerance: .seconds(5))
+            } catch {
+                return
+            }
+            guard let self else { return }
+            discoveryRetry = nil
+            if presence == .unknown {
+                refresh()
+            }
+        }
+    }
+
+    private func markCharge(_ state: MetricState) {
+        var next = charge
+        next.invalidate(state, at: .now, keepFor: .seconds(90))
+        if next != charge {
+            charge = next
         }
     }
 
     private func refreshHealthIfNeeded() {
         guard healthLookup == nil else { return }
         let now = ContinuousClock.now
-        if let healthReadAt, healthReadAt.duration(to: now) < .seconds(12 * 3600) {
+        if let sampledAt = health.sampledAt, sampledAt.duration(to: now) < .seconds(12 * 3600) {
             return
         }
-        if let healthLookupAt, healthLookupAt.duration(to: now) < .seconds(300) {
+        if let healthLookupAt, healthLookupAt.duration(to: now) < .seconds(60) {
             return
         }
         healthLookupAt = now
+        health.invalidate(.collecting, at: now, keepFor: .seconds(24 * 3600))
         healthLookup = Task.detached(priority: .utility) { [weak self] in
             let capacity = BatterySampler.maximumCapacity()
             await self?.ingestHealth(capacity)
@@ -403,10 +592,9 @@ final class BatteryStore: ObservableObject {
         guard !Task.isCancelled else { return }
         healthLookup = nil
         if let capacity {
-            maximumCapacity = capacity
-            healthReadAt = .now
-        } else if let healthReadAt, healthReadAt.duration(to: .now) > .seconds(24 * 3600) {
-            maximumCapacity = nil
+            health.record(capacity, at: .now)
+        } else {
+            health.invalidate(.unavailable, at: .now, keepFor: .seconds(24 * 3600))
         }
     }
 

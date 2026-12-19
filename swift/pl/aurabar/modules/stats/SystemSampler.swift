@@ -107,7 +107,7 @@ enum SystemSampler {
     }
 
     /// Estimate of Activity Monitor's Memory Used, excluding reclaimable file cache.
-    struct MemoryBreakdown {
+    struct MemoryBreakdown: Equatable {
         let app: UInt64
         let wired: UInt64
         let compressed: UInt64

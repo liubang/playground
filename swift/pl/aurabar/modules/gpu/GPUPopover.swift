@@ -8,7 +8,7 @@ struct GPUPopover: View, StatsPopoverContent {
     @Environment(\.colorScheme) var colorScheme
 
     var body: some View {
-        PerformancePopover(title: "GPU", symbol: "memorychip.fill") {
+        PerformancePopover(title: "GPU", subtitle: "图形设备负载", symbol: "display") {
             if store.readings.devices.isEmpty {
                 deviceCard(nil)
             } else {
@@ -48,14 +48,15 @@ struct GPUPopover: View, StatsPopoverContent {
                 accessibilityTitle: "\(info?.name ?? "GPU") 使用率",
                 usage: info?.utilization,
                 peak: history.peak(\.self),
-                emptyMessage: emptyMessage,
+                state: info == nil ? .unavailable : .live,
             )
             TimeSeriesChart(
-                series: [.init(color: theme.accent, points: history.trend(\.self), fill: true)],
+                series: [.init(label: "使用率", color: theme.accent, points: history.trend(\.self), fill: true)],
                 maxY: 1,
                 scaleLabel: "100%",
                 accessibilityLabel: "最近 \(StatsTrend.windowMinutes) 分钟 \(info?.name ?? "GPU") 使用率趋势",
                 emptyMessage: emptyMessage,
+                formatValue: { Formatters.percent($0 * 100) },
             )
             .help("显示此设备由驱动报告的 GPU 负载，约每 2 秒采样。")
             Divider().overlay(theme.cardBorder.opacity(0.65))

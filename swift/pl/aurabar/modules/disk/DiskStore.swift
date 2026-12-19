@@ -4,17 +4,27 @@ import Foundation
 @MainActor
 final class DiskStore: ObservableObject {
     @Published private(set) var transfer = TransferReadings()
-    @Published private(set) var volume: DiskSampler.VolumeInfo?
+    @Published private(set) var capacity = MetricSnapshot<DiskSampler.VolumeInfo>()
     @Published private(set) var topProcesses: DiskProcessRanking = .sampling
 
+    private let capacityQueue = DispatchQueue(label: "AuraBar.disk-capacity", qos: .utility)
+    private var capacityReadings = DiskCapacityReadings()
+    private var capacityDeadline: Task<Void, Never>?
     private var processSampleTask: Task<Void, Never>?
     private lazy var sampler = SamplingController(
         interval: StatsTrend.sampleInterval,
         onStart: { [weak self] in self?.restartSampling() },
         onTick: { [weak self] in self?.sample() },
     )
+    private lazy var capacitySampler = SamplingController(
+        interval: DiskCapacityReadings.refreshSeconds,
+        tolerance: 10,
+        onStart: { [weak self] in self?.refreshCapacity() },
+        onTick: { [weak self] in self?.refreshCapacity() },
+    )
 
     deinit {
+        capacityDeadline?.cancel()
         processSampleTask?.cancel()
     }
 
@@ -25,29 +35,83 @@ final class DiskStore: ObservableObject {
     func popoverVisibilityChanged(_ open: Bool) {
         guard sampler.popoverOpen != open else { return }
         sampler.popoverVisibilityChanged(open)
-        if open {
+        capacitySampler.popoverVisibilityChanged(open)
+        if open, sampler.isActive {
             startProcessSampling()
         } else {
-            processSampleTask?.cancel()
-            processSampleTask = nil
-            if topProcesses != .sampling {
-                topProcesses = .sampling
-            }
+            stopProcessSampling()
+        }
+    }
+
+    func systemWillSleep() {
+        sampler.systemWillSleep()
+        capacitySampler.systemWillSleep()
+        stopProcessSampling()
+    }
+
+    func systemDidWake() {
+        // A new timer starts with a fresh device baseline, never the last
+        // cumulative counters from before sleep.
+        sampler.systemDidWake()
+        capacitySampler.systemDidWake()
+        if sampler.popoverOpen {
+            stopProcessSampling()
+            startProcessSampling()
         }
     }
 
     private func restartSampling() {
-        transfer = TransferReadings()
+        transfer.resetBaseline(at: .now)
         sample()
     }
 
     private func sample() {
-        let next = DiskSampler.bootVolume()
-        if volume != next {
-            volume = next
-        }
         let counters = DiskSampler.deviceBytes()
         transfer.sample(counters, at: .now)
+    }
+
+    private func refreshCapacity() {
+        let shouldStart = capacityReadings.begin(at: .now)
+        publishCapacity()
+        guard shouldStart else { return }
+        capacityDeadline = Task { [weak self] in
+            do {
+                try await Task.sleep(for: DiskCapacityReadings.timeout)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            capacityReadings.expireIfNeeded(at: .now)
+            publishCapacity()
+        }
+        // A blocked Foundation query must not occupy the main actor or the
+        // cooperative executor. Keep its single slot until it actually returns.
+        capacityQueue.async { [weak self] in
+            let volume = DiskSampler.bootVolume()
+            Task { @MainActor [weak self] in self?.finishCapacity(volume) }
+        }
+    }
+
+    private func finishCapacity(_ volume: DiskSampler.VolumeInfo?) {
+        capacityDeadline?.cancel()
+        capacityDeadline = nil
+        capacityReadings.finish(volume, at: .now)
+        publishCapacity()
+    }
+
+    private func publishCapacity() {
+        let next = capacityReadings.snapshot
+        if capacity != next {
+            capacity = next
+        }
+    }
+
+    private func stopProcessSampling() {
+        processSampleTask?.cancel()
+        processSampleTask = nil
+        if topProcesses != .sampling {
+            topProcesses = .sampling
+        }
     }
 
     /// Keep process scans off the main actor and independent of the status item's timer.
@@ -75,8 +139,45 @@ final class DiskStore: ObservableObject {
     }
 
     private func ingestProcesses(_ ranking: DiskProcessRanking) {
-        guard !Task.isCancelled, sampler.popoverOpen, topProcesses != ranking else { return }
+        guard !Task.isCancelled, sampler.isActive, sampler.popoverOpen, topProcesses != ranking else { return }
         topProcesses = ranking
+    }
+}
+
+/// One capacity query at a time, even across panel closes and timeouts.
+struct DiskCapacityReadings {
+    static let refreshSeconds: TimeInterval = 60
+    static let timeout: Duration = .seconds(5)
+    private static let staleAfter: Duration = .seconds(90)
+    private static let keepFor: Duration = .seconds(300)
+
+    private(set) var snapshot = MetricSnapshot<DiskSampler.VolumeInfo>()
+    private var startedAt: ContinuousClock.Instant?
+
+    mutating func begin(at time: ContinuousClock.Instant) -> Bool {
+        expireIfNeeded(at: time)
+        guard startedAt == nil else { return false }
+        let age = snapshot.sampledAt?.duration(to: time) ?? .zero
+        if snapshot.state != .live || age >= Self.staleAfter {
+            snapshot.invalidate(.collecting, at: time, keepFor: Self.keepFor)
+        }
+        startedAt = time
+        return true
+    }
+
+    mutating func expireIfNeeded(at time: ContinuousClock.Instant) {
+        guard let startedAt, startedAt.duration(to: time) >= Self.timeout else { return }
+        snapshot.invalidate(.unavailable, at: time, keepFor: Self.keepFor)
+    }
+
+    mutating func finish(_ volume: DiskSampler.VolumeInfo?, at time: ContinuousClock.Instant) {
+        guard let startedAt else { return }
+        self.startedAt = nil
+        if let volume, startedAt.duration(to: time) < Self.timeout {
+            snapshot.record(volume, at: time)
+        } else {
+            snapshot.invalidate(.unavailable, at: time, keepFor: Self.keepFor)
+        }
     }
 }
 

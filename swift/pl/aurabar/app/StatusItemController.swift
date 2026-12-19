@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Combine
+import CoreGraphics
 import SwiftUI
 
 /// Posted before a controller shows its popover; every other controller
@@ -44,7 +45,11 @@ final class StatusItemController: NSObject {
     private let visibilityKey: String
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
-    private var cancellables = Set<AnyCancellable>()
+    private var defaultsSubscription: AnyCancellable?
+    private var labelSubscription: AnyCancellable?
+    private var replayLabel: ((NSStatusBarButton) -> Void)?
+    private var observers: [NSObjectProtocol] = []
+    private var clickGuard = PopoverClickGuard()
     /// Global mouse-down monitor, installed only while the popover shows.
     private var clickMonitor: Any?
     /// Local ESC monitor, installed only while the popover shows.
@@ -94,29 +99,29 @@ final class StatusItemController: NSObject {
         popover.behavior = .applicationDefined
         popover.contentViewController = host
 
-        NotificationCenter.default
+        defaultsSubscription = NotificationCenter.default
             .publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.applyVisibility() }
-            .store(in: &cancellables)
 
         let center = NotificationCenter.default
         // Another module's popover is opening — close ours.
-        center.addObserver(
+        let willShow = center.addObserver(
             forName: .statusItemPopoverWillShow,
             object: nil,
             queue: .main,
         ) { [weak self] note in
             guard let sender = note.object as? StatusItemController, sender !== self else { return }
-            Task { @MainActor in self?.closePopover() }
+            MainActor.assumeIsolated { self?.closePopover() }
         }
         // Content asked for dismissal (e.g. it opened an external app
         // and a popover left floating above it would be in the way).
-        center.addObserver(
+        let closeRequest = center.addObserver(
             forName: .statusItemPopoverCloseRequest,
             object: nil,
             queue: .main,
         ) { [weak self] _ in
-            Task { @MainActor in self?.closePopover() }
+            MainActor.assumeIsolated { self?.closePopover() }
         }
         // Deactivation without a click (⌘Tab, Spotlight, anything that
         // activates another app). Clicks are already handled by the
@@ -124,42 +129,52 @@ final class StatusItemController: NSObject {
         // can't linger above a newly active app. Screenshot tools are
         // unaffected: by the time they activate, their frozen snapshot
         // and geometry are already taken.
-        center.addObserver(
+        let focusLoss = center.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
             queue: .main,
         ) { [weak self] _ in
-            Task { @MainActor in self?.closePopover() }
+            MainActor.assumeIsolated { self?.dismissAfterFocusLoss() }
         }
         // Popover closed by any path (transient behavior, toggle, monitor)
         // — drop the monitors and report with it.
-        center.addObserver(
+        let didClose = center.addObserver(
             forName: NSPopover.didCloseNotification,
             object: popover,
             queue: .main,
         ) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self, !self.popover.isShown else { return }
                 self.stopMonitors()
                 self.reportVisibility(false)
             }
         }
+        observers = [willShow, closeRequest, focusLoss, didClose]
         applyVisibility()
     }
 
-    /// Republishes a store value onto the status item button whenever it
-    /// changes (clock tick, weather refresh). A no-op while the item is
-    /// hidden.
+    deinit {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// Keep the last display frame even while hidden, so reinserting an
+    /// item paints it immediately without forcing an extra sampling tick.
     func bindLabel<P: Publisher>(
         to publisher: P,
-        update: @escaping (NSStatusBarButton?, P.Output) -> Void,
-    ) where P.Failure == Never {
-        publisher
+        update: @escaping (NSStatusBarButton, P.Output) -> Void,
+    ) where P.Failure == Never, P.Output: Equatable {
+        labelSubscription = publisher
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] output in
-                update(self?.statusItem?.button, output)
+                guard let self else { return }
+                replayLabel = { update($0, output) }
+                if let button = statusItem?.button {
+                    update(button, output)
+                }
             }
-            .store(in: &cancellables)
     }
 
     // MARK: - Visibility
@@ -175,11 +190,15 @@ final class StatusItemController: NSObject {
             item.button?.target = self
             item.button?.action = #selector(togglePopover)
             statusItem = item
+            if let button = item.button {
+                replayLabel?(button)
+            }
             statusItemVisibilityHandler?(true)
         } else if !isVisible, let item = statusItem {
             closePopover()
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
+            clickGuard = PopoverClickGuard()
             statusItemVisibilityHandler?(false)
         }
     }
@@ -191,6 +210,9 @@ final class StatusItemController: NSObject {
         if popover.isShown {
             closePopover()
         } else {
+            let event = NSApp.currentEvent
+            let number = event?.type == .leftMouseUp ? Self.mouseEventNumber(event) : nil
+            guard !clickGuard.consumeMouseUp(number: number, at: event?.timestamp ?? 0) else { return }
             NotificationCenter.default.post(name: .statusItemPopoverWillShow, object: self)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             // The modern NSApp.activate() honors the user-activation
@@ -205,26 +227,67 @@ final class StatusItemController: NSObject {
             // macOS 14–26; every serious menu-bar app uses it.
             NSApp.activate(ignoringOtherApps: true)
             popover.contentViewController?.view.window?.makeKey()
+            guard popover.isShown else { return }
             startMonitors()
             reportVisibility(true)
         }
     }
 
     private func closePopover() {
-        popover.performClose(nil)
+        if popover.isShown {
+            popover.performClose(nil)
+        }
         stopMonitors()
         reportVisibility(false)
+    }
+
+    private var buttonScreenFrame: CGRect? {
+        guard let button = statusItem?.button, let window = button.window, window.isVisible else { return nil }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+
+    private static func mouseEventNumber(_ event: NSEvent?) -> Int64? {
+        guard let event else { return nil }
+        let number = event.cgEvent?.getIntegerValueField(.mouseEventNumber) ?? 0
+        if number > 0 {
+            return number
+        }
+        return event.eventNumber > 0 ? Int64(event.eventNumber) : nil
+    }
+
+    private func dismissAfterFocusLoss() {
+        guard popover.isShown else { return }
+        // A left press on the status button may deactivate us before the
+        // button action fires. Keyboard-only focus changes still dismiss.
+        if NSEvent.pressedMouseButtons & 1 != 0 {
+            if PopoverClickGuard.hitsButton(NSEvent.mouseLocation, frame: buttonScreenFrame) {
+                return
+            }
+            if let event = NSApp.currentEvent, event.type == .leftMouseDown {
+                clickGuard.recordMouseDown(number: Self.mouseEventNumber(event), at: event.timestamp)
+            }
+        }
+        closePopover()
     }
 
     // MARK: - Dismissal monitors
 
     private func startMonitors() {
         stopMonitors()
-        // Click delivered to another app (desktop included) → close.
+        // Global monitors run on the main thread. Decide before the action
+        // on mouse-up, using the event's location rather than the racing pointer.
         clickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown],
-        ) { [weak self] _ in
-            Task { @MainActor in self?.closePopover() }
+        ) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, self.popover.isShown else { return }
+                let location = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+                if event.type == .leftMouseDown {
+                    guard !PopoverClickGuard.hitsButton(location, frame: self.buttonScreenFrame) else { return }
+                    self.clickGuard.recordMouseDown(number: Self.mouseEventNumber(event), at: event.timestamp)
+                }
+                self.closePopover()
+            }
         }
         // ESC → close. Only swallow ESCs aimed at the popover itself:
         // a local monitor sees every key event in this app, and eating
@@ -233,7 +296,7 @@ final class StatusItemController: NSObject {
             guard event.keyCode == UInt16(kVK_Escape),
                   event.window === self?.popover.contentViewController?.view.window
             else { return event }
-            Task { @MainActor in self?.closePopover() }
+            self?.closePopover()
             return nil
         }
     }
@@ -247,5 +310,26 @@ final class StatusItemController: NSObject {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
+    }
+}
+
+/// Protect the button's own click and, if geometry was unavailable, only
+/// suppress the matching release. Never use a debounce that eats a new click.
+struct PopoverClickGuard {
+    private var closingClick: (number: Int64, at: TimeInterval)?
+
+    static func hitsButton(_ point: CGPoint, frame: CGRect?) -> Bool {
+        guard let frame, !frame.isEmpty else { return false }
+        return point.x >= frame.minX && point.x <= frame.maxX && point.y >= frame.minY && point.y <= frame.maxY
+    }
+
+    mutating func recordMouseDown(number: Int64?, at time: TimeInterval) {
+        closingClick = number.map { ($0, time) }
+    }
+
+    mutating func consumeMouseUp(number: Int64?, at time: TimeInterval) -> Bool {
+        defer { closingClick = nil }
+        guard let closingClick, number == closingClick.number else { return false }
+        return (0 ... 0.8).contains(time - closingClick.at)
     }
 }

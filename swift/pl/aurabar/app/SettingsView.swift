@@ -454,6 +454,7 @@ private struct RowDivider: View {
 // MARK: - 通用
 
 private struct GeneralTab: View {
+    @ObservedObject private var registry = AppRegistry.shared
     @AppStorage("themePreference") private var themePreference = ThemePreference.system.rawValue
     @AppStorage(ModuleVisibility.calendarKey) private var calendar = true
     @AppStorage(ModuleVisibility.weatherKey) private var weather = true
@@ -494,17 +495,17 @@ private struct GeneralTab: View {
                     columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 3),
                     spacing: 8,
                 ) {
-                    moduleToggle("日历", $calendar, "calendar")
-                    moduleToggle("天气", $weather, "weather")
-                    moduleToggle("CPU", $cpu, "cpu")
-                    moduleToggle("内存", $memory, "memory")
-                    moduleToggle("网络", $network, "network")
-                    moduleToggle("GPU", $gpu, "gpu")
-                    moduleToggle("磁盘", $disk, "disk")
+                    moduleToggle("日历", $calendar, ModuleVisibility.calendarKey)
+                    moduleToggle("天气", $weather, ModuleVisibility.weatherKey)
+                    moduleToggle("CPU", $cpu, ModuleVisibility.cpuKey)
+                    moduleToggle("内存", $memory, ModuleVisibility.memoryKey)
+                    moduleToggle("网络", $network, ModuleVisibility.networkKey)
+                    moduleToggle("GPU", $gpu, ModuleVisibility.gpuKey)
+                    moduleToggle("磁盘", $disk, ModuleVisibility.diskKey)
                     // On machines without an internal battery the module
                     // simply doesn't exist as an option.
-                    if AppRegistry.hasBattery {
-                        moduleToggle("电池", $battery, "battery")
+                    if registry.hasBattery {
+                        moduleToggle("电池", $battery, ModuleVisibility.batteryKey)
                     }
                 }
                 .padding(.vertical, 8)
@@ -538,19 +539,19 @@ private struct GeneralTab: View {
     /// status item left to reopen settings from.
     private func othersAllOff(_ except: String) -> Bool {
         var all: [String: Bool] = [
-            "calendar": calendar,
-            "weather": weather,
-            "cpu": cpu,
-            "memory": memory,
-            "network": network,
-            "gpu": gpu,
-            "disk": disk,
-            "battery": battery,
+            ModuleVisibility.calendarKey: calendar,
+            ModuleVisibility.weatherKey: weather,
+            ModuleVisibility.cpuKey: cpu,
+            ModuleVisibility.memoryKey: memory,
+            ModuleVisibility.networkKey: network,
+            ModuleVisibility.gpuKey: gpu,
+            ModuleVisibility.diskKey: disk,
+            ModuleVisibility.batteryKey: battery,
         ]
         // On battery-less machines the module never exists — counting
         // its (default-true) flag would defeat the guard entirely.
-        if !AppRegistry.hasBattery {
-            all["battery"] = nil
+        if !registry.hasBattery {
+            all[ModuleVisibility.batteryKey] = nil
         }
         return all.filter { $0.key != except }.allSatisfy { !$0.value }
     }

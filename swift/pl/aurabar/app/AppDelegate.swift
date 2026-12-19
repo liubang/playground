@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Wires up the modules at launch: stores, status item controllers and
@@ -14,7 +15,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var gpuController: StatusItemController?
     private var diskController: StatusItemController?
     private var batteryController: StatusItemController?
+    private var batteryStore: BatteryStore?
+    private var batteryDiscovery: AnyCancellable?
     private weak var statsStore: SystemStatsStore?
+    private var sleepObservers: [NSObjectProtocol] = []
+
+    deinit {
+        for observer in sleepObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
 
     func applicationWillTerminate(_: Notification) {
         statsStore?.stopNetworkMonitorForTermination()
@@ -28,19 +38,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visibilityKey: String,
         store: some VisibilityDriven,
         content: some View,
-        onPopoverVisibilityChange: ((Bool) -> Void)? = nil,
     ) -> StatusItemController {
-        let item = StatusItemController(
+        makeModule(
             autosaveName: autosaveName,
             visibilityKey: visibilityKey,
             content: content,
+            onItem: { [weak store] in store?.statusItemVisibilityChanged($0) },
+            onPopover: { [weak store] in store?.popoverVisibilityChanged($0) },
         )
-        item.observeStatusItemVisibility { [weak store] visible in
-            store?.statusItemVisibilityChanged(visible)
-        }
-        item.onPopoverVisibilityChange = onPopoverVisibilityChange ?? { [weak store] open in
-            store?.popoverVisibilityChanged(open)
-        }
+    }
+
+    private func makeStatsModule(
+        _ metric: SystemStatsStore.Metric,
+        autosaveName: String,
+        visibilityKey: String,
+        store: SystemStatsStore,
+        content: some View,
+    ) -> StatusItemController {
+        makeModule(
+            autosaveName: autosaveName,
+            visibilityKey: visibilityKey,
+            content: content,
+            onItem: { [weak store] in store?.statusItemVisibilityChanged($0, for: metric) },
+            onPopover: { [weak store] in store?.popoverVisibilityChanged($0, for: metric) },
+        )
+    }
+
+    private func makeModule(
+        autosaveName: String,
+        visibilityKey: String,
+        content: some View,
+        onItem: @escaping (Bool) -> Void,
+        onPopover: @escaping (Bool) -> Void,
+    ) -> StatusItemController {
+        let item = StatusItemController(autosaveName: autosaveName, visibilityKey: visibilityKey, content: content)
+        item.observeStatusItemVisibility(onItem)
+        item.onPopoverVisibilityChange = onPopover
         return item
     }
 
@@ -61,7 +94,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             content: CalendarPopover(clock: clock, eventStore: eventStore, holidaySync: holidaySync),
         )
         calendar.bindLabel(to: clock.$labelText) { button, text in
-            guard let button else { return }
             if button.image == nil {
                 button.image = MenuBarGlyph.make()
                 button.imagePosition = .imageLeading
@@ -91,7 +123,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             content: WeatherPopover(store: weather),
         )
         weatherItem.bindLabel(to: weather.$snapshot) { button, snapshot in
-            guard let button else { return }
             button.imagePosition = .imageLeading
             button.font = .monospacedDigitSystemFont(
                 ofSize: NSFont.systemFontSize,
@@ -109,62 +140,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         weatherController = weatherItem
 
-        // Stats: one shared sampler feeding three status items — CPU
-        // (donut gauge + CPU/percent label), memory (level gauge +
-        // MEM/used label), network (up/down rate lines with arrows).
-        // The label text is drawn into the item's image, Stats-widget style.
+        // Stats share a sampler, but keep independent menu-bar entries.
+        // Composite each glyph and its reading into a single template image.
         let stats = SystemStatsStore()
         statsStore = stats
 
-        let cpuItem = makeModule(
+        let cpuItem = makeStatsModule(
+            .cpu,
             autosaveName: ModuleVisibility.cpuAutosave,
             visibilityKey: ModuleVisibility.cpuKey,
             store: stats,
             content: CPUPopover(store: stats),
         )
-        cpuItem.bindLabel(to: stats.$cpu.map(\.usage)) { button, usage in
-            guard let button else { return }
-            let value = usage.map { "\(Int(($0 * 100).rounded()))%" } ?? "--"
-            button.image = StatsGlyphs.makeCPU(fraction: usage ?? 0, value: value)
-            button.imagePosition = .imageOnly
-            button.title = ""
-            button.toolTip = "CPU：\(value)"
+        let cpuPercent = stats.$cpu.map { $0.snapshot.liveValue.map { Int(($0 * 100).rounded()) } }
+        cpuItem.bindLabel(to: cpuPercent) { button, percent in
+            Self.showReading(
+                on: button, image: StatsGlyphs.makeCPU(percent: percent), title: "CPU",
+                detail: percent.map { "\($0)%" } ?? "暂无实时读数",
+            )
         }
         cpuController = cpuItem
 
-        let memoryItem = makeModule(
+        let memoryItem = makeStatsModule(
+            .memory,
             autosaveName: ModuleVisibility.memoryAutosave,
             visibilityKey: ModuleVisibility.memoryKey,
             store: stats,
             content: MemoryPopover(store: stats),
         )
-        memoryItem.bindLabel(to: stats.$memory) { button, memory in
-            guard let button else { return }
-            button.image = StatsGlyphs.makeMemory(
-                fraction: memory?.fraction ?? 0,
-                value: memory.map { Formatters.bytes($0.used) } ?? "--",
+        memoryItem.bindLabel(to: stats.$memory.map(\.liveValue)) { button, memory in
+            Self.showReading(
+                on: button, image: StatsGlyphs.makeMemory(memory), title: "内存",
+                detail: memory.map { Formatters.usagePair($0.used, $0.total) } ?? "暂无实时读数",
             )
-            button.imagePosition = .imageOnly
-            button.title = ""
-            button.toolTip = "内存：\(memory.map { Formatters.usagePair($0.used, $0.total) } ?? "--")"
         }
         memoryController = memoryItem
 
-        let networkItem = makeModule(
+        let networkItem = makeStatsModule(
+            .network,
             autosaveName: ModuleVisibility.networkAutosave,
             visibilityKey: ModuleVisibility.networkKey,
             store: stats,
             content: NetworkPopover(store: stats),
-            onPopoverVisibilityChange: { [weak stats] in stats?.networkPopoverVisibilityChanged($0) },
         )
         networkItem.bindLabel(to: stats.$networkTransfer.map(\.rates)) { button, rates in
-            guard let button else { return }
-            button.image = StatsGlyphs.makeNetwork(rates: rates)
-            button.imagePosition = .imageOnly
-            button.title = ""
-            button.toolTip = rates.map {
-                "网卡下行 \(Formatters.rate($0.incoming, expanded: true)) · 上行 \(Formatters.rate($0.outgoing, expanded: true))"
-            } ?? "暂无网络速率"
+            let detail = rates.map {
+                "上行 \(Formatters.rate($0.outgoing, expanded: true)) · 下行 \(Formatters.rate($0.incoming, expanded: true))"
+            }
+            Self.showReading(
+                on: button, image: StatsGlyphs.makeNetwork(rates: rates), title: "网络",
+                detail: detail ?? "暂无实时速率",
+            )
         }
         networkController = networkItem
 
@@ -176,17 +202,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store: gpu,
             content: GPUPopover(store: gpu),
         )
-        gpuItem.bindLabel(to: gpu.$readings.map(\.busiest)) { button, device in
-            guard let button else { return }
-            let value = device.map { "\(Int(($0.utilization * 100).rounded()))%" }
-            button.image = StatsGlyphs.makeGPU(fraction: device?.utilization ?? 0, value: value ?? "—")
-            button.imagePosition = .imageOnly
-            button.title = ""
-            if let device, let value {
-                button.toolTip = "GPU：\(value) · \(device.name)（负载最高设备）"
-            } else {
-                button.toolTip = "暂无 GPU 读数"
-            }
+        let gpuLabel = gpu.$readings.map { readings in
+            readings.busiest.map { GPULabel(percent: Int(($0.utilization * 100).rounded()), name: $0.name) }
+        }
+        gpuItem.bindLabel(to: gpuLabel) { button, label in
+            Self.showReading(
+                on: button, image: StatsGlyphs.makeGPU(percent: label?.percent), title: "GPU",
+                detail: label.map { "\($0.percent)% · \($0.name)（负载最高设备）" } ?? "暂无实时读数",
+            )
         }
         gpuController = gpuItem
 
@@ -200,41 +223,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             content: DiskPopover(store: disk),
         )
         diskItem.bindLabel(to: disk.$transfer.map(\.rates)) { button, rates in
-            guard let button else { return }
-            button.image = StatsGlyphs.makeDisk(rates: rates)
-            button.imagePosition = .imageOnly
-            button.title = ""
-            button.toolTip = rates.map {
-                "读取 \(Formatters.rate($0.incoming, expanded: true)) · 写入 \(Formatters.rate($0.outgoing, expanded: true))"
-            } ?? "暂无磁盘读写速率"
+            let detail = rates.map {
+                "写入 \(Formatters.rate($0.outgoing, expanded: true)) · 读取 \(Formatters.rate($0.incoming, expanded: true))"
+            }
+            Self.showReading(
+                on: button, image: StatsGlyphs.makeDisk(rates: rates), title: "磁盘",
+                detail: detail ?? "暂无实时速率",
+            )
         }
         diskController = diskItem
+        observeSystemSleep(stats: stats, disk: disk)
 
-        // Battery: level glyph + percentage, event-driven via IOKit
-        // power-source notifications (30s timer as fallback). The module
-        // is skipped entirely on machines without an internal battery
-        // (Mac mini, Mac Studio) instead of showing a meaningless "--".
         let battery = BatteryStore()
-        AppRegistry.hasBattery = battery.info != nil
-        if battery.info != nil {
-            let batteryItem = makeModule(
-                autosaveName: ModuleVisibility.batteryAutosave,
-                visibilityKey: ModuleVisibility.batteryKey,
-                store: battery,
-                content: BatteryPopover(store: battery),
-            )
-            batteryItem.bindLabel(to: battery.$info) { button, info in
-                guard let button else { return }
-                button.image = StatsGlyphs.makeBattery(
-                    fraction: Double(info?.percentage ?? 0) / 100,
-                    charging: info?.isCharging ?? false,
-                    value: info.map { "\($0.percentage)%" } ?? "--",
-                )
-                button.imagePosition = .imageOnly
-                button.title = ""
-                button.toolTip = info.map { "电池：\($0.percentage)%" }
+        batteryStore = battery
+        batteryDiscovery = battery.$presence
+            .filter { $0 == .present }
+            .first()
+            .receive(on: RunLoop.main)
+            .sink { [weak self, weak battery] _ in
+                guard let battery else { return }
+                self?.installBatteryModule(battery)
             }
-            batteryController = batteryItem
+    }
+
+    private func observeSystemSleep(stats: SystemStatsStore, disk: DiskStore) {
+        let center = NSWorkspace.shared.notificationCenter
+        // Display-only sleep leaves the machine's sampling intervals intact.
+        let sleep = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak stats, weak disk] _ in
+            MainActor.assumeIsolated {
+                stats?.systemWillSleep()
+                disk?.systemWillSleep()
+            }
         }
+        let wake = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak stats, weak disk] _ in
+            MainActor.assumeIsolated {
+                stats?.systemDidWake()
+                disk?.systemDidWake()
+            }
+        }
+        sleepObservers = [sleep, wake]
+    }
+
+    private func installBatteryModule(_ battery: BatteryStore) {
+        let item = makeModule(
+            autosaveName: ModuleVisibility.batteryAutosave,
+            visibilityKey: ModuleVisibility.batteryKey,
+            store: battery,
+            content: BatteryPopover(store: battery),
+        )
+        let batteryLabel = battery.$charge.map { snapshot in
+            snapshot.liveValue.map { BatteryLabel(percentage: $0.percentage, charging: $0.isCharging) }
+        }
+        item.bindLabel(to: batteryLabel) { button, label in
+            let detail = label.map { "\($0.percentage)%" + ($0.charging ? " · 充电中" : "") }
+            Self.showReading(
+                on: button, image: StatsGlyphs.makeBattery(percent: label?.percentage, charging: label?.charging ?? false),
+                title: "电池", detail: detail ?? "暂无实时读数",
+            )
+        }
+        batteryController = item
+        AppRegistry.shared.hasBattery = true
+    }
+
+    private static func showReading(on button: NSStatusBarButton, image: NSImage, title: String, detail: String) {
+        let description = "\(title)：\(detail)"
+        button.image = image
+        button.imagePosition = .imageOnly
+        button.title = ""
+        button.toolTip = description
+        // The reading lives in the image, so it is not accessible as button text.
+        button.setAccessibilityLabel(description)
+    }
+
+    private struct GPULabel: Equatable {
+        let percent: Int
+        let name: String
+    }
+
+    private struct BatteryLabel: Equatable {
+        let percentage: Int
+        let charging: Bool
     }
 }

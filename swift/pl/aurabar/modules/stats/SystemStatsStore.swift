@@ -10,13 +10,23 @@ import Foundation
 /// off the main actor.
 @MainActor
 final class SystemStatsStore: ObservableObject {
+    enum Metric: Hashable {
+        case cpu, memory, network
+    }
+
+    struct Readers {
+        var cpu: () -> [SystemSampler.CPUTicks]? = SystemSampler.cpuTicks
+        var memory: () -> SystemSampler.MemoryBreakdown? = SystemSampler.memory
+        var network: () -> TransferCounters? = SystemSampler.networkBytes
+    }
+
     // MARK: - CPU
 
     @Published private(set) var cpu = CPUReadings()
 
     // MARK: - Memory
 
-    @Published private(set) var memory: SystemSampler.MemoryBreakdown?
+    @Published private(set) var memory = MetricSnapshot<SystemSampler.MemoryBreakdown>()
     @Published private(set) var memoryPressure: MemoryPressureReading = .sampling
 
     // MARK: - Network
@@ -38,10 +48,23 @@ final class SystemStatsStore: ObservableObject {
         let name: String
     }
 
-    private var lastCPU: (cores: [SystemSampler.CPUTicks], at: ContinuousClock.Instant)?
+    private let readers: Readers
+    private var visibleItems: Set<Metric> = []
+    private var openPopovers: Set<Metric> = []
     private var processSampleTask: Task<Void, Never>?
-    private var processPopovers = 0
-    private var networkPopoverOpen = false
+
+    private var activeMetrics: Set<Metric> {
+        visibleItems.union(openPopovers)
+    }
+
+    private var needsProcessSampling: Bool {
+        openPopovers.contains(.cpu) || openPopovers.contains(.memory)
+    }
+
+    private var networkPopoverOpen: Bool {
+        openPopovers.contains(.network)
+    }
+
     private let networkProcessMonitor = NetworkProcessMonitor()
     private var networkProcessSession: UUID?
     private var interfaceTask: Task<Void, Never>?
@@ -50,15 +73,19 @@ final class SystemStatsStore: ObservableObject {
     private var lastPublicIPLookup: ContinuousClock.Instant?
     private var publicIPRoute: NetworkRoute?
 
-    /// Drives the 2s cadence. Three status items (CPU/memory/network)
-    /// and three popovers share this one store, hence the controller's
-    /// counted visibility: sampling stops only when *none* of them is
-    /// visible — a hidden module has no label to refresh.
+    /// Share the cadence, not the read demand: each metric has its own consumers.
     private lazy var sampler = SamplingController(
         interval: StatsTrend.sampleInterval,
-        onStart: { [weak self] in self?.restartSampling() },
-        onTick: { [weak self] in self?.sample() },
+        onStart: { [weak self] in
+            guard let self else { return }
+            sample(activeMetrics, resetBaselines: true)
+        },
+        onTick: { [weak self] in self?.tick() },
     )
+
+    init(readers: Readers = Readers()) {
+        self.readers = readers
+    }
 
     deinit {
         processSampleTask?.cancel()
@@ -67,47 +94,77 @@ final class SystemStatsStore: ObservableObject {
         publicIPTask?.cancel()
     }
 
-    func statusItemVisibilityChanged(_ visible: Bool) {
-        sampler.statusItemVisibilityChanged(visible)
-    }
-
-    /// The CPU and memory popovers share one process scan, even while switching between them.
-    func popoverVisibilityChanged(_ open: Bool) {
-        let hadProcessPopover = processPopovers > 0
-        processPopovers = max(0, processPopovers + (open ? 1 : -1))
-        sampler.popoverVisibilityChanged(open)
-        if !hadProcessPopover, processPopovers > 0 {
-            // Prime the details, not the shared rate baselines.
-            sampleMemoryPressure()
-            startProcessSampling()
-        } else if hadProcessPopover, processPopovers == 0 {
-            processSampleTask?.cancel()
-            processSampleTask = nil
-            topCPU = .sampling
-            topMemory = .sampling
-            memoryPressure = .sampling
-        }
-    }
-
-    func networkPopoverVisibilityChanged(_ open: Bool) {
-        guard networkPopoverOpen != open else { return }
-        networkPopoverOpen = open
-        if open {
-            refreshInterfaces()
-            let session = UUID()
-            networkProcessSession = session
-            networkProcessMonitor.start { [weak self] ranking in
-                DispatchQueue.main.async {
-                    guard let self, self.networkProcessSession == session, self.topNetwork != ranking else { return }
-                    self.topNetwork = ranking
-                }
-            }
+    func statusItemVisibilityChanged(_ visible: Bool, for metric: Metric) {
+        guard visibleItems.contains(metric) != visible else { return }
+        let previous = activeMetrics
+        if visible {
+            visibleItems.insert(metric)
         } else {
-            networkProcessSession = nil
-            networkProcessMonitor.stop()
-            topNetwork = .sampling
+            visibleItems.remove(metric)
         }
-        sampler.popoverVisibilityChanged(open)
+        updateSampling(previous: previous)
+    }
+
+    func popoverVisibilityChanged(_ open: Bool, for metric: Metric) {
+        guard openPopovers.contains(metric) != open else { return }
+        let previous = activeMetrics
+        let hadProcessPopover = needsProcessSampling
+        if open {
+            openPopovers.insert(metric)
+        } else {
+            openPopovers.remove(metric)
+        }
+        updateSampling(previous: previous)
+
+        if metric == .memory {
+            if open, sampler.isActive {
+                sampleMemoryPressure()
+            } else if memoryPressure != .sampling {
+                memoryPressure = .sampling
+            }
+        }
+        if !hadProcessPopover, needsProcessSampling, sampler.isActive {
+            startProcessSampling()
+        } else if hadProcessPopover, !needsProcessSampling {
+            stopProcessSampling()
+        }
+        if metric == .network {
+            if open, sampler.isActive {
+                startNetworkDetails()
+            } else {
+                stopNetworkDetails()
+            }
+        }
+    }
+
+    func systemWillSleep() {
+        sampler.systemWillSleep()
+        stopProcessSampling()
+        stopNetworkDetails()
+    }
+
+    func systemDidWake() {
+        // Also reset if the corresponding sleep notification was missed.
+        stopProcessSampling()
+        stopNetworkDetails()
+        if interfaces != .sampling {
+            interfaces = .sampling
+        }
+        if publicIP != nil {
+            publicIP = nil
+        }
+        publicIPRoute = nil
+        lastPublicIPLookup = nil
+        sampler.systemDidWake()
+        if openPopovers.contains(.memory) {
+            sampleMemoryPressure()
+        }
+        if needsProcessSampling {
+            startProcessSampling()
+        }
+        if networkPopoverOpen {
+            startNetworkDetails()
+        }
     }
 
     func stopNetworkMonitorForTermination() {
@@ -115,32 +172,65 @@ final class SystemStatsStore: ObservableObject {
         networkProcessMonitor.shutdown()
     }
 
-    private func restartSampling() {
-        // Do not use a pre-pause CPU sample as a live baseline.
-        lastCPU = nil
-        cpu = CPUReadings()
-        networkTransfer = TransferReadings()
-        sample()
+    private func updateSampling(previous: Set<Metric>) {
+        let current = activeMetrics
+        let removed = previous.subtracting(current)
+        let now = ContinuousClock.now
+        if removed.contains(.cpu) {
+            cpu.resetBaseline(at: now)
+        }
+        if removed.contains(.network) {
+            networkTransfer.resetBaseline(at: now)
+        }
+        if removed.contains(.memory) {
+            memory.invalidate(.collecting, at: now, keepFor: StatsTrend.keepLastRate)
+        }
+
+        sampler.statusItemVisibilityChanged(!visibleItems.isEmpty)
+        sampler.popoverVisibilityChanged(!openPopovers.isEmpty)
+        // onStart already primes all metrics on the first consumer; adding a
+        // consumer while running must only prime the newly needed ones.
+        if !previous.isEmpty, sampler.isActive {
+            sample(current.subtracting(previous), resetBaselines: true)
+        }
     }
 
     // MARK: - Sampling
 
-    private func sampleCPU() {
-        let cores = SystemSampler.cpuTicks()
-        let now = ContinuousClock.now
-        let previous = lastCPU
-        lastCPU = cores.map { ($0, now) }
-        // Don't draw a live trend across sleep, timer stalls, or failed reads.
-        guard let cores, let previous,
-              previous.at.duration(to: now) <= StatsTrend.maximumGap,
-              let usage = SystemSampler.cpuUsage(from: previous.cores, to: cores)
-        else {
-            if cpu.usage != nil {
-                cpu = CPUReadings()
+    private func sample(_ metrics: Set<Metric>, resetBaselines: Bool = false) {
+        if metrics.contains(.cpu) {
+            let ticks = readers.cpu()
+            let now = ContinuousClock.now
+            var next = cpu
+            if resetBaselines {
+                next.resetBaseline(at: now)
             }
-            return
+            next.sample(ticks, at: now)
+            cpu = next
         }
-        cpu.append(overall: usage.overall, perCore: usage.perCore, at: now)
+        if metrics.contains(.memory) {
+            let value = readers.memory()
+            let now = ContinuousClock.now
+            var next = memory
+            if let value {
+                next.record(value, at: now)
+            } else {
+                next.invalidate(.unavailable, at: now, keepFor: StatsTrend.keepLastRate)
+            }
+            if memory != next {
+                memory = next
+            }
+        }
+        if metrics.contains(.network) {
+            let counters = readers.network()
+            let now = ContinuousClock.now
+            var next = networkTransfer
+            if resetBaselines {
+                next.resetBaseline(at: now)
+            }
+            next.sample(counters, at: now)
+            networkTransfer = next
+        }
     }
 
     private func sampleMemoryPressure() {
@@ -150,19 +240,42 @@ final class SystemStatsStore: ObservableObject {
         }
     }
 
-    private func sample() {
-        sampleCPU()
-        memory = SystemSampler.memory()
-        if processPopovers > 0 {
+    private func tick() {
+        sample(activeMetrics)
+        if openPopovers.contains(.memory) {
             sampleMemoryPressure()
         }
-
-        let counters = SystemSampler.networkBytes()
-        let now = ContinuousClock.now
-        networkTransfer.sample(counters, at: now)
-
-        if networkPopoverOpen, (lastInterfaceRefresh?.duration(to: now) ?? .seconds(10)) >= .seconds(10) {
+        if networkPopoverOpen, (lastInterfaceRefresh?.duration(to: .now) ?? .seconds(10)) >= .seconds(10) {
             refreshInterfaces()
+        }
+    }
+
+    private func startNetworkDetails() {
+        refreshInterfaces()
+        let session = UUID()
+        networkProcessSession = session
+        networkProcessMonitor.start { [weak self] ranking in
+            DispatchQueue.main.async {
+                guard let self, self.networkProcessSession == session, self.topNetwork != ranking else { return }
+                self.topNetwork = ranking
+            }
+        }
+    }
+
+    private func stopNetworkDetails() {
+        if networkProcessSession != nil {
+            networkProcessSession = nil
+            networkProcessMonitor.stop()
+        }
+        if topNetwork != .sampling {
+            topNetwork = .sampling
+        }
+        interfaceTask?.cancel()
+        interfaceTask = nil
+        if let publicIPTask {
+            publicIPTask.cancel()
+            self.publicIPTask = nil
+            lastPublicIPLookup = nil
         }
     }
 
@@ -176,6 +289,7 @@ final class SystemStatsStore: ObservableObject {
     }
 
     private func setInterfaces(_ infos: [SystemSampler.InterfaceInfo]?) {
+        guard !Task.isCancelled else { return }
         interfaceTask = nil
         let reading = infos.map(NetworkInterfaceReading.ready) ?? .unavailable
         if interfaces != reading {
@@ -230,6 +344,17 @@ final class SystemStatsStore: ObservableObject {
 
     // MARK: - Process sampling
 
+    private func stopProcessSampling() {
+        processSampleTask?.cancel()
+        processSampleTask = nil
+        if topCPU != .sampling {
+            topCPU = .sampling
+        }
+        if topMemory != .sampling {
+            topMemory = .sampling
+        }
+    }
+
     /// Publish memory immediately, then take a second scan after one second
     /// for the first CPU reading. Only open CPU/memory panels incur the scans.
     private func startProcessSampling() {
@@ -262,7 +387,7 @@ final class SystemStatsStore: ObservableObject {
     }
 
     private func ingestProcesses(cpu: ProcessRanking, memory: ProcessRanking) {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, sampler.isActive, needsProcessSampling else { return }
         if topCPU != cpu {
             topCPU = cpu
         }
@@ -313,30 +438,65 @@ enum StatsTrend {
     static let windowMinutes = 2
     static let window: Duration = .seconds(windowMinutes * 60)
     static let sampleInterval: TimeInterval = 2
+    static let minimumInterval: Duration = .milliseconds(500)
     static let maximumGap: Duration = .seconds(sampleInterval * 3)
+    static let keepLastRate: Duration = .seconds(sampleInterval * 5)
 
     struct Point: Equatable {
-        /// Relative position in the window, with 1 being the latest sample.
+        /// Relative position in the window, with 1 being the current sample attempt.
         let position: Double
         let value: Double
+        var startsSegment = false
+    }
+
+    static func nearestPoint(to position: Double, in points: [Point]) -> Point? {
+        let index = points.firstIndex { $0.position >= position } ?? points.endIndex
+        let before = index > points.startIndex ? points[index - 1] : nil
+        let after = index < points.endIndex ? points[index] : nil
+        let closest: Point
+        switch (before, after) {
+        case let (left?, right?):
+            closest = position - left.position < right.position - position ? left : right
+            if !right.startsSegment {
+                return closest
+            }
+        case let (point?, nil), let (nil, point?):
+            closest = point
+        case (nil, nil):
+            return nil
+        }
+        // Let the user hit a lone dot without snapping across empty history.
+        return abs(closest.position - position) <= .seconds(1) / window ? closest : nil
     }
 }
 
-/// A rolling, monotonic window. Only measured samples are appended.
+/// A rolling, monotonic window. Only measured samples are appended. A
+/// failed attempt still moves the right edge forward and breaks the line.
 struct StatsHistory<Value> {
-    private var samples: [(at: ContinuousClock.Instant, value: Value)] = []
-
-    var latest: Value? {
-        samples.last?.value
-    }
+    private var samples: [(at: ContinuousClock.Instant, value: Value, startsSegment: Bool)] = []
+    private var windowEnd: ContinuousClock.Instant?
+    private var hasGap = false
 
     var latestTime: ContinuousClock.Instant? {
         samples.last?.at
     }
 
     mutating func append(_ value: Value, at time: ContinuousClock.Instant) {
-        samples.removeAll { $0.at < time - StatsTrend.window }
-        samples.append((time, value))
+        let startsSegment = hasGap || (latestTime.map { $0.duration(to: time) > StatsTrend.maximumGap } ?? false)
+        advance(to: time)
+        samples.append((time, value, startsSegment))
+        hasGap = false
+    }
+
+    mutating func markGap(at time: ContinuousClock.Instant) {
+        advance(to: time)
+        hasGap = true
+    }
+
+    private mutating func advance(to time: ContinuousClock.Instant) {
+        let cutoff = time - StatsTrend.window
+        samples.removeAll { $0.at < cutoff }
+        windowEnd = time
     }
 
     func peak(_ measurement: KeyPath<Value, Double>) -> Double? {
@@ -344,20 +504,22 @@ struct StatsHistory<Value> {
     }
 
     func trend(_ measurement: KeyPath<Value, Double>) -> [StatsTrend.Point] {
-        guard let latestTime else { return [] }
-        return samples.map {
-            StatsTrend.Point(position: 1 - $0.at.duration(to: latestTime) / StatsTrend.window, value: $0.value[keyPath: measurement])
+        guard let windowEnd else { return [] }
+        return samples.enumerated().map { index, sample in
+            StatsTrend.Point(
+                position: 1 - sample.at.duration(to: windowEnd) / StatsTrend.window,
+                value: sample.value[keyPath: measurement],
+                startsSegment: index > 0 && sample.startsSegment,
+            )
         }
     }
 }
 
 struct CPUReadings {
     private var history = StatsHistory<Double>()
+    private var baseline: (at: ContinuousClock.Instant, cores: [SystemSampler.CPUTicks])?
+    private(set) var snapshot = MetricSnapshot<Double>()
     private(set) var perCore: [Double] = []
-
-    var usage: Double? {
-        history.latest
-    }
 
     var peak: Double? {
         history.peak(\.self)
@@ -367,9 +529,43 @@ struct CPUReadings {
         history.trend(\.self)
     }
 
+    mutating func sample(_ cores: [SystemSampler.CPUTicks]?, at time: ContinuousClock.Instant) {
+        guard let cores else {
+            baseline = nil
+            markGap(.unavailable, at: time)
+            return
+        }
+        let previous = baseline
+        if let previous, previous.at.duration(to: time) < StatsTrend.minimumInterval {
+            return
+        }
+        baseline = (time, cores)
+        guard let previous, previous.at.duration(to: time) <= StatsTrend.maximumGap,
+              let usage = SystemSampler.cpuUsage(from: previous.cores, to: cores)
+        else {
+            markGap(.collecting, at: time)
+            return
+        }
+        append(overall: usage.overall, perCore: usage.perCore, at: time)
+    }
+
+    mutating func resetBaseline(at time: ContinuousClock.Instant) {
+        baseline = nil
+        markGap(.collecting, at: time)
+    }
+
     mutating func append(overall fraction: Double, perCore: [Double], at time: ContinuousClock.Instant) {
+        snapshot.record(fraction, at: time)
         history.append(fraction, at: time)
         self.perCore = perCore
+    }
+
+    private mutating func markGap(_ state: MetricState, at time: ContinuousClock.Instant) {
+        snapshot.invalidate(state, at: time, keepFor: StatsTrend.keepLastRate)
+        history.markGap(at: time)
+        if snapshot.value == nil {
+            perCore = []
+        }
     }
 }
 
@@ -415,51 +611,77 @@ struct TransferReadings {
     }
 
     private(set) var history = StatsHistory<Rates>()
+    private(set) var snapshot = MetricSnapshot<Rates>()
+    private(set) var sessionBytes: TransferCounters.Bytes?
     private(set) var maxY = 1024.0
-    private(set) var isUnavailable = false
     private var baseline: (at: ContinuousClock.Instant, counters: TransferCounters)?
 
     var rates: Rates? {
-        history.latest
+        snapshot.liveValue
     }
 
     var counters: TransferCounters? {
         baseline?.counters
     }
 
+    mutating func resetBaseline(at time: ContinuousClock.Instant) {
+        baseline = nil
+        markGap(.collecting, at: time)
+    }
+
     mutating func sample(_ counters: TransferCounters?, at time: ContinuousClock.Instant) {
         guard let counters else {
-            self = Self()
-            isUnavailable = true
+            baseline = nil
+            markGap(.unavailable, at: time)
             return
         }
-        isUnavailable = false
         guard let baseline else {
             baseline = (time, counters)
+            markGap(.collecting, at: time)
             return
         }
         let elapsed = baseline.at.duration(to: time)
-        guard elapsed >= .zero, elapsed <= StatsTrend.maximumGap, counters.canDiff(from: baseline.counters) else {
-            // A sleep gap or reset needs a new baseline, not a stale point or a false spike.
-            self = Self()
+        guard elapsed >= .zero else { return }
+        guard elapsed <= StatsTrend.maximumGap, counters.canDiff(from: baseline.counters) else {
             self.baseline = (time, counters)
+            markGap(.collecting, at: time)
             return
         }
         // Ignore clustered reads without losing their bytes from the next interval.
-        guard elapsed >= .milliseconds(500) else { return }
+        guard elapsed >= StatsTrend.minimumInterval else { return }
         self.baseline = (time, counters)
 
         let seconds = elapsed / .seconds(1)
-        let incoming = Double(counters.incoming - baseline.counters.incoming) / seconds
-        let outgoing = Double(counters.outgoing - baseline.counters.outgoing) / seconds
-        history.append(Rates(incoming: incoming, outgoing: outgoing), at: time)
+        let incoming = counters.incoming - baseline.counters.incoming
+        let outgoing = counters.outgoing - baseline.counters.outgoing
+        let rates = Rates(incoming: Double(incoming) / seconds, outgoing: Double(outgoing) / seconds)
+        snapshot.record(rates, at: time)
+        history.append(rates, at: time)
+        sessionBytes = .init(
+            incoming: Self.saturatingAdd(sessionBytes?.incoming ?? 0, incoming),
+            outgoing: Self.saturatingAdd(sessionBytes?.outgoing ?? 0, outgoing),
+        )
+        updateScale()
+    }
 
+    private mutating func markGap(_ state: MetricState, at time: ContinuousClock.Instant) {
+        snapshot.invalidate(state, at: time, keepFor: StatsTrend.keepLastRate)
+        history.markGap(at: time)
+        updateScale()
+    }
+
+    private mutating func updateScale() {
         // Share a power-of-two scale between both series. The extra headroom
         // before shrinking prevents the axis from chasing a fading burst.
         let peak = max(history.peak(\.incoming) ?? 0, history.peak(\.outgoing) ?? 0, 1024)
-        if peak > maxY || peak <= maxY / 4 {
+        if peak > maxY || peak <= maxY / 4 || history.latestTime == nil {
             maxY = pow(2, ceil(log2(peak)))
         }
+    }
+
+    private static func saturatingAdd(_ prior: UInt64, _ delta: UInt64) -> UInt64 {
+        let (sum, overflow) = prior.addingReportingOverflow(delta)
+        return overflow ? .max : sum
     }
 }
 

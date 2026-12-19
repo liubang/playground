@@ -8,7 +8,7 @@ struct DiskPopover: View, StatsPopoverContent {
     @Environment(\.colorScheme) var colorScheme
 
     var body: some View {
-        PerformancePopover(title: "磁盘", symbol: "internaldrive", destination: .storage) {
+        PerformancePopover(title: "磁盘", subtitle: "启动卷与设备读写", symbol: "internaldrive", destination: .storage) {
             volumeCard
             TransferOverview(metric: .disk, readings: store.transfer)
             DiskProcessLeaderboard(ranking: store.topProcesses)
@@ -18,13 +18,14 @@ struct DiskPopover: View, StatsPopoverContent {
     }
 
     private var volumeCard: some View {
-        let volume = store.volume
+        let capacity = store.capacity
+        let volume = capacity.value
         let available = volume.map { Formatters.storageAmount($0.available) }
         let total = volume.map { Formatters.storageAmount($0.total) }
         let used = volume.map { Formatters.storageAmount($0.used) }
         let fraction = volume.map { Double($0.used) / Double($0.total) }
         return PerformanceOverview {
-            HStack {
+            HStack(spacing: 8) {
                 Text("启动卷")
                     .font(.subheadline.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
@@ -37,6 +38,7 @@ struct DiskPopover: View, StatsPopoverContent {
                         .truncationMode(.middle)
                         .help(name)
                 }
+                MetricStatusBadge(state: capacity.state, liveTitle: "已更新")
             }
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -44,9 +46,9 @@ struct DiskPopover: View, StatsPopoverContent {
                         .font(.caption)
                         .foregroundStyle(theme.statsSecondary)
                         .accessibilityHidden(true)
-                    PerformanceReading(value: available?.number, suffix: available?.unit ?? "")
+                    PerformanceReading(value: available?.number, suffix: available?.unit ?? "", state: capacity.state)
                         .accessibilityLabel("可用空间")
-                        .accessibilityValue(available.map { "\($0.number) \($0.unit)" } ?? "暂时无法读取容量")
+                        .accessibilityValue(capacity.state.describe(available.map { "\($0.number) \($0.unit)" }))
                 }
                 Spacer()
                 PerformanceDetail(
@@ -56,10 +58,10 @@ struct DiskPopover: View, StatsPopoverContent {
                 )
                 .padding(.bottom, 5)
             }
-            PerformanceBar(fraction: fraction ?? 0, color: theme.accent)
+            PerformanceBar(fraction: fraction ?? 0, color: theme.accent.opacity(capacity.state == .stale ? 0.55 : 1))
                 .help("已用比例。可用空间包含 macOS 可以回收的空间。")
             HStack {
-                Text(used.map { "已用 \($0.number) \($0.unit)" } ?? "暂时无法读取容量")
+                Text(used.map { "已用 \($0.number) \($0.unit)" } ?? (capacity.state == .collecting ? "正在读取容量…" : "暂时无法读取容量"))
                 Spacer()
                 if let fraction {
                     Text(Formatters.percent(fraction * 100))

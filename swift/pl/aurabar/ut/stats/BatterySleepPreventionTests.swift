@@ -1,3 +1,4 @@
+import AppKit
 @testable import AuraBar
 import Darwin
 import Foundation
@@ -224,6 +225,245 @@ final class BatterySleepPreventionTests: XCTestCase {
     }
 }
 
+final class StatsSamplingTests: XCTestCase {
+    func testOnlyDemandedMetricsReadAndWakePrimesOnlyActiveConsumers() async {
+        await MainActor.run {
+            var cpuReads = 0
+            var memoryReads = 0
+            var networkReads = 0
+            let store = SystemStatsStore(readers: .init(
+                cpu: {
+                    cpuReads += 1
+                    return nil
+                },
+                memory: {
+                    memoryReads += 1
+                    return nil
+                },
+                network: {
+                    networkReads += 1
+                    return nil
+                },
+            ))
+            store.statusItemVisibilityChanged(false, for: .cpu)
+            store.systemDidWake()
+            XCTAssertEqual([cpuReads, memoryReads, networkReads], [0, 0, 0])
+
+            store.statusItemVisibilityChanged(true, for: .cpu)
+            store.statusItemVisibilityChanged(true, for: .cpu)
+            XCTAssertEqual([cpuReads, memoryReads, networkReads], [1, 0, 0])
+            store.statusItemVisibilityChanged(true, for: .network)
+            XCTAssertEqual([cpuReads, memoryReads, networkReads], [1, 0, 1])
+
+            store.systemWillSleep()
+            store.statusItemVisibilityChanged(false, for: .cpu)
+            store.statusItemVisibilityChanged(true, for: .memory)
+            XCTAssertEqual([cpuReads, memoryReads, networkReads], [1, 0, 1])
+            store.systemDidWake()
+            XCTAssertEqual([cpuReads, memoryReads, networkReads], [1, 1, 2])
+            store.statusItemVisibilityChanged(false, for: .memory)
+            store.statusItemVisibilityChanged(false, for: .network)
+            store.systemDidWake()
+            XCTAssertEqual([cpuReads, memoryReads, networkReads], [1, 1, 2])
+        }
+    }
+
+    func testCapacityTimeoutHoldsSlotUntilTheQueryReturns() {
+        let now = ContinuousClock.now
+        var capacity = DiskCapacityReadings()
+        let volume = DiskSampler.VolumeInfo(name: "Boot", total: 100, available: 23)
+        XCTAssertTrue(capacity.begin(at: now))
+        XCTAssertFalse(capacity.begin(at: now + .seconds(1)))
+        XCTAssertEqual(capacity.snapshot.state, .collecting)
+        let deadline = now + DiskCapacityReadings.timeout
+        capacity.expireIfNeeded(at: deadline)
+        XCTAssertEqual(capacity.snapshot.state, .unavailable)
+        XCTAssertFalse(capacity.begin(at: deadline + .seconds(30)))
+        capacity.finish(volume, at: deadline + .seconds(31))
+        XCTAssertNil(capacity.snapshot.value, "A late result is not a fresh reading")
+        XCTAssertTrue(capacity.begin(at: deadline + .seconds(32)))
+        capacity.finish(volume, at: deadline + .seconds(33))
+        XCTAssertEqual(capacity.snapshot.liveValue, volume)
+    }
+
+    func testCapacityReadFailureRetainsLastGoodValueOnlyForItsTTL() {
+        let now = ContinuousClock.now
+        let volume = DiskSampler.VolumeInfo(name: "Boot", total: 100, available: 0)
+        var capacity = DiskCapacityReadings()
+        XCTAssertTrue(capacity.begin(at: now))
+        capacity.finish(volume, at: now + .seconds(1))
+        XCTAssertEqual(capacity.snapshot.liveValue?.available, 0)
+        XCTAssertTrue(capacity.begin(at: now + .seconds(61)))
+        capacity.finish(nil, at: now + .seconds(62))
+        XCTAssertEqual(capacity.snapshot.state, .stale)
+        XCTAssertEqual(capacity.snapshot.sampledAt, now + .seconds(1))
+        XCTAssertEqual(capacity.snapshot.value, volume)
+        XCTAssertTrue(capacity.begin(at: now + .seconds(302)))
+        XCTAssertNil(capacity.snapshot.value)
+        XCTAssertEqual(capacity.snapshot.state, .collecting)
+        capacity.finish(nil, at: now + .seconds(303))
+        XCTAssertEqual(capacity.snapshot.state, .unavailable)
+    }
+
+    func testBatteryReadTimeoutKeepsBoundedSlotsAndDiscardsLateResults() throws {
+        var gate = BatteryReadGate()
+        let first = try XCTUnwrap(gate.request())
+        XCTAssertNil(gate.request())
+        XCTAssertTrue(gate.expire(first))
+        XCTAssertEqual(gate.timeout, .seconds(4))
+        let replacement = try XCTUnwrap(gate.takePending())
+        XCTAssertTrue(gate.expire(replacement))
+        XCTAssertNil(gate.takePending())
+        XCTAssertFalse(gate.finish(first))
+        let current = try XCTUnwrap(gate.takePending())
+        XCTAssertFalse(gate.finish(replacement))
+        XCTAssertEqual(gate.current, current)
+        XCTAssertTrue(gate.finish(current))
+        XCTAssertEqual(gate.timeout, .seconds(2))
+    }
+
+    func testBatteryReadInvalidationCoalescesAndRejectsThePreviousGeneration() throws {
+        var gate = BatteryReadGate()
+        let old = try XCTUnwrap(gate.request())
+        XCTAssertNil(gate.request())
+        gate.invalidate()
+        XCTAssertNil(gate.takePending())
+        let active = try XCTUnwrap(gate.request())
+        XCTAssertFalse(gate.finish(old))
+        XCTAssertTrue(gate.finish(active))
+        XCTAssertNil(gate.takePending())
+    }
+
+    func testBatteryDiscoveryDistinguishesAbsentAndUnreadable() {
+        XCTAssertEqual(BatterySampler.classify([]), .notPresent)
+        XCTAssertEqual(BatterySampler.classify([nil]), .unreadable)
+        XCTAssertEqual(BatterySampler.classify([[kIOPSTypeKey: "UPS"]]), .notPresent)
+        XCTAssertEqual(BatterySampler.classify([[kIOPSTypeKey: kIOPSInternalBatteryType]]), .unreadable)
+    }
+
+    func testPopoverButtonHitIncludesRightEdgeOnSecondaryScreen() {
+        let frame = CGRect(x: -670, y: 1010, width: 24, height: 25)
+        XCTAssertTrue(PopoverClickGuard.hitsButton(CGPoint(x: frame.maxX, y: frame.maxY), frame: frame))
+        XCTAssertFalse(PopoverClickGuard.hitsButton(CGPoint(x: frame.maxX + 0.1, y: frame.maxY), frame: frame))
+        XCTAssertFalse(PopoverClickGuard.hitsButton(.zero, frame: nil))
+        XCTAssertFalse(PopoverClickGuard.hitsButton(.zero, frame: .zero))
+    }
+
+    func testPopoverGuardOnlyConsumesMatchedReleaseOnce() {
+        var guardState = PopoverClickGuard()
+        guardState.recordMouseDown(number: 33, at: 1)
+        XCTAssertTrue(guardState.consumeMouseUp(number: 33, at: 1.1))
+        XCTAssertFalse(guardState.consumeMouseUp(number: 33, at: 1.1))
+        guardState.recordMouseDown(number: 34, at: 2)
+        XCTAssertFalse(guardState.consumeMouseUp(number: 35, at: 2.1))
+        guardState.recordMouseDown(number: 36, at: 3)
+        XCTAssertFalse(guardState.consumeMouseUp(number: 36, at: 4))
+        guardState.recordMouseDown(number: nil, at: 5)
+        XCTAssertFalse(guardState.consumeMouseUp(number: nil, at: 5.1))
+    }
+}
+
+final class StatsGlyphTests: XCTestCase {
+    func testTemplateFramesDoNotJumpBetweenTypicalReadings() async throws {
+        try await MainActor.run {
+            let rates: [TransferReadings.Rates?] = [nil, .init(incoming: 0, outgoing: 0), .init(incoming: 0.4, outgoing: 1024 * 1024 * 1024 - 1)]
+            let percents: [Int?] = [nil, 0, 9, 10, 100]
+            let gib: UInt64 = 1024 * 1024 * 1024
+            var pages = vm_statistics64()
+            pages.internal_page_count = 1023
+            let memory = try XCTUnwrap(SystemSampler.MemoryBreakdown(stats: pages, pageSize: gib, total: 1024 * gib))
+            let groups = [
+                percents.map(StatsGlyphs.makeCPU),
+                percents.map(StatsGlyphs.makeGPU),
+                percents.map { StatsGlyphs.makeBattery(percent: $0, charging: false) }
+                    + [StatsGlyphs.makeBattery(percent: 100, charging: true)],
+                [StatsGlyphs.makeMemory(nil), StatsGlyphs.makeMemory(memory)],
+                rates.map(StatsGlyphs.makeNetwork),
+                rates.map(StatsGlyphs.makeDisk),
+            ]
+            for images in groups {
+                let size = try XCTUnwrap(images.first).size
+                XCTAssertEqual(size.height, 18)
+                XCTAssertEqual(size.width, size.width.rounded())
+                for image in images {
+                    XCTAssertTrue(image.isTemplate)
+                    XCTAssertEqual(image.size, size)
+                }
+            }
+        }
+    }
+
+    func testGlyphsAndReadingsHaveSeparateVisibleInkAtOneAndTwoTimes() async throws {
+        try await MainActor.run {
+            let images: [(name: String, image: NSImage, glyphEnd: Int, readingStart: Int)] = [
+                ("CPU", StatsGlyphs.makeCPU(percent: nil), 18, 20),
+                ("MEM", StatsGlyphs.makeMemory(nil), 18, 20),
+                ("GPU", StatsGlyphs.makeGPU(percent: 50), 18, 20),
+                ("Battery", StatsGlyphs.makeBattery(percent: 50, charging: true), 18, 20),
+                ("Network", StatsGlyphs.makeNetwork(rates: .init(incoming: 0, outgoing: 0.4)), 8, 10),
+                ("Disk", StatsGlyphs.makeDisk(rates: nil), 18, 28),
+            ]
+            for scale in [1, 2] {
+                for (name, image, glyphEnd, readingStart) in images {
+                    let bitmap = try rasterize(image, at: scale)
+                    let rows = 0 ..< bitmap.pixelsHigh
+                    let message = "\(name) @\(scale)x"
+                    XCTAssertGreaterThan(ink(in: bitmap, columns: scale ..< glyphEnd * scale, rows: rows), 0, "Missing glyph: \(message)")
+                    XCTAssertGreaterThan(ink(in: bitmap, columns: readingStart * scale ..< bitmap.pixelsWide, rows: rows), 0, "Missing reading: \(message)")
+                    XCTAssertEqual(ink(in: bitmap, columns: 0 ..< 1, rows: rows), 0, "Missing left padding: \(message)")
+                }
+            }
+        }
+    }
+
+    func testChargingReplacesTheFillWithADistinctMark() async throws {
+        try await MainActor.run {
+            for scale in [1, 2] {
+                let columns = 5 * scale ..< 12 * scale
+                let rows = 7 * scale ..< 11 * scale
+                let batteryInk = try [
+                    StatsGlyphs.makeBattery(percent: 0, charging: false),
+                    StatsGlyphs.makeBattery(percent: 100, charging: true),
+                    StatsGlyphs.makeBattery(percent: 100, charging: false),
+                ].map {
+                    let bitmap = try rasterize($0, at: scale)
+                    return ink(in: bitmap, columns: columns, rows: rows)
+                }
+                XCTAssertEqual(batteryInk[0], 0)
+                XCTAssertGreaterThan(batteryInk[1], batteryInk[0])
+                XCTAssertGreaterThan(batteryInk[2], batteryInk[1])
+            }
+        }
+    }
+
+    private func rasterize(_ image: NSImage, at scale: Int) throws -> NSBitmapImageRep {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(image.size.width) * scale, pixelsHigh: Int(image.size.height) * scale,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0,
+        ))
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = context
+        context.cgContext.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        let bounds = NSRect(origin: .zero, size: image.size)
+        context.cgContext.clear(bounds)
+        image.draw(in: bounds)
+        return bitmap
+    }
+
+    private func ink(in bitmap: NSBitmapImageRep, columns: Range<Int>, rows: Range<Int>) -> Int {
+        var count = 0
+        for y in rows {
+            for x in columns where (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.15 {
+                count += 1
+            }
+        }
+        return count
+    }
+}
+
 final class DiskProcessTests: XCTestCase {
     func testMeasureDiskProcessSamplingCost() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["AURABAR_MEASURE_DISK_IO"] == "1", "Opt-in sampling benchmark")
@@ -409,7 +649,7 @@ final class SystemSamplerTests: XCTestCase {
     func testCPUTrendUsesARealTimeWindowWithoutBackfill() throws {
         var readings = CPUReadings()
         let start = ContinuousClock.now
-        XCTAssertNil(readings.usage)
+        XCTAssertNil(readings.snapshot.liveValue)
         XCTAssertNil(readings.peak)
         XCTAssertTrue(readings.trend.isEmpty)
 
@@ -419,7 +659,7 @@ final class SystemSamplerTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(readings.trend.first).position, 0.975, accuracy: 1e-9)
         XCTAssertEqual(readings.trend.last?.position, 1)
         XCTAssertEqual(readings.peak, 0.8)
-        XCTAssertEqual(readings.usage, 0.3)
+        XCTAssertEqual(readings.snapshot.liveValue, 0.3)
         XCTAssertEqual(readings.perCore, [0.2, 0.4])
 
         readings.append(overall: 0.4, perCore: [0.4], at: start + StatsTrend.window)
@@ -488,16 +728,21 @@ final class SystemSamplerTests: XCTestCase {
         transfer.sample(newSources, at: start + .seconds(4))
         XCTAssertEqual(transfer.counters, newSources)
         XCTAssertNil(transfer.rates)
-        XCTAssertTrue(transfer.history.trend(\.incoming).isEmpty)
+        XCTAssertEqual(transfer.snapshot.state, .stale)
+        XCTAssertEqual(transfer.history.trend(\.incoming).map(\.value), [10])
+        XCTAssertEqual(transfer.sessionBytes, .init(incoming: 20, outgoing: 10))
 
         let next = TransferCounters(sources: [4: .init(incoming: 60, outgoing: 30), diskID: .init(incoming: 1_000_080, outgoing: 230)])
         transfer.sample(next, at: start + .seconds(6))
         XCTAssertEqual(transfer.rates, .init(incoming: 50, outgoing: 20))
+        XCTAssertEqual(transfer.sessionBytes, .init(incoming: 120, outgoing: 50))
+        XCTAssertEqual(transfer.history.trend(\.incoming).last?.startsSegment, true)
         let oneReset = TransferCounters(sources: [4: .init(incoming: 1, outgoing: 0), diskID: .init(incoming: 1_001_080, outgoing: 1230)])
         transfer.sample(oneReset, at: start + .seconds(8))
         XCTAssertNil(transfer.rates)
         transfer.sample(counters(2, 5), at: start + .seconds(10))
         XCTAssertNil(transfer.rates)
+        XCTAssertEqual(transfer.sessionBytes, .init(incoming: 120, outgoing: 50))
         XCTAssertNil(TransferCounters(sources: [:]))
         XCTAssertNil(TransferCounters(sources: [1: .init(incoming: .max, outgoing: 0), 2: .init(incoming: 1, outgoing: 0)]))
     }
@@ -527,19 +772,69 @@ final class SystemSamplerTests: XCTestCase {
         XCTAssertEqual(transfer.rates, .init(incoming: 40, outgoing: 1))
 
         transfer.sample(counters(1, 99), at: start + .seconds(4))
-        XCTAssertFalse(transfer.isUnavailable)
+        XCTAssertEqual(transfer.snapshot.state, .stale)
         XCTAssertNil(transfer.rates)
         transfer.sample(counters(1, 99), at: start + .seconds(6))
         XCTAssertEqual(transfer.rates, .init(incoming: 0, outgoing: 0))
 
         transfer.sample(counters(1000, 1000), at: start + .seconds(25))
         XCTAssertNil(transfer.rates)
-        XCTAssertTrue(transfer.history.trend(\.outgoing).isEmpty)
+        XCTAssertEqual(transfer.snapshot.state, .collecting)
+        XCTAssertEqual(transfer.history.trend(\.outgoing).map(\.value), [1, 0])
         transfer.sample(nil, at: start + .seconds(27))
-        XCTAssertTrue(transfer.isUnavailable)
+        XCTAssertEqual(transfer.snapshot.state, .unavailable)
         transfer.sample(counters(1100, 1200), at: start + .seconds(29))
-        XCTAssertFalse(transfer.isUnavailable)
+        XCTAssertEqual(transfer.snapshot.state, .collecting)
         XCTAssertNil(transfer.rates)
+        XCTAssertEqual(transfer.sessionBytes, .init(incoming: 80, outgoing: 2))
+        transfer.sample(nil, at: start + StatsTrend.window + .seconds(7))
+        XCTAssertTrue(transfer.history.trend(\.outgoing).isEmpty)
+    }
+
+    func testShortSleepDoesNotDiffCPUOrTransfersAndBreaksTheTrend() throws {
+        let start = ContinuousClock.now
+        var cpu = CPUReadings()
+        var transfer = TransferReadings()
+        cpu.sample([.init(user: 0, system: 0, idle: 0, nice: 0)], at: start)
+        transfer.sample(counters(0, 0), at: start)
+        cpu.sample([.init(user: 50, system: 0, idle: 50, nice: 0)], at: start + .seconds(2))
+        transfer.sample(counters(20, 40), at: start + .seconds(2))
+        let wake = start + .seconds(3)
+        cpu.resetBaseline(at: wake)
+        transfer.resetBaseline(at: wake)
+        cpu.sample([.init(user: 10000, system: 0, idle: 60, nice: 0)], at: wake)
+        transfer.sample(counters(80000, 90000), at: wake)
+        XCTAssertEqual(cpu.snapshot.state, .stale)
+        XCTAssertEqual(cpu.snapshot.value, 0.5)
+        XCTAssertNil(transfer.rates)
+        XCTAssertLessThan(try XCTUnwrap(cpu.trend.last).position, 1)
+        XCTAssertEqual(transfer.sessionBytes, .init(incoming: 20, outgoing: 40))
+
+        cpu.sample([.init(user: 10001, system: 0, idle: 63, nice: 0)], at: wake + .milliseconds(250))
+        transfer.sample(counters(80001, 90001), at: wake + .milliseconds(250))
+        XCTAssertNil(cpu.snapshot.liveValue)
+        XCTAssertNil(transfer.rates)
+        cpu.sample([.init(user: 10005, system: 0, idle: 75, nice: 0)], at: wake + .seconds(2))
+        transfer.sample(counters(80012, 90016), at: wake + .seconds(2))
+        XCTAssertEqual(cpu.snapshot.liveValue, 0.25)
+        XCTAssertEqual(transfer.rates, .init(incoming: 6, outgoing: 8))
+        XCTAssertEqual(transfer.sessionBytes, .init(incoming: 32, outgoing: 56))
+        XCTAssertEqual(cpu.trend.map(\.startsSegment), [false, true])
+        XCTAssertEqual(transfer.history.trend(\.incoming).map(\.startsSegment), [false, true])
+    }
+
+    func testHoverSnapsToMeasuredSamplesButNotAcrossGaps() {
+        let points: [StatsTrend.Point] = [
+            .init(position: 0.2, value: 0),
+            .init(position: 0.3, value: 1),
+            .init(position: 0.9, value: 2, startsSegment: true),
+        ]
+        XCTAssertEqual(StatsTrend.nearestPoint(to: 0.24, in: points), points[0])
+        XCTAssertNil(StatsTrend.nearestPoint(to: 0.6, in: points))
+        XCTAssertEqual(StatsTrend.nearestPoint(to: 0.9, in: points), points[2])
+        XCTAssertNil(StatsTrend.nearestPoint(to: 1, in: points))
+        XCTAssertNil(StatsTrend.nearestPoint(to: 0.1, in: points))
+        XCTAssertNil(StatsTrend.nearestPoint(to: 0.1, in: []))
     }
 
     func testGPUHistoryKeepsDevicesSeparateAndResetsAfterGaps() {

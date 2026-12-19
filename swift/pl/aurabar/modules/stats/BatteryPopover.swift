@@ -9,39 +9,35 @@ struct BatteryPopover: View, StatsPopoverContent {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        PerformancePopover(title: "电池", symbol: "battery.100", destination: .battery) {
-            if let info = store.info {
-                statusCard(info)
-            } else {
-                PerformanceOverview {
-                    Label("暂无内置电池读数", systemImage: "battery.0")
-                        .font(.callout)
-                        .foregroundStyle(theme.statsSecondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 16)
-                }
-            }
+        PerformancePopover(title: "电池", subtitle: "电量与电源管理", symbol: "battery.100", destination: .battery) {
+            statusCard
             sleepCard
-            if let info = store.info {
-                healthCard(info)
+            if store.presence == .present {
+                healthCard
             }
         }
         .environment(\.theme, theme)
         .preferredColorScheme(pinnedColorScheme)
     }
 
-    private func statusCard(_ info: BatteryInfo) -> some View {
-        let (status, symbol, color, detail) = chargePresentation(info)
+    private var statusCard: some View {
+        let charge = store.charge
+        let info = charge.value
+        let (status, symbol, color, detail) = charge.liveValue.map(chargePresentation) ?? (
+            charge.state.title, charge.state == .stale ? "clock" : "battery.0",
+            charge.state == .stale ? theme.warning : theme.statsSecondary,
+            charge.state == .stale ? "电源状态与续航待更新" : "等待 macOS 电池数据",
+        )
         return PerformanceOverview {
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("当前电量")
+                    Text(charge.state == .stale ? "上次电量" : "当前电量")
                         .font(.caption)
                         .foregroundStyle(theme.statsSecondary)
                         .accessibilityHidden(true)
-                    PerformanceReading(value: "\(info.percentage)", suffix: "%")
-                        .accessibilityLabel("当前电量")
-                        .accessibilityValue("\(info.percentage)%")
+                    PerformanceReading(value: info.map { "\($0.percentage)" }, suffix: "%", state: charge.state)
+                        .accessibilityLabel("电池电量")
+                        .accessibilityValue(charge.state.describe(info.map { "\($0.percentage)%" }))
                 }
                 Spacer(minLength: 8)
                 VStack(alignment: .trailing, spacing: 5) {
@@ -56,7 +52,7 @@ struct BatteryPopover: View, StatsPopoverContent {
                 .padding(.bottom, 5)
                 .accessibilityElement(children: .combine)
             }
-            PerformanceBar(fraction: Double(info.percentage) / 100, color: color)
+            PerformanceBar(fraction: Double(info?.percentage ?? 0) / 100, color: color)
         }
     }
 
@@ -79,16 +75,29 @@ struct BatteryPopover: View, StatsPopoverContent {
         }
     }
 
-    private func healthCard(_ info: BatteryInfo) -> some View {
-        PerformanceOverview {
-            Text("电池健康")
-                .font(.subheadline.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
+    private var healthCard: some View {
+        let health = store.health
+        let cycles = store.charge.value?.cycleCount
+        return PerformanceOverview {
             HStack {
-                PerformanceDetail(title: "最大容量", value: store.maximumCapacity.map { "\($0)%" } ?? "—")
+                Text("电池健康")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if health.state != .live {
+                    MetricStatusBadge(state: health.state)
+                        .help("此状态对应最大容量读数。")
+                }
+            }
+            HStack {
+                PerformanceDetail(title: "最大容量", value: health.value.map { "\($0)%" } ?? "—")
                     .help("macOS 电池健康报告中的最大容量，不是当前电量。")
                 Spacer()
-                PerformanceDetail(title: "循环次数", value: info.cycleCount.map { "\($0) 次" } ?? "—", alignment: .trailing)
+                PerformanceDetail(
+                    title: store.charge.state == .stale && cycles != nil ? "上次循环次数" : "循环次数",
+                    value: cycles.map { "\($0) 次" } ?? "—",
+                    alignment: .trailing,
+                )
             }
         }
     }

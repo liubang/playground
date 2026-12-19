@@ -1,5 +1,39 @@
 import Foundation
 
+enum MetricState: Equatable, Sendable {
+    case collecting
+    case live
+    case stale
+    case unavailable
+}
+
+/// Last usable value and its presentation state. A failed read never invents
+/// zero or updates the time of an older measurement.
+struct MetricSnapshot<Value: Equatable>: Equatable {
+    private(set) var value: Value?
+    private(set) var sampledAt: ContinuousClock.Instant?
+    private(set) var state: MetricState = .collecting
+
+    var liveValue: Value? {
+        state == .live ? value : nil
+    }
+
+    mutating func record(_ value: Value, at time: ContinuousClock.Instant) {
+        self.value = value
+        sampledAt = time
+        state = .live
+    }
+
+    mutating func invalidate(_ emptyState: MetricState, at time: ContinuousClock.Instant, keepFor: Duration) {
+        if let sampledAt, sampledAt.duration(to: time) <= keepFor {
+            state = .stale
+        } else {
+            self = Self()
+            state = emptyState
+        }
+    }
+}
+
 /// A store whose background work follows module visibility. Every
 /// module store already exposes these two methods; the protocol lets
 /// AppDelegate wire both visibility streams generically.
@@ -9,7 +43,6 @@ protocol VisibilityDriven: AnyObject {
     func popoverVisibilityChanged(_ open: Bool)
 }
 
-extension SystemStatsStore: VisibilityDriven {}
 extension BatteryStore: VisibilityDriven {}
 extension DiskStore: VisibilityDriven {}
 extension GPUStore: VisibilityDriven {}
@@ -17,13 +50,9 @@ extension WeatherStore: VisibilityDriven {}
 
 /// Shared "sample only while visible" driver for the module stores.
 ///
-/// The timer runs while at least one visibility source holds — an
-/// inserted status item or an open popover — and stops when none does,
-/// so a hidden module never burns cycles (or hits the network) for UI
-/// nobody can see. Sources are *counted* (and clamped at zero) rather
-/// than boolean: CPU/memory/network are three status items sharing one
-/// SystemStatsStore, and a stray unmatched "hidden" event must not
-/// silence sampling for the remaining ones.
+/// The timer runs while the status item or popover needs data, unless
+/// explicitly paused for system sleep. A store with multiple modules can
+/// combine their demand before handing it to this controller.
 ///
 /// Callbacks:
 /// - `onStart`: once per inactive→active transition, before the timer
@@ -42,8 +71,9 @@ final class SamplingController {
     private let onVisibilityEvent: () -> Void
 
     private var timer: Timer?
-    private var visibleItems = 0
-    private var openPopovers = 0
+    private var statusItemVisible = false
+    private(set) var popoverOpen = false
+    private var suspended = false
 
     init(
         interval: TimeInterval,
@@ -59,24 +89,31 @@ final class SamplingController {
         self.onVisibilityEvent = onVisibilityEvent
     }
 
-    /// Any popover of the module is currently open.
-    var popoverOpen: Bool {
-        openPopovers > 0
-    }
-
-    /// Sampling should be running: some status item is inserted or
-    /// some popover is open.
     var isActive: Bool {
-        visibleItems > 0 || openPopovers > 0
+        !suspended && (statusItemVisible || popoverOpen)
     }
 
     func statusItemVisibilityChanged(_ visible: Bool) {
-        visibleItems = max(0, visibleItems + (visible ? 1 : -1))
+        guard statusItemVisible != visible else { return }
+        statusItemVisible = visible
         update()
     }
 
     func popoverVisibilityChanged(_ open: Bool) {
-        openPopovers = max(0, openPopovers + (open ? 1 : -1))
+        guard popoverOpen != open else { return }
+        popoverOpen = open
+        update()
+    }
+
+    func systemWillSleep() {
+        suspended = true
+        stopTimer()
+    }
+
+    func systemDidWake() {
+        // Start a full interval even if no willSleep notification arrived.
+        stopTimer()
+        suspended = false
         update()
     }
 
@@ -84,10 +121,14 @@ final class SamplingController {
         timer?.invalidate()
     }
 
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
     private func update() {
         guard isActive else {
-            timer?.invalidate()
-            timer = nil
+            stopTimer()
             return
         }
         onVisibilityEvent()
@@ -98,7 +139,9 @@ final class SamplingController {
         guard timer == nil else { return }
         onStart()
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.onTick() }
+            // This timer is installed only on the main run loop. Don't enqueue a
+            // tick that can outlive the timer when a panel closes or the Mac sleeps.
+            MainActor.assumeIsolated { self?.onTick() }
         }
         t.tolerance = tolerance
         RunLoop.main.add(t, forMode: .common)
