@@ -425,6 +425,22 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertNotNil(list.sessions[0].updatedAt)
     }
 
+    func testOnlySessionsWithNoHistoryOrPublicLinkQualifyForReuse() throws {
+        let list = try decode(SessionListResponse.self, #"""
+        {"sessions":[
+          {"id":"unused","version":0,"state":"idle","has_share":false},
+          {"id":"resumed","version":7,"state":"idle","turn_count":0,"has_share":false},
+          {"id":"untitled-first-turn","version":0,"state":"idle","turn_count":1,"has_share":false},
+          {"id":"subagent","version":0,"parent_session_id":"parent","has_share":false},
+          {"id":"named","version":0,"state":"idle","title":"First prompt","has_share":false},
+          {"id":"shared","version":0,"state":"idle","has_share":true},
+          {"id":"unknown-share","version":0,"state":"idle"},
+          {"id":"unknown-history","state":"idle","has_share":false}
+        ]}
+        """#)
+        XCTAssertEqual(list.sessions.filter(\.isUnusedAndPrivate).map(\.id), ["unused"])
+    }
+
     func testErrorModel() throws {
         let body = try decode(APIErrorBody.self, """
         {"error": {"code": "binding_mismatch", "message": "stale binding", "state": "running"}}
@@ -456,12 +472,15 @@ final class ProtocolDecodingTests: XCTestCase {
         ))
         await store.refresh()
         store.composerDraft = "  hello  "
+        XCTAssertTrue(store.canReuseAsEmptySession)
         let first = try XCTUnwrap(store.sendComposerDraft())
+        XCTAssertFalse(store.canReuseAsEmptySession)
         XCTAssertNil(store.sendComposerDraft()) // in-flight submission is claimed synchronously
         store.composerDraft = "new draft"
         await first.value
         XCTAssertEqual(store.composerDraft, "  hello  \nnew draft")
         XCTAssertFalse(store.sendingPrompt)
+        XCTAssertFalse(store.canReuseAsEmptySession) // the request may have been committed
 
         store.composerDraft = "  hello  "
         let retry = try XCTUnwrap(store.sendComposerDraft())
@@ -470,6 +489,7 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertEqual(protocolMock.requests[0].value(forHTTPHeaderField: "Idempotency-Key"),
                        protocolMock.requests[1].value(forHTTPHeaderField: "Idempotency-Key"))
         XCTAssertEqual(store.composerDraft, "")
+        XCTAssertFalse(store.canReuseAsEmptySession) // even before a new snapshot or turn.started
 
         // After an acknowledged retry, an identical message is a NEW intent.
         store.composerDraft = "hello"
@@ -504,6 +524,7 @@ final class ProtocolDecodingTests: XCTestCase {
         store.composerDraft = "hello"
         await store.sendComposerDraft()?.value
         XCTAssertEqual(store.composerDraft, "hello")
+        XCTAssertTrue(store.canReuseAsEmptySession)
         await store.sendComposerDraft()?.value
         XCTAssertEqual(protocolMock.requests.count, 2)
         XCTAssertNotEqual(protocolMock.requests[0].value(forHTTPHeaderField: "Idempotency-Key"),
@@ -876,20 +897,32 @@ final class ProtocolDecodingTests: XCTestCase {
             session.invalidateAndCancel()
         }
         let path = "/v1/sessions"
-        var archived: Task<Void, Never>!
-        await waitForRunRequest { archived = Task { await store.toggleArchivedView() } }
-        RunStatsURLProtocol.complete(path, body: #"{"sessions":[{"id":"archived"}]}"#)
-        await archived.value
-        XCTAssertTrue(store.sessionsAreArchived)
+        var stale: Task<Void, Never>!
+        await waitForRunRequest { stale = Task { await store.loadSessions() } }
 
         var creation: Task<String?, Error>!
         await waitForRunRequest { creation = Task { try await store.newSession(workspaceId: "requested") } }
         XCTAssertTrue(store.isCreatingSession)
-        let duplicate = try await store.newSession(workspaceId: "other")
-        XCTAssertNil(duplicate)
+        XCTAssertEqual(RunStatsURLProtocol.query(path, occurrence: 1), ["limit": "200", "workspace_id": "requested"])
+        let duringLookup = try await store.newSession(workspaceId: "requested")
+        XCTAssertNil(duringLookup)
         XCTAssertEqual(RunStatsURLProtocol.count(path), 2)
 
-        RunStatsURLProtocol.complete(path, body: #"{"session_id":"new","state":"idle","workspace_id":"actual"}"#, status: 201)
+        await waitForRunRequest {
+            RunStatsURLProtocol.complete(path, occurrence: 1, body: #"""
+            {"sessions":[
+              {"id":"history","workspace_id":"requested","state":"idle","version":7,"has_share":false},
+              {"id":"shared","workspace_id":"requested","state":"idle","version":0,"has_share":true},
+              {"id":"may-be-starting-subagent","workspace_id":"requested","state":"closed","version":0,"has_share":false}
+            ]}
+            """#)
+        }
+        let post = try XCTUnwrap(RunStatsURLProtocol.request(path, method: "POST"))
+        XCTAssertEqual(try jsonBody(post), .object(["workspace_id": .string("requested")]))
+        let duringPost = try await store.newSession(workspaceId: "requested")
+        XCTAssertNil(duringPost)
+        RunStatsURLProtocol.complete(path, occurrence: 1,
+                                     body: #"{"session_id":"new","state":"idle","workspace_id":"actual"}"#, status: 201)
         let created = try await creation.value
         XCTAssertEqual(created, "new")
         XCTAssertFalse(store.isCreatingSession)
@@ -897,6 +930,201 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertFalse(store.sessionsAreArchived)
         XCTAssertEqual(store.sessions.map(\.id), ["new"])
         XCTAssertEqual(store.workspaceId(forSession: "new"), "actual")
+
+        RunStatsURLProtocol.complete(path, body: #"{"sessions":[]}"#)
+        await stale.value
+        XCTAssertEqual(store.sessions.map(\.id), ["new"])
+
+        var reopen: Task<String?, Error>!
+        await waitForRunRequest { reopen = Task { try await store.newSession(workspaceId: "actual") } }
+        let unused = #"{"sessions":[{"id":"new","workspace_id":"actual","state":"closed","version":0,"has_share":false}]}"#
+        RunStatsURLProtocol.complete(path, body: unused)
+        let reopened = try await reopen.value
+        XCTAssertEqual(reopened, "new")
+        XCTAssertEqual(store.sessions.map(\.id), ["new"])
+    }
+
+    @MainActor
+    func testNewSessionReusesActiveSessionFromLaterPageWhileViewingArchive() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (store, session) = try sessionListStore()
+        defer {
+            store.stop()
+            session.invalidateAndCancel()
+        }
+        let path = "/v1/sessions"
+        var archive: Task<Void, Never>!
+        await waitForRunRequest { archive = Task { await store.toggleArchivedView() } }
+        RunStatsURLProtocol.complete(path, body: #"{"sessions":[{"id":"archived","workspace_id":"default","state":"idle","version":0,"has_share":false}]}"#)
+        await archive.value
+        XCTAssertTrue(store.sessionsAreArchived)
+
+        var open: Task<String?, Error>!
+        await waitForRunRequest { open = Task { try await store.newSession(preferredSessionId: "archived") } }
+        // Without workspace metadata, omitting workspace_id scopes to the server default.
+        XCTAssertEqual(RunStatsURLProtocol.query(path, occurrence: 1), ["limit": "200"])
+        await waitForRunRequest {
+            RunStatsURLProtocol.complete(path,
+                                         body: #"{"sessions":[{"id":"used","workspace_id":"default","state":"idle","version":3}],"next_cursor":"older"}"#)
+        }
+        XCTAssertEqual(RunStatsURLProtocol.query(path, occurrence: 2), ["limit": "200", "cursor": "older"])
+        RunStatsURLProtocol.complete(path, body: #"{"sessions":[{"id":"unused","workspace_id":"default","state":"idle","version":0,"has_share":false}],"next_cursor":""}"#)
+        let reused = try await open.value
+        XCTAssertEqual(reused, "unused")
+        XCTAssertFalse(store.showArchived)
+        XCTAssertFalse(store.sessionsAreArchived)
+        XCTAssertEqual(store.sessions.map(\.id), ["unused"])
+        XCTAssertEqual(RunStatsURLProtocol.count(path), 3)
+    }
+
+    @MainActor
+    func testNewSessionPrefersCurrentOrDraftAndStaysInWorkspace() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (list, session) = try sessionListStore()
+        defer {
+            list.stop()
+            session.invalidateAndCancel()
+        }
+        let path = "/v1/sessions"
+        let rows = #"""
+        {"sessions":[
+          {"id":"other","workspace_id":"other-workspace","state":"idle","version":0,"has_share":false,"updated_at":"2026-12-19T09:00:00Z"},
+          {"id":"current","workspace_id":"w","state":"idle","version":0,"has_share":false,"updated_at":"2026-12-19T08:00:00Z"},
+          {"id":"draft","workspace_id":"w","state":"idle","version":0,"has_share":false}
+        ]}
+        """#
+        var load: Task<Void, Never>!
+        await waitForRunRequest { load = Task { await list.loadSessions() } }
+        RunStatsURLProtocol.complete(path, body: rows)
+        await load.value
+        var draft: SessionStore!
+        await waitForRunRequest { draft = list.store(for: "draft") }
+        draft.pause()
+        draft.composerDraft = "未发送的内容"
+
+        var open: Task<String?, Error>!
+        await waitForRunRequest {
+            open = Task { try await list.newSession(workspaceId: "w", preferredSessionId: "other") }
+        }
+        RunStatsURLProtocol.complete(path, body: rows)
+        let withDraft = try await open.value
+        XCTAssertEqual(withDraft, "draft")
+        XCTAssertEqual(draft.composerDraft, "未发送的内容")
+
+        await waitForRunRequest {
+            open = Task { try await list.newSession(workspaceId: "w", preferredSessionId: "current") }
+        }
+        RunStatsURLProtocol.complete(path, body: rows)
+        let current = try await open.value
+        XCTAssertEqual(current, "current")
+        XCTAssertEqual(list.sessions.map(\.id), ["other", "current", "draft"])
+        XCTAssertEqual(RunStatsURLProtocol.count(path), 3)
+    }
+
+    @MainActor
+    func testNewSessionStopsAfterDisconnectDuringLookup() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (list, session) = try sessionListStore()
+        defer { session.invalidateAndCancel() }
+        let path = "/v1/sessions"
+        var open: Task<String?, Error>!
+        await waitForRunRequest { open = Task { try await list.newSession(workspaceId: "w") } }
+        list.stop()
+        RunStatsURLProtocol.complete(path, body: #"{"sessions":[],"next_cursor":"older"}"#)
+        let result = try await open.value
+        XCTAssertNil(result)
+        XCTAssertFalse(list.isCreatingSession)
+        XCTAssertTrue(list.sessions.isEmpty)
+        XCTAssertEqual(RunStatsURLProtocol.count(path), 1)
+    }
+
+    @MainActor
+    func testNewSessionDiscardsPagesSampledBeforeLocalArchive() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (list, session) = try sessionListStore()
+        defer {
+            list.stop()
+            session.invalidateAndCancel()
+        }
+        let path = "/v1/sessions"
+        var open: Task<String?, Error>!
+        await waitForRunRequest { open = Task { try await list.newSession(workspaceId: "w") } }
+        await waitForRunRequest {
+            RunStatsURLProtocol.complete(path, body: #"{"sessions":[{"id":"unused","workspace_id":"w","state":"idle","version":0,"has_share":false}],"next_cursor":"later"}"#)
+        }
+        let archivePath = path + "/unused/archive"
+        var archive: Task<Bool, Never>!
+        await waitForRunRequest { archive = Task { await list.archiveSession("unused") } }
+        await waitForRunRequest {
+            RunStatsURLProtocol.complete(archivePath, body: #"{"archived":true}"#)
+        }
+        RunStatsURLProtocol.complete(path, occurrence: 1, body: #"{"sessions":[]}"#)
+        let archived = await archive.value
+        XCTAssertTrue(archived)
+        RunStatsURLProtocol.complete(path, body: #"{"sessions":[]}"#)
+        let result = try await open.value
+        XCTAssertNil(result)
+        XCTAssertTrue(list.sessions.isEmpty)
+        XCTAssertEqual(RunStatsURLProtocol.count(path), 3)
+    }
+
+    @MainActor
+    func testNewSessionRejectsPageSampledDuringShareCreation() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (list, session) = try sessionListStore()
+        defer {
+            list.stop()
+            session.invalidateAndCancel()
+        }
+        let path = "/v1/sessions"
+        var draft: SessionStore!
+        await waitForRunRequest { draft = list.store(for: "draft") }
+        draft.pause()
+
+        var share: Task<String, Error>!
+        await waitForRunRequest { share = Task { try await draft.shareLink() } }
+        XCTAssertFalse(draft.canReuseAsEmptySession)
+        var open: Task<String?, Error>!
+        await waitForRunRequest {
+            open = Task { try await list.newSession(workspaceId: "w", preferredSessionId: "draft") }
+        }
+        await waitForRunRequest {
+            RunStatsURLProtocol.complete(path, body: #"{"sessions":[{"id":"draft","workspace_id":"w","state":"idle","version":0,"has_share":false}],"next_cursor":"later"}"#)
+        }
+        RunStatsURLProtocol.complete(path + "/draft/share", body: #"{"token":"test","path":"/share/test"}"#)
+        _ = try await share.value
+        RunStatsURLProtocol.complete(path, body: #"{"sessions":[{"id":"private","workspace_id":"w","state":"idle","version":0,"has_share":false}]}"#)
+        let result = try await open.value
+        XCTAssertEqual(result, "private")
+        XCTAssertEqual(RunStatsURLProtocol.count(path), 2)
+    }
+
+    @MainActor
+    func testNewSessionResponseDoesNotOverrideLaterNavigation() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (list, session) = try sessionListStore()
+        defer {
+            list.stop()
+            session.invalidateAndCancel()
+        }
+        let path = "/v1/sessions"
+        var current = true
+        var open: Task<String?, Error>!
+        await waitForRunRequest {
+            open = Task { try await list.newSession(workspaceId: "w", whileCurrent: { current }) }
+        }
+        await waitForRunRequest { RunStatsURLProtocol.complete(path, body: #"{"sessions":[]}"#) }
+        current = false
+        RunStatsURLProtocol.complete(path, body: #"{"session_id":"new","workspace_id":"w","state":"idle"}"#, status: 201)
+        let result = try await open.value
+        XCTAssertNil(result)
+        XCTAssertFalse(list.isCreatingSession)
     }
 
     @MainActor
@@ -1209,6 +1437,30 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertNil(forcedResult)
         XCTAssertNil(cachedFailure)
         XCTAssertEqual(RunStatsURLProtocol.count(path), 2)
+    }
+
+    @MainActor
+    func testCancelledRunStatsAreFetchedAgain() async throws {
+        RunStatsURLProtocol.reset()
+        defer { RunStatsURLProtocol.reset() }
+        let (store, session) = try runStatsStore()
+        defer { session.invalidateAndCancel() }
+        let path = "/runs/r/changes"
+        var loading: Task<[RunFileStat]?, Never>!
+        await waitForRunRequest { loading = Task { await store.runStats(runId: "r") } }
+        loading.cancel()
+        let cancelled = await loading.value
+        XCTAssertNil(cancelled)
+        XCTAssertEqual(RunStatsURLProtocol.count(path), 1)
+
+        // Drop the cancelled transport's pending response, but keep the same store.
+        RunStatsURLProtocol.reset()
+        RunStatsURLProtocol.onRequest {
+            RunStatsURLProtocol.complete(path, body: #"{"entries":[{"path":"out.txt","before_size":0,"after_size":1,"added":1,"removed":0}]}"#)
+        }
+        let reopened = await store.runStats(runId: "r")
+        XCTAssertEqual(reopened?.map(\.path), ["out.txt"])
+        XCTAssertEqual(RunStatsURLProtocol.count(path), 1)
     }
 
     @MainActor

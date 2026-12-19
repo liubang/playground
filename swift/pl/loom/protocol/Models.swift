@@ -134,6 +134,8 @@ struct MetaModels: Decodable, Sendable {
 
 struct SessionSummary: Decodable, Sendable, Identifiable, Hashable {
     let id: String
+    /// Persisted event-log version; unlike turn_count, it survives a server restart.
+    let version: Int64?
     let createdAt: Date?
     let updatedAt: Date?
     let workspaceId: String?
@@ -142,9 +144,17 @@ struct SessionSummary: Decodable, Sendable, Identifiable, Hashable {
     let turnCount: Int?
     let title: String?
     let parentSessionId: String?
+    let hasShare: Bool?
+
+    var isUnusedAndPrivate: Bool {
+        // turn_count may be omitted or reset on resume. And without a confirmed
+        // private session, a reused chat could publish its next prompt to an old link.
+        version == 0 && (turnCount ?? 0) == 0 && (title ?? "").isEmpty
+            && (parentSessionId ?? "").isEmpty && hasShare == false
+    }
 
     enum CodingKeys: String, CodingKey {
-        case id
+        case id, version
         case createdAt = "created_at"
         case updatedAt = "updated_at"
         case workspaceId = "workspace_id"
@@ -153,6 +163,7 @@ struct SessionSummary: Decodable, Sendable, Identifiable, Hashable {
         case turnCount = "turn_count"
         case title
         case parentSessionId = "parent_session_id"
+        case hasShare = "has_share"
     }
 }
 

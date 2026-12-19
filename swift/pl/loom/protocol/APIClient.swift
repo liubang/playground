@@ -59,7 +59,7 @@ struct APIClient: Sendable {
         if archived {
             query.append(URLQueryItem(name: "archived", value: "1"))
         }
-        return try await get("/v1/sessions", query: query)
+        return try await request("GET", "/v1/sessions", query: query, body: nil, headers: ["Cache-Control": "no-cache"])
     }
 
     @discardableResult

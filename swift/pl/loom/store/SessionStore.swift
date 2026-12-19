@@ -450,8 +450,12 @@ final class SessionStore {
     /// switches (SessionListStore keeps stores warm; the chat view
     /// itself is destroyed on every switch via .id(sessionId)).
     var composerDraft = ""
-    /// Signals the composer to focus after a recovery action prepares a draft.
     private(set) var composerFocusRequest = UUID()
+    /// The prompt POST can complete before the first turn reaches the stream or list.
+    private var hasAcknowledgedPrompt = false
+    /// Invalidates list results sampled before or during a share request.
+    private(set) var publicLinkRevision = 0
+    private var pendingShareRequests = 0
     private(set) var sendingPrompt = false
     private(set) var requestingStop = false
     /// Retain the key only when the outcome is unknown and the exact request is retried.
@@ -817,6 +821,18 @@ final class SessionStore {
 
     // MARK: Commands
 
+    /// Local state can rule out an empty summary before the next list refresh.
+    /// Unsent composer text is not a turn and stays with this store on reuse.
+    var canReuseAsEmptySession: Bool {
+        !stopped && !readOnly && (state == .booting || state == .idle || state == .closed)
+            && turnCount == 0 && messages.isEmpty && draft == nil
+            && !sendingPrompt && !hasAcknowledgedPrompt && !mayHaveQueuedPrompts && pendingShareRequests == 0
+    }
+
+    func focusComposer() {
+        composerFocusRequest = UUID()
+    }
+
     var acceptsPrompt: Bool {
         !stopped && !readOnly && connection != .drained
             && (state == .idle || state == .running || state == .awaitingApproval)
@@ -873,6 +889,7 @@ final class SessionStore {
         return Task { [self] in
             do {
                 let response = try await api.sendPrompt(sessionId, prompt: trimmed, idempotencyKey: key)
+                hasAcknowledgedPrompt = true
                 if let revision = response.queueRevision {
                     acknowledgedQueueRevision = max(acknowledgedQueueRevision, revision)
                 }
@@ -1050,6 +1067,14 @@ final class SessionStore {
     /// the LAN listener's URL when sharing is up, else this client's
     /// base URL + path (WebUI: absoluteUrl || location.origin + path).
     func shareLink() async throws -> String {
+        publicLinkRevision += 1
+        pendingShareRequests += 1
+        defer {
+            // A list read during the POST may have seen the row before the
+            // share committed, even if the POST ultimately reported an error.
+            publicLinkRevision += 1
+            pendingShareRequests -= 1
+        }
         let link = try await api.shareSession(sessionId)
         if let url = link.url, !url.isEmpty {
             return url
@@ -1296,7 +1321,7 @@ final class SessionStore {
     func prepareContinuation() -> Bool {
         guard canContinueTurn else { return false }
         composerDraft = "Continue the unfinished task from where you left off. Review what has already been done and do not repeat completed actions."
-        composerFocusRequest = UUID()
+        focusComposer()
         return true
     }
 
@@ -1316,7 +1341,7 @@ final class SessionStore {
     func restoreLastPrompt() -> Bool {
         guard canContinueTurn, let prompt = lastUserPrompt else { return false }
         composerDraft = prompt
-        composerFocusRequest = UUID()
+        focusComposer()
         return true
     }
 

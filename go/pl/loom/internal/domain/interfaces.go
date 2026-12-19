@@ -302,6 +302,8 @@ type SessionSummary struct {
 	// by the first-turn title sidecar; empty until then — listings fall
 	// back to the truncated first user prompt.
 	Title string `json:"title,omitempty"`
+	// HasShare is projected by the listing; there is no share token on this surface.
+	HasShare bool `json:"-"`
 }
 
 // SessionTranscript is the recovered message history of a session.

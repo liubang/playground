@@ -19,6 +19,7 @@ import SwiftUI
 struct RootView: View {
     @Bindable var appState: AppState
     @State private var selection: String?
+    @State private var selectionRevision = 0
     @State private var selectedFromArchive = false
     @State private var viewMode: SessionViewMode = .chat
     /// The singleton image lightbox (WebUI lightbox): any zoomable
@@ -120,13 +121,21 @@ struct RootView: View {
     }
 
     private func createSession(in list: SessionListStore, workspace: Workspace?) {
+        let preferredId = selection
+        let revision = selectionRevision
+        func isCurrent() -> Bool {
+            appState.sessionList === list && selectionRevision == revision
+        }
         Task {
             do {
-                guard let id = try await list.newSession(workspaceId: workspace?.id),
-                      appState.sessionList === list else { return }
+                guard let id = try await list.newSession(
+                    workspaceId: workspace?.id, preferredSessionId: preferredId, whileCurrent: isCurrent,
+                ), isCurrent() else { return }
                 selectSession(id, archived: false)
+                viewMode = .chat
+                list.store(for: id).focusComposer()
             } catch {
-                guard appState.sessionList === list else { return }
+                guard isCurrent() else { return }
                 let name = workspace?.name ?? LoomCopy.defaultWorkspace
                 ToastCenter.shared.post("无法在「\(name)」新建会话：\(error.localizedDescription)", sticky: true)
             }
@@ -137,6 +146,7 @@ struct RootView: View {
         let wasArchived = selectedFromArchive
         selectedFromArchive = archived && id != nil
         guard id != selection || selectedFromArchive != wasArchived else { return }
+        selectionRevision += 1
         if id != selection {
             // Invalidate the previous session's actions before SwiftUI redraws the pane.
             appState.sessionList?.setActive(id)

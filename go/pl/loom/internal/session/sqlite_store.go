@@ -625,7 +625,8 @@ SELECT s.session_id, s.version, s.created_at, s.updated_at, s.created_at_unix_na
        (SELECT json_extract(CAST(e.payload AS TEXT), '$.parent_session_id')
         FROM events e
         WHERE e.session_id = s.session_id AND e.type = 'run.created'
-        LIMIT 1) AS parent_session_id
+        LIMIT 1) AS parent_session_id,
+       EXISTS (SELECT 1 FROM session_shares sh WHERE sh.session_id = s.session_id) AS has_share
 FROM sessions s
 WHERE ((s.archived_at_unix_nano IS NOT NULL) = ?4)
   AND (?5 = '' OR s.workspace_id = ?5)
@@ -646,7 +647,8 @@ LIMIT ?3`, cursorNano, cursorID, limit, archivedFlag, workspaceID.String())
 		var id, createdAt, updatedAt, rawWorkspace, title string
 		var version int64
 		var parent sql.NullString
-		if err := rows.Scan(&id, &version, &createdAt, &updatedAt, &lastNano, &rawWorkspace, &title, &parent); err != nil {
+		var hasShare bool
+		if err := rows.Scan(&id, &version, &createdAt, &updatedAt, &lastNano, &rawWorkspace, &title, &parent, &hasShare); err != nil {
 			return nil, "", storeError("scan session", err)
 		}
 		lastID = id
@@ -663,7 +665,7 @@ LIMIT ?3`, cursorNano, cursorID, limit, archivedFlag, workspaceID.String())
 			return nil, "", storeError("decode session update time", err)
 		}
 		summary := domain.SessionSummary{
-			ID: sessionID, Version: version, CreatedAt: created, UpdatedAt: updated, Title: title,
+			ID: sessionID, Version: version, CreatedAt: created, UpdatedAt: updated, Title: title, HasShare: hasShare,
 		}
 		if wsID, err := domain.ParseWorkspaceID(rawWorkspace); err == nil {
 			summary.WorkspaceID = wsID

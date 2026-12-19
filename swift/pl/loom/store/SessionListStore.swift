@@ -50,10 +50,15 @@ final class SessionListStore {
     /// Live stores keyed by session id; created lazily on selection and
     /// reused across switches so a session keeps streaming in background.
     private var stores: [String: SessionStore] = [:]
+    /// A closed, zero-event row alone cannot distinguish a draft from a sub-agent
+    /// that has not persisted its delegation event. Remember known interactive rows.
+    private var knownEmptyRootIds: Set<String> = []
     private var stopped = false
     private var workspacesRequest = 0
     private var workspacesNeedRefresh = false
     private var sessionsRequest = 0
+    private var sessionOpeningRevision = 0
+    private var pendingMembershipChanges = 0
     private var refreshTask: Task<Void, Never>?
     private var refreshAgain = false
 
@@ -70,6 +75,7 @@ final class SessionListStore {
             store.stop()
         }
         stores.removeAll()
+        knownEmptyRootIds.removeAll()
     }
 
     init(api: APIClient, prefersLocalWorkspacePicker: Bool = false) {
@@ -116,24 +122,10 @@ final class SessionListStore {
             }
         }
         do {
-            var all: [SessionSummary] = []
-            var cursor: String?
-            var seenCursors = Set<String>()
-            repeat {
-                let response = try await api.listSessions(
-                    workspaceId: "all", archived: archived, cursor: cursor,
-                )
-                guard !stopped, request == sessionsRequest, !Task.isCancelled else { return }
-                all.append(contentsOf: response.sessions)
-                // The server uses an empty string (not null) for the last page.
-                cursor = response.nextCursor.flatMap { $0.isEmpty ? nil : $0 }
-                if let cursor, !seenCursors.insert(cursor).inserted {
-                    throw SessionListError.repeatedCursor
-                }
-            } while cursor != nil
-            var seenIds = Set<String>()
-            sessions = all.filter { seenIds.insert($0.id).inserted }
-                .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
+            guard let rows = try await fetchSessions(workspaceId: "all", archived: archived, whileCurrent: {
+                request == sessionsRequest
+            }), request == sessionsRequest, !stopped, !Task.isCancelled else { return }
+            sessions = rows
             sessionsAreArchived = archived
             loadError = nil
         } catch {
@@ -141,6 +133,27 @@ final class SessionListStore {
                 loadError = error.localizedDescription
             }
         }
+    }
+
+    private func fetchSessions(
+        workspaceId: String?, archived: Bool, whileCurrent: () -> Bool = { true },
+    ) async throws -> [SessionSummary]? {
+        var rows: [SessionSummary] = []
+        var cursor: String?
+        var seenCursors = Set<String>()
+        var seenIds = Set<String>()
+        repeat {
+            guard !stopped, !Task.isCancelled, whileCurrent() else { return nil }
+            let response = try await api.listSessions(workspaceId: workspaceId, archived: archived, cursor: cursor)
+            guard !stopped, !Task.isCancelled, whileCurrent() else { return nil }
+            rows.append(contentsOf: response.sessions.filter { seenIds.insert($0.id).inserted })
+            // The server uses an empty string (not null) for the last page.
+            cursor = response.nextCursor.flatMap { $0.isEmpty ? nil : $0 }
+            if let cursor, !seenCursors.insert(cursor).inserted {
+                throw SessionListError.repeatedCursor
+            }
+        } while cursor != nil
+        return rows.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
     }
 
     private enum SessionListError: LocalizedError {
@@ -209,20 +222,14 @@ final class SessionListStore {
     /// WebUI toggleArchivedView: swap the listing between active and
     /// archived sessions.
     func toggleArchivedView() async {
+        sessionOpeningRevision += 1
         showArchived.toggle()
         await loadSessions()
     }
 
     /// Restores an archived session back to the active listing.
     func unarchiveSession(_ sessionId: String) async -> Bool {
-        do {
-            try await api.archiveSession(sessionId, archived: false)
-            await loadSessions()
-            return true
-        } catch {
-            loadError = error.localizedDescription
-            return false
-        }
+        await setSessionArchived(sessionId, archived: false)
     }
 
     func loadModels() async {
@@ -313,48 +320,112 @@ final class SessionListStore {
 
     // MARK: Session commands
 
-    /// Every entry point shares the in-flight gate. Open the new session as soon
-    /// as the POST succeeds rather than waiting for the paginated list to reload.
-    func newSession(workspaceId: String? = nil) async throws -> String? {
-        guard !stopped, !isCreatingSession else { return nil }
+    /// Open an unused session in this workspace, or create one if none remains.
+    /// The shared gate covers both discovery and creation across all entry points.
+    func newSession(
+        workspaceId: String? = nil, preferredSessionId: String? = nil, whileCurrent: () -> Bool = { true },
+    ) async throws -> String? {
+        guard !stopped, !isCreatingSession, pendingMembershipChanges == 0 else { return nil }
         isCreatingSession = true
         defer { isCreatingSession = false }
 
-        let response = try await api.createSession(workspaceId: workspaceId)
+        let revision = sessionOpeningRevision
+        func canOpen() -> Bool {
+            !stopped && !Task.isCancelled && revision == sessionOpeningRevision && whileCurrent()
+        }
+        let target = workspaceId ?? defaultWorkspace?.id
+        let shareRevisions = stores.mapValues(\.publicLinkRevision)
+        // A sidebar page may be stale, still loading, or showing archived rows.
+        // Ask for active rows in the target workspace only (nil means server default).
+        guard let rows = try await fetchSessions(workspaceId: target, archived: false, whileCurrent: canOpen),
+              canOpen() else { return nil }
+        let candidates = rows.filter { row in
+            (target == nil || row.workspaceId == target) && canReuse(row)
+                && (stores[row.id]?.publicLinkRevision ?? 0) == (shareRevisions[row.id] ?? 0)
+        }
+        let existing = candidates.first { $0.id == preferredSessionId }
+            ?? candidates.first { stores[$0.id]?.composerDraft.isEmpty == false }
+            ?? candidates.first
+        if let existing {
+            return showActiveSession(existing)
+        }
+
+        let response = try await api.createSession(workspaceId: target)
         guard !stopped else { return nil }
-        // A list request started before creation can otherwise erase this row.
-        sessionsRequest += 1
-        isLoading = false
-        showArchived = false
-        if sessionsAreArchived {
-            sessions = []
-            sessionsAreArchived = false
+        knownEmptyRootIds.insert(response.sessionId)
+        guard canOpen() else {
+            // The server kept the session, but a later navigation owns the window.
+            scheduleSessionsRefresh()
+            return nil
         }
         let now = Date()
-        sessions.removeAll { $0.id == response.sessionId }
-        sessions.insert(SessionSummary(
+        return showActiveSession(SessionSummary(
             id: response.sessionId,
+            version: 0,
             createdAt: now,
             updatedAt: now,
-            workspaceId: response.workspaceId ?? workspaceId,
+            workspaceId: response.workspaceId ?? target,
             state: response.state,
             modelName: nil,
             turnCount: 0,
             title: nil,
             parentSessionId: nil,
-        ), at: 0)
-        scheduleSessionsRefresh()
-        return response.sessionId
+            hasShare: false,
+        ))
+    }
+
+    private func canReuse(_ session: SessionSummary) -> Bool {
+        session.isUnusedAndPrivate
+            && (session.state == "idle" || (session.state == "closed" && knownEmptyRootIds.contains(session.id)))
+            && stores[session.id]?.canReuseAsEmptySession != false
+    }
+
+    private func showActiveSession(_ session: SessionSummary) -> String {
+        knownEmptyRootIds.insert(session.id)
+        if let store = stores[session.id], store.connection == .drained || store.state == .closed {
+            // Explicitly reopening a verified draft after a server restart must
+            // reconnect the cached store, not discard its composer text.
+            store.pause()
+        }
+        let alreadyListed = !sessionsAreArchived && sessions.contains { $0.id == session.id }
+        if showArchived || !alreadyListed {
+            // A pending archived listing or a list started before creation
+            // cannot overwrite the row we just opened.
+            sessionsRequest += 1
+            isLoading = false
+            showArchived = false
+            if sessionsAreArchived {
+                sessions = []
+                sessionsAreArchived = false
+            }
+            if !alreadyListed {
+                sessions.insert(session, at: 0)
+            }
+            scheduleSessionsRefresh()
+        }
+        return session.id
+    }
+
+    /// An in-flight lookup must not act on rows sampled before a local archive
+    /// or delete. Routine polling does not invalidate the lookup.
+    private func changeSessionMembership(_ change: () async throws -> Void) async throws {
+        sessionOpeningRevision += 1
+        pendingMembershipChanges += 1
+        defer { pendingMembershipChanges -= 1 }
+        try await change()
     }
 
     @discardableResult
     func deleteSession(_ sessionId: String) async -> Bool {
+        guard !stopped else { return false }
         // The backend cascades the delete to every sub-agent session the
         // target spawned (directly or transitively); tear their live
         // stores down alongside the target's.
         let doomed = descendantIds(of: sessionId)
         do {
-            try await api.deleteSession(sessionId)
+            try await changeSessionMembership { try await api.deleteSession(sessionId) }
+            guard !stopped else { return false }
+            knownEmptyRootIds.subtract(doomed)
             for id in doomed {
                 stores[id]?.stop()
                 stores[id] = nil
@@ -362,7 +433,9 @@ final class SessionListStore {
             await loadSessions()
             return true
         } catch {
-            loadError = error.localizedDescription
+            if !stopped {
+                loadError = error.localizedDescription
+            }
             return false
         }
     }
@@ -389,12 +462,20 @@ final class SessionListStore {
     /// Archives a session (it leaves the default listing; the WebUI's
     /// sidebar shows it only in the archived view).
     func archiveSession(_ sessionId: String) async -> Bool {
+        await setSessionArchived(sessionId, archived: true)
+    }
+
+    private func setSessionArchived(_ sessionId: String, archived: Bool) async -> Bool {
+        guard !stopped else { return false }
         do {
-            try await api.archiveSession(sessionId, archived: true)
+            try await changeSessionMembership { try await api.archiveSession(sessionId, archived: archived) }
+            guard !stopped else { return false }
             await loadSessions()
             return true
         } catch {
-            loadError = error.localizedDescription
+            if !stopped {
+                loadError = error.localizedDescription
+            }
             return false
         }
     }
@@ -431,16 +512,18 @@ final class SessionListStore {
     func deleteWorkspace(_ workspaceId: String) async -> Bool {
         guard !stopped else { return false }
         do {
-            try await api.deleteWorkspace(workspaceId)
+            try await changeSessionMembership { try await api.deleteWorkspace(workspaceId) }
             guard !stopped else { return false }
             workspaces.removeAll { $0.id == workspaceId }
             // The server cascades the deletion to the workspace's sessions.
             sessionsRequest += 1
             isLoading = false
+            knownEmptyRootIds.subtract(sessions.lazy.filter { $0.workspaceId == workspaceId }.map(\.id))
             sessions.removeAll { $0.workspaceId == workspaceId }
             for (id, store) in stores where store.workspaceId == workspaceId {
                 store.stop()
                 stores[id] = nil
+                knownEmptyRootIds.remove(id)
             }
             refreshWorkspacesAfterMutation()
             scheduleSessionsRefresh()

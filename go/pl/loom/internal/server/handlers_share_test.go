@@ -45,6 +45,49 @@ func getPublic(t *testing.T, url string) (int, []byte) {
 	return resp.StatusCode, body
 }
 
+func TestSessionListReportsShareStateWithoutExposingToken(t *testing.T) {
+	ts, _ := newTestServer(t, fakes.NewFakeModel())
+	id := createTestSession(t, ts)
+	url := ts.URL + "/v1/sessions/" + id + "/share"
+	assertShareState := func(want bool) {
+		t.Helper()
+		status, body := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/sessions", "")
+		sessions, _ := body["sessions"].([]any)
+		if status != http.StatusOK || len(sessions) != 1 {
+			t.Fatalf("list sessions = (%d, %v), want one row", status, body)
+		}
+		row, _ := sessions[0].(map[string]any)
+		if shared, ok := row["has_share"].(bool); !ok || shared != want {
+			t.Fatalf("has_share = %v, want %v", row["has_share"], want)
+		}
+		if row["version"] != float64(0) {
+			t.Fatalf("share state must not change the session event version: %v", row)
+		}
+		if _, ok := row["token"]; ok {
+			t.Fatal("the listing includes a share token")
+		}
+	}
+	assertShareState(false)
+	if status, body := doJSON(t, ts.Client(), http.MethodPost, url, ""); status != http.StatusOK {
+		t.Fatalf("share = (%d, %v)", status, body)
+	}
+	assertShareState(true)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authed(t, req)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("revoke share: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke share status = %d, want 204", resp.StatusCode)
+	}
+	assertShareState(false)
+}
+
 func TestShareLinkLifecycle(t *testing.T) {
 	model := fakes.NewFakeModel(fakes.ScriptEntry{Text: "hello world", StopReason: domain.StopEndTurn})
 	ts, _ := newTestServer(t, model)

@@ -198,6 +198,8 @@ type SessionSummary struct {
 	// ParentSessionID is set for delegated sub-agent sessions (the child's
 	// run.created delegation edge), for hierarchical pickers.
 	ParentSessionID string `json:"parent_session_id,omitempty"`
+	// HasShare explicitly distinguishes a private session from an active public share.
+	HasShare bool `json:"has_share"`
 }
 
 // Controller is the per-frontend-session unique Runtime owner. It serializes
@@ -920,7 +922,7 @@ func (c *Controller) ListSessions(ctx context.Context, limit int) ([]SessionSumm
 	}
 	result := make([]SessionSummary, len(summaries))
 	for i, summary := range summaries {
-		result[i] = SessionSummary{ID: summary.ID, Version: summary.Version, CreatedAt: summary.CreatedAt, UpdatedAt: summary.UpdatedAt}
+		result[i] = SessionSummary{ID: summary.ID, Version: summary.Version, CreatedAt: summary.CreatedAt, UpdatedAt: summary.UpdatedAt, HasShare: summary.HasShare}
 		if !summary.ParentSessionID.IsZero() {
 			result[i].ParentSessionID = summary.ParentSessionID.String()
 		}

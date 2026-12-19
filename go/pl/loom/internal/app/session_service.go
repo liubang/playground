@@ -661,6 +661,7 @@ func (s *SessionService) ListSessions(ctx context.Context, cursor string, limit 
 			WorkspaceID: summary.WorkspaceID.String(),
 			State:       ControllerStateClosed,
 			Title:       summary.Title,
+			HasShare:    summary.HasShare,
 		}
 		if !summary.ParentSessionID.IsZero() {
 			item.ParentSessionID = summary.ParentSessionID.String()
