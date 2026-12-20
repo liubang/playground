@@ -104,7 +104,7 @@ struct AppleWeatherProvider: WeatherProvider {
             hourly: Array(hourly),
             daily: Array(daily),
             fetchedAt: now,
-            airQuality: nil,
+            requiresAppleAttribution: true,
         )
     }
 

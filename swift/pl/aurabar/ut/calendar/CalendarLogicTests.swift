@@ -1370,6 +1370,60 @@ final class WeatherForecastTimeTests: XCTestCase {
         }
     }
 
+    func testTemperatureTrendUsesUpcomingUniqueReadingsInTimeOrder() throws {
+        let now = Date(timeIntervalSince1970: 0)
+        let first = HourPoint(date: now + 1800, temperature: -4, condition: .snow)
+        let middle = HourPoint(date: now + 5400, temperature: 1, condition: .overcast)
+        let last = HourPoint(date: now + 9000, temperature: 3, condition: .clear)
+        let trend = try XCTUnwrap(WeatherTemperatureTrend(hours: [
+            last,
+            HourPoint(date: now, temperature: .nan, condition: .unknown),
+            HourPoint(date: now - 1800, temperature: -20, condition: .snow),
+            first, middle,
+            HourPoint(date: first.date, temperature: 20, condition: .unknown),
+        ], relativeTo: now))
+
+        XCTAssertEqual(trend.hours, [first, middle, last])
+        XCTAssertEqual(trend.coldest, first)
+        XCTAssertEqual(trend.warmest, last)
+        XCTAssertEqual(trend.timeTicks, [first.date, middle.date, last.date])
+        XCTAssertEqual(trend.timeDomain, first.date ... last.date)
+        XCTAssertTrue(trend.temperatureDomain.contains(first.temperature))
+        XCTAssertTrue(trend.temperatureDomain.contains(last.temperature))
+        XCTAssertEqual(trend.nearestHour(to: now + 6000), middle)
+        XCTAssertEqual(trend.nearestHour(to: now + 7200), middle, "A midpoint shows the earlier hour")
+    }
+
+    func testTemperatureTrendKeepsSparseAndFlatForecastsReadable() throws {
+        let now = Date(timeIntervalSince1970: 0)
+        let first = HourPoint(date: now, temperature: -0.4, condition: .overcast)
+        XCTAssertNil(WeatherTemperatureTrend(hours: [first], relativeTo: now + 60))
+
+        let single = try XCTUnwrap(WeatherTemperatureTrend(hours: [first], relativeTo: now))
+        XCTAssertEqual(single.timeTicks, [now])
+        XCTAssertLessThan(single.timeDomain.lowerBound, now)
+        XCTAssertGreaterThan(single.timeDomain.upperBound, now)
+        XCTAssertEqual(single.temperatureTicks, [-2, 0, 2])
+
+        let hours = [0, 1, 2, 18, 23].map { HourPoint(date: now + Double($0 * 3600), temperature: -0.4, condition: .overcast) }
+        let sparse = try XCTUnwrap(WeatherTemperatureTrend(hours: hours, relativeTo: now))
+        XCTAssertEqual(sparse.timeTicks, [now, now + 18 * 3600, now + 23 * 3600])
+        XCTAssertEqual(sparse.temperatureDomain, single.temperatureDomain)
+    }
+
+    func testWeeklyTemperatureRangesShareOneScaleIncludingFlatDays() throws {
+        let date = Date(timeIntervalSince1970: 0)
+        let cold = DayForecast(date: date, condition: .snow, tempMin: -8, tempMax: -4)
+        let flat = DayForecast(date: date + 86400, condition: .overcast, tempMin: 0, tempMax: 0)
+        let warm = DayForecast(date: date + 172_800, condition: .clear, tempMin: 4, tempMax: 8)
+        let scale = try XCTUnwrap(WeatherWeekScale(days: [cold, flat, warm]))
+        XCTAssertEqual(scale.interval(for: cold), 0 ... 0.25)
+        XCTAssertEqual(scale.interval(for: flat), 0.5 ... 0.5)
+        XCTAssertEqual(scale.interval(for: warm), 0.75 ... 1)
+        XCTAssertEqual(try XCTUnwrap(WeatherWeekScale(days: [flat])).interval(for: flat), 0.5 ... 0.5)
+        XCTAssertNil(WeatherWeekScale(days: []))
+    }
+
     func testTodayAndTomorrowChangeAtForecastCityMidnight() throws {
         let beforeMidnight = try date("2026-12-15T15:30:00Z")
         let afterMidnight = try date("2026-12-15T16:30:00Z")
@@ -1466,5 +1520,135 @@ final class WeatherForecastTimeTests: XCTestCase {
             daily: [],
             fetchedAt: fetchedAt,
         )
+    }
+}
+
+final class WeatherPanelAppearanceTests: XCTestCase {
+    func testWeatherInksStayLegibleAcrossPalettesAndCustomAccents() {
+        let environment = EnvironmentValues()
+        for kind in ThemeKind.allCases {
+            for scheme in [ColorScheme.light, .dark] {
+                for accent in [nil, .white, .black, Color(hex: 0xB200FF)] as [Color?] {
+                    let theme = ThemePreference.system.theme(for: scheme, kind: kind, accentOverride: accent)
+                    let palette = WeatherPalette(theme: theme)
+                    let backdrop = PaletteContrast(against: theme.inkSurfaces)
+                    let hero = PaletteContrast(against: [palette.hero])
+                    let heroSymbol = PaletteContrast(against: [palette.heroSymbolFill])
+                    let plate = PaletteContrast(against: [palette.plate])
+                    let track = PaletteContrast(against: [palette.track])
+                    let variant = "\(kind.label), \(scheme), \(String(describing: accent))"
+                    for ink in [palette.primary, palette.secondary] {
+                        XCTAssertGreaterThanOrEqual(backdrop.contrast(ink.resolve(in: environment)), 4.5, variant)
+                    }
+                    for ink in [palette.heroInk, palette.heroSecondary] {
+                        XCTAssertGreaterThanOrEqual(hero.contrast(ink.resolve(in: environment)), 4.5, variant)
+                    }
+                    let accentMark = palette.accentMark.resolve(in: environment)
+                    XCTAssertGreaterThanOrEqual(heroSymbol.contrast(palette.heroSymbolInk.resolve(in: environment)), 3, variant)
+                    XCTAssertGreaterThanOrEqual(plate.contrast(accentMark), 3, variant)
+                    XCTAssertGreaterThanOrEqual(track.contrast(accentMark), 3, variant)
+                    XCTAssertGreaterThanOrEqual(track.contrast(palette.interval.resolve(in: environment)), 3, variant)
+                    XCTAssertEqual(PaletteContrast.luminance(palette.hero.resolve(in: environment)) < 0.3, theme.isDark, variant)
+                }
+            }
+        }
+    }
+
+    func testWeatherSurfacesAndHighlightsFollowTheActiveTheme() {
+        for kind in ThemeKind.allCases {
+            for scheme in [ColorScheme.light, .dark] {
+                let theme = ThemePreference.system.theme(for: scheme, kind: kind, accentOverride: nil)
+                let palette = WeatherPalette(theme: theme)
+                let customTheme = ThemePreference.system.theme(for: scheme, kind: kind, accentOverride: theme.rest)
+                let custom = WeatherPalette(theme: customTheme)
+                XCTAssertEqual(palette.plate, theme.insetSurface)
+                XCTAssertEqual(palette.track, theme.track)
+                XCTAssertEqual(custom.plate, palette.plate)
+                XCTAssertNotEqual(custom.hero, palette.hero)
+                XCTAssertNotEqual(custom.accentMark, palette.accentMark)
+            }
+        }
+    }
+
+    func testCompleteForecastFitsThePopoverInBothAppearances() async throws {
+        try await MainActor.run {
+            for (appearance, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
+                for (prefix, kind) in [("weather", ThemeKind.everforest), ("weather-aura", .aura)] {
+                    let snapshot = WeatherAppearancePreview.sample
+                    let image = try render(
+                        WeatherPanel(snapshot: snapshot, previewDate: WeatherAppearancePreview.sampleDate, showsDetails: .constant(false), refresh: {}),
+                        scheme: scheme, kind: kind, name: "\(prefix)-\(appearance)",
+                    )
+                    XCTAssertGreaterThan(image.height, 2 * 460)
+                    XCTAssertLessThanOrEqual(image.height, 2 * Int(PanelMetrics.maximumHeight))
+                }
+            }
+        }
+    }
+
+    func testWeatherPanelRendersExpandedCachedAndUnavailableStates() async throws {
+        try await MainActor.run {
+            var snapshot = WeatherAppearancePreview.sample
+            snapshot.location.name = "圣克鲁斯-德特内里费 · 加那利群岛"
+            snapshot.requiresAppleAttribution = true
+            snapshot.current.temperature = -9
+            snapshot.current.windSpeedKmh = 37
+            snapshot.airQuality = .init(aqi: 132, pm25: 47)
+            snapshot.hourly = Array(snapshot.hourly.prefix(1))
+            snapshot.daily = Array(snapshot.daily.prefix(1))
+            snapshot.daily[0].sunrise = nil
+            let locations = WeatherPanel.Locations(
+                autoLocation: false, saved: [snapshot.location], manualSelection: snapshot.location,
+                setAutoLocation: {}, select: { _ in },
+            )
+            let collapsed = try render(
+                WeatherPanel(
+                    snapshot: snapshot, lastError: "天气请求超时", locations: locations,
+                    previewDate: WeatherAppearancePreview.sampleDate, showsDetails: .constant(false), refresh: {},
+                ),
+                scheme: .dark, name: nil,
+            )
+            let expanded = try render(
+                WeatherPanel(
+                    snapshot: snapshot, lastError: "天气请求超时", locations: locations,
+                    previewDate: WeatherAppearancePreview.sampleDate, showsDetails: .constant(true), refresh: {},
+                ),
+                scheme: .dark, name: "weather-details",
+            )
+            XCTAssertGreaterThan(expanded.height, collapsed.height)
+
+            let loading = try render(
+                WeatherPanel(snapshot: nil, isLoading: true, locations: locations, showsDetails: .constant(false), refresh: {}),
+                scheme: .light, name: nil,
+            )
+            let unavailable = try render(
+                WeatherPanel(
+                    snapshot: nil, lastError: "无法连接到天气服务，请检查网络后重试。", locations: locations,
+                    showsDetails: .constant(false), refresh: {},
+                ),
+                scheme: .light, name: "weather-unavailable",
+            )
+            XCTAssertGreaterThan(unavailable.height, loading.height)
+        }
+    }
+
+    @MainActor
+    private func render(_ panel: WeatherPanel, scheme: ColorScheme, kind: ThemeKind = .everforest, name: String?) throws -> CGImage {
+        let theme = ThemePreference.system.theme(for: scheme, kind: kind, accentOverride: nil)
+        let renderer = ImageRenderer(content: panel
+            .environment(\.theme, theme)
+            .environment(\.colorScheme, scheme)
+            .environment(\.timeZone, .gmt)
+            .environment(\.panelSurface, .solid)
+            .environment(\.panelHeightBudget, nil))
+        renderer.scale = 2
+        let image = try XCTUnwrap(renderer.cgImage)
+        XCTAssertEqual(image.width, Int(PanelMetrics.width * renderer.scale))
+        if let name, let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
+            let file = URL(fileURLWithPath: output).appending(path: "\(name).png")
+            let data = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+            try data.write(to: file)
+        }
+        return image
     }
 }

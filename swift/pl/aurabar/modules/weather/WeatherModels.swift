@@ -129,6 +129,17 @@ struct AirQuality: Equatable, Sendable {
     var aqi: Int
     /// µg/m³.
     var pm25: Double
+
+    var category: String {
+        switch aqi {
+        case ...50: "优"
+        case ...100: "良"
+        case ...150: "轻度"
+        case ...200: "中度"
+        case ...300: "重度"
+        default: "严重"
+        }
+    }
 }
 
 /// One full fetch result: current conditions, the next 24 hourly points
@@ -142,6 +153,8 @@ struct WeatherSnapshot: Equatable, Sendable {
     var fetchedAt: Date
     /// Best-effort extra; only Open-Meteo provides it for now.
     var airQuality: AirQuality?
+    /// The attribution follows the displayed snapshot, even after a provider switch.
+    var requiresAppleAttribution = false
 
     var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -210,6 +223,89 @@ struct WeatherSnapshot: Equatable, Sendable {
     /// "23°" — the menu-bar label rendering of the current temperature.
     var displayTemperature: String {
         "\(Int(current.temperature.rounded()))°"
+    }
+}
+
+// MARK: - Forecast presentation
+
+struct WeatherTemperatureTrend {
+    let hours: [HourPoint]
+    let coldest: HourPoint
+    let warmest: HourPoint
+    let timeTicks: [Date]
+    let timeDomain: ClosedRange<Date>
+    let temperatureTicks: [Double]
+    let temperatureDomain: ClosedRange<Double>
+
+    init?(hours: [HourPoint], relativeTo now: Date) {
+        var seen: Set<Date> = []
+        let upcoming = hours.filter {
+            $0.date >= now && $0.temperature.isFinite && seen.insert($0.date).inserted
+        }.sorted { $0.date < $1.date }
+        guard let first = upcoming.first, let last = upcoming.last,
+              let coldest = upcoming.min(by: { $0.temperature < $1.temperature }),
+              let warmest = upcoming.max(by: { $0.temperature < $1.temperature })
+        else { return nil }
+        self.hours = upcoming
+        self.coldest = coldest
+        self.warmest = warmest
+
+        let tickCount = min(4, upcoming.count)
+        if tickCount == 1 {
+            timeTicks = [first.date]
+            timeDomain = (first.date - 1800) ... (first.date + 1800)
+        } else {
+            let gap = last.date.timeIntervalSince(first.date) / Double(tickCount - 1)
+            var ticks = [first.date]
+            var previous = first.date
+            for index in 1 ..< tickCount - 1 {
+                let target = first.date.addingTimeInterval(Double(index) * gap)
+                guard let tick = Self.closestHour(in: upcoming, to: target)?.date else { continue }
+                // Avoid colliding labels if a partial response has a large gap.
+                if tick.timeIntervalSince(previous) >= gap * 0.65, last.date.timeIntervalSince(tick) >= gap * 0.65 {
+                    ticks.append(tick)
+                    previous = tick
+                }
+            }
+            timeTicks = ticks + [last.date]
+            timeDomain = first.date ... last.date
+        }
+
+        // Whole-degree guides stay useful on a flat forecast and leave room for the extrema dots.
+        let low = coldest.temperature
+        let high = warmest.temperature
+        let center = ((low + high) / 2).rounded()
+        let step = max(2, ceil(max(center - low, high - center)))
+        temperatureTicks = [center - step, center, center + step]
+        temperatureDomain = (center - 1.25 * step) ... (center + 1.25 * step)
+    }
+
+    func nearestHour(to date: Date) -> HourPoint? {
+        Self.closestHour(in: hours, to: date)
+    }
+
+    private static func closestHour(in hours: [HourPoint], to date: Date) -> HourPoint? {
+        hours.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
+    }
+}
+
+struct WeatherWeekScale {
+    private let minimum: Double
+    private let span: Double
+
+    init?(days: [DayForecast]) {
+        guard let minimum = days.lazy.map({ min($0.tempMin, $0.tempMax) }).min(),
+              let maximum = days.lazy.map({ max($0.tempMin, $0.tempMax) }).max()
+        else { return nil }
+        self.minimum = minimum
+        span = maximum - minimum
+    }
+
+    func interval(for day: DayForecast) -> ClosedRange<Double> {
+        guard span > 0 else { return 0.5 ... 0.5 }
+        let start = (min(day.tempMin, day.tempMax) - minimum) / span
+        let end = (max(day.tempMin, day.tempMax) - minimum) / span
+        return start ... end
     }
 }
 
