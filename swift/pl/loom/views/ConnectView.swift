@@ -23,112 +23,16 @@ struct ConnectView: View {
     private enum Field { case server, token }
 
     var body: some View {
-        ZStack {
-            Theme.bg0
-                .ignoresSafeArea()
-                .windowDragSurface()
-
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    LoomMark(size: 40)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("连接到 Loom")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(Theme.heading)
-                            .accessibilityAddTraits(.isHeader)
-                        Text("输入服务器地址和连接令牌。")
-                            .font(.system(size: Theme.textMd))
-                            .foregroundStyle(Theme.muted)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, 20)
-
-                VStack(spacing: 14) {
-                    gateField(
-                        text: $appState.serverAddress,
-                        prompt: "http://127.0.0.1:7680",
-                        field: .server,
-                        secure: false,
-                    )
-
-                    HStack(spacing: 8) {
-                        gateField(
-                            text: $appState.token,
-                            prompt: "连接令牌",
-                            field: .token,
-                            secure: true,
-                        )
-                        GhostButton {
-                            appState.refetchTokenFromDisk()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .help("重新读取 Loom 数据目录中的 serve.token")
-                        .accessibilityLabel("重新读取本地连接令牌")
-                    }
-                }
-
-                if case let .failed(message) = appState.status {
-                    // .gate-error
-                    let errorText = Text(message)
-                        .font(.system(size: Theme.textSm))
-                        .foregroundStyle(Theme.errorText)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    ViewThatFits(in: .vertical) {
-                        errorText
-                        ScrollView {
-                            errorText
-                        }
-                        .frame(height: 96)
-                    }
-                    .frame(maxHeight: 96)
-                    .padding(.top, 10)
-                }
-
-                Group {
-                    if case .connecting = appState.status {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(appState.statusDetail ?? LoomCopy.connecting)
-                                .font(.system(size: Theme.textSm))
-                                .foregroundStyle(Theme.muted)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    } else {
-                        Button {
-                            appState.connect()
-                        } label: {
-                            Text("连接")
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 4)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(
-                            appState.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                || appState.serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                        )
-                    }
-                }
-                .padding(.top, 14)
-
-                // .hint
-                Text("首次启动 `loom serve` 时会输出令牌，也可在 Loom 数据目录的 `serve.token` 中找到。仅在连接远程或手动启动的服务器时需要填写此表单。")
-                    .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.muted)
-                    .lineSpacing(3.6) // line-height 1.55 at textXs
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 14)
+        LoomWelcomeViewport(gutter: Theme.compactConversationGutter) {
+            VStack(alignment: .leading, spacing: Theme.sectionGap) {
+                LoomWelcomeHeading(
+                    title: "连接服务器",
+                    message: "连接远程或手动启动的 Loom 服务。",
+                )
+                connectionForm
             }
-            .padding(28)
-            .frame(width: 432)
-            .outlinedSurface(radius: Theme.radiusXl)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { Theme.bg0.ignoresSafeArea().windowDragSurface() }
         .onAppear {
             focusedField = appState.serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? .server
@@ -136,26 +40,101 @@ struct ConnectView: View {
         }
     }
 
-    @ViewBuilder
-    private func gateField(
-        text: Binding<String>, prompt: String, field: Field, secure: Bool,
-    ) -> some View {
-        let focused = focusedField == field
-        Group {
-            if secure {
-                SecureField("", text: text, prompt: Text(prompt))
+    private var connectionForm: some View {
+        VStack(alignment: .leading, spacing: Theme.moduleGap) {
+            fieldLabel("服务器地址") {
+                input("服务器地址", prompt: "http://127.0.0.1:7680", text: $appState.serverAddress, field: .server)
+            }
+            fieldLabel("连接令牌") {
+                HStack(spacing: 8) {
+                    input("连接令牌", prompt: "输入连接令牌", text: $appState.token, field: .token)
+                    GhostButton {
+                        appState.refetchTokenFromDisk()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .help("重新读取 Loom 数据目录中的 serve.token")
+                    .accessibilityLabel("重新读取本地连接令牌")
+                }
+            }
+
+            if case let .failed(message) = appState.status {
+                connectionError(message)
+            }
+
+            Hairline(axis: .horizontal)
+            if case .connecting = appState.status {
+                InlineProgressLabel(title: appState.statusDetail ?? LoomCopy.connecting)
+                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
             } else {
-                TextField("", text: text, prompt: Text(prompt))
+                Button {
+                    appState.connect()
+                } label: {
+                    Label("连接", systemImage: "link")
+                        .frame(minHeight: 20)
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    appState.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || appState.serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                )
+            }
+
+            Text("启动 `loom serve` 时会输出令牌，也可从 Loom 数据目录的 `serve.token` 读取。")
+                .font(.system(size: Theme.textSm))
+                .foregroundStyle(Theme.muted)
+                .lineSpacing(4)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(Theme.moduleInset)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+    }
+
+    private func fieldLabel(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(Theme.sectionLabelFont)
+                .foregroundStyle(Theme.fg)
+                .accessibilityHidden(true)
+            content()
+        }
+    }
+
+    private func input(_ title: String, prompt: String, text: Binding<String>, field: Field) -> some View {
+        let placeholder = Text(prompt).foregroundStyle(Theme.muted)
+        return Group {
+            if field == .token {
+                SecureField(title, text: text, prompt: placeholder)
+            } else {
+                TextField(title, text: text, prompt: placeholder)
             }
         }
         .textFieldStyle(.plain)
-        .accessibilityLabel(field == .server ? "服务器地址" : "连接令牌")
         .font(.system(size: Theme.textMd))
         .foregroundStyle(Theme.fg)
         .focused($focusedField, equals: field)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-        .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focused, border: Theme.borderSubtle)
+        .padding(.horizontal, Theme.chromeInset)
+        .padding(.vertical, 8)
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focusedField == field, border: Theme.borderStrong)
+    }
+
+    private func connectionError(_ message: String) -> some View {
+        let detail = Text(message)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.circle")
+                .accessibilityHidden(true)
+            ViewThatFits(in: .vertical) {
+                detail.fixedSize(horizontal: false, vertical: true)
+                ScrollView { detail }
+                    .frame(height: 88)
+            }
+            .frame(maxHeight: 88)
+        }
+        .font(.system(size: Theme.textSm))
+        .foregroundStyle(Theme.errorText)
     }
 }

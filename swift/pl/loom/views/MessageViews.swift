@@ -478,7 +478,7 @@ struct ToolGroupView: View {
                             .id(ToolRevealRequest.scrollId(callId: tool.callId ?? "\(group.id)-\(index)", rowId: rowId))
                     }
                 }
-                .outlinedSurface(radius: Theme.radiusLg)
+                .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
             }
         }
         .onChange(of: toolRevealRequest, initial: true) { _, request in
@@ -535,25 +535,10 @@ struct ToolBlock: View {
                 DiffView(diff: diff, target: model.target, revealRequest: toolRevealRequest)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, Theme.chromeInset)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(grouped ? .clear : Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
-        .overlay {
-            if !grouped {
-                RoundedRectangle(cornerRadius: Theme.radiusLg).strokeBorder(border).allowsHitTesting(false)
-            }
-        }
-    }
-
-    private var border: Color {
-        if !model.approvals.pending.isEmpty {
-            return Theme.warningText.opacity(0.35)
-        }
-        if model.displayStatus == .failed {
-            return Theme.errorText.opacity(0.28)
-        }
-        return Theme.borderSubtle
     }
 
     private func errorPreview(_ error: String) -> some View {
@@ -567,8 +552,8 @@ struct ToolBlock: View {
             ScrollView { content }
         }
         .frame(maxHeight: 110)
-        .padding(8)
-        .background(Theme.errorText.opacity(0.07), in: .rect(cornerRadius: Theme.radiusSm))
+        .padding(.leading, Theme.chromeInset)
+        .overlay(alignment: .leading) { Hairline(axis: .vertical).allowsHitTesting(false) }
     }
 
     @ViewBuilder private var approvalDetails: some View {
@@ -615,8 +600,7 @@ struct ToolBlock: View {
             Image(systemName: ToolMeta.icon(for: model.name))
                 .font(.system(size: Theme.textXs, weight: .medium))
                 .foregroundStyle(Theme.hint)
-                .frame(width: 24, height: 24)
-                .background(Theme.bg2, in: .rect(cornerRadius: Theme.radiusSm))
+                .frame(width: 18, height: 24)
                 .accessibilityHidden(true)
 
             Text(ToolMeta.verb(for: model.name))
@@ -648,8 +632,7 @@ struct ToolBlock: View {
             if model.approvals.pending.isEmpty || approvalActions == nil {
                 statusView.fixedSize()
             } else {
-                Text(LoomCopy.awaitingApproval)
-                    .foregroundStyle(Theme.warningText)
+                StatusPill(title: LoomCopy.awaitingApproval, foreground: Theme.warningText)
                     .fixedSize()
             }
             if let durationMs = model.durationMs {
@@ -747,7 +730,7 @@ struct ToolBlock: View {
                     ScrollView { outputText }
                 }
                 .frame(maxHeight: 200)
-                .outlinedSurface(Theme.bg0)
+                .background(Theme.bg0, in: .rect(cornerRadius: Theme.radiusSm))
                 if let artifactLoader {
                     ForEach(model.outputAttachments, id: \.name) { entry in
                         RunCmdAttachmentView(name: entry.name, artifact: entry.artifact, loader: artifactLoader)
@@ -1406,16 +1389,17 @@ struct DiffLines: View {
 struct DiffChangeCounts: View {
     let added: Int
     let removed: Int
+    var showsZero = false
 
     var body: some View {
-        if added > 0 || removed > 0 {
+        if showsZero || added > 0 || removed > 0 {
             HStack(spacing: 6) {
-                if added > 0 {
+                if showsZero || added > 0 {
                     Text("+\(added)")
                         .foregroundStyle(Theme.successText)
                         .accessibilityLabel("新增 \(added) 行")
                 }
-                if removed > 0 {
+                if showsZero || removed > 0 {
                     Text("−\(removed)")
                         .foregroundStyle(Theme.errorText)
                         .accessibilityLabel("删除 \(removed) 行")

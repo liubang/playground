@@ -33,63 +33,38 @@ struct QuestionCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // .card-title
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: Theme.moduleGap) {
+            HStack(spacing: 8) {
                 Label("Loom 提问", systemImage: "questionmark.circle")
-                    .font(.system(size: Theme.textMd, weight: .semibold))
-                    .foregroundStyle(Theme.primaryText)
-                if allowMultiple {
-                    Text("（可多选）")
-                        .font(.system(size: Theme.textSm))
-                        .foregroundStyle(Theme.muted)
-                }
+                    .font(Theme.sectionTitleFont)
+                    .foregroundStyle(Theme.heading)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
+                if allowMultiple {
+                    StatusPill(title: "可多选", foreground: Theme.muted)
+                }
             }
 
-            // .q-text
             Text(question.text)
-                .font(.system(size: Theme.textMd))
+                .font(Theme.proseFont)
                 .foregroundStyle(Theme.fg)
                 .textSelection(.enabled)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
+                .fixedSize(horizontal: false, vertical: true)
 
-            // .opt rows
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(question.options, id: \.label) { option in
-                    let selected = isSelected(option.label)
-                    RowButton(action: { toggle(option.label) }) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Image(systemName: selected
-                                ? (allowMultiple ? "checkmark.square.fill" : "checkmark.circle.fill")
-                                : (allowMultiple ? "square" : "circle"))
-                                .foregroundStyle(selected ? Theme.primaryText : Theme.muted)
-                            optionLabel(option)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 5)
-                    }
-                    .accessibilityLabel(option.label)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .accessibilityHint(option.description ?? (allowMultiple ? "选中或取消此项" : "选择此项"))
-                }
+            if !question.options.isEmpty {
+                options
+                    .disabled(submitting)
             }
-            .disabled(submitting)
 
-            TextField("自定义回答（选填）", text: $answer.customText)
+            let answerPrompt = Text("自定义回答（选填）").foregroundStyle(Theme.muted)
+            TextField("自定义回答（选填）", text: $answer.customText, prompt: answerPrompt)
                 .textFieldStyle(.plain)
                 .font(.system(size: inputFontSize))
                 .foregroundStyle(Theme.fg)
                 .focused($customFocused)
-                .accessibilityLabel("自定义回答")
-                .padding(.horizontal, 12)
+                .padding(.horizontal, Theme.chromeInset)
                 .padding(.vertical, 8)
-                .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
                 .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: customFocused, border: Theme.borderStrong)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
                 .onSubmit(submit)
                 .disabled(submitting)
 
@@ -98,9 +73,10 @@ struct QuestionCard: View {
                     .font(.system(size: Theme.textSm))
                     .foregroundStyle(Theme.errorText)
                     .textSelection(.enabled)
-                    .padding(.top, 6)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
+            Hairline(axis: .horizontal)
             HStack(spacing: 10) {
                 Button(error == nil ? "提交回答" : "重新提交", action: submit)
                     .buttonStyle(PrimaryButtonStyle())
@@ -113,31 +89,55 @@ struct QuestionCard: View {
                     .disabled(submitting)
 
                 if submitting {
-                    ProgressView().controlSize(.small)
-                    Text(LoomCopy.submitting)
-                        .font(.system(size: Theme.textSm))
-                        .foregroundStyle(Theme.muted)
+                    InlineProgressLabel(title: LoomCopy.submitting)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.top, 12)
         }
-        .padding(Theme.requestCardInset)
+        .padding(Theme.moduleInset)
         .frame(maxWidth: Theme.requestCardWidth, alignment: .leading)
-        .outlinedSurface(Theme.bg0, border: Theme.primary.opacity(0.65))
+        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
     }
 
-    /// label + optional inline " — description" (desc: muted, text-sm).
-    private func optionLabel(_ option: QuestionAskedPayload.Option) -> some View {
-        var text = Text(option.label)
-            .font(.system(size: Theme.textMd))
-            .foregroundStyle(Theme.fg)
-        if let description = option.description, !description.isEmpty {
-            text = text + Text(" — \(description)")
-                .font(.system(size: Theme.textSm))
-                .foregroundStyle(Theme.muted)
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            ForEach(question.options, id: \.label) { option in
+                if option.label != question.options.first?.label {
+                    Hairline(axis: .horizontal)
+                }
+                optionRow(option)
+            }
         }
-        return text
+    }
+
+    private func optionRow(_ option: QuestionAskedPayload.Option) -> some View {
+        let selected = isSelected(option.label)
+        return RowButton(highlighted: selected, action: { toggle(option.label) }) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: selected
+                    ? (allowMultiple ? "checkmark.square.fill" : "checkmark.circle.fill")
+                    : (allowMultiple ? "square" : "circle"))
+                    .foregroundStyle(selected ? Theme.primaryText : Theme.muted)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.label)
+                        .font(.system(size: Theme.textMd, weight: selected ? .medium : .regular))
+                        .foregroundStyle(Theme.fg)
+                    if let description = option.description, !description.isEmpty {
+                        Text(description)
+                            .font(.system(size: Theme.textSm))
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(minHeight: ControlDensity.toolbar.minHeight)
+        }
+        .accessibilityLabel(option.label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(option.description ?? (allowMultiple ? "选中或取消此项" : "选择此项"))
     }
 
     private func isSelected(_ label: String) -> Bool {

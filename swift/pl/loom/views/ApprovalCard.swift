@@ -76,20 +76,21 @@ struct ApprovalCard: View {
             // description and the target, suppress the prose copy and
             // show it only in the mono block below: the command is the
             // thing being approved, and it must stay monospaced and
-            // selectable, never reflowed as body text.
+            // selectable instead of being repeated as body text.
             let target = displayTarget
 
             if let consequence = approval.consequence, !consequence.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("可能的影响")
-                        .font(.system(size: Theme.textXs, weight: .semibold))
-                        .foregroundStyle(riskColor)
+                        .font(Theme.sectionLabelFont)
+                        .foregroundStyle(Theme.muted)
                     Text(consequence)
                         .font(.system(size: Theme.textMd))
                         .foregroundStyle(Theme.fg)
                         .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.top, 10)
+                .padding(.top, Theme.moduleGap)
             }
 
             // Why this specific call needs a human decision.
@@ -110,15 +111,20 @@ struct ApprovalCard: View {
             }
 
             if let target {
-                Text(target)
-                    .font(Theme.monoSm)
-                    .foregroundStyle(Theme.fg)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-                    .padding(.vertical, 10)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("审批对象")
+                        .font(Theme.sectionLabelFont)
+                        .foregroundStyle(Theme.muted)
+                    Text(target)
+                        .font(Theme.monoSm)
+                        .foregroundStyle(Theme.fg)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, Theme.chromeInset)
+                .overlay(alignment: .leading) { Hairline(axis: .vertical).allowsHitTesting(false) }
+                .padding(.vertical, Theme.moduleGap)
             }
 
             if !displayDescription.isEmpty, displayDescription != target,
@@ -134,41 +140,32 @@ struct ApprovalCard: View {
             pathsView
 
             actionsRow
-                .padding(.top, 12)
+                .padding(.top, Theme.moduleGap)
         }
-        .padding(Theme.requestCardInset)
-        .frame(maxWidth: Theme.requestCardWidth, alignment: .leading)
-        .background(riskColor.opacity(0.07))
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(riskColor.opacity(0.7))
-                .frame(width: 2)
-                .allowsHitTesting(false)
-        }
-        .clipShape(.rect(cornerRadius: Theme.radiusMd))
+        .padding(.vertical, Theme.moduleGap)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Approval is a section of the tool module, not a second card inside it.
+        .overlay(alignment: .top) { Hairline(axis: .horizontal).allowsHitTesting(false) }
     }
-
-    // MARK: Title (.card-title)
 
     private var titleRow: some View {
         HStack(spacing: 8) {
-            Label(LoomCopy.awaitingApproval, systemImage: "exclamationmark.shield")
-                .font(.system(size: Theme.textMd, weight: .semibold))
-
-            // .risk pill: text-xs 600, 1px border, full radius. The
-            // label spells out the level so the pill is
-            // self-explanatory; >= R3 escalates to error red.
-            Text("R\(approval.risk) · \(riskLabel)")
-                .font(.system(size: Theme.textXs, weight: .semibold))
-                .foregroundStyle(riskColor)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .overlay(Capsule().strokeBorder(riskColor, lineWidth: 1))
-                .help("风险等级 R\(approval.risk)：\(riskLabel)")
+            Label {
+                Text("工具审批")
+                    .foregroundStyle(Theme.heading)
+            } icon: {
+                Image(systemName: "exclamationmark.shield")
+                    .foregroundStyle(riskColor)
+                    .accessibilityHidden(true)
+            }
+            .font(Theme.sectionTitleFont)
+            .accessibilityAddTraits(.isHeader)
 
             Spacer(minLength: 0)
+            StatusPill(title: "R\(approval.risk) · \(riskLabel)", foreground: riskColor)
+                .accessibilityLabel("风险等级 R\(approval.risk)：\(riskLabel)")
+                .fixedSize()
         }
-        .foregroundStyle(riskColor)
     }
 
     // MARK: Paths (read/write)
@@ -182,27 +179,28 @@ struct ApprovalCard: View {
                     Label(path, systemImage: "doc.text")
                         .font(Theme.monoXs)
                         .foregroundStyle(Theme.muted)
+                        .accessibilityLabel("读取：\(path)")
                 }
                 ForEach(writes, id: \.self) { path in
                     Label(path, systemImage: "pencil.line")
                         .font(Theme.monoXs)
                         .foregroundStyle(Theme.highlightText)
+                        .accessibilityLabel("写入：\(path)")
                 }
             }
+            .textSelection(.enabled)
             .padding(.top, 6)
         }
     }
 
-    // MARK: Actions (.actions)
+    // MARK: Actions
 
     private var actionsRow: some View {
         HStack(spacing: 10) {
             allowButton
             denyButton
             if resolving {
-                Text(LoomCopy.submitting)
-                    .font(.system(size: Theme.textSm))
-                    .foregroundStyle(Theme.muted)
+                InlineProgressLabel(title: LoomCopy.submitting)
             }
             Spacer(minLength: 0)
         }

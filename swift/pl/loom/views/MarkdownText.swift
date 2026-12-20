@@ -1223,10 +1223,10 @@ private struct MarkdownTableView: View {
     }
 
     private func separator(isHeader: Bool) -> some View {
+        // Span the proposed canvas width; the cells still keep their readable widths.
         Rectangle()
             .fill(isHeader ? Theme.primaryText.opacity(0.42) : Theme.fg.opacity(0.11))
             .frame(height: 1)
-            .gridCellUnsizedAxes(.horizontal)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -1360,7 +1360,7 @@ struct CodeBlockView: View {
                 .lineLimit(1)
             Spacer(minLength: 6)
 
-            GhostButton(.inline, hoverBackground: Theme.bg3, action: copy) {
+            GhostButton(.inline, hoverBackground: Theme.controlHighlight, action: copy) {
                 Label(copied ? LoomCopy.copied : LoomCopy.copy, systemImage: copied ? "checkmark" : "doc.on.doc")
                     .foregroundStyle(copied ? Theme.successText : Theme.hint)
                     .frame(minWidth: 50)

@@ -22,6 +22,7 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var store: SettingsStore
     let onClose: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The destructive action waiting on the discard confirmation
     /// (WebUI confirmDialog): closing the panel, or reloading and
@@ -52,7 +53,7 @@ struct SettingsView: View {
         // as margins rather than over-stretched input rows.
         .frame(minWidth: 760, idealWidth: 1000, maxWidth: 1240,
                minHeight: 520, idealHeight: 680, maxHeight: 880)
-        .background(Theme.bg1)
+        .background(Theme.bg0)
         // Toasts surface above the sheet (the window-level host sits
         // underneath it). Clears the header row, like the WebUI's
         // #toasts top: 56px.
@@ -99,7 +100,8 @@ struct SettingsView: View {
         HStack(spacing: 10) {
             Text("设置")
                 .font(Theme.sectionTitleFont)
-                .foregroundStyle(Theme.fg)
+                .foregroundStyle(Theme.heading)
+                .accessibilityAddTraits(.isHeader)
             // Abbreviate the home prefix: ~/.loom/config.yaml reads
             // better than the raw absolute path (full path in help).
             Text((store.cfgPath as NSString).abbreviatingWithTildeInPath)
@@ -115,8 +117,9 @@ struct SettingsView: View {
             .help("关闭 (Esc)")
             .accessibilityLabel("关闭设置")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, Theme.moduleInset)
+        .padding(.vertical, Theme.chromeInset)
+        .background(Theme.panelSurface)
     }
 
     // MARK: Body (tab nav + content)
@@ -135,22 +138,18 @@ struct SettingsView: View {
                 .padding(.vertical, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            // Wide enough that 5-char labels (限额与保护) never wrap,
-            // with a faint bg0 wash to separate it from the content.
+            // Wide enough that five-character category labels never wrap.
             .frame(width: 150)
-            .background(Theme.bg0.opacity(0.3))
+            .background(Theme.panelSurface)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("设置类别")
 
             Hairline(axis: .vertical)
 
             switch store.loadState {
             case .idle, .loading:
-                VStack(spacing: 10) {
-                    ProgressView()
-                    Text("正在加载配置…")
-                        .font(.system(size: Theme.textMd))
-                        .foregroundStyle(Theme.muted)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                InlineProgressLabel(title: "正在加载配置…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             case let .failed(error):
                 VStack(spacing: 10) {
                     Label("配置加载失败：\(error)", systemImage: "exclamationmark.triangle")
@@ -172,7 +171,7 @@ struct SettingsView: View {
     private var tabContent: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: Theme.sectionGap) {
                     switch store.activeTab {
                     case "providers":
                         ProvidersTabView(store: store)
@@ -195,8 +194,8 @@ struct SettingsView: View {
                 // center it — past that, extra sheet width becomes side
                 // margins instead of silly-long fields.
                 .frame(maxWidth: 900, alignment: .leading)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 16)
+                .padding(.horizontal, Theme.gridStep)
+                .padding(.vertical, Theme.moduleInset)
                 .frame(maxWidth: .infinity)
             }
             .id(store.activeTab)
@@ -206,7 +205,7 @@ struct SettingsView: View {
                 guard store.locateNonce > 0, let fieldId = store.invalid else { return }
                 await Task.yield()
                 guard !Task.isCancelled else { return }
-                withAnimation {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                     proxy.scrollTo(fieldId, anchor: .center)
                 }
             }
@@ -242,23 +241,24 @@ struct SettingsView: View {
                 .buttonStyle(OutlineButtonStyle())
                 .keyboardShortcut(ConfirmCenter.shared.current == nil ? .cancelAction : nil)
             Button { Task { await store.save() } } label: {
-                Label("保存设置", systemImage: "checkmark")
+                Label(store.saving ? "正在保存…" : "保存设置", systemImage: "checkmark")
             }
             .buttonStyle(PrimaryButtonStyle())
             .disabled(store.saving)
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusSm + 2)
-                    .strokeBorder(
-                        store.flashSave ? Theme.success
-                            : (store.dirty ? Theme.warning : Color.clear),
-                        lineWidth: 2,
-                    )
-                    .padding(-2),
-            )
+            .overlay {
+                if store.flashSave || store.dirty {
+                    Capsule()
+                        .strokeBorder(store.flashSave ? Theme.success : Theme.warningText)
+                        .padding(-3)
+                        .allowsHitTesting(false)
+                }
+            }
+            .accessibilityValue(store.dirty ? "有未保存的修改" : "")
             .help(store.dirty ? "有未保存的修改" : "保存到 config.yaml")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, Theme.moduleInset)
+        .padding(.vertical, Theme.chromeInset)
+        .background(Theme.panelSurface)
     }
 
     private func attemptClose() {
@@ -292,9 +292,9 @@ private struct SettingsTabButton: View {
                     .lineLimit(1)
                 Spacer()
             }
-            .foregroundStyle(active ? Theme.primaryText : (hovered ? Theme.fg : Theme.muted))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .foregroundStyle(active || hovered ? Theme.fg : Theme.muted)
+            .padding(.horizontal, Theme.chromeInset)
+            .frame(minHeight: 32)
             .background(
                 active ? Theme.selection : (hovered ? Theme.bg2 : .clear),
                 in: .rect(cornerRadius: Theme.radiusSm),
@@ -448,8 +448,12 @@ struct FieldRow: View {
         case .password:
             passwordControl
         default:
-            input(TextField(spec.ph ?? "", text: textBinding))
+            input(TextField(spec.ph ?? "", text: textBinding).accessibilityLabel(fieldTitle))
         }
+    }
+
+    private var fieldTitle: String {
+        spec.label ?? spec.key
     }
 
     /// Masked secret field: the eye button fetches the plaintext on
@@ -471,7 +475,7 @@ struct FieldRow: View {
                 .help("复制已保存的密钥")
                 .accessibilityLabel("复制已保存的密钥")
             } else {
-                input(SecureField(spec.ph ?? "", text: textBinding))
+                input(SecureField(spec.ph ?? "", text: textBinding).accessibilityLabel(fieldTitle))
             }
             if onReveal != nil {
                 GhostButton {
@@ -523,6 +527,7 @@ struct FieldRow: View {
     private func multiline(text: Binding<String>, rows: Int) -> some View {
         SettingsControlShell(invalid: invalid) {
             TextEditor(text: text)
+                .accessibilityLabel(fieldTitle)
                 .lineSpacing(2)
                 .scrollContentBackground(.hidden)
                 .frame(height: CGFloat(rows) * 20 + 10)
@@ -558,21 +563,16 @@ struct SettingsControlShell<Content: View>: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
             .controlOutline(
                 in: .rect(cornerRadius: Theme.radiusSm), focused: focused,
-                border: invalid ? Theme.errorText : Theme.borderSubtle,
+                border: invalid ? Theme.errorText : Theme.borderStrong,
                 focusTint: invalid ? Theme.errorText : Theme.focusRing,
             )
             .focused($focused)
     }
 }
 
-/// One form section as a card with the title floating on the top-left
-/// border (WebUI .set-sec-card, fieldset/legend style): the title chip
-/// paints over the border to form the "gap". Sections with a corner
-/// action (e.g. the environment report's refresh) keep it in the
-/// card's top-right corner so it doesn't sit on the border line.
+/// Group fields under an in-flow heading so individual modules never stack inside another card.
 struct SettingsSection<Content: View, Trailing: View>: View {
     let title: String
     @ViewBuilder var content: Content
@@ -595,36 +595,26 @@ struct SettingsSection<Content: View, Trailing: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            content
+        VStack(alignment: .leading, spacing: Theme.moduleGap) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(Theme.sectionTitleFont)
+                    .foregroundStyle(Theme.heading)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                trailing
+            }
+            Hairline(axis: .horizontal)
+            VStack(alignment: .leading, spacing: Theme.moduleGap) { content }
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.top, 16)
-        .padding(.bottom, 14)
-        .outlinedSurface(.clear)
-        .overlay(alignment: .topTrailing) {
-            trailing
-                .padding(.trailing, 8)
-                .padding(.top, 6)
-        }
-        .overlay(alignment: .topLeading) {
-            Text(title)
-                .font(.system(size: Theme.textMd, weight: .semibold))
-                .foregroundStyle(Theme.fg)
-                .padding(.horizontal, 6)
-                .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-                .offset(x: 10, y: -9)
-        }
-        // Reserve space for the floating title (WebUI margin-top: 10px).
-        .padding(.top, 10)
     }
 }
 
 extension View {
-    /// Settings cards are slightly recessed into the sheet; nested cards use the solid canvas.
-    func settingsCardSurface(nested: Bool = false) -> some View {
-        outlinedSurface(nested ? Theme.bg0 : Theme.bg0.opacity(0.45))
+    func settingsCardSurface() -> some View {
+        background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
     }
 }
 
@@ -682,9 +672,11 @@ struct SettingsCard<Header: View, Trailing: View, Content: View>: View {
                             .foregroundStyle(headerHovered ? Theme.fg : Theme.muted)
                             .rotationEffect(.degrees(isOpen ? 90 : 0))
                             .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: isOpen)
+                            .accessibilityHidden(true)
                         header
                         Spacer(minLength: 0)
                     }
+                    .frame(minHeight: ControlDensity.inline.minHeight)
                     .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: headerFocused)
                     .contentShape(Rectangle())
                 }
@@ -693,32 +685,32 @@ struct SettingsCard<Header: View, Trailing: View, Content: View>: View {
                 .accessibilityValue(isOpen ? LoomCopy.expanded : LoomCopy.collapsed)
                 trailing
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            // Whisper-quiet hover wash clipped to the card's top
-            // corners, telegraphing that the whole row toggles.
-            .background(
-                UnevenRoundedRectangle(
-                    topLeadingRadius: Theme.radiusMd,
-                    topTrailingRadius: Theme.radiusMd,
-                )
-                .fill(headerHovered ? Theme.fg.opacity(0.035) : .clear),
-            )
+            .padding(.horizontal, nested ? 0 : Theme.moduleInset)
+            .padding(.vertical, nested ? 6 : Theme.chromeInset)
             .onHover { headerHovered = $0 }
 
             if isOpen {
-                VStack(alignment: .leading, spacing: 10) {
+                if !nested {
+                    Hairline(axis: .horizontal)
+                        .padding(.horizontal, Theme.moduleInset)
+                }
+                VStack(alignment: .leading, spacing: Theme.moduleGap) {
                     content
                 }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 12)
+                .padding(.horizontal, nested ? 0 : Theme.moduleInset)
+                .padding(.vertical, Theme.chromeInset)
             }
         }
-        .settingsCardSurface(nested: nested)
+        .background(nested ? .clear : Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+        .overlay(alignment: .top) {
+            if nested {
+                Hairline(axis: .horizontal).allowsHitTesting(false)
+            }
+        }
     }
 }
 
-/// Muted uppercase tag on card headers (WebUI .set-card-tag).
+/// Muted metadata on module headers.
 struct SettingsCardTag: View {
     let text: String
 
@@ -727,11 +719,7 @@ struct SettingsCardTag: View {
     }
 
     var body: some View {
-        Text(text)
-            .font(.system(size: Theme.textXs, weight: .semibold))
-            .foregroundStyle(Theme.muted)
-            .tracking(0.5)
-            .textCase(.uppercase)
+        StatusPill(title: text, foreground: Theme.muted)
     }
 }
 

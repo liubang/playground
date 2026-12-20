@@ -84,13 +84,15 @@ struct SidebarView: View {
                     externalFocus: $filterFocused,
                 )
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 6)
-            .padding(.bottom, 12)
+            .padding(.horizontal, Theme.chromeInset)
+            .padding(.vertical, Theme.chromeInset)
 
             workspaceBar
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Theme.chromeInset)
                 .frame(height: Theme.paneToolbarHeight)
+                .overlay(alignment: .top) {
+                    Hairline(axis: .horizontal).padding(.horizontal, Theme.chromeInset).allowsHitTesting(false)
+                }
             sessionTree
 
             if !markedSessions.isEmpty {
@@ -99,7 +101,7 @@ struct SidebarView: View {
 
             footBar
         }
-        .background(Theme.bg1)
+        .background(Theme.panelSurface)
         .task(id: searchFocusRequested) {
             guard searchFocusRequested else { return }
             filterFocused = true
@@ -208,7 +210,7 @@ struct SidebarView: View {
                     .padding(.horizontal, 5)
             }
         }
-        .outlinedSurface(radius: Theme.radiusLg, border: Theme.borderStrong)
+        .outlinedSurface(radius: Theme.radiusMd, border: Theme.borderSubtle)
     }
 
     private var workspaceBar: some View {
@@ -216,8 +218,8 @@ struct SidebarView: View {
             // The archived view swaps the bar's title so the listing is
             // unmistakably the read-only history, not the live tree.
             Text(list.showArchived ? "已归档会话" : "工作区")
-                .font(.system(size: Theme.textXs, weight: .medium))
-                .foregroundStyle(Theme.hint)
+                .font(Theme.sectionLabelFont)
+                .foregroundStyle(Theme.muted)
                 .accessibilityAddTraits(.isHeader)
             Spacer()
             if !list.showArchived {
@@ -244,37 +246,38 @@ struct SidebarView: View {
                         ProgressView().controlSize(.mini)
                     } else {
                         Image(systemName: "square.and.pencil")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Theme.primaryText)
+                            .font(.system(size: Theme.textMd, weight: .medium))
+                            .foregroundStyle(Theme.heading)
                     }
                 }
                 .frame(width: 16, height: 16)
+                .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(list.isCreatingSession ? LoomCopy.creatingSession : LoomCopy.newSession)
-                        .font(.system(size: Theme.textSm, weight: .semibold))
-                        .foregroundStyle(Theme.fg)
+                        .font(Theme.navigationTitleFont)
+                        .foregroundStyle(Theme.heading)
                     Text(destination?.name ?? LoomCopy.defaultWorkspace)
                         .font(.system(size: Theme.textXs))
                         .foregroundStyle(Theme.muted)
+                        .truncationMode(.middle)
                 }
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text("⌘N")
-                    .font(Theme.monoXs)
-                    .foregroundStyle(Theme.muted)
-                    .accessibilityHidden(true)
+                if !list.isCreatingSession {
+                    ShortcutKey("⌘N")
+                }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 9)
+            .padding(.vertical, 8)
             .contentShape(Rectangle())
         }
         .buttonStyle(HoverFillButtonStyle(
             hovered: newSessionHovered || newSessionFocused,
             idleBackground: .clear,
             hoverBackground: Theme.bg2,
-            cornerRadius: Theme.radiusLg,
+            cornerRadius: Theme.radiusMd,
         ))
-        .controlOutline(in: .rect(cornerRadius: Theme.radiusLg), focused: newSessionFocused)
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: newSessionFocused)
         .focused($newSessionFocused)
         .onHover { newSessionHovered = $0 }
         .disabled(list.isCreatingSession)
@@ -811,7 +814,6 @@ private struct AddWorkspaceView: View {
             .autocorrectionDisabled(field == .path)
             .padding(.horizontal, 10)
             .frame(height: 34)
-            .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
             .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focusedField == field, border: Theme.borderStrong)
             .focused($focusedField, equals: field)
     }
@@ -1068,7 +1070,7 @@ struct WorkspaceGroup: View {
                 }
             }
         }
-        .padding(.bottom, 8)
+        .padding(.bottom, Theme.moduleGap)
     }
 
     /// The count and hover actions occupy the same trailing space.
@@ -1090,7 +1092,7 @@ struct WorkspaceGroup: View {
         )
         .controlOutline(
             in: .rect(cornerRadius: Theme.radiusMd), focused: focusedControl == .disclosure,
-            border: isRevealed ? Theme.primaryText.opacity(0.65) : nil,
+            border: isRevealed ? Theme.focusRing : (highlightsHeader ? Theme.borderStrong : nil),
         )
         .contentShape(Rectangle())
         .onHover { headerHovered = $0 }
@@ -1171,7 +1173,7 @@ struct WorkspaceGroup: View {
         .buttonStyle(HoverFillButtonStyle(
             hovered: newSessionHovered && !isCreatingSession,
             idleBackground: .clear,
-            hoverBackground: Theme.bg3,
+            hoverBackground: Theme.controlHighlight,
             cornerRadius: Theme.radiusSm,
         ))
         .opacity(isCreatingSession ? 0.45 : 1)
@@ -1196,7 +1198,7 @@ struct WorkspaceGroup: View {
                 .frame(width: 7)
             WorkspaceFolderGlyph(
                 isOpen: !isCollapsed,
-                tint: isCurrentWorkspace ? Theme.primaryText : (isCollapsed ? Theme.muted : Theme.hint),
+                tint: isCurrentWorkspace ? Theme.heading : Theme.muted,
             )
         }
         .frame(width: SidebarRowLayout.disclosureWidth)
@@ -1327,12 +1329,12 @@ struct SessionRow: View {
         archivedView ? "取消归档" : "归档"
     }
 
-    /// Only states that are active or need attention get a status dot.
-    private var activity: (title: String, color: Color)? {
+    /// Exceptional states remain identifiable without relying on color.
+    private var activity: (title: String, icon: String, tint: Color)? {
         switch session.state {
-        case "awaiting_approval": (LoomCopy.awaitingApproval, Theme.warning)
-        case "running": (LoomCopy.running, Theme.success)
-        case "cancelling": (LoomCopy.stopping, Theme.success)
+        case "awaiting_approval": (LoomCopy.awaitingApproval, "exclamationmark.circle", Theme.warningText)
+        case "running": (LoomCopy.running, "circle.dotted", Theme.hint)
+        case "cancelling": (LoomCopy.stopping, "stop.circle", Theme.warningText)
         default: nil
         }
     }
@@ -1357,6 +1359,15 @@ struct SessionRow: View {
             isMarked || isActive ? Theme.selection : (hovered ? Theme.bg2 : .clear),
             in: .rect(cornerRadius: Theme.radiusMd),
         )
+        .overlay(alignment: .leading) {
+            if isActive {
+                Capsule()
+                    .fill(Theme.heading)
+                    .frame(width: 2, height: 14)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: focusedControl == .session)
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
@@ -1430,10 +1441,12 @@ struct SessionRow: View {
                             .font(.system(size: 10))
                             .foregroundStyle(Theme.primaryText)
                     } else if let activity {
-                        PulsingDot(color: activity.color, size: 7)
-                    } else if isChild {
-                        Image(systemName: "arrow.turn.down.right")
-                            .font(.system(size: 10))
+                        Image(systemName: activity.icon)
+                            .font(.system(size: Theme.textXs))
+                            .foregroundStyle(activity.tint)
+                    } else {
+                        Image(systemName: isChild ? "arrow.turn.down.right" : "bubble.left")
+                            .font(.system(size: Theme.textXs))
                             .foregroundStyle(Theme.muted)
                     }
                 }

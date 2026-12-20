@@ -2327,8 +2327,19 @@ final class SessionLifecycleTests: XCTestCase {
             + [
                 ("untracked file", Theme.successText, StatusPill.surface),
                 ("truncated diff", Theme.warningText, StatusPill.surface),
+                ("secondary text on canvas", Theme.muted, Theme.bg0),
+                ("secondary text on module", Theme.muted, Theme.cardSurface),
+                ("secondary text on panel", Theme.muted, Theme.panelSurface),
+                ("secondary text on highlighted control", Theme.muted, Theme.controlHighlight),
+                ("model picker details on highlight", Theme.hint, Theme.controlHighlight),
+                ("current model on highlight", Theme.primaryText, Theme.controlHighlight),
+                ("copy confirmation on hover", Theme.successText, Theme.controlHighlight),
+                ("stop control on hover", Theme.errorText, Theme.controlHighlight),
+                ("sidebar selection", Theme.primaryText, Theme.selection),
+                ("secondary text on sidebar selection", Theme.muted, Theme.selection),
                 ("primary action", Theme.onAccent, Theme.primary),
-                ("destructive action", Theme.onAccent, Theme.errorText),
+                ("primary action on hover", Theme.onAccent, Theme.primaryHover),
+                ("destructive action", Theme.onDanger, Theme.errorText),
             ]
 
         // Normal-size text must pass 4.5:1 on each actual surface in both appearances.
@@ -2376,7 +2387,7 @@ final class SessionLifecycleTests: XCTestCase {
 
                 HStack(spacing: 0) {
                     if sidebarColumnWidth > 0 {
-                        Theme.bg1.frame(width: sidebarColumnWidth)
+                        Theme.panelSurface.frame(width: sidebarColumnWidth)
                     }
                     Theme.bg0
                 }
@@ -2688,7 +2699,9 @@ final class SessionLifecycleTests: XCTestCase {
 
         let historyHeight = document.bounds.height
         frames.yield(event(2, "model.request_started", #"{"request_id":"live"}"#, runId: "r"))
-        let reply = String(repeating: "Streaming answer ", count: 64)
+        // The rail jumps to the start of a turn. Only a turn that fits in the
+        // viewport also lands at the tail; keep the first streaming chunk short.
+        let reply = String(repeating: "Streaming answer ", count: 12)
         frames.yield(event(3, "model.text_delta", #"{"request_id":"live","delta":"\#(reply)"}"#, runId: "r"))
         try await waitFor {
             host.layoutSubtreeIfNeeded()
@@ -2699,6 +2712,21 @@ final class SessionLifecycleTests: XCTestCase {
 
         try selectTurn(offset: 13)
         try await waitFor { store.processState.followingBottom && self.transcriptBottomGap(transcript) < 20 }
+
+        // Following is a live behavior, not just a flag set by the jump.
+        let shortTurnHeight = document.bounds.height
+        let continuation = String(repeating: #"\n\nAnother paragraph."#, count: 24)
+        frames.yield(event(4, "model.text_delta", #"{"request_id":"live","delta":"\#(continuation)"}"#, runId: "r"))
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return document.bounds.height > shortTurnHeight + transcript.documentVisibleRect.height
+                && store.processState.followingBottom && self.transcriptBottomGap(transcript) < 20
+        }
+
+        // Once the answer is taller than the viewport, the same mark should
+        // still reveal its prompt rather than skipping straight to the tail.
+        try selectTurn(offset: 13)
+        try await waitFor { !store.processState.followingBottom && self.transcriptBottomGap(transcript) > 20 }
     }
 
     func testChatClickTurnChangeRevealsDiffWithoutScrollingPastItsStart() async throws {

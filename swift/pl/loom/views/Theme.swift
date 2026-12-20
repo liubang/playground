@@ -15,55 +15,46 @@
 import AppKit
 import SwiftUI
 
-/// Loom's Everforest Dark Hard and Light Medium palettes, matching the WebUI's base tokens.
-/// AppKit drawing and SwiftUI use the same text and syntax colors.
+/// Everforest Dark Hard and Graphite Query Light, adapted to Loom's macOS workspace.
+/// SwiftUI and AppKit share the text and syntax colors.
 enum Theme {
-    static let bg0 = adaptive(dark: bg0Hex.dark, light: bg0Hex.light)
-    static let bg1 = adaptive(dark: 0x272E33, light: 0xF4F0D9)
-    static let bg2 = adaptive(dark: bg2Hex.dark, light: bg2Hex.light)
-    static let bg3 = adaptive(dark: 0x3D484D, light: 0xE2DCC4)
+    static let bg0 = adaptive(dark: bg0DarkHex, light: 0xF2F2F0)
+    static let bg1 = adaptive(dark: 0x272E33, light: 0xFFFFFF)
+    static let bg2 = adaptive(dark: bg2DarkHex, light: 0xECECEA)
+    static let bg3 = adaptive(dark: 0x3D484D, light: bg3LightHex)
+    static let panelSurface = adaptive(dark: 0x22282C, light: 0xEAEAE7)
+    static let draftingLine = adaptive(dark: 0x293235, light: 0xE4E4E1)
     static let cardSurface = bg1
-    static let bubbleUser = adaptive(dark: 0x3A4148, light: 0xE6E2CC)
-    static let selection = adaptive(
-        dark: mixHex(bg2Hex.dark, primaryHex.dark, by: 0.14),
-        light: mixHex(bg2Hex.light, primaryHex.light, by: 0.10),
-    )
-    // Subtle outlines separate secondary content; stronger ones define input surfaces.
-    static let borderSubtle = bg2
-    static let borderStrong = bg3
-    static let inlineCodeBackground = bg3.opacity(0.26)
+    static let bubbleUser = bg1
+    static let selection = adaptive(dark: 0x2E3C3C, light: 0xE1E3E2)
+    // Everforest bg3 is too bright behind small secondary text on highlighted controls.
+    static let controlHighlight = adaptive(dark: 0x323C40, light: bg3LightHex)
+    static let borderSubtle = adaptive(dark: bg2DarkHex, light: 0xDADAD7)
+    static let borderStrong = adaptive(dark: 0x4F585E, light: 0xB9B9B6)
+    static let inlineCodeBackground = bg2
 
     static let fg = Color(nsColor: AppKit.fg)
     static let muted = Color(nsColor: AppKit.muted)
-    static let heading = adaptive(dark: 0xE4D9C0, light: 0x37464C)
-    static let hint = adaptive(
-        dark: mixHex(mutedHex.dark, fgHex.dark, by: 0.2),
-        light: mixHex(mutedHex.light, fgHex.light, by: 0.2),
-    )
+    static let heading = adaptive(dark: 0xE4D9C0, light: 0x141414)
+    static let hint = adaptive(dark: 0xA8AFA2, light: 0x535350)
 
-    // Accent fills and foregrounds share a hue; text/icons use the darker light-mode variant.
-    static let primary = adaptive(dark: primaryHex.dark, light: primaryHex.light)
+    static let primary = adaptive(dark: primaryDarkHex, light: primaryLightHex)
+    static let primaryHover = adaptive(dark: 0x73A9A2, light: 0x4CC6D8)
     static let primaryText = Color(nsColor: AppKit.primary)
-    static let primaryHover = adaptive(
-        dark: mixHex(primaryHex.dark, bg0Hex.dark, by: 0.12),
-        light: primaryTextLightHex,
-    )
-    static let onAccent = bg0
+    static let onAccent = adaptive(dark: bg0DarkHex, light: 0x0B2A30)
     static let focusRing = primaryText
+    static let onDanger = adaptive(dark: bg0DarkHex, light: 0xFFFFFF)
 
     /// Opaque plot fills keep their labels readable before filtering or live fades are applied.
-    static let pendingPlotFill = adaptive(
-        dark: mixHex(bg0Hex.dark, primaryHex.dark, by: 0.78),
-        light: mixHex(bg0Hex.light, primaryHex.light, by: 0.72),
-    )
-    static let onBrightFill = Color(nsColor: sRGB(bg0Hex.dark))
+    static let pendingPlotFill = adaptive(dark: 0x6A9A94, light: 0x83CAD3)
+    static let onBrightFill = adaptive(dark: bg0DarkHex, light: 0x141414)
 
-    static let success = adaptive(dark: 0xA7C080, light: 0x8DA101)
-    static let info = adaptive(dark: 0x83C092, light: 0x35A77C)
-    static let warning = adaptive(dark: 0xDBBC7F, light: 0xDFA000)
-    static let error = adaptive(dark: 0xE67E80, light: 0xF85552)
-    static let highlight = adaptive(dark: 0xE69875, light: 0xF57D26)
-    static let purple = adaptive(dark: 0xD699B6, light: 0xDF69BA)
+    static let success = adaptive(dark: successDarkHex, light: 0x428E71)
+    static let info = adaptive(dark: infoDarkHex, light: 0x80B4AD)
+    static let warning = adaptive(dark: warningDarkHex, light: 0xCB9D63)
+    static let error = adaptive(dark: 0xE67E80, light: 0xD97874)
+    static let highlight = adaptive(dark: highlightDarkHex, light: 0xBD8266)
+    static let purple = adaptive(dark: purpleDarkHex, light: 0xA69ABB)
 
     static let successText = Color(nsColor: AppKit.success)
     static let infoText = Color(nsColor: AppKit.info)
@@ -73,34 +64,41 @@ enum Theme {
     static let purpleText = Color(nsColor: AppKit.purple)
 
     // System UI faces preserve the platform's CJK fallback. Monospace is for code and data.
-    static let textXs: CGFloat = 11.5
-    static let textSm: CGFloat = 12.5
-    static let textMd: CGFloat = 13
-    static let textLg: CGFloat = 15
+    static let textXs: CGFloat = 12
+    static let textSm: CGFloat = 13
+    static let textMd: CGFloat = 14
+    static let textLg: CGFloat = 15.5
+    static let displaySize: CGFloat = 40
+    static let displayTracking: CGFloat = -1.2
+    static let brandSize: CGFloat = 26
 
-    static let proseFont = Font.system(size: textLg, weight: .regular)
+    static let proseFont = Font.system(size: textLg)
     static let navigationTitleFont = Font.system(size: textMd, weight: .medium)
-    static let sectionTitleFont = Font.system(size: textLg, weight: .semibold)
-
+    static let sectionTitleFont = Font.system(size: 16, weight: .medium)
+    static let sectionLabelFont = Font.system(size: textXs, weight: .medium)
     static let monoSm = Font.system(size: textSm, design: .monospaced)
     static let monoXs = Font.system(size: textXs, design: .monospaced)
     static let monoMd = Font.system(size: textMd, design: .monospaced)
 
-    // Radii (tokens.css --radius-*)
     static let radiusSm: CGFloat = 6
     static let radiusMd: CGFloat = 8
-    static let radiusLg: CGFloat = 12
-    static let radiusXl: CGFloat = 16
+    static let radiusLg: CGFloat = 14
+    static let radiusXl: CGFloat = 18
 
-    static let windowToolbarHeight: CGFloat = 36
-    static let paneToolbarHeight: CGFloat = 34
+    static let gridStep: CGFloat = 24
+    static let moduleInset: CGFloat = 18
+    static let moduleGap: CGFloat = 12
+    static let sectionGap: CGFloat = 28
+    static let chromeInset: CGFloat = 12
+    static let windowToolbarHeight: CGFloat = 40
+    static let paneToolbarHeight: CGFloat = 36
+    static let landingWidth: CGFloat = 510
     static let contentWidth: CGFloat = 784
-    static let proseWidth: CGFloat = 640
+    static let proseWidth: CGFloat = 650
     static let userMessageWidth: CGFloat = 560
     static let requestCardWidth: CGFloat = 720
-    static let requestCardInset: CGFloat = 14
     static let minConversationWidth: CGFloat = 500
-    static let conversationGutter: CGFloat = 32
+    static let conversationGutter: CGFloat = 36
     static let compactConversationGutter: CGFloat = 20
     static let sidebarWidth: CGFloat = 248
     static let sidebarMinWidth: CGFloat = 216
@@ -194,22 +192,17 @@ enum LoomAppearance: String, CaseIterable, Identifiable {
     }
 }
 
-private let bg0Hex = (dark: UInt32(0x1E2326), light: UInt32(0xFDF6E3))
-private let bg2Hex = (dark: UInt32(0x2E383C), light: UInt32(0xEFEBD4))
-private let fgHex = (dark: UInt32(0xD3C6AA), light: UInt32(0x4F5B63))
-private let mutedHex = (dark: UInt32(0x9DA9A0), light: UInt32(0x576B59))
-private let primaryHex = (dark: UInt32(0x7FBBB3), light: UInt32(0x2273A8))
-private let primaryTextLightHex: UInt32 = 0x1D6594
-
-/// Mix in sRGB before creating appearance-adaptive colors.
-private func mixHex(_ base: UInt32, _ tint: UInt32, by fraction: Double) -> UInt32 {
-    func channel(_ shift: UInt32) -> UInt32 {
-        let from = Double((base >> shift) & 0xFF)
-        let to = Double((tint >> shift) & 0xFF)
-        return UInt32((from * (1 - fraction) + to * fraction).rounded())
-    }
-    return (channel(16) << 16) | (channel(8) << 8) | channel(0)
-}
+private let bg0DarkHex: UInt32 = 0x1E2326
+private let bg2DarkHex: UInt32 = 0x2E383C
+private let bg3LightHex: UInt32 = 0xE2E2DF
+private let primaryDarkHex: UInt32 = 0x7FBBB3
+private let primaryLightHex: UInt32 = 0x22B8CF
+private let primaryTextLightHex: UInt32 = 0x006775
+private let successDarkHex: UInt32 = 0xA7C080
+private let infoDarkHex: UInt32 = 0x83C092
+private let warningDarkHex: UInt32 = 0xDBBC7F
+private let highlightDarkHex: UInt32 = 0xE69875
+private let purpleDarkHex: UInt32 = 0xD699B6
 
 /// Resolve tokens from the hosting view's effective appearance.
 private func adaptive(dark: UInt32, light: UInt32) -> Color {
@@ -237,17 +230,17 @@ private func sRGB(_ hex: UInt32, alpha: CGFloat = 1) -> NSColor {
 
 extension Theme {
     enum AppKit {
-        static let fg = adaptiveNS(dark: fgHex.dark, light: fgHex.light)
-        static let muted = adaptiveNS(dark: mutedHex.dark, light: mutedHex.light)
-        static let fgSelection = adaptiveNS(dark: primaryHex.dark, light: primaryHex.light, alpha: 0.22)
-        static let primary = adaptiveNS(dark: primaryHex.dark, light: primaryTextLightHex)
+        static let fg = adaptiveNS(dark: 0xD3C6AA, light: 0x2B2B2B)
+        static let muted = adaptiveNS(dark: 0x9DA9A0, light: 0x626260)
+        static let fgSelection = adaptiveNS(dark: primaryDarkHex, light: primaryTextLightHex, alpha: 0.22)
+        static let primary = adaptiveNS(dark: primaryDarkHex, light: primaryTextLightHex)
         // Foreground variants stay readable on the canvas and secondary surfaces.
-        static let success = adaptiveNS(dark: 0xA7C080, light: 0x576E01)
-        static let info = adaptiveNS(dark: 0x83C092, light: 0x227451)
-        static let warning = adaptiveNS(dark: 0xDBBC7F, light: 0x8A6100)
-        static let error = adaptiveNS(dark: 0xEC8A8B, light: 0xC7281F)
-        static let highlight = adaptiveNS(dark: 0xE69875, light: 0xAD4B0A)
-        static let purple = adaptiveNS(dark: 0xD699B6, light: 0x9B357A)
+        static let success = adaptiveNS(dark: successDarkHex, light: 0x25694F)
+        static let info = adaptiveNS(dark: infoDarkHex, light: 0x326760)
+        static let warning = adaptiveNS(dark: warningDarkHex, light: 0x794E20)
+        static let error = adaptiveNS(dark: 0xEC8A8B, light: 0x9F3331)
+        static let highlight = adaptiveNS(dark: highlightDarkHex, light: 0x854E3A)
+        static let purple = adaptiveNS(dark: purpleDarkHex, light: 0x655180)
     }
 }
 
@@ -256,10 +249,52 @@ struct LoomMark: View {
 
     var body: some View {
         Image(systemName: "square.stack.3d.up")
-            .font(.system(size: size * 0.49, weight: .semibold))
-            .foregroundStyle(Theme.primaryText)
+            .font(.system(size: size * 0.52, weight: .medium))
+            .foregroundStyle(Theme.heading)
             .frame(width: size, height: size)
-            .background(Theme.selection, in: .rect(cornerRadius: size * 0.28))
+            .outlinedSurface(in: .rect(cornerRadius: size * 0.24), border: Theme.borderStrong)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The grid belongs to empty work surfaces, never behind transcript text or inside modules.
+struct DraftingGrid: View {
+    var body: some View {
+        Canvas { context, size in
+            let step = Theme.gridStep
+            let grid = Path { path in
+                for x in stride(from: step, to: size.width, by: step) {
+                    path.move(to: CGPoint(x: x, y: 0))
+                    path.addLine(to: CGPoint(x: x, y: size.height))
+                }
+                for y in stride(from: step, to: size.height, by: step) {
+                    path.move(to: CGPoint(x: 0, y: y))
+                    path.addLine(to: CGPoint(x: size.width, y: y))
+                }
+            }
+            context.stroke(grid, with: .color(Theme.draftingLine), lineWidth: 0.5)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+struct ShortcutKey: View {
+    let keys: String
+
+    init(_ keys: String) {
+        self.keys = keys
+    }
+
+    var body: some View {
+        Text(keys)
+            .font(Theme.monoXs)
+            .foregroundStyle(Theme.muted)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 4)
+            .frame(minHeight: 18)
+            .outlinedSurface(Theme.bg2, radius: 4)
             .accessibilityHidden(true)
     }
 }
@@ -276,11 +311,13 @@ struct LoomWelcomeViewport<Content: View>: View {
                 .scrollBounceBehavior(.basedOnSize)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { DraftingGrid() }
     }
 
     private var panel: some View {
         content
-            .padding(.vertical, 22)
+            .frame(minWidth: 0, maxWidth: Theme.landingWidth, alignment: .leading)
+            .padding(.vertical, Theme.gridStep)
             .conversationColumn(gutter: gutter)
     }
 }
@@ -288,24 +325,30 @@ struct LoomWelcomeViewport<Content: View>: View {
 struct LoomWelcomeHeading: View {
     let title: String
     let message: String
-    @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 32
+    @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = Theme.displaySize
+    @ScaledMetric(relativeTo: .title2) private var brandSize: CGFloat = Theme.brandSize
     @ScaledMetric(relativeTo: .body) private var messageSize: CGFloat = Theme.textLg
 
     var body: some View {
-        VStack(spacing: 8) {
-            LoomMark(size: 46)
-                .padding(.bottom, 5)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                LoomMark(size: 30)
+                Text("Loom")
+                    .font(.system(size: brandSize, design: .serif).italic())
+                    .tracking(-0.9)
+                    .foregroundStyle(Theme.heading)
+            }
+            .padding(.bottom, 4)
             Text(title)
-                .font(.system(size: titleSize, weight: .semibold))
+                .font(.system(size: titleSize, weight: .light))
+                .tracking(Theme.displayTracking)
                 .foregroundStyle(Theme.heading)
                 .accessibilityAddTraits(.isHeader)
             Text(message)
                 .font(.system(size: messageSize))
                 .foregroundStyle(Theme.muted)
-                .lineSpacing(3)
-                .frame(maxWidth: 410)
+                .lineSpacing(5)
         }
-        .multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -465,6 +508,7 @@ struct PulsingDot: View {
             .fill(color)
             .frame(width: size, height: size)
             .opacity(on && !reduceMotion ? 0.4 : 1)
+            .accessibilityHidden(true)
             .onAppear {
                 guard !reduceMotion else { return }
                 withAnimation(
@@ -629,7 +673,7 @@ enum ControlDensity {
     }
 }
 
-/// A tab in the window chrome or a panel's local toolbar. The fill and
+/// A tab in the window chrome or a panel's local toolbar. The outline and
 /// accessibility trait carry selection; the label only steps up to medium.
 struct NavigationTab<Label: View>: View {
     enum Placement { case window, pane }
@@ -645,15 +689,15 @@ struct NavigationTab<Label: View>: View {
 
     var body: some View {
         let inWindowToolbar = placement == .window
-        let shape = RoundedRectangle(cornerRadius: Theme.radiusSm)
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusMd)
         Button(action: action) {
             label
                 .font(.system(size: inWindowToolbar ? Theme.textXs : Theme.textSm, weight: selected ? .medium : .regular))
-                .foregroundStyle(selected ? Theme.heading : Theme.hint)
-                .padding(.horizontal, inWindowToolbar ? 7 : 9)
-                .frame(height: inWindowToolbar ? 22 : ControlDensity.inline.minHeight)
-                .background(selected ? Theme.selection : (hovered && isEnabled ? Theme.bg2 : .clear), in: shape)
-                .controlOutline(in: shape, focused: focused)
+                .foregroundStyle(selected ? Theme.heading : Theme.muted)
+                .padding(.horizontal, inWindowToolbar ? 9 : 10)
+                .frame(height: inWindowToolbar ? 24 : ControlDensity.inline.minHeight)
+                .background(hovered && isEnabled && !selected ? Theme.bg2 : .clear, in: shape)
+                .controlOutline(in: shape, focused: focused, border: selected ? Theme.borderStrong : nil)
                 .frame(minHeight: ControlDensity.toolbar.minHeight)
                 .contentShape(Rectangle())
                 .opacity(isEnabled ? 1 : 0.5)
@@ -682,8 +726,8 @@ struct RowButton<Label: View>: View {
         Button(role: role, action: action) {
             label
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(highlighted ? Theme.selection : (hovered && isEnabled ? hoverBackground : .clear), in: shape)
-                .controlOutline(in: shape, focused: focused)
+                .background(hovered && isEnabled ? hoverBackground : .clear, in: shape)
+                .controlOutline(in: shape, focused: focused, border: highlighted ? Theme.borderStrong : nil)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -783,6 +827,23 @@ struct StatusPill: View {
     }
 }
 
+/// A readable loading state with a decorative spinner and a spoken status label.
+struct InlineProgressLabel: View {
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.system(size: Theme.textSm))
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 /// A compact toolbar search or a full-width sidebar filter with the same focus treatment.
 struct MiniSearchField: View {
     let placeholder: String
@@ -816,28 +877,21 @@ struct MiniSearchField: View {
                 .foregroundStyle(Theme.fg)
                 .focused(externalFocus ?? $focused)
             if !text.isEmpty {
-                Button {
+                GhostButton(.compact) {
                     text = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: prominent ? 11 : 10))
-                        .foregroundStyle(Theme.muted)
                 }
-                .buttonStyle(.plain)
                 .help("清空搜索")
                 .accessibilityLabel("清空搜索")
             } else if let trailingHint {
-                Text(trailingHint)
-                    .font(.system(size: 10))
-                    .foregroundStyle(Theme.muted)
-                    .accessibilityHidden(true)
+                ShortcutKey(trailingHint)
             }
         }
-        .padding(.horizontal, prominent ? 10 : 8)
-        .padding(.vertical, prominent ? 8 : 3)
-        .frame(maxWidth: width ?? .infinity, minHeight: ControlDensity.compact.minHeight, alignment: .leading)
-        .background(prominent ? Theme.bg2 : Theme.bg1, in: .rect(cornerRadius: Theme.radiusMd))
-        .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: isFocused, border: Theme.borderSubtle)
+        .padding(.leading, prominent ? 9 : 8)
+        .padding(.trailing, text.isEmpty ? 8 : 2)
+        .frame(maxWidth: width ?? .infinity, minHeight: prominent ? 32 : 28, alignment: .leading)
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: isFocused, border: Theme.borderStrong)
     }
 }
 
@@ -946,9 +1000,10 @@ struct ConfirmDialogView: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 Text(request.title)
-                    .font(.system(size: Theme.textMd, weight: .semibold))
-                    .foregroundStyle(Theme.fg)
+                    .font(Theme.sectionTitleFont)
+                    .foregroundStyle(Theme.heading)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
                 Text(request.message)
                     .font(.system(size: Theme.textSm))
                     .foregroundStyle(Theme.muted)
@@ -963,7 +1018,7 @@ struct ConfirmDialogView: View {
                         dismiss()
                         action()
                     }
-                    .buttonStyle(PrimaryButtonStyle(tint: request.danger ? Theme.errorText : Theme.primary))
+                    .buttonStyle(PrimaryButtonStyle(danger: request.danger))
                 }
                 .padding(.top, 16)
             }
@@ -1041,10 +1096,14 @@ struct GhostButton<Label: View>: View {
 
 /// Filled primary action with an on-accent label.
 struct PrimaryButtonStyle: ButtonStyle {
-    var tint: Color = Theme.primary
+    var danger = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.modifier(ActionButtonChrome(foreground: Theme.onAccent, fill: tint, pressed: configuration.isPressed))
+        configuration.label.modifier(ActionButtonChrome(
+            foreground: danger ? Theme.onDanger : Theme.onAccent,
+            fill: danger ? Theme.errorText : Theme.primary,
+            pressed: configuration.isPressed,
+        ))
     }
 }
 
@@ -1069,13 +1128,24 @@ private struct ActionButtonChrome: ViewModifier {
     @State private var hovered = false
 
     func body(content: Content) -> some View {
+        Group {
+            if compact {
+                styled(content, in: .rect(cornerRadius: Theme.radiusMd))
+            } else {
+                styled(content, in: Capsule())
+            }
+        }
+        .opacity(isEnabled ? 1 : 0.5)
+        .onHover { hovered = $0 }
+    }
+
+    private func styled(_ content: Content, in shape: some InsettableShape) -> some View {
         let emphasized = isEnabled && (hovered || pressed)
-        let shape = RoundedRectangle(cornerRadius: Theme.radiusSm)
         // Keep solid fills opaque while pressed so label contrast does not drop.
         let border: Color? = if fill != nil {
-            emphasized ? foreground.opacity(pressed ? 0.45 : 0.25) : nil
+            emphasized ? foreground.opacity(pressed ? 0.6 : 0.32) : nil
         } else {
-            foreground.opacity(emphasized ? 0.7 : 0.55)
+            emphasized ? foreground.opacity(0.7) : Theme.borderStrong
         }
         return content
             .font(.system(size: compact ? Theme.textSm : Theme.textMd, weight: .medium))
@@ -1085,9 +1155,7 @@ private struct ActionButtonChrome: ViewModifier {
             .frame(minHeight: compact ? ControlDensity.compact.minHeight : ControlDensity.toolbar.minHeight)
             .background(fill ?? foreground.opacity(emphasized ? (pressed ? 0.12 : 0.07) : 0), in: shape)
             .controlOutline(in: shape, focused: isFocused, border: border, focusTint: fill == nil ? Theme.focusRing : foreground)
-            .contentShape(Rectangle())
-            .opacity(isEnabled ? 1 : 0.5)
-            .onHover { hovered = $0 }
+            .contentShape(shape)
     }
 }
 
@@ -1206,7 +1274,7 @@ struct ToastHost: View {
                         .foregroundStyle(Theme.fg)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    GhostButton(.compact, hoverBackground: Theme.bg3) {
+                    GhostButton(.compact, hoverBackground: Theme.controlHighlight) {
                         center.dismiss(item.id)
                     } label: {
                         Image(systemName: "xmark")
@@ -1216,11 +1284,8 @@ struct ToastHost: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .frame(maxWidth: 380)
-                // bg2, not the WebUI's bg1: the settings panel IS
-                // bg1, so a bg1 toast melts into it — bg2 keeps the
-                // elevation contrast the WebUI gets for free from
-                // its bg0 backdrop.
-                .outlinedSurface(Theme.bg2, border: item.info ? Theme.success.opacity(0.45) : Theme.error.opacity(0.6))
+                // Elevate above both the settings sheet and the conversation canvas.
+                .outlinedSurface(Theme.bg2, radius: Theme.radiusLg, border: Theme.borderStrong)
                 .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
                 .transition(.opacity)
             }
@@ -1275,7 +1340,10 @@ struct WindowToolbar<Content: View>: View {
         .frame(height: controlHeight)
         .offset(y: centerY - controlHeight / 2)
         .frame(height: height, alignment: .top)
-        .background(Theme.bg1)
+        .background(alignment: .leading) {
+            Rectangle().fill(Theme.panelSurface).frame(width: sidebarColumnWidth)
+        }
+        .background(Theme.bg0)
         .background {
             if !isFullScreen {
                 TrafficLightPositionReader(position: $trafficLights)
@@ -1292,13 +1360,29 @@ struct WindowToolbarTitle: View {
     var workspaceName: String?
 
     var body: some View {
-        Text(title)
-            .font(Theme.navigationTitleFont)
-            .foregroundStyle(Theme.heading)
-            .lineLimit(1)
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityHint(workspaceName.map { "工作区：\($0)" } ?? "")
-            .help(workspaceName.map { "\(title)\n工作区：\($0)" } ?? title)
+        HStack(spacing: 7) {
+            if let workspaceName {
+                Text(workspaceName)
+                    .font(.system(size: Theme.textXs))
+                    .foregroundStyle(Theme.muted)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 104)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize()
+            }
+            Text(title)
+                .font(Theme.navigationTitleFont)
+                .foregroundStyle(Theme.heading)
+                .layoutPriority(1)
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityHint(workspaceName.map { "工作区：\($0)" } ?? "")
+        .help(workspaceName.map { "\(title)\n工作区：\($0)" } ?? title)
     }
 }
 

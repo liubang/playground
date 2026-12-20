@@ -81,7 +81,8 @@ extension MazeVerdict {
     var plotLabelForeground: Color {
         switch self {
         case .answer, .error, .retry, .pending: Theme.onBrightFill
-        case .ok, .deadend: Theme.onAccent
+        case .ok: Theme.onAccent
+        case .deadend: Theme.bg0
         }
     }
 }

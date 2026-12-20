@@ -186,10 +186,10 @@ struct ProvidersTabView: View {
                     .foregroundStyle(Theme.muted)
             }
 
-            // .set-subtitle
             Text("模型目录")
-                .font(.system(size: Theme.textXs, weight: .semibold))
+                .font(Theme.sectionLabelFont)
                 .foregroundStyle(Theme.muted)
+                .accessibilityAddTraits(.isHeader)
             ForEach(card.models) { model in
                 modelCard(card, model)
             }
@@ -460,17 +460,7 @@ struct SkillsTabView: View {
                         .font(.system(size: Theme.textMd, weight: .medium))
                         .foregroundStyle(Theme.fg)
                     if let scope = skill.scope, !scope.isEmpty {
-                        // .skill-scope: pill, uppercase, letter-spaced.
-                        Text(scope)
-                            .font(.system(size: 10))
-                            .foregroundStyle(Theme.muted)
-                            .tracking(0.4)
-                            .textCase(.uppercase)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 1)
-                            .overlay(
-                                Capsule().strokeBorder(Theme.borderSubtle),
-                            )
+                        StatusPill(title: scope, foreground: Theme.muted)
                     }
                 }
                 if let description = skill.description, !description.isEmpty {
@@ -480,10 +470,11 @@ struct SkillsTabView: View {
                         .lineLimit(2)
                 }
                 Text(skill.path)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(Theme.muted.opacity(0.7))
+                    .font(Theme.monoXs)
+                    .foregroundStyle(Theme.muted)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .help(skill.path)
             }
             Spacer()
             Toggle("禁用", isOn: Binding(
@@ -500,13 +491,12 @@ struct SkillsTabView: View {
             .toggleStyle(.checkbox)
             .font(.system(size: Theme.textSm))
             .disabled(busySkills.contains(skill.name))
+            .accessibilityLabel("禁用技能：\(skill.name)")
             SettingsRemoveButton(title: "删除技能：\(skill.name)（不可撤销）") { confirmDelete(skill) }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        // .skill-row (+ .skill-row.is-disabled dims the whole row)
         .settingsCardSurface()
-        .opacity(skill.disabled == true ? 0.55 : 1)
     }
 }
 
@@ -524,8 +514,7 @@ struct SystemExtrasView: View {
             SettingsAddButton(title: "添加工作区") { store.addWorkspaceCard() }
         }
 
-        // Dev-environment runtime report (read-only); the refresh button
-        // stays in the card's top-right corner, off the floating title.
+        // Read-only runtime report with a refresh action in the section header.
         SettingsSection("开发环境") {
             if let error = store.environmentError {
                 Label("环境检测失败：\(error)", systemImage: "exclamationmark.triangle")
@@ -602,6 +591,7 @@ struct SystemExtrasView: View {
                 Image(systemName: "arrow.clockwise")
             }
             .help("重新检测")
+            .accessibilityLabel("重新检测开发环境")
         }
         .task { await store.loadEnvironment() }
     }

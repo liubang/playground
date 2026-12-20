@@ -83,8 +83,11 @@ struct ChatView: View {
                     )
                     .font(.system(size: Theme.textSm))
                     .foregroundStyle(Theme.muted)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, Theme.chromeInset)
+                    .padding(.vertical, 7)
+                    .background(Theme.bg2, in: Capsule())
+                    .conversationColumn(gutter: gutter)
+                    .padding(.vertical, 8)
                 }
             } else {
                 ComposerView(
@@ -142,10 +145,9 @@ private struct SessionExecutionView: View {
                         Label("执行图", systemImage: "point.3.connected.trianglepath.dotted")
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.cardSurface)
+                .padding(.horizontal, Theme.moduleInset)
+                .frame(maxWidth: .infinity, minHeight: Theme.paneToolbarHeight, alignment: .leading)
+                .background(Theme.panelSurface)
                 Hairline(axis: .horizontal)
             }
             ZStack {
@@ -225,8 +227,9 @@ private struct ActivityDock: View {
                 .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
             }
             .font(.system(size: Theme.textSm))
-            .padding(.leading, 6)
-            .frame(minHeight: 28)
+            .padding(.horizontal, Theme.chromeInset)
+            .frame(minHeight: Theme.paneToolbarHeight)
+            .background(Theme.panelSurface, in: .rect(cornerRadius: Theme.radiusMd))
             .conversationColumn(gutter: gutter)
         }
     }
@@ -238,15 +241,15 @@ private struct ActivityDock: View {
         case .disconnected:
             status("连接已断开", icon: "wifi.slash", tint: Theme.warningText)
         case .preparing:
-            status("正在准备本轮请求…", icon: "sparkle")
+            status("正在准备本轮请求…", icon: "circle.dotted")
         case .callingModel:
-            status("正在调用模型…", icon: "sparkle")
+            status("正在调用模型…", icon: "cpu")
         case .compacting:
             status(LoomCopy.compactingContext, icon: "arrow.down.right.and.arrow.up.left")
         case .coordinatingTools:
             status("正在调度工具…", icon: "gearshape")
         case .working:
-            status(LoomCopy.running, icon: "sparkle")
+            status(LoomCopy.running, icon: "circle.dotted")
         case .stopping:
             status(LoomCopy.stopping, icon: "stop.circle", tint: Theme.warningText)
         case let .awaitingApproval(_, target):
@@ -275,13 +278,12 @@ private struct ActivityDock: View {
         }
     }
 
-    private func status(_ title: String, icon: String, detail: String? = nil, tint: Color = Theme.primaryText) -> some View {
+    private func status(_ title: String, icon: String, detail: String? = nil, tint: Color = Theme.hint) -> some View {
         HStack(spacing: 7) {
             Image(systemName: icon)
-                .font(.system(size: Theme.textXs, weight: .medium))
+                .font(.system(size: Theme.textSm, weight: .medium))
                 .foregroundStyle(tint)
-                .frame(width: 22, height: 22)
-                .background(tint.opacity(0.10), in: .rect(cornerRadius: Theme.radiusSm))
+                .frame(width: 16)
                 .accessibilityHidden(true)
             Text(title)
                 .fontWeight(.medium)
@@ -368,7 +370,7 @@ struct SessionToolbarItems: View {
     }
 
     private var navigation: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 2) {
             NavigationTab(selected: viewMode == .chat, placement: .window, action: { viewMode = .chat }) {
                 Text("会话")
             }
@@ -377,6 +379,8 @@ struct SessionToolbarItems: View {
             }
             .help("查看时间线和执行图")
         }
+        .padding(.horizontal, 2)
+        .background(Theme.panelSurface, in: .rect(cornerRadius: Theme.radiusMd))
     }
 
     private var reviewButton: some View {
@@ -692,7 +696,7 @@ private struct TranscriptView: View {
                 // estimated at 5.6k vs 214k real, viewport pure black until
                 // the next content change). A plain VStack always reports
                 // exact heights, so the bottom anchor tracks reliably.
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: Theme.moduleGap + 8) {
                     // Top sentinel: approaching the rendered top edge
                     // is the demand signal that resumes the (paused)
                     // history backfill. It stays the VStack's first
@@ -767,7 +771,7 @@ private struct TranscriptView: View {
                             updateAwayFromBottom()
                         }
                 }
-                .padding(.top, 24)
+                .padding(.top, Theme.gridStep)
                 .conversationColumn(gutter: gutter)
                 .environment(\.transcriptScrollRequest, approvalScroll)
                 .backgroundPreferenceValue(TranscriptRowBounds.self) { anchors in
@@ -1494,37 +1498,40 @@ private struct TranscriptUnderflowAlignment: ViewModifier {
 
 private struct ConversationWelcomeView: View {
     let store: SessionStore
-    @ScaledMetric(relativeTo: .body) private var cardWidth: CGFloat = 142
 
     var body: some View {
-        VStack(spacing: 19) {
+        VStack(alignment: .leading, spacing: Theme.sectionGap) {
             LoomWelcomeHeading(
                 title: "今天想做什么？",
-                message: "描述一个任务，或用下方的建议起草第一条消息。",
+                message: "描述一个任务，或从下面的草稿开始。",
             )
-            VStack(spacing: 10) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { starterButtons(minWidth: cardWidth) }
-                    VStack(spacing: 6) { starterButtons(minWidth: 0) }
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("起草一条消息")
+                        .font(Theme.sectionLabelFont)
+                        .foregroundStyle(Theme.heading)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 2)
+                    Text(store.composerDraft.isEmpty ? "不会自动发送" : "输入框已有草稿")
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.muted)
                 }
-                Text(store.composerDraft.isEmpty ? "建议只填入输入框，不会自动发送。" : "输入框已有草稿，可继续编辑。")
-                    .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.muted)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: 530)
-        }
-    }
+                .padding(.horizontal, Theme.chromeInset)
+                .padding(.vertical, 8)
 
-    private func starterButtons(minWidth: CGFloat) -> some View {
-        ForEach(ConversationStarter.all, id: \.title) { starter in
-            ConversationStarterButton(starter: starter, minWidth: minWidth) {
-                if let editor = NSApp.keyWindow?.firstResponder as? ComposerNSTextView, editor.hasMarkedText() {
-                    return
+                ForEach(ConversationStarter.all, id: \.title) { starter in
+                    Hairline(axis: .horizontal).padding(.horizontal, Theme.chromeInset)
+                    ConversationStarterButton(starter: starter) {
+                        if let editor = NSApp.keyWindow?.firstResponder as? ComposerNSTextView, editor.hasMarkedText() {
+                            return
+                        }
+                        store.applyStarterPrompt(starter.prompt)
+                    }
+                    .disabled(!store.canApplyStarterPrompt)
                 }
-                store.applyStarterPrompt(starter.prompt)
             }
-            .disabled(!store.canApplyStarterPrompt)
+            .padding(4)
+            .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
         }
     }
 }
@@ -1543,38 +1550,28 @@ private struct ConversationStarter {
 
 private struct ConversationStarterButton: View {
     let starter: ConversationStarter
-    let minWidth: CGFloat
     let action: () -> Void
     @Environment(\.isEnabled) private var isEnabled
-    @FocusState private var focused: Bool
-    @State private var hovered = false
 
     var body: some View {
-        let emphasized = isEnabled && (hovered || focused)
-        Button(action: action) {
-            HStack(spacing: 8) {
+        RowButton(action: action) {
+            HStack(spacing: 10) {
                 Image(systemName: starter.icon)
-                    .foregroundStyle(isEnabled ? Theme.primaryText : Theme.muted)
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 16)
                     .accessibilityHidden(true)
                 Text(starter.title)
                     .foregroundStyle(isEnabled ? Theme.fg : Theme.muted)
-                    .fixedSize()
-                Spacer(minLength: 0)
+                Spacer(minLength: 8)
                 Image(systemName: "arrow.down.left")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(emphasized ? Theme.primaryText : Theme.muted)
+                    .font(.system(size: Theme.textXs))
+                    .foregroundStyle(Theme.muted)
                     .accessibilityHidden(true)
             }
-            .font(.system(size: Theme.textMd, weight: .medium))
-            .padding(.horizontal, 11)
-            .frame(minWidth: minWidth, maxWidth: .infinity, minHeight: 38)
-            .background(emphasized ? Theme.bg2 : Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
-            .controlOutline(in: .rect(cornerRadius: Theme.radiusLg), focused: focused, border: Theme.borderSubtle)
-            .contentShape(Rectangle())
+            .font(.system(size: Theme.textMd))
+            .padding(.horizontal, Theme.chromeInset)
+            .frame(minHeight: 34)
         }
-        .buttonStyle(.plain)
-        .focused($focused)
-        .onHover { hovered = $0 }
         .accessibilityHint("填入输入框，不会自动发送")
     }
 }
@@ -2067,9 +2064,9 @@ private struct TurnStatusView: View {
                     .padding(.top, 2)
                 }
             }
-            .padding(12)
+            .padding(Theme.moduleInset)
             .frame(maxWidth: Theme.proseWidth, alignment: .leading)
-            .background(Theme.warning.opacity(0.07), in: .rect(cornerRadius: Theme.radiusMd))
+            .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
         } else {
             Label(isCancelled ? "已停止" : LoomCopy.responseInterrupted, systemImage: isCancelled ? "stop.circle" : "exclamationmark.circle")
                 .font(.system(size: Theme.textSm))
@@ -2143,10 +2140,7 @@ private struct StatusBarView: View {
 
     private func keyHint(_ shortcut: String, title: String) -> some View {
         HStack(spacing: 4) {
-            Text(shortcut)
-                .font(Theme.monoXs)
-                .padding(.horizontal, 4)
-                .background(Theme.bg1, in: .rect(cornerRadius: 3))
+            ShortcutKey(shortcut)
             Text(title)
         }
         .fixedSize()

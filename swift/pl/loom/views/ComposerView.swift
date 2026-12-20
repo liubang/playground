@@ -44,7 +44,6 @@ struct ComposerView: View {
     @State private var sendHovered = false
     @State private var choosingImages = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(spacing: 8) {
@@ -120,7 +119,7 @@ struct ComposerView: View {
     // MARK: Writing surface
 
     private var editorCard: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 0) {
             if !store.composerImages.isEmpty {
                 imageStrip
             }
@@ -132,17 +131,19 @@ struct ComposerView: View {
             // TextKit clamps its own intrinsic size; this keeps the SwiftUI slot in agreement.
             .frame(minHeight: ComposerScrollView.minHeight, maxHeight: ComposerScrollView.maxHeight)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, Theme.chromeInset)
             .padding(.top, store.composerImages.isEmpty ? 8 : 0)
+            .padding(.bottom, 5)
             .accessibilityLabel(LoomCopy.messageInput)
             .accessibilityHint(inputHint)
 
+            Hairline(axis: .horizontal)
+                .padding(.horizontal, Theme.chromeInset)
             controlBar
         }
-        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusXl))
-        .controlOutline(in: .rect(cornerRadius: Theme.radiusXl), focused: editorFocused, border: Theme.borderStrong)
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.08), radius: 10, y: 3)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: editorFocused)
+        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusLg), focused: editorFocused, border: Theme.borderStrong)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: editorFocused)
     }
 
     private var controlBar: some View {
@@ -162,8 +163,8 @@ struct ComposerView: View {
             }
             .fixedSize()
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 9)
+        .padding(.horizontal, Theme.chromeInset)
+        .padding(.vertical, 8)
     }
 
     // MARK: Images
@@ -433,7 +434,7 @@ struct ComposerView: View {
         } else {
             stopping ? LoomCopy.stopping : "停止本轮"
         }
-        return GhostButton(.inline, hoverColor: Theme.errorText, hoverBackground: Theme.bg3, minHeight: 30) {
+        return GhostButton(.inline, hoverColor: Theme.errorText, hoverBackground: Theme.controlHighlight, minHeight: 30) {
             _ = stop()
         } label: {
             HStack(spacing: 4) {
@@ -510,24 +511,23 @@ struct ComposerView: View {
     private var submitButton: some View {
         let queues = store.isBusy
         return Button { _ = send() } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Group {
                     if store.sendingPrompt {
-                        ProgressView().controlSize(.mini)
+                        ProgressView().controlSize(.mini).tint(Theme.muted)
                     } else {
                         Image(systemName: queues ? "text.badge.plus" : "arrow.up")
-                            .font(.system(size: queues ? 11 : 14, weight: .semibold))
+                            .font(.system(size: Theme.textXs, weight: .medium))
                     }
                 }
                 .frame(width: 14, height: 14)
-                if queues {
-                    Text("加入队列")
-                        .font(.system(size: Theme.textSm, weight: .semibold))
-                }
+                .accessibilityHidden(true)
+                Text(queues ? "加入队列" : "发送")
+                    .font(.system(size: Theme.textSm, weight: .medium))
             }
             .fixedSize()
-            .padding(.horizontal, queues ? 11 : 0)
-            .frame(minWidth: 33, minHeight: 33)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 32)
             .foregroundStyle(canSend ? Theme.onAccent : Theme.muted)
             .background(canSend ? (sendHovered ? Theme.primaryHover : Theme.primary) : Theme.bg2, in: Capsule())
             .contentShape(Capsule())
@@ -1363,7 +1363,7 @@ private struct ComposerModelBrowser: View {
             }
             .padding(.horizontal, 9)
             .frame(height: 40)
-            .background(highlighted ? Theme.bg3 : .clear, in: .rect(cornerRadius: Theme.radiusMd))
+            .background(highlighted ? Theme.controlHighlight : .clear, in: .rect(cornerRadius: Theme.radiusMd))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1452,14 +1452,15 @@ private struct ComposerCapsuleStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     func makeBody(configuration: Configuration) -> some View {
         let highlighted = isEnabled && (hovered || isOpen || configuration.isPressed)
-        let surface = warns ? Theme.warningText.opacity(highlighted ? 0.16 : 0.08) : (highlighted ? Theme.bg2 : Theme.bg1)
-        let border = isOpen ? Theme.primaryText : (warns ? Theme.warningText.opacity(0.42) : Theme.borderSubtle)
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusMd)
+        let surface = warns ? Theme.warningText.opacity(highlighted ? 0.16 : 0.08) : (highlighted ? Theme.controlHighlight : Theme.bg2)
+        let border = isOpen ? Theme.borderStrong : (warns ? Theme.warningText.opacity(0.42) : nil)
         return configuration.label
             .padding(.horizontal, 9)
             .frame(minHeight: 28)
-            .background(surface, in: Capsule())
-            .controlOutline(in: Capsule(), focused: focused, border: border)
-            .contentShape(Capsule())
+            .background(surface, in: shape)
+            .controlOutline(in: shape, focused: focused, border: border)
+            .contentShape(Rectangle())
             .opacity(isEnabled ? 1 : 0.56)
     }
 }

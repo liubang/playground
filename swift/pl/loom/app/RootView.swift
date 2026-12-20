@@ -399,65 +399,77 @@ struct RootView: View {
     private func emptyState(list: SessionListStore, gutter: CGFloat) -> some View {
         let workspace = destination(in: list)
         return LoomWelcomeViewport(gutter: gutter) {
-            VStack(spacing: 18) {
+            VStack(alignment: .leading, spacing: Theme.sectionGap) {
                 LoomWelcomeHeading(
                     title: "开始一段新会话",
-                    message: "在工作区里阅读代码、审查变更，或交给 Loom 一个新的编码任务。",
+                    message: "一起读代码、审查变更，或开始新的编码任务。",
                 )
-                VStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: Theme.moduleGap) {
                     Label(workspace?.name ?? LoomCopy.defaultWorkspace, systemImage: "folder")
                         .font(.system(size: Theme.textSm, weight: .medium))
-                        .foregroundStyle(Theme.hint)
+                        .foregroundStyle(Theme.fg)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Theme.bg1, in: Capsule())
-                        .frame(maxWidth: 300)
                         .help(workspace?.rootPath ?? LoomCopy.defaultWorkspace)
                         .accessibilityLabel("新会话工作区：\(workspace?.name ?? LoomCopy.defaultWorkspace)")
 
-                    Button {
-                        createSession(in: list, workspace: workspace)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Group {
-                                if list.isCreatingSession {
-                                    ProgressView().controlSize(.mini).tint(Theme.onAccent)
-                                } else {
-                                    Image(systemName: "square.and.pencil")
-                                }
-                            }
-                            .frame(width: 15, height: 15)
-                            .accessibilityHidden(true)
-                            Text(list.isCreatingSession ? LoomCopy.creatingSession : LoomCopy.newSession)
-                            if !list.isCreatingSession {
-                                Text("⌘N")
-                                    .font(Theme.monoXs)
-                                    .opacity(0.88)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .padding(.vertical, 3)
-                    }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .disabled(list.isCreatingSession)
-                    .help(LoomCopy.newSessionHint(in: workspace?.name))
+                    landingActions(list: list, workspace: workspace)
+                }
+                .padding(.top, Theme.moduleGap)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .top) { Hairline(axis: .horizontal).allowsHitTesting(false) }
+            }
+        }
+    }
 
-                    HStack(spacing: 12) {
-                        if list.workspaces.count > 1 {
-                            WorkspaceCreationMenu(list: list, title: "在其他工作区新建", excluding: workspace?.id) {
-                                createSession(in: list, workspace: $0)
-                            }
-                        }
-                        if !list.sessions.isEmpty || !sidebarVisible {
-                            GhostButton(font: .system(size: Theme.textSm), action: focusSessionSearch) {
-                                Label("查找会话", systemImage: "magnifyingglass")
-                            }
-                            .help("搜索会话（⌥⌘F）")
-                        }
+    private func landingActions(list: SessionListStore, workspace: Workspace?) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.moduleGap) { landingButtons(list: list, workspace: workspace) }
+                .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 8) { landingButtons(list: list, workspace: workspace) }
+        }
+    }
+
+    @ViewBuilder
+    private func landingButtons(list: SessionListStore, workspace: Workspace?) -> some View {
+        Button {
+            createSession(in: list, workspace: workspace)
+        } label: {
+            HStack(spacing: 8) {
+                Group {
+                    if list.isCreatingSession {
+                        ProgressView().controlSize(.mini).tint(Theme.onAccent)
+                    } else {
+                        Image(systemName: "square.and.pencil")
                     }
                 }
+                .frame(width: 15, height: 15)
+                .accessibilityHidden(true)
+                Text(list.isCreatingSession ? LoomCopy.creatingSession : LoomCopy.newSession)
+                if !list.isCreatingSession {
+                    Text("⌘N")
+                        .font(Theme.monoXs)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(PrimaryButtonStyle())
+        .disabled(list.isCreatingSession)
+        .help(LoomCopy.newSessionHint(in: workspace?.name))
+
+        if !list.sessions.isEmpty || !sidebarVisible {
+            Button(action: focusSessionSearch) {
+                Label("查找会话", systemImage: "magnifyingglass")
+                    .padding(.vertical, 3)
+            }
+            .buttonStyle(OutlineButtonStyle())
+            .help("搜索会话（⌥⌘F）")
+        }
+
+        if list.workspaces.count > 1 {
+            WorkspaceCreationMenu(list: list, title: "在其他工作区新建", excluding: workspace?.id) {
+                createSession(in: list, workspace: $0)
             }
         }
     }

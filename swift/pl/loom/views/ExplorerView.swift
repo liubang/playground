@@ -34,26 +34,26 @@ private struct ExplorerTabStrip: View {
     var body: some View {
         HStack(spacing: 4) {
             ForEach(WorkspaceExplorerStore.Tab.allCases) { tab in
+                let title = tab == .changes ? "变更" : "文件"
                 NavigationTab(selected: store.tab == tab, action: {
                     store.back()
                     store.tab = tab
                 }) {
-                    HStack(spacing: 4) {
-                        Text(tab == .changes ? "变更" : "文件")
+                    HStack(spacing: 5) {
+                        Text(title)
                         if tab == .changes, store.changeCount > 0 {
                             Text(store.changeCount, format: .number)
                                 .font(.system(size: Theme.textXs, weight: .medium).monospacedDigit())
                                 .foregroundStyle(Theme.muted)
-                                .padding(.leading, 2)
                         }
                     }
                 }
+                .accessibilityLabel(title)
+                .accessibilityValue(tab == .changes ? "\(store.changeCount) 个文件" : "")
             }
         }
-        .padding(.horizontal, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: Theme.paneToolbarHeight)
-        .background(Theme.cardSurface)
+        .padding(.horizontal, Theme.chromeInset)
+        .frame(maxWidth: .infinity, minHeight: Theme.paneToolbarHeight, alignment: .leading)
         .overlay(alignment: .bottom) { Hairline(axis: .horizontal).allowsHitTesting(false) }
     }
 }
@@ -78,7 +78,9 @@ struct WorkspaceExplorerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Theme.bg0)
+        .background(Theme.panelSurface)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("工作区面板")
     }
 
     @ViewBuilder
@@ -124,9 +126,7 @@ private struct ChangesListView: View {
                     detail: error,
                 )
             } else {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ExplorerLoading(title: "正在加载变更…")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -135,18 +135,14 @@ private struct ChangesListView: View {
     private func changesList(_ git: WorkspaceGitStatus) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Theme.purpleText)
-                Text(git.branch ?? "HEAD")
-                    .font(Theme.monoXs)
+                Label(git.branch ?? "HEAD", systemImage: "arrow.triangle.branch")
                     .foregroundStyle(Theme.fg)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(git.branch ?? "HEAD")
+                    .accessibilityLabel("当前分支：\(git.branch ?? "HEAD")")
                 Spacer(minLength: 6)
-                Text("+\(git.adds ?? 0)")
-                    .foregroundStyle(Theme.successText)
-                Text("−\(git.dels ?? 0)")
-                    .foregroundStyle(Theme.errorText)
+                DiffChangeCounts(added: git.adds ?? 0, removed: git.dels ?? 0, showsZero: true)
                 GhostButton(.compact) {
                     Task { await store.refreshGit() }
                 } label: {
@@ -156,9 +152,9 @@ private struct ChangesListView: View {
                 .accessibilityLabel("刷新变更")
             }
             .font(Theme.monoXs)
-            .padding(.leading, 12)
+            .padding(.leading, Theme.chromeInset)
             .padding(.trailing, 6)
-            .frame(height: 30)
+            .frame(minHeight: 32)
             Hairline(axis: .horizontal)
             ScrollView {
                 LazyVStack(spacing: 1) {
@@ -182,10 +178,10 @@ private struct ChangeRow: View {
         RowButton(action: action) {
             HStack(spacing: 8) {
                 Text(file.status)
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .font(Theme.monoXs)
                     .foregroundStyle(statusColor)
-                    .frame(width: 16, height: 16)
-                    .background(statusColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                    .frame(minWidth: 18, minHeight: 20)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(fileName)
                         .font(.system(size: Theme.textSm, weight: .medium))
@@ -202,17 +198,16 @@ private struct ChangeRow: View {
                 }
                 Spacer(minLength: 6)
                 if !(file.noStat ?? false) {
-                    HStack(spacing: 4) {
-                        Text("+\(file.adds ?? 0)").foregroundStyle(Theme.successText)
-                        Text("−\(file.dels ?? 0)").foregroundStyle(Theme.errorText)
-                    }
-                    .font(Theme.monoXs)
+                    DiffChangeCounts(added: file.adds ?? 0, removed: file.dels ?? 0, showsZero: true)
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
         }
-        .accessibilityLabel("\(file.path)，Git 状态：\(file.status)")
+        .help(file.path)
+        .accessibilityLabel(file.path)
+        .accessibilityValue(accessibilityStatus)
     }
 
     private var fileName: String {
@@ -226,6 +221,12 @@ private struct ChangeRow: View {
     private var statusColor: Color {
         explorerGitColor(file.status)
     }
+
+    private var accessibilityStatus: String {
+        let status = "Git 状态：\(file.status)"
+        guard file.noStat != true else { return status }
+        return "\(status)，新增 \(file.adds ?? 0) 行，删除 \(file.dels ?? 0) 行"
+    }
 }
 
 // MARK: - Files tab
@@ -236,7 +237,7 @@ private struct FilesListView: View {
     var body: some View {
         VStack(spacing: 0) {
             MiniSearchField(placeholder: "搜索文件", text: $store.searchQuery, width: nil)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, Theme.chromeInset)
                 .padding(.vertical, 8)
             Hairline(axis: .horizontal)
             if searching {
@@ -283,9 +284,7 @@ private struct FilesListView: View {
                 retryAction: { store.loadDir("") },
             )
         } else {
-            ProgressView()
-                .controlSize(.small)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ExplorerLoading(title: "正在加载文件…")
         }
     }
 
@@ -294,9 +293,7 @@ private struct FilesListView: View {
     @ViewBuilder
     private var searchResultsList: some View {
         if store.searching, store.searchResults.isEmpty {
-            ProgressView()
-                .controlSize(.small)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ExplorerLoading(title: "正在搜索文件…")
         } else if store.searchResults.isEmpty {
             ExplorerPlaceholder(
                 systemImage: "magnifyingglass", title: "没有匹配的文件",
@@ -329,20 +326,33 @@ private struct FilesListView: View {
 private struct TreeRow: View {
     let store: WorkspaceExplorerStore
     let node: WorkspaceExplorerStore.TreeNode
+
+    private var isDirectory: Bool {
+        node.entry.kind == .dir
+    }
+
+    private var isExpanded: Bool {
+        store.expanded.contains(node.entry.path)
+    }
+
+    private var isLoading: Bool {
+        isDirectory && store.isLoading(node.entry.path)
+    }
+
     var body: some View {
         RowButton(action: {
-            if node.entry.kind == .dir {
+            if isDirectory {
                 store.toggleDir(node.entry.path)
             } else {
                 store.openPreview(node.entry.path)
             }
         }) {
             HStack(spacing: 5) {
-                if node.entry.kind == .dir {
+                if isDirectory {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 8, weight: .bold))
+                        .font(.system(size: 8, weight: .medium))
                         .foregroundStyle(Theme.muted)
-                        .rotationEffect(.degrees(store.expanded.contains(node.entry.path) ? 90 : 0))
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
                         .frame(width: 10)
                         .accessibilityHidden(true)
                 } else {
@@ -355,16 +365,31 @@ private struct TreeRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 4)
-                if node.entry.kind == .dir, store.isLoading(node.entry.path) {
+                if isLoading {
                     ProgressView()
                         .controlSize(.mini)
                         .frame(width: 10, height: 10)
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.leading, 4 + CGFloat(min(node.depth, 10)) * 13)
             .padding(.trailing, 6)
-            .frame(height: 25)
+            .frame(minHeight: 26)
         }
+        .help(node.entry.path)
+        .accessibilityLabel(node.entry.name)
+        .accessibilityValue(accessibilityStatus)
+        .accessibilityHint(isDirectory ? (isExpanded ? "收起目录" : "展开目录") : "预览文件")
+    }
+
+    private var accessibilityStatus: String {
+        if isLoading {
+            return "正在加载目录"
+        }
+        if isDirectory {
+            return isExpanded ? LoomCopy.expanded : LoomCopy.collapsed
+        }
+        return store.statusByPath[node.entry.path].map { "Git 状态：\($0)" } ?? ""
     }
 
     /// Git working-tree colouring (VS Code idiom): modified warns,
@@ -409,6 +434,9 @@ private struct SearchResultRow: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
         }
+        .help(match.path)
+        .accessibilityLabel(match.path)
+        .accessibilityHint(match.kind == .dir ? "在文件树中显示目录" : "预览文件")
     }
 }
 
@@ -442,9 +470,7 @@ private struct ExplorerDiffDetail: View {
     @ViewBuilder
     private var content: some View {
         if store.diffLoading {
-            ProgressView()
-                .controlSize(.small)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ExplorerLoading(title: "正在读取文件差异…")
         } else if let error = store.diffError {
             ExplorerPlaceholder(
                 systemImage: "exclamationmark.triangle", title: "无法加载文件差异",
@@ -536,9 +562,7 @@ private struct ExplorerPreviewDetail: View {
     @ViewBuilder
     private var content: some View {
         if store.previewLoading {
-            ProgressView()
-                .controlSize(.small)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ExplorerLoading(title: "正在读取文件…")
         } else if let error = store.previewError {
             ExplorerPlaceholder(
                 systemImage: "exclamationmark.triangle", title: "无法读取文件",
@@ -584,9 +608,7 @@ private struct ExplorerPreviewDetail: View {
                 detail: explorerFormatBytes(preview.size),
             )
         } else {
-            ProgressView()
-                .controlSize(.small)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ExplorerLoading(title: "正在加载图片…")
                 .task(id: preview.path) { store.loadPreviewImage(preview.path) }
         }
     }
@@ -695,18 +717,31 @@ private struct ExplorerDetailHeader<Trailing: View>: View {
                     .lineLimit(1)
                     .truncationMode(.head)
             }
-            .layoutPriority(1)
-            Spacer(minLength: 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(subtitle)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(subtitle)
+            .accessibilityAddTraits(.isHeader)
             trailing
         }
-        .padding(.leading, 4)
-        .padding(.trailing, 10)
-        .padding(.vertical, 5)
+        .padding(.leading, 6)
+        .padding(.trailing, Theme.chromeInset)
+        .padding(.vertical, 8)
+        .background(Theme.cardSurface)
     }
 }
 
-/// Centered icon + title + hint used by every empty/loading-error
-/// state in the panel.
+private struct ExplorerLoading: View {
+    let title: String
+
+    var body: some View {
+        InlineProgressLabel(title: title)
+            .padding(Theme.moduleInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Empty and error states share the panel's typography and readable detail ink.
 private struct ExplorerPlaceholder: View {
     let systemImage: String
     let title: String
@@ -726,27 +761,37 @@ private struct ExplorerPlaceholder: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
-            Image(systemName: systemImage)
-                .font(.system(size: 22))
-                .foregroundStyle(Theme.muted.opacity(0.5))
-            Text(title)
-                .font(.system(size: Theme.textMd, weight: .medium))
-                .foregroundStyle(Theme.muted)
+        VStack(alignment: .leading, spacing: 8) {
+            Label {
+                Text(title)
+                    .font(Theme.sectionTitleFont)
+                    .foregroundStyle(Theme.heading)
+            } icon: {
+                Image(systemName: systemImage)
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
+            }
+            .accessibilityAddTraits(.isHeader)
             if let detail {
-                Text(detail)
-                    .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.muted.opacity(0.7))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(3)
+                let detailText = Text(detail)
+                    .font(.system(size: Theme.textSm))
+                    .foregroundStyle(Theme.muted)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                ViewThatFits(in: .vertical) {
+                    detailText.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { detailText }
+                }
+                .frame(maxHeight: 100)
             }
             if let retryAction {
                 CompactActionButton(title: "重试", systemImage: "arrow.clockwise", action: retryAction)
                     .padding(.top, 4)
             }
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Theme.moduleInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
