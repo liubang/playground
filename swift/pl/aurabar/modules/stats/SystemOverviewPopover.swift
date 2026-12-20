@@ -33,8 +33,8 @@ struct SystemOverviewPopover: View {
     }
 }
 
-/// Only the live adapter observes stores. The appearance preview feeds the
-/// same layout with snapshots and never activates sampling or power controls.
+/// Only the live adapter observes hardware samples. The appearance preview
+/// uses fixed readings and in-memory controls instead.
 private struct LiveSystemOverview: View {
     @ObservedObject var stats: SystemStatsStore
     @ObservedObject var gpu: GPUStore
@@ -79,6 +79,85 @@ private struct LiveSystemOverview: View {
     }
 }
 
+/// Exercise the same controls with in-memory state: no IOKit, HAL, or preferences.
+struct SystemOverviewAppearancePreview: View {
+    @StateObject private var power = BatterySleepPrevention(
+        sessionState: .init(screenLocked: false, isActive: true),
+        beginActivity: { _, _ in NSObject() },
+        endActivity: { _ in },
+    )
+    @StateObject private var audio = AudioOutputStore(backend: PreviewAudioOutputBackend())
+
+    var body: some View {
+        SystemOverviewSummary(readings: Self.sample) {
+            KeepAwakeRow(prevention: power)
+        } audioOutput: {
+            AudioOutputCard(store: audio)
+        }
+        .onAppear { audio.setActive(true) }
+        .onDisappear {
+            audio.setActive(false, finishPendingSelection: false)
+            power.stopForTermination()
+        }
+    }
+
+    private static let sample: SystemOverviewReadings = {
+        let now = ContinuousClock.now
+        var network = MetricSnapshot<TransferReadings.Rates>()
+        network.record(.init(incoming: 1_572_864, outgoing: 131_072), at: now)
+        var diskIO = MetricSnapshot<TransferReadings.Rates>()
+        diskIO.record(.init(incoming: 5_242_880, outgoing: 524_288), at: now)
+        var battery = MetricSnapshot<BatteryInfo>()
+        battery.record(.init(percentage: 82, powerState: .batteryPower), at: now)
+        return SystemOverviewReadings(
+            cpu: .init(fraction: 0.28, caption: "12 个逻辑核心", state: .live),
+            gpu: .init(fraction: 0.12, caption: "Apple GPU", state: .live),
+            memory: .init(fraction: 0.66, caption: "已用 10.5 / 16 GiB", state: .live),
+            memoryPressure: .level(.normal),
+            disk: .init(fraction: 0.49, caption: "可用 512 GB", state: .live),
+            network: network,
+            diskIO: diskIO,
+            battery: battery,
+        )
+    }()
+}
+
+private actor PreviewAudioOutputBackend: AudioOutputBackend {
+    private static let devices: [AudioOutputDevice] = [
+        .init(id: .init(object: 1, uid: "preview-speakers"), name: "MacBook 扬声器"),
+        .init(id: .init(object: 2, uid: "preview-headphones"), name: "蓝牙耳机"),
+    ]
+    private var device = devices[0]
+    private var volume = 0.62
+    private var muted = false
+
+    func select(_ id: AudioOutputDevice.ID, permit: AudioOutputSelectionPermit) async -> AudioOutputIssue? {
+        guard let next = Self.devices.first(where: { $0.id == id }) else { return .deviceChanged }
+        if permit.tryCommit() {
+            device = next
+        }
+        return nil
+    }
+
+    func update(demand: AudioOutputDemand, command: AudioOutputCommand?) async -> AudioOutputUpdate {
+        let target = AudioOutputControlTarget(device: device.id, dataSource: .unsupported, activationID: demand.id, revision: demand.routeRevision)
+        switch command {
+        case let .volume(request, value)? where request == target: volume = value
+        case let .mute(request, value)? where request == target: muted = value
+        default: break
+        }
+        return AudioOutputUpdate(
+            snapshot: .init(
+                devices: Self.devices, current: device, controlTarget: target,
+                routeRevision: target.revision, canSwitch: true, volume: volume, muted: muted, liveUpdates: true,
+            ),
+            writeIssue: nil,
+        )
+    }
+
+    func stop() async {}
+}
+
 struct SystemOverviewReadings {
     struct Resource {
         let fraction: Double?
@@ -98,7 +177,6 @@ struct SystemOverviewReadings {
 
 struct SystemOverviewSummary<PowerControl: View, AudioOutput: View>: View {
     let readings: SystemOverviewReadings
-    var embedded = false
     var select: ((MenuBarModule) -> Void)?
     @ViewBuilder let powerControl: PowerControl
     @ViewBuilder let audioOutput: AudioOutput
@@ -107,7 +185,7 @@ struct SystemOverviewSummary<PowerControl: View, AudioOutput: View>: View {
     private let columns = Array(repeating: GridItem(.flexible(), spacing: PanelMetrics.gridGap, alignment: .top), count: 2)
 
     var body: some View {
-        PopoverPanel(embedded: embedded) {
+        PopoverPanel {
             PanelHeader(title: MenuBarModule.overview.title, subtitle: "资源、传输与系统控制", symbol: MenuBarModule.overview.symbol)
         } content: {
             OverviewSection(title: "资源用量") {
@@ -135,16 +213,9 @@ struct SystemOverviewSummary<PowerControl: View, AudioOutput: View>: View {
             }
             audioOutput
         } footer: {
-            if embedded {
-                Label("示例数据 · 不启动监控采样", systemImage: "eye")
-                    .font(PanelTypography.caption)
-                    .foregroundStyle(theme.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                PanelFooter {
-                    let destination = PerformanceDestination.activityMonitor
-                    PanelFooterLink(title: destination.title, action: destination.open)
-                }
+            PanelFooter {
+                let destination = PerformanceDestination.activityMonitor
+                PanelFooterLink(title: destination.title, action: destination.open)
             }
         }
     }

@@ -581,6 +581,38 @@ final class CalendarLogicTests: XCTestCase {
     }
 }
 
+final class PanelScrollTests: XCTestCase {
+    func testContentThatFitsDoesNotOfferPaging() {
+        for height in [80.0, 180, 180.25] {
+            let extent = PanelScrollExtent(contentHeight: height, visibleTop: 0, visibleHeight: 180)
+            XCTAssertNil(extent.pageAnchor(.up))
+            XCTAssertNil(extent.pageAnchor(.down))
+        }
+        XCTAssertNil(PanelScrollExtent(contentHeight: 400, visibleTop: 0, visibleHeight: 0).pageAnchor(.down))
+    }
+
+    func testPagingKeepsOverlapAndClampsToTheContentEdges() throws {
+        let top = PanelScrollExtent(contentHeight: 600, visibleTop: -20, visibleHeight: 200)
+        XCTAssertNil(top.pageAnchor(.up))
+        XCTAssertEqual(try XCTUnwrap(top.pageAnchor(.down)).y, 180.0 / 400, accuracy: 0.001)
+
+        let middle = PanelScrollExtent(contentHeight: 600, visibleTop: 240, visibleHeight: 200)
+        XCTAssertEqual(try XCTUnwrap(middle.pageAnchor(.up)).y, 60.0 / 400, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(middle.pageAnchor(.down)).y, 1)
+
+        let bottom = PanelScrollExtent(contentHeight: 600, visibleTop: 420, visibleHeight: 200)
+        XCTAssertNil(bottom.pageAnchor(.down))
+        XCTAssertEqual(try XCTUnwrap(bottom.pageAnchor(.up)).y, 220.0 / 400, accuracy: 0.001)
+    }
+
+    func testSmallOverflowCanBePagedInBothDirections() throws {
+        let top = PanelScrollExtent(contentHeight: 201, visibleTop: 0, visibleHeight: 200)
+        let bottom = PanelScrollExtent(contentHeight: 201, visibleTop: 1, visibleHeight: 200)
+        XCTAssertEqual(try XCTUnwrap(top.pageAnchor(.down)).y, 1)
+        XCTAssertEqual(try XCTUnwrap(bottom.pageAnchor(.up)).y, 0)
+    }
+}
+
 final class SettingsWindowLayoutTests: XCTestCase {
     private let minimum = CGSize(width: 600, height: 450)
 
@@ -858,6 +890,19 @@ final class HolidaySyncTests: XCTestCase {
 }
 
 final class WeatherForecastTimeTests: XCTestCase {
+    func testAppearancePreviewHasACompleteForecastAtItsSampleTime() async throws {
+        try await MainActor.run {
+            let sample = WeatherAppearancePreview.sample
+            let now = WeatherAppearancePreview.sampleDate
+            XCTAssertEqual(sample.clockTime(for: now), "10:20")
+            XCTAssertEqual(sample.clockTime(for: sample.fetchedAt), "10:08")
+            XCTAssertEqual(sample.hourly.filter { $0.date >= now }.count, 24)
+            XCTAssertEqual(sample.daily.count, 7)
+            XCTAssertEqual(try sample.dayLabel(for: XCTUnwrap(sample.dayForecast(on: now)).date, relativeTo: now), "今天")
+            XCTAssertNotNil(sample.precipitationHint(relativeTo: now))
+        }
+    }
+
     func testTodayAndTomorrowChangeAtForecastCityMidnight() throws {
         let beforeMidnight = try date("2026-12-15T15:30:00Z")
         let afterMidnight = try date("2026-12-15T16:30:00Z")

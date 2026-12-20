@@ -395,23 +395,24 @@ private struct GeneralTab: View {
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var launchError: String?
+    @State private var previewPage: PanelAppearancePreview.Page = .overview
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .top, spacing: 16) {
                 SettingsScroll(horizontalInset: 0) { controls }
                     .frame(minWidth: 236, idealWidth: 240)
-                PanelAppearancePreview(scrollable: true)
+                PanelAppearancePreview(page: $previewPage, bounded: true)
             }
             .padding(.horizontal, 18)
             SettingsScroll {
                 appearance
                 SettingsSection(title: "主题配色") { ThemeSwatches() }
                 ViewThatFits(in: .horizontal) {
-                    PanelAppearancePreview(scrollable: false)
+                    PanelAppearancePreview(page: $previewPage, bounded: false)
                         .frame(maxWidth: .infinity)
                     ScrollView(.horizontal) {
-                        PanelAppearancePreview(scrollable: false)
+                        PanelAppearancePreview(page: $previewPage, bounded: false)
                     }
                     .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 }
@@ -538,76 +539,70 @@ private struct ShortcutSettingsRow: View {
 }
 
 private struct PanelAppearancePreview: View {
-    let scrollable: Bool
+    enum Page: CaseIterable {
+        case overview, weather
+
+        var title: String {
+            self == .overview ? MenuBarModule.overview.title : MenuBarModule.weather.title
+        }
+    }
+
+    @Binding var page: Page
+    let bounded: Bool
     @Environment(\.theme) private var theme
-    @State private var previewKeepAwake = false
+    private let inset: CGFloat = 9
 
     var body: some View {
-        let frame = RoundedRectangle(cornerRadius: 15)
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                PanelSectionTitle("弹窗实时预览")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    PanelSectionTitle("弹窗实时预览")
+                    Text("示例数据 · 不改变系统状态")
+                        .font(PanelTypography.caption)
+                        .foregroundStyle(theme.textSecondary)
+                }
                 Spacer(minLength: 4)
-                Text("原尺寸 · 示例")
-                    .font(PanelTypography.caption)
-                    .foregroundStyle(theme.textSecondary)
+                ThemedSegmented(options: Page.allCases, label: { $0.title }, selection: $page, compact: true)
+                    .accessibilityLabel("选择预览弹窗")
             }
             .padding(.horizontal, 4)
-            Group {
-                if scrollable {
-                    ScrollView { panel(in: frame) }
-                        .scrollContentBackground(.hidden)
-                        .scrollBounceBehavior(.basedOnSize)
-                } else {
-                    panel(in: frame)
+            if bounded {
+                GeometryReader { geometry in
+                    canvas
+                        .environment(\.panelHeightBudget, min(PanelMetrics.maximumHeight, max(0, geometry.size.height - 2 * inset)))
                 }
+            } else {
+                // In the stacked layout, let the settings page do the scrolling.
+                canvas.environment(\.panelHeightBudget, nil)
             }
-            .background {
-                // A known backdrop makes the material/solid difference visible
-                // without depending on the user's desktop wallpaper.
-                LinearGradient(
-                    colors: [theme.aqua, theme.background, theme.accent],
-                    startPoint: .topLeading, endPoint: .bottomTrailing,
-                )
-                .opacity(0.55)
-                .background(theme.insetSurface)
-            }
-            .clipShape(frame)
         }
-        .frame(width: PanelMetrics.width + 18)
-        .padding(.bottom, scrollable ? 18 : 0)
+        .frame(width: PanelMetrics.width + 2 * inset)
+        .padding(.bottom, bounded ? 18 : 0)
     }
 
-    private func panel(in frame: RoundedRectangle) -> some View {
-        SystemOverviewSummary(readings: Self.sample, embedded: true) {
-            KeepAwakeControl(isOn: $previewKeepAwake, isPreview: true)
-        } audioOutput: {
-            EmptyView()
+    private var canvas: some View {
+        let frame = RoundedRectangle(cornerRadius: 15)
+        return Group {
+            switch page {
+            case .overview: SystemOverviewAppearancePreview()
+            case .weather: WeatherAppearancePreview()
+            }
         }
+        .environment(\.isPanelPreview, true)
         .clipShape(frame)
         .overlay { frame.strokeBorder(theme.cardBorder, lineWidth: 1).allowsHitTesting(false) }
-        .padding(9)
+        .padding(inset)
+        .background {
+            // A consistent backdrop makes the material/solid difference visible.
+            LinearGradient(
+                colors: [theme.aqua, theme.background, theme.accent],
+                startPoint: .topLeading, endPoint: .bottomTrailing,
+            )
+            .opacity(0.55)
+            .background(theme.insetSurface)
+        }
+        .clipShape(frame)
     }
-
-    private static let sample: SystemOverviewReadings = {
-        let now = ContinuousClock.now
-        var network = MetricSnapshot<TransferReadings.Rates>()
-        network.record(.init(incoming: 1_572_864, outgoing: 131_072), at: now)
-        var diskIO = MetricSnapshot<TransferReadings.Rates>()
-        diskIO.record(.init(incoming: 5_242_880, outgoing: 524_288), at: now)
-        var battery = MetricSnapshot<BatteryInfo>()
-        battery.record(.init(percentage: 82, powerState: .batteryPower), at: now)
-        return SystemOverviewReadings(
-            cpu: .init(fraction: 0.28, caption: "12 个逻辑核心", state: .live),
-            gpu: .init(fraction: 0.12, caption: "Apple GPU", state: .live),
-            memory: .init(fraction: 0.66, caption: "已用 10.5 / 16 GiB", state: .live),
-            memoryPressure: .level(.normal),
-            disk: .init(fraction: 0.49, caption: "可用 512 GB", state: .live),
-            network: network,
-            diskIO: diskIO,
-            battery: battery,
-        )
-    }()
 }
 
 // MARK: - 菜单栏

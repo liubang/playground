@@ -42,11 +42,42 @@ extension WeatherCondition {
     }
 }
 
-/// The popover shown when the weather menu bar item is clicked: a
-/// current-conditions card, a 24h temperature curve with precipitation
-/// hints, a 7-day forecast list and a compact footer.
 struct WeatherPopover: View {
     @ObservedObject var store: WeatherStore
+
+    var body: some View {
+        WeatherPanel(
+            snapshot: store.snapshot,
+            lastError: store.lastError,
+            isLoading: store.isLoading,
+            justRefreshed: store.justRefreshed,
+            showsAttribution: store.providerKind == .apple,
+            locations: .init(
+                autoLocation: store.autoLocation, saved: store.savedLocations,
+                setAutoLocation: { store.setAutoLocation(true) }, select: store.selectLocation,
+            ),
+            refresh: { Task { await store.refresh() } },
+        )
+    }
+}
+
+/// Shared by the live popover and the settings sample, which has no weather store.
+struct WeatherPanel: View {
+    struct Locations {
+        let autoLocation: Bool
+        let saved: [WeatherLocation]
+        let setAutoLocation: () -> Void
+        let select: (WeatherLocation) -> Void
+    }
+
+    let snapshot: WeatherSnapshot?
+    var lastError: String?
+    var isLoading = false
+    var justRefreshed = false
+    var showsAttribution = false
+    var locations: Locations?
+    var previewDate: Date?
+    let refresh: () -> Void
     @State private var showsDetails = false
 
     @Environment(\.theme) private var theme
@@ -59,22 +90,28 @@ struct WeatherPopover: View {
                 symbol: MenuBarModule.weather.symbol, color: MenuBarModule.weather.panelColor(in: theme),
             )
         } content: {
-            if let snapshot = store.snapshot {
-                TimelineView(.everyMinute) { context in
-                    VStack(alignment: .leading, spacing: PanelMetrics.sectionGap) {
-                        if let error = store.lastError {
-                            PanelCard { staleForecastNotice(error) }
-                        }
-                        currentCard(snapshot, now: context.date)
-                        hourlySection(snapshot, now: context.date)
-                        dailySection(snapshot, now: context.date)
-                    }
+            if let snapshot {
+                if let previewDate {
+                    forecast(snapshot, now: previewDate)
+                } else {
+                    TimelineView(.everyMinute) { forecast(snapshot, now: $0.date) }
                 }
             } else {
                 PanelCard { placeholder }
             }
         } footer: {
             footer
+        }
+    }
+
+    private func forecast(_ snapshot: WeatherSnapshot, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: PanelMetrics.sectionGap) {
+            if let lastError {
+                PanelCard { staleForecastNotice(lastError) }
+            }
+            currentCard(snapshot, now: now)
+            hourlySection(snapshot, now: now)
+            dailySection(snapshot, now: now)
         }
     }
 
@@ -181,47 +218,54 @@ struct WeatherPopover: View {
 
     /// Location name with a quick-switch dropdown: auto-location plus
     /// every saved city.
+    @ViewBuilder
     private func locationMenu(_ snapshot: WeatherSnapshot) -> some View {
-        Menu {
-            Button {
-                store.setAutoLocation(true)
-            } label: {
-                HStack {
-                    Label("自动定位", systemImage: "location")
-                    if store.autoLocation {
-                        Image(systemName: "checkmark")
+        if let locations {
+            Menu {
+                Button(action: locations.setAutoLocation) {
+                    HStack {
+                        Label("自动定位", systemImage: "location")
+                        if locations.autoLocation {
+                            Image(systemName: "checkmark")
+                        }
                     }
                 }
-            }
-            if !store.savedLocations.isEmpty {
-                Divider()
-                ForEach(store.savedLocations) { loc in
-                    Button {
-                        store.selectLocation(loc)
-                    } label: {
-                        HStack {
-                            Text(loc.name)
-                            if loc.id == snapshot.location.id, !store.autoLocation {
-                                Image(systemName: "checkmark")
+                if !locations.saved.isEmpty {
+                    Divider()
+                    ForEach(locations.saved) { loc in
+                        Button {
+                            locations.select(loc)
+                        } label: {
+                            HStack {
+                                Text(loc.name)
+                                if loc.id == snapshot.location.id, !locations.autoLocation {
+                                    Image(systemName: "checkmark")
+                                }
                             }
                         }
                     }
                 }
+            } label: {
+                HStack(spacing: 3) {
+                    locationName(snapshot.location.name)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .contentShape(Rectangle())
             }
-        } label: {
-            HStack(spacing: 3) {
-                Text(snapshot.location.name)
-                    .font(PanelTypography.section)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(theme.textSecondary)
-            }
-            .contentShape(Rectangle())
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+        } else {
+            locationName(snapshot.location.name)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+    }
+
+    private func locationName(_ name: String) -> some View {
+        Text(name)
+            .font(PanelTypography.section)
+            .lineLimit(1)
+            .truncationMode(.tail)
     }
 
     // MARK: - 24h curve
@@ -420,12 +464,12 @@ struct WeatherPopover: View {
 
     private var placeholder: some View {
         HStack(spacing: 8) {
-            if store.isLoading {
+            if isLoading {
                 ProgressView().controlSize(.small)
                 Text("正在获取天气…")
             } else {
                 Image(systemName: "exclamationmark.triangle")
-                Text(store.lastError ?? "暂无数据")
+                Text(lastError ?? "暂无数据")
             }
         }
         .font(.callout)
@@ -438,14 +482,14 @@ struct WeatherPopover: View {
 
     private var footer: some View {
         PanelFooter {
-            Text(store.snapshot.map { "更新于 \($0.clockTime(for: $0.fetchedAt))" } ?? "未更新")
+            Text(snapshot.map { "更新于 \($0.clockTime(for: $0.fetchedAt))" } ?? "未更新")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(theme.textSecondary)
                 .contentTransition(reduceMotion ? .identity : .numericText())
                 .help("更新时间按预报地当地时间显示")
             // WeatherKit's terms require visible attribution with a link
             // to the legal attribution page while its data is shown.
-            if store.providerKind == .apple {
+            if showsAttribution {
                 Link(" Weather", destination: URL(
                     string: "https://weatherkit.apple.com/legal-attribution.html",
                 )!)
@@ -453,9 +497,63 @@ struct WeatherPopover: View {
                     .foregroundStyle(theme.textSecondary)
             }
         } actions: {
-            RefreshButton(isLoading: store.isLoading, justRefreshed: store.justRefreshed) {
-                Task { await store.refresh() }
-            }
+            RefreshButton(isLoading: isLoading, justRefreshed: justRefreshed, action: refresh)
         }
     }
+}
+
+struct WeatherAppearancePreview: View {
+    @State private var refreshCount = 0
+    @State private var justRefreshed = false
+
+    var body: some View {
+        var snapshot = Self.sample
+        if refreshCount > 0 {
+            snapshot.fetchedAt = Self.sampleDate
+        }
+        return WeatherPanel(snapshot: snapshot, justRefreshed: justRefreshed, previewDate: Self.sampleDate) {
+            refreshCount += 1
+            justRefreshed = true
+        }
+        .task(id: refreshCount) { [count = refreshCount] in
+            guard count > 0 else { return }
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard count == refreshCount else { return }
+            justRefreshed = false
+        }
+    }
+
+    // 10:20 in the example city; the forecast and clock stay in sync even
+    // when the settings window is left open or the Mac is in another zone.
+    static let sampleDate = Date(timeIntervalSince1970: 1_749_954_000)
+    static let sample: WeatherSnapshot = {
+        let zone = TimeZone(identifier: "Asia/Shanghai") ?? .gmt
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let today = calendar.startOfDay(for: sampleDate)
+        let nextHour = calendar.dateInterval(of: .hour, for: sampleDate)?.end ?? sampleDate
+        let temperatures: [Double] = [24, 25, 26, 26, 25, 24, 23, 22, 21, 21, 20, 20, 19, 19, 18, 18, 18, 19, 20, 21, 22, 23, 24, 25]
+        let days: [(WeatherCondition, Double, Double, Int)] = [
+            (.partlyCloudy, 18, 26, 65), (.clear, 19, 27, 10), (.rain, 18, 24, 75),
+            (.overcast, 17, 23, 25), (.partlyCloudy, 17, 25, 10), (.clear, 19, 27, 5), (.clear, 20, 28, 5),
+        ]
+        return WeatherSnapshot(
+            location: .init(name: "北京", latitude: 39.9042, longitude: 116.4074, timeZone: zone),
+            timeZone: zone,
+            current: .init(temperature: 23, apparentTemperature: 24, humidity: 62, windSpeedKmh: 12, condition: .partlyCloudy),
+            hourly: temperatures.enumerated().map { hour, temperature in
+                let rain = (4 ... 6).contains(hour)
+                return HourPoint(date: nextHour + Double(hour * 3600), temperature: temperature, precipProbability: rain ? 65 : 10, condition: rain ? .rain : .partlyCloudy)
+            },
+            daily: days.enumerated().map { index, forecast in
+                let day = today + Double(index * 86400)
+                return DayForecast(
+                    date: day, condition: forecast.0, tempMin: forecast.1, tempMax: forecast.2, precipProbability: forecast.3,
+                    sunrise: day + Double(5 * 3600 + 42 * 60), sunset: day + Double(19 * 3600 + 9 * 60),
+                )
+            },
+            fetchedAt: sampleDate - 12 * 60,
+            airQuality: .init(aqi: 42, pm25: 8),
+        )
+    }()
 }

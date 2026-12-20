@@ -145,6 +145,7 @@ struct BatteryPopover: View {
 struct KeepAwakeRow: View {
     @ObservedObject var prevention: BatterySleepPrevention
     @Environment(\.theme) private var theme
+    @Environment(\.isPanelPreview) private var isPreview
 
     var body: some View {
         if case let .timed(session) = prevention.mode {
@@ -182,7 +183,7 @@ struct KeepAwakeRow: View {
                     }
                     .menuStyle(.borderlessButton)
                     .menuOrder(.fixed)
-                    .help("仅防止自动休眠；不阻止手动休眠或合盖，定时不会跨重启恢复。")
+                    .help(isPreview ? "仅演示定时操作，不改变系统状态。" : "仅防止自动休眠；不阻止手动休眠或合盖，定时不会跨重启恢复。")
                     .padding(.leading, 34)
                 }
             }
@@ -198,8 +199,8 @@ struct KeepAwakeRow: View {
 
 struct KeepAwakeControl: View {
     @Binding var isOn: Bool
-    var isPreview = false
     @Environment(\.theme) private var theme
+    @Environment(\.isPanelPreview) private var isPreview
 
     private var hint: String {
         isPreview ? "只预览开关样式，不改变系统状态。" : "开启后阻止系统自动休眠；屏幕在未锁屏时保持常亮，锁屏后可熄屏。"

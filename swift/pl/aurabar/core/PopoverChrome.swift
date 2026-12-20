@@ -149,6 +149,7 @@ struct RefreshButton: View {
 /// construction instead of by copy-paste.
 struct SettingsGearMenu: View {
     @Environment(\.theme) private var theme
+    @Environment(\.isPanelPreview) private var isPreview
 
     var body: some View {
         Menu {
@@ -165,6 +166,7 @@ struct SettingsGearMenu: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
+        .disabled(isPreview)
         .accessibilityLabel("设置")
         .help("设置")
     }
@@ -248,7 +250,9 @@ enum PanelTypography {
 }
 
 extension EnvironmentValues {
-    @Entry var panelHeightBudget: CGFloat = PanelMetrics.maximumHeight
+    // An unbounded settings sample can use the settings page's own scroller.
+    @Entry var panelHeightBudget: CGFloat? = PanelMetrics.maximumHeight
+    @Entry var isPanelPreview = false
     @Entry var panelSurface: PanelSurface = .material
     @Entry var cardSurface: PanelSurface = .solid
     @Entry var overviewRoute: OverviewRoute? = nil
@@ -260,25 +264,17 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
     let header: Header
     let content: Content
     let footer: Footer
-    let embedded: Bool
 
     @Environment(\.panelHeightBudget) private var heightBudget
     @Environment(\.panelSurface) private var surface
     @State private var headerHeight: CGFloat = 0
-    @State private var contentHeight: CGFloat?
     @State private var footerHeight: CGFloat = 0
 
-    private var availableHeight: CGFloat {
-        max(0, heightBudget - headerHeight - footerHeight)
-    }
-
     init(
-        embedded: Bool = false,
         @ViewBuilder header: () -> Header,
         @ViewBuilder content: () -> Content,
         @ViewBuilder footer: () -> Footer,
     ) {
-        self.embedded = embedded
         self.header = header()
         self.content = content()
         self.footer = footer()
@@ -294,16 +290,12 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { headerHeight = $0 }
 
-            if embedded {
-                sections
-            } else {
-                ScrollView {
-                    sections.onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { contentHeight = $0 }
+            if let heightBudget {
+                PanelScrollBody(heightBudget: max(0, heightBudget - headerHeight - footerHeight)) {
+                    sections
                 }
-                .scrollContentBackground(.hidden)
-                .frame(height: contentHeight.map { min($0, availableHeight) })
-                .frame(maxHeight: availableHeight)
-                .scrollBounceBehavior(.basedOnSize)
+            } else {
+                sections
             }
 
             VStack(spacing: 0) {
@@ -317,7 +309,7 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
             .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { footerHeight = $0 }
         }
         .frame(width: PanelMetrics.width)
-        .background { PanelBackdrop(embedded: embedded) }
+        .background { PanelBackdrop() }
         .environment(\.cardSurface, surface)
     }
 
@@ -330,8 +322,102 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
     }
 }
 
+struct PanelScrollExtent: Equatable, Sendable {
+    enum Direction { case up, down }
+
+    let contentHeight: CGFloat
+    let visibleTop: CGFloat
+    let visibleHeight: CGFloat
+
+    func pageAnchor(_ direction: Direction) -> UnitPoint? {
+        let travel = max(0, contentHeight - visibleHeight)
+        let offset = min(travel, max(0, visibleTop))
+        let distance = direction == .up ? offset : travel - offset
+        guard visibleHeight > 0, distance > 0.5 else { return nil }
+        // Leave a little overlap between pages. Aligning the same fractional
+        // point of the content and viewport scrolls to that fraction of travel.
+        let step = visibleHeight * (direction == .up ? -0.9 : 0.9)
+        let next = min(travel, max(0, offset + step))
+        return UnitPoint(x: 0, y: next / travel)
+    }
+}
+
+private struct PanelScrollBody<Content: View>: View {
+    private enum Target { case content }
+
+    let heightBudget: CGFloat
+    @ViewBuilder let content: Content
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var extent: PanelScrollExtent?
+
+    private let controlsHeight: CGFloat = 20
+
+    private var canFitControls: Bool {
+        heightBudget >= controlsHeight * 2
+    }
+
+    private var showsPaging: Bool {
+        // Test against the full budget, not the already reduced viewport.
+        canFitControls && (extent?.contentHeight ?? 0) > heightBudget + 0.5
+    }
+
+    var body: some View {
+        let available = heightBudget - (showsPaging ? controlsHeight : 0)
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                ScrollView {
+                    content
+                        .id(Target.content)
+                        .onGeometryChange(for: PanelScrollExtent.self) { geometry in
+                            let visible = geometry.bounds(of: .scrollView(axis: .vertical))
+                            return PanelScrollExtent(
+                                contentHeight: geometry.size.height,
+                                visibleTop: visible?.minY ?? 0,
+                                visibleHeight: visible?.height ?? 0,
+                            )
+                        } action: { extent = $0 }
+                }
+                .scrollContentBackground(.hidden)
+                .scrollIndicators(canFitControls ? .never : .automatic, axes: .vertical)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: extent.map { min(ceil($0.contentHeight), available) })
+                .frame(maxHeight: available)
+                if showsPaging {
+                    HStack(spacing: 6) {
+                        pageButton(.up, using: proxy)
+                        pageButton(.down, using: proxy)
+                    }
+                    .frame(height: controlsHeight)
+                }
+            }
+        }
+    }
+
+    private func pageButton(_ direction: PanelScrollExtent.Direction, using proxy: ScrollViewProxy) -> some View {
+        let title = direction == .up ? "向上翻页" : "向下翻页"
+        let anchor = extent?.pageAnchor(direction)
+        return Button {
+            guard let anchor else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                proxy.scrollTo(Target.content, anchor: anchor)
+            }
+        } label: {
+            Image(systemName: direction == .up ? "chevron.up" : "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(theme.textSecondary)
+                .opacity(anchor == nil ? 0.35 : 1)
+                .frame(width: 22, height: 14)
+        }
+        .buttonStyle(.hoverablePlain)
+        .disabled(anchor == nil)
+        .accessibilityLabel(Text(title))
+        .help(title)
+    }
+}
+
 private struct PanelBackdrop: View {
-    let embedded: Bool
+    @Environment(\.isPanelPreview) private var isPreview
     @Environment(\.theme) private var theme
     @Environment(\.panelSurface) private var surface
 
@@ -339,7 +425,7 @@ private struct PanelBackdrop: View {
         ZStack {
             // Only the settings sample needs an in-window material. Live
             // popovers reveal AppKit's own behind-window blur and chrome.
-            if embedded, surface == .material {
+            if isPreview, surface == .material {
                 Rectangle().fill(.thinMaterial)
             }
             LinearGradient(colors: [theme.panelHighlight, theme.background], startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -473,6 +559,7 @@ struct PanelFooterLink: View {
     let action: () -> Void
 
     @Environment(\.theme) private var theme
+    @Environment(\.isPanelPreview) private var isPreview
 
     var body: some View {
         Button(action: action) {
@@ -487,6 +574,7 @@ struct PanelFooterLink: View {
             .frame(minHeight: 22)
         }
         .buttonStyle(.hoverablePlain)
+        .disabled(isPreview)
     }
 }
 
