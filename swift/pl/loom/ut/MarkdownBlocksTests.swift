@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import AppKit
 @testable import Loom
+import SwiftUI
 import XCTest
 
 /// MarkdownText block splitting: the live incremental parser
@@ -45,6 +47,154 @@ final class MarkdownBlocksTests: XCTestCase {
         XCTAssertEqual(blocks, [
             .table(header: ["a", "b"], rows: [["1", "2"]]),
         ])
+    }
+
+    func testTableHeaderSeparatesUnitsWithoutRewritingInlineMarkup() {
+        for (source, title, unit) in [
+            ("最高 / 最低 (°C)", "最高 / 最低", "°C"),
+            ("降雨（毫米）", "降雨", "毫米"),
+            ("最大风 (km/h)", "最大风", "km/h"),
+            ("PM2.5 (μg/m³)", "PM2.5", "μg/m³"),
+            ("内存（MiB）", "内存", "MiB"),
+        ] {
+            let label = MarkdownTableHeader(source)
+            XCTAssertEqual(String(label.title.characters), title)
+            XCTAssertEqual(label.unit, unit)
+        }
+        let linked = MarkdownTableHeader("[降水](https://example.test/weather) (mm)")
+        XCTAssertEqual(linked.unit, "mm")
+        XCTAssertEqual(linked.title.runs.first?.link?.absoluteString, "https://example.test/weather")
+        let untouched = [
+            "状态（可选）", "API (GET)", "Latency (p95)", "版本（v2）", "单位 ()", "(mm)",
+            "`time (ms)`", "[延时 (ms)](https://example.test)", "速度 **(m/s)**", "速度 (m/)",
+        ]
+        for source in untouched {
+            let label = MarkdownTableHeader(source)
+            XCTAssertNil(label.unit, source)
+            XCTAssertEqual(String(label.title.characters), String(renderInlineMarkdown(source).characters))
+        }
+    }
+
+    @MainActor
+    func testTableUsesCanvasAndFullWidthRulesEvenWithWrappedCells() throws {
+        let longText = String(repeating: "局部多云，下午可能有阵雨。", count: 6)
+        // The empty first column is a stable sample point clear of glyphs and column gaps.
+        let source = """
+        |  | \(longText) | 降水 (mm) |
+        | --- | --- | --- |
+        |  | \(longText) | 0.0 |
+        |  | 阴 | 2.0 |
+        """
+        let size = CGSize(width: 520, height: 360)
+        for scheme in [ColorScheme.dark, .light] {
+            try withHostedTable(source, size: size, scheme: scheme) { host in
+                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                func pixels(_ points: CGFloat) -> Int {
+                    Int(points * CGFloat(bitmap.pixelsWide) / size.width)
+                }
+                func color(_ x: CGFloat, _ y: Int) throws -> NSColor {
+                    try XCTUnwrap(bitmap.colorAt(x: pixels(x), y: y))
+                }
+
+                let gutter: CGFloat = 2
+                let canvas = try color(gutter, pixels(350))
+                let sampleColumns: [CGFloat] = [gutter, 40, 100, 170, 230, 290]
+                let stripes = try (0 ..< pixels(325)).filter { try color(gutter, $0) != canvas }
+                let rules = try stripes.filter { y in
+                    let ink = try color(gutter, y)
+                    return try sampleColumns.dropFirst().allSatisfy { try color($0, y) == ink }
+                }
+                let headerRule = try XCTUnwrap(rules.first, "Missing the full-width header rule in \(scheme).")
+                let rowRule = try XCTUnwrap(
+                    rules.first { $0 > headerRule + pixels(4) },
+                    "Missing the full-width row rule in \(scheme).",
+                )
+                XCTAssertGreaterThan(headerRule, pixels(52), "The long header should wrap on the same canvas.")
+                XCTAssertGreaterThan(rowRule - headerRule, pixels(52), "The long body cell should wrap.")
+                XCTAssertNotEqual(try color(gutter, headerRule), try color(gutter, rowRule))
+                for x in sampleColumns {
+                    XCTAssertEqual(try color(x, headerRule - pixels(3)), canvas, "\(scheme), x=\(x)")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testDenseWeatherTableOnlyScrollsWhenItDoesNotFit() throws {
+        let source = """
+        | 日期 | 星期 | 天气 | 最高/最低 (°C) | 降水 (mm) | 降水概率 | 最大风 (km/h) | PM2.5 (μg/m³) | 等级 |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 12-20 | 周日 | 晴 | -0.6 / -10.2 | 0.0 | 0% | 7.1 | 155 | 重度污染 |
+        | 12-21 | 周一 | 晴 | 1.3 / -9.1 | 0.0 | 0% | 8.7 | 172 | 重度污染 |
+        | 12-22 | 周二 | 晴间多云 | 0.9 / -9.2 | 0.0 | 0% | 7.2 | 288 | 重度污染 |
+        | 12-23 | 周三 | 阴 | 3.2 / -7.2 | 0.0 | 0% | 8.3 | 251 | 重度污染 |
+        | 12-24 | 周四 | 阴 | -0.1 / -6.2 | 0.0 | 2% | 6.8 | 159 | 重度污染 |
+        | 12-25 | 周五 | 晴 | -0.1 / -9.4 | 0.0 | 2% | 24.3 | — | 无预报 |
+        | 12-26 | 周六 | 晴 | -1.3 / -9.8 | 0.0 | 0% | 7.2 | — | 无预报 |
+        """
+        func findScrollView(_ view: NSView) -> NSScrollView? {
+            (view as? NSScrollView) ?? view.subviews.lazy.compactMap(findScrollView).first
+        }
+
+        for scheme in [ColorScheme.dark, .light] {
+            try withHostedTable(source, size: CGSize(width: 640, height: 360), scheme: scheme) { host in
+                XCTAssertNil(findScrollView(host), "A table that fits the prose width should not scroll.")
+                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let scale = CGFloat(bitmap.pixelsWide) / 640
+                let middle = Int(320 * scale)
+                let left = Int(2 * scale)
+                let right = Int(616 * scale)
+                let canvas = try XCTUnwrap(bitmap.colorAt(x: right, y: bitmap.pixelsHigh - 2))
+                let rules = (0 ..< bitmap.pixelsHigh).filter { y in
+                    guard let ink = bitmap.colorAt(x: left, y: y), ink != canvas else { return false }
+                    return bitmap.colorAt(x: middle, y: y) == ink && bitmap.colorAt(x: right, y: y) == ink
+                }
+                let headerRule = try XCTUnwrap(rules.first, "The table should use the available width in \(scheme).")
+                let starts = rules.filter { !rules.contains($0 - 1) }
+                XCTAssertEqual(starts.count, 7, "Expect one rule below the header and six between days.")
+                for (previous, current) in zip(starts, starts.dropFirst()) {
+                    XCTAssertLessThan(current - previous, Int(46 * scale), "Short values should not wrap.")
+                }
+                XCTAssertLessThan(headerRule, Int(52 * scale), "The header should need only two lines.")
+                let lastRule = try XCTUnwrap(starts.last)
+                XCTAssertTrue((lastRule + Int(8 * scale) ..< bitmap.pixelsHigh).contains { y in
+                    bitmap.colorAt(x: Int(24 * scale), y: y).map { $0 != canvas } == true
+                }, "The last day should still be visible below the final rule.")
+            }
+        }
+        try withHostedTable(source, size: CGSize(width: 440, height: 360), scheme: .dark) { host in
+            let scroll = try XCTUnwrap(findScrollView(host))
+            let document = try XCTUnwrap(scroll.documentView)
+            let visible = scroll.documentVisibleRect
+            XCTAssertGreaterThan(document.bounds.width, visible.width + 40)
+            XCTAssertLessThanOrEqual(visible.width, 440)
+            scroll.contentView.scroll(to: CGPoint(x: document.bounds.maxX - visible.width, y: visible.minY))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            XCTAssertEqual(scroll.documentVisibleRect.maxX, document.bounds.maxX, accuracy: 1)
+        }
+    }
+
+    @MainActor
+    private func withHostedTable(_ source: String, size: CGSize, scheme: ColorScheme, check: (NSView) throws -> Void) rethrows {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless], backing: .buffered, defer: true,
+        )
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        defer { window.close() }
+        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        let host = NSHostingView(rootView: MarkdownText(source: source)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .background(Theme.bg0)
+            .environment(\.colorScheme, scheme))
+        window.contentView = host
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        try check(host)
     }
 
     /// `\|` is a GFM-escaped literal pipe (cell content, not a column

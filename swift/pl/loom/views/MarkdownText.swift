@@ -1094,7 +1094,70 @@ private struct MarkdownListView: View {
 
 // MARK: - Table (.md table)
 
-/// Wide GFM tables scroll horizontally. Numeric columns align right with tabular figures.
+/// Give a trailing measurement unit its own line without reinterpreting
+/// ordinary parentheses or taking text out of code spans and links.
+struct MarkdownTableHeader {
+    let title: AttributedString
+    let unit: String?
+
+    init(_ source: String) {
+        let text = renderInlineMarkdown(source.isEmpty ? " " : source, size: Theme.textSm)
+        if let (title, unit) = Self.splitUnit(in: text) {
+            self.title = title
+            self.unit = unit
+        } else {
+            title = text
+            unit = nil
+        }
+    }
+
+    private static func splitUnit(in text: AttributedString) -> (AttributedString, String)? {
+        let characters = text.characters
+        let open: Character
+        switch characters.last {
+        case ")": open = "("
+        case "）": open = "（"
+        default: return nil
+        }
+        guard let start = characters.lastIndex(of: open),
+              let titleEnd = characters[..<start].lastIndex(where: { !$0.isWhitespace })
+        else { return nil }
+
+        let unit = String(characters[characters.index(after: start) ..< characters.index(before: characters.endIndex)])
+            .trimmingCharacters(in: .whitespaces)
+        guard !unit.isEmpty, isMeasurementUnit(unit), text[start...].runs.allSatisfy({ run in
+            run.inlinePresentationIntent == nil && run.link == nil && run.imageURL == nil
+        }) else { return nil }
+        return (AttributedString(text[..<characters.index(after: titleEnd)]), unit)
+    }
+
+    private static func isMeasurementUnit(_ unit: String) -> Bool {
+        // Compound units such as km/h and μg/m³ are still only one caption.
+        unit.split(omittingEmptySubsequences: false) { "/·⋅".contains($0) }.allSatisfy { factor in
+            var symbol = factor.trimmingCharacters(in: .whitespaces)[...]
+            if let last = symbol.last, "²³23".contains(last) {
+                symbol = symbol.dropLast()
+                if symbol.hasSuffix("^") {
+                    symbol = symbol.dropLast()
+                }
+            }
+            return unitSymbols.contains(symbol)
+        }
+    }
+
+    private static let unitSymbols: Set<Substring> = [
+        "%", "‰", "°", "°C", "°F", "℃", "℉", "K",
+        "μm", "µm", "mm", "cm", "m", "km", "in", "ft", "mi",
+        "μg", "µg", "ug", "mg", "g", "kg", "t", "lb", "mL", "ml", "L",
+        "ns", "μs", "µs", "us", "ms", "s", "min", "h", "d", "Hz", "kHz", "MHz", "GHz",
+        "B", "KB", "MB", "GB", "TB", "KiB", "MiB", "GiB", "TiB", "bit", "bps", "Mbps", "Gbps",
+        "V", "A", "W", "kW", "Wh", "kWh", "Pa", "hPa", "kPa", "MPa", "bar", "dB",
+        "毫米", "厘米", "米", "千米", "公里", "微克", "毫克", "克", "千克", "吨", "毫升", "升",
+        "毫秒", "秒", "分钟", "小时", "天", "元", "万元", "亿元", "次", "人", "个", "条",
+    ]
+}
+
+/// Prose-like table with quiet rules. Fall back to horizontal scrolling rather than squeezing data.
 private struct MarkdownTableView: View {
     let header: [String]
     let rows: [[String]]
@@ -1122,7 +1185,7 @@ private struct MarkdownTableView: View {
     }
 
     private static let missingMarkers: Set<String> = [
-        "—", "–", "-", "N/A", "n/a", "无数据", "暂无", "未知",
+        "—", "–", "-", "N/A", "n/a", "无数据", "暂无", "未知", "无预报",
     ]
 
     /// A leading digit or sign, then only digits, separators, units
@@ -1137,56 +1200,108 @@ private struct MarkdownTableView: View {
 
     var body: some View {
         let numeric = numericColumns
-        return HScrollFade(color: Theme.bg0) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                tableRow(header, numeric: numeric, row: nil)
-                ForEach(rows.indices, id: \.self) { row in
-                    tableRow(rows[row], numeric: numeric, row: row)
-                }
+        let compact = table(numeric: numeric, spacing: 16)
+        return ViewThatFits(in: .horizontal) {
+            if numeric.count >= 4 {
+                table(numeric: numeric, spacing: 26)
             }
-            .clipShape(.rect(cornerRadius: Theme.radiusMd))
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusMd)
-                    .strokeBorder(Theme.lineSoft)
-                    .allowsHitTesting(false)
+            compact
+            HScrollFade(color: Theme.bg0) { compact }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func table(numeric: [Bool], spacing: CGFloat) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: spacing, verticalSpacing: 0) {
+            tableRow(header, numeric: numeric, isHeader: true)
+            separator(isHeader: true)
+            ForEach(rows.indices, id: \.self) { row in
+                tableRow(rows[row], numeric: numeric, isHeader: false)
+                if row != rows.indices.last {
+                    separator(isHeader: false)
+                }
             }
         }
     }
 
-    private func tableRow(_ cells: [String], numeric: [Bool], row: Int?) -> some View {
-        let isHeader = row == nil
-        let surface = isHeader ? Theme.bg2 : (row ?? 0).isMultiple(of: 2) ? Theme.cardSurface : Theme.bg0
-        return GridRow {
-            ForEach(0 ..< columnCount, id: \.self) { col in
+    private func separator(isHeader: Bool) -> some View {
+        Rectangle()
+            .fill(isHeader ? Theme.primaryText.opacity(0.42) : Theme.fg.opacity(0.11))
+            .frame(height: 1)
+            .gridCellUnsizedAxes(.horizontal)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    private func tableRow(_ cells: [String], numeric: [Bool], isHeader: Bool) -> some View {
+        GridRow(alignment: .firstTextBaseline) {
+            ForEach(numeric.indices, id: \.self) { col in
                 cell(
                     text: col < cells.count ? cells[col] : "", numeric: numeric[col],
-                    weight: isHeader ? .semibold : col == 0 ? .medium : .regular,
+                    isHeader: isHeader, isFirst: col == 0,
                 )
-                .background(surface)
-                .overlay(alignment: .bottom) {
-                    if isHeader || row != rows.indices.last {
-                        Rectangle()
-                            .fill(isHeader ? Theme.line : Theme.lineSoft)
-                            .frame(height: 1)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .accessibilityAddTraits(isHeader ? .isHeader : [])
             }
         }
     }
 
-    private func cell(text: String, numeric: Bool, weight: Font.Weight) -> some View {
-        Text(renderInlineMarkdown(text.isEmpty ? " " : text, size: Theme.textMd))
-            .font(.system(size: Theme.textMd, weight: weight).monospacedDigit())
-            .foregroundStyle(Theme.fg)
-            .lineSpacing(5.5)
-            .multilineTextAlignment(numeric ? .trailing : .leading)
-            .textSelection(.enabled)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, maxHeight: .infinity,
-                   alignment: numeric ? .trailing : .leading)
+    private func cell(text: String, numeric: Bool, isHeader: Bool, isFirst: Bool) -> some View {
+        let size = isHeader ? Theme.textSm : Theme.textLg
+        let weight: Font.Weight = isHeader || isFirst ? .medium : .regular
+        let font = Font.system(size: size, weight: weight)
+        let color = if isHeader {
+            Theme.hint
+        } else if Self.missingMarkers.contains(text) {
+            Theme.muted
+        } else {
+            isFirst ? Theme.heading : Theme.fg
+        }
+        return CellTextWidthLimit {
+            Text(isHeader ? headerLabel(text) : renderInlineMarkdown(text.isEmpty ? " " : text, size: size))
+                .font(numeric && !isHeader ? font.monospacedDigit() : font)
+                .foregroundStyle(color)
+                .lineSpacing(isHeader ? 2 : 4)
+                .multilineTextAlignment(numeric ? .trailing : .leading)
+                .textSelection(.enabled)
+        }
+        .padding(.top, isHeader ? 2 : 10)
+        .padding(.bottom, isHeader ? 11 : 10)
+        .gridColumnAlignment(numeric ? .trailing : .leading)
+        .accessibilityAddTraits(isHeader ? .isHeader : [])
+    }
+
+    private func headerLabel(_ source: String) -> AttributedString {
+        let header = MarkdownTableHeader(source)
+        guard let unit = header.unit else { return header.title }
+        var label = header.title
+        var caption = AttributedString("\n\(unit)")
+        caption.swiftUI.font = .system(size: Theme.textXs)
+        label.append(caption)
+        return label
+    }
+
+    /// Reserve each cell's readable width; Grid may propose less than its ideal width
+    /// even when the table has room. Long text wraps at the cap, not at arbitrary column widths.
+    private struct CellTextWidthLimit: Layout {
+        private static let maxWidth: CGFloat = 260
+
+        private static let textProposal = ProposedViewSize(width: maxWidth, height: nil)
+
+        func sizeThatFits(proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
+            subviews.first?.sizeThatFits(Self.textProposal) ?? .zero
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
+            subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: Self.textProposal)
+        }
+
+        func explicitAlignment(
+            of guide: VerticalAlignment, in _: CGRect, proposal _: ProposedViewSize,
+            subviews: Subviews, cache _: inout (),
+        ) -> CGFloat? {
+            guard guide == .firstTextBaseline, let text = subviews.first else { return nil }
+            return text.dimensions(in: Self.textProposal)[guide]
+        }
     }
 }
 
