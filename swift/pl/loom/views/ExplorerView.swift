@@ -34,37 +34,27 @@ private struct ExplorerTabStrip: View {
     var body: some View {
         HStack(spacing: 4) {
             ForEach(WorkspaceExplorerStore.Tab.allCases) { tab in
-                Button {
+                NavigationTab(selected: store.tab == tab, action: {
                     store.back()
                     store.tab = tab
-                } label: {
+                }) {
                     HStack(spacing: 4) {
                         Text(tab == .changes ? "变更" : "文件")
                         if tab == .changes, store.changeCount > 0 {
                             Text(store.changeCount, format: .number)
-                                .font(.system(size: Theme.textXs, weight: .semibold).monospacedDigit())
+                                .font(.system(size: Theme.textXs, weight: .medium).monospacedDigit())
                                 .foregroundStyle(Theme.muted)
                                 .padding(.leading, 2)
                         }
                     }
-                    .font(.system(
-                        size: Theme.textXs,
-                        weight: store.tab == tab ? .semibold : .medium,
-                    ))
-                    .foregroundStyle(store.tab == tab ? Theme.heading : Theme.hint)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(store.tab == tab ? Theme.bg2 : .clear, in: .rect(cornerRadius: Theme.radiusSm))
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(store.tab == tab ? .isSelected : [])
             }
         }
         .padding(.horizontal, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: Theme.paneToolbarHeight - 1)
+        .frame(height: Theme.paneToolbarHeight)
         .background(Theme.cardSurface)
+        .overlay(alignment: .bottom) { Hairline(axis: .horizontal).allowsHitTesting(false) }
     }
 }
 
@@ -76,7 +66,6 @@ struct WorkspaceExplorerView: View {
     var body: some View {
         VStack(spacing: 0) {
             ExplorerTabStrip(store: store)
-            Hairline(axis: .horizontal)
             Group {
                 switch store.route {
                 case .list:
@@ -148,7 +137,7 @@ private struct ChangesListView: View {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.triangle.branch")
                     .font(.system(size: 10))
-                    .foregroundStyle(Theme.purple)
+                    .foregroundStyle(Theme.purpleText)
                 Text(git.branch ?? "HEAD")
                     .font(Theme.monoXs)
                     .foregroundStyle(Theme.fg)
@@ -158,7 +147,7 @@ private struct ChangesListView: View {
                     .foregroundStyle(Theme.successText)
                 Text("−\(git.dels ?? 0)")
                     .foregroundStyle(Theme.errorText)
-                GhostButton(size: 10, minWidth: 22, minHeight: 22) {
+                GhostButton(.compact) {
                     Task { await store.refreshGit() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -189,10 +178,8 @@ private struct ChangesListView: View {
 private struct ChangeRow: View {
     let file: WorkspaceGitFile
     let action: () -> Void
-    @State private var hovered = false
-
     var body: some View {
-        Button(action: action) {
+        RowButton(action: action) {
             HStack(spacing: 8) {
                 Text(file.status)
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -224,14 +211,7 @@ private struct ChangeRow: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .contentShape(Rectangle())
-            .background(
-                hovered ? Theme.bg2 : Color.clear,
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-            )
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
         .accessibilityLabel("\(file.path)，Git 状态：\(file.status)")
     }
 
@@ -349,16 +329,14 @@ private struct FilesListView: View {
 private struct TreeRow: View {
     let store: WorkspaceExplorerStore
     let node: WorkspaceExplorerStore.TreeNode
-    @State private var hovered = false
-
     var body: some View {
-        Button {
+        RowButton(action: {
             if node.entry.kind == .dir {
                 store.toggleDir(node.entry.path)
             } else {
                 store.openPreview(node.entry.path)
             }
-        } label: {
+        }) {
             HStack(spacing: 5) {
                 if node.entry.kind == .dir {
                     Image(systemName: "chevron.right")
@@ -366,13 +344,11 @@ private struct TreeRow: View {
                         .foregroundStyle(Theme.muted)
                         .rotationEffect(.degrees(store.expanded.contains(node.entry.path) ? 90 : 0))
                         .frame(width: 10)
+                        .accessibilityHidden(true)
                 } else {
                     Color.clear.frame(width: 10, height: 1)
                 }
-                Image(systemName: explorerFileIcon(name: node.entry.name, kind: node.entry.kind))
-                    .font(.system(size: 11))
-                    .foregroundStyle(node.entry.kind == .dir ? Theme.primary : Theme.muted)
-                    .frame(width: 15)
+                ExplorerFileGlyph(name: node.entry.name, kind: node.entry.kind)
                 Text(node.entry.name)
                     .font(.system(size: Theme.textSm))
                     .foregroundStyle(nameColor)
@@ -388,14 +364,7 @@ private struct TreeRow: View {
             .padding(.leading, 4 + CGFloat(min(node.depth, 10)) * 13)
             .padding(.trailing, 6)
             .frame(height: 25)
-            .contentShape(Rectangle())
-            .background(
-                hovered ? Theme.bg2 : Color.clear,
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-            )
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
     }
 
     /// Git working-tree colouring (VS Code idiom): modified warns,
@@ -413,21 +382,16 @@ private struct TreeRow: View {
 private struct SearchResultRow: View {
     @Bindable var store: WorkspaceExplorerStore
     let match: WorkspaceFileMatch
-    @State private var hovered = false
-
     var body: some View {
-        Button {
+        RowButton(action: {
             if match.kind == .dir {
                 store.revealInTree(match)
             } else {
                 store.openPreview(match.path)
             }
-        } label: {
+        }) {
             HStack(spacing: 6) {
-                Image(systemName: explorerFileIcon(name: match.name, kind: match.kind))
-                    .font(.system(size: 11))
-                    .foregroundStyle(match.kind == .dir ? Theme.primary : Theme.muted)
-                    .frame(width: 15)
+                ExplorerFileGlyph(name: match.name, kind: match.kind)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(match.name)
                         .font(.system(size: Theme.textSm, weight: .medium))
@@ -444,14 +408,7 @@ private struct SearchResultRow: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .contentShape(Rectangle())
-            .background(
-                hovered ? Theme.bg2 : Color.clear,
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-            )
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
     }
 }
 
@@ -470,10 +427,10 @@ private struct ExplorerDiffDetail: View {
             ) {
                 if let diff = store.diff {
                     if diff.untracked == true {
-                        ExplorerPill(text: "未跟踪", color: Theme.successText)
+                        StatusPill(title: "未跟踪", foreground: Theme.successText)
                     }
                     if diff.truncated == true {
-                        ExplorerPill(text: "已截断", color: Theme.warningText)
+                        StatusPill(title: "已截断", foreground: Theme.warningText)
                     }
                 }
             }
@@ -561,7 +518,7 @@ private struct ExplorerPreviewDetail: View {
                         .foregroundStyle(Theme.muted)
                         .fixedSize()
                 }
-                GhostButton(size: 11, minWidth: 22, minHeight: 22) {
+                GhostButton(.compact) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(path, forType: .string)
                     ToastCenter.shared.post("已复制路径", info: true)
@@ -671,9 +628,10 @@ private struct ExplorerPreviewDetail: View {
 
 /// Rendered/source mode switch for previews with two representations
 /// (markdown today; the same control shape fits an image preview
-/// later). Two compact segments in a bordered bg1 capsule.
+/// later). Two compact segments with independent keyboard focus.
 private struct PreviewModeToggle: View {
     @Binding var rendered: Bool
+    @FocusState private var focusedSegment: Bool?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -683,27 +641,28 @@ private struct PreviewModeToggle: View {
                 systemImage: "chevron.left.forwardslash.chevron.right", help: "查看源文本",
             )
         }
-        .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusSm)
-                .strokeBorder(Theme.bg2, lineWidth: 1),
-        )
+        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusSm))
     }
 
     private func segment(isRendered value: Bool, systemImage: String, help: String) -> some View {
-        Button {
+        let selected = rendered == value
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusSm)
+        return Button {
             rendered = value
         } label: {
             Image(systemName: systemImage)
-                .font(.system(size: 10))
-                .foregroundStyle(rendered == value ? Theme.primary : Theme.muted)
-                .frame(width: 26, height: 20)
+                .font(.system(size: ControlDensity.compact.glyphSize))
+                .foregroundStyle(selected ? Theme.primaryText : Theme.muted)
+                .frame(width: ControlDensity.inline.minWidth, height: ControlDensity.compact.minHeight)
+                .background(selected ? Theme.selection : .clear, in: shape)
+                .controlOutline(in: shape, focused: focusedSegment == value)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focused($focusedSegment, equals: value)
         .help(help)
         .accessibilityLabel(help)
-        .accessibilityAddTraits(rendered == value ? .isSelected : [])
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -719,19 +678,19 @@ private struct ExplorerDetailHeader<Trailing: View>: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            GhostButton(size: 12, minWidth: 22, minHeight: 22, action: onBack) {
+            GhostButton(.compact, action: onBack) {
                 Image(systemName: "chevron.left")
             }
             .help("返回")
             .accessibilityLabel("返回")
             VStack(alignment: .leading, spacing: 0) {
                 Text(title)
-                    .font(.system(size: Theme.textSm, weight: .semibold))
+                    .font(.system(size: Theme.textSm, weight: .medium))
                     .foregroundStyle(Theme.fg)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text(subtitle)
-                    .font(.system(size: Theme.textXs, design: .monospaced))
+                    .font(Theme.monoXs)
                     .foregroundStyle(Theme.muted)
                     .lineLimit(1)
                     .truncationMode(.head)
@@ -743,22 +702,6 @@ private struct ExplorerDetailHeader<Trailing: View>: View {
         .padding(.leading, 4)
         .padding(.trailing, 10)
         .padding(.vertical, 5)
-    }
-}
-
-/// Tiny status capsule (untracked / truncated markers in detail headers).
-private struct ExplorerPill: View {
-    let text: String
-    let color: Color
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.12), in: Capsule())
-            .overlay(Capsule().strokeBorder(color.opacity(0.4), lineWidth: 1))
     }
 }
 
@@ -798,7 +741,7 @@ private struct ExplorerPlaceholder: View {
                     .lineLimit(3)
             }
             if let retryAction {
-                MazeButton(title: "重试", systemImage: "arrow.clockwise", action: retryAction)
+                CompactActionButton(title: "重试", systemImage: "arrow.clockwise", action: retryAction)
                     .padding(.top, 4)
             }
         }
@@ -809,14 +752,27 @@ private struct ExplorerPlaceholder: View {
 
 // MARK: - Helpers
 
-/// Git status letter → change colour (VS Code idiom).
+/// Git status letters and file names need the foreground variants in both appearances.
 private func explorerGitColor(_ letter: String) -> Color {
     switch letter {
     case "M": Theme.warningText
     case "A", "U": Theme.successText
     case "D": Theme.errorText
-    case "R", "T": Theme.purple
+    case "R", "T": Theme.purpleText
     default: Theme.muted
+    }
+}
+
+private struct ExplorerFileGlyph: View {
+    let name: String
+    let kind: WorkspaceFileEntry.Kind
+
+    var body: some View {
+        Image(systemName: explorerFileIcon(name: name, kind: kind))
+            .font(.system(size: ControlDensity.compact.glyphSize))
+            .foregroundStyle(kind == .dir ? Theme.hint : Theme.muted)
+            .frame(width: 15)
+            .accessibilityHidden(true)
     }
 }
 

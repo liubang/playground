@@ -54,7 +54,7 @@ struct MessageRow: View {
                     switch part {
                     case let .text(text) where !text.isEmpty:
                         Text(text)
-                            .font(.system(size: Theme.textLg))
+                            .font(Theme.proseFont)
                             .lineSpacing(5)
                             .foregroundStyle(Theme.fg)
                             .textSelection(.enabled)
@@ -233,7 +233,7 @@ struct DeliveryRow: View {
         }
         if row.showsReview, tool.needsReview {
             let title = "查看改动\(tool.target.map { " · \($0)" } ?? "")"
-            GhostButton(size: Theme.textSm, minHeight: 26) {
+            GhostButton(.inline, font: .system(size: Theme.textSm)) {
                 onShowProcess(tool.callId)
             } label: {
                 Label(title, systemImage: "square.and.pencil")
@@ -326,7 +326,7 @@ private struct TranscriptCopyButton: View {
     @State private var copyToken: UUID?
 
     var body: some View {
-        GhostButton(size: Theme.textXs, minWidth: 24, minHeight: 24) {
+        GhostButton(.compact) {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
             copyToken = UUID()
@@ -391,11 +391,7 @@ struct TranscriptDisclosureButton: View {
             .frame(minHeight: 28)
             .background(isEnabled && (hovered || focused) ? Theme.bg2 : Theme.bg1,
                         in: .rect(cornerRadius: Theme.radiusMd))
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusMd)
-                    .strokeBorder(focused ? Theme.primaryText : Theme.lineSoft)
-                    .allowsHitTesting(false)
-            }
+            .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: focused, border: Theme.borderSubtle)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -482,10 +478,7 @@ struct ToolGroupView: View {
                             .id(ToolRevealRequest.scrollId(callId: tool.callId ?? "\(group.id)-\(index)", rowId: rowId))
                     }
                 }
-                .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
-                .overlay {
-                    RoundedRectangle(cornerRadius: Theme.radiusLg).strokeBorder(Theme.lineSoft).allowsHitTesting(false)
-                }
+                .outlinedSurface(radius: Theme.radiusLg)
             }
         }
         .onChange(of: toolRevealRequest, initial: true) { _, request in
@@ -560,7 +553,7 @@ struct ToolBlock: View {
         if model.displayStatus == .failed {
             return Theme.errorText.opacity(0.28)
         }
-        return Theme.lineSoft
+        return Theme.borderSubtle
     }
 
     private func errorPreview(_ error: String) -> some View {
@@ -754,10 +747,7 @@ struct ToolBlock: View {
                     ScrollView { outputText }
                 }
                 .frame(maxHeight: 200)
-                .background(Theme.bg0, in: .rect(cornerRadius: Theme.radiusMd))
-                .overlay {
-                    RoundedRectangle(cornerRadius: Theme.radiusMd).strokeBorder(Theme.lineSoft).allowsHitTesting(false)
-                }
+                .outlinedSurface(Theme.bg0)
                 if let artifactLoader {
                     ForEach(model.outputAttachments, id: \.name) { entry in
                         RunCmdAttachmentView(name: entry.name, artifact: entry.artifact, loader: artifactLoader)
@@ -991,7 +981,7 @@ struct ArtifactBlockView: View {
                     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusMd))
                     .overlay(
                         RoundedRectangle(cornerRadius: Theme.radiusMd)
-                            .strokeBorder(Theme.bg2, lineWidth: 1),
+                            .strokeBorder(Theme.borderSubtle),
                     )
             }
             .buttonStyle(.plain)
@@ -1005,7 +995,7 @@ struct ArtifactBlockView: View {
                 .frame(maxWidth: fillsProseWidth ? .infinity : nil)
                 .overlay(
                     RoundedRectangle(cornerRadius: Theme.radiusMd)
-                        .strokeBorder(Theme.bg2, lineWidth: 1),
+                        .strokeBorder(Theme.borderSubtle),
                 )
         }
     }
@@ -1029,7 +1019,7 @@ struct ArtifactBlockView: View {
                     Button("下载") { save(data: data) }
                         .font(.system(size: Theme.textXs))
                         .buttonStyle(.plain)
-                        .foregroundStyle(Theme.primary)
+                        .foregroundStyle(Theme.primaryText)
                 }
             }
             .padding(.horizontal, 12)
@@ -1059,7 +1049,7 @@ struct ArtifactBlockView: View {
         .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.bg3, lineWidth: 1),
+                .strokeBorder(Theme.borderStrong),
         )
     }
 
@@ -1162,7 +1152,7 @@ struct ImageLightboxView: View {
                     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusSm))
                     .overlay(
                         RoundedRectangle(cornerRadius: Theme.radiusSm)
-                            .strokeBorder(Theme.bg2, lineWidth: 1),
+                            .strokeBorder(Theme.borderSubtle),
                     )
                     .scaleEffect(zoom)
                     .offset(pan)
@@ -1237,7 +1227,7 @@ struct ImageLightboxView: View {
                 .font(.system(size: Theme.textMd))
                 .buttonStyle(.plain)
                 .background(Theme.bg1, in: Capsule())
-                .overlay(Capsule().strokeBorder(Theme.bg2, lineWidth: 1))
+                .overlay(Capsule().strokeBorder(Theme.borderSubtle))
                 .padding(20)
             }
         }
@@ -1292,7 +1282,7 @@ struct InlineImageView: View {
                     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusMd))
                     .overlay(
                         RoundedRectangle(cornerRadius: Theme.radiusMd)
-                            .strokeBorder(Theme.bg2, lineWidth: 1),
+                            .strokeBorder(Theme.borderSubtle),
                     )
             }
             .buttonStyle(.plain)
@@ -1332,11 +1322,7 @@ struct DiffView: View {
         }
         .background(Theme.bg0, in: .rect(cornerRadius: Theme.radiusMd))
         .clipShape(.rect(cornerRadius: Theme.radiusMd))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(focused ? Theme.primaryText : Theme.lineSoft)
-                .allowsHitTesting(false)
-        }
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: focused, border: Theme.borderSubtle)
         .onChange(of: revealRequest, initial: true) { _, request in
             if request != nil {
                 expanded = true
@@ -1644,12 +1630,7 @@ struct TurnSummaryView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusLg)
-                .strokeBorder(Theme.lineSoft)
-                .allowsHitTesting(false)
-        }
+        .outlinedSurface(radius: Theme.radiusLg)
         .task(id: open) {
             if open, !statsReady {
                 await loadStats()
@@ -2068,7 +2049,7 @@ private struct TurnSummaryInlineDiff: View {
         .background(Theme.bg0)
         .clipShape(.rect(cornerRadius: Theme.radiusMd))
         .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusMd).strokeBorder(Theme.lineSoft).allowsHitTesting(false)
+            RoundedRectangle(cornerRadius: Theme.radiusMd).strokeBorder(Theme.borderSubtle).allowsHitTesting(false)
         }
     }
 }

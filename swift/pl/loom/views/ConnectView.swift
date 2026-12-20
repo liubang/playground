@@ -19,7 +19,6 @@ struct ConnectView: View {
     @Bindable var appState: AppState
 
     @FocusState private var focusedField: Field?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Field { case server, token }
 
@@ -127,12 +126,7 @@ struct ConnectView: View {
             }
             .padding(28)
             .frame(width: 432)
-            .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusXl))
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusXl)
-                    .strokeBorder(Theme.lineSoft)
-                    .allowsHitTesting(false)
-            }
+            .outlinedSurface(radius: Theme.radiusXl)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
@@ -142,8 +136,6 @@ struct ConnectView: View {
         }
     }
 
-    /// .gate input: bg0 field with a subtle bg2 border that swaps to
-    /// the primary + ring halo on focus (gate.css input:focus).
     @ViewBuilder
     private func gateField(
         text: Binding<String>, prompt: String, field: Field, secure: Bool,
@@ -164,11 +156,6 @@ struct ConnectView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusSm)
-                .strokeBorder(focused ? Theme.primary : Theme.bg2, lineWidth: 1),
-        )
-        .shadow(color: focused ? Theme.ring : .clear, radius: 2)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: focused)
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focused, border: Theme.borderSubtle)
     }
 }

@@ -126,14 +126,7 @@ struct ProvidersTabView: View {
                     .truncationMode(.tail)
             }
         } trailing: {
-            GhostButton(
-                hoverColor: Theme.error,
-                hoverBackground: Theme.error.opacity(0.12),
-            ) { confirmDeleteProvider(card) } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 11))
-            }
-            .help("删除此模型提供方")
+            SettingsRemoveButton(title: "删除模型提供方：\(summary.name)") { confirmDeleteProvider(card) }
         } content: {
             FieldRow(
                 spec: FieldSpec(
@@ -229,14 +222,7 @@ struct ProvidersTabView: View {
                 SettingsCardTag("模型")
             }
         } trailing: {
-            GhostButton(
-                hoverColor: Theme.error,
-                hoverBackground: Theme.error.opacity(0.12),
-            ) { confirmDeleteModel(card, modelId: model.id) } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 11))
-            }
-            .help("删除该模型")
+            SettingsRemoveButton(title: "删除模型：\(summary.name)") { confirmDeleteModel(card, modelId: model.id) }
         } content: {
             ForEach(modelFields, id: \.key) { spec in
                 FieldRow(
@@ -293,14 +279,8 @@ struct McpTabView: View {
                 statusBadge(status)
             }
         } trailing: {
-            GhostButton(
-                hoverColor: Theme.error,
-                hoverBackground: Theme.error.opacity(0.12),
-            ) { confirmDelete(card) } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 11))
-            }
-            .help("删除该服务器")
+            let name = trimmedName.isEmpty ? "未命名服务器" : trimmedName
+            SettingsRemoveButton(title: "删除 MCP 服务器：\(name)") { confirmDelete(card) }
         } content: {
             FieldRow(
                 spec: FieldSpec("name", label: "名称", ph: "服务器名称（全局唯一，必填）", required: true),
@@ -489,8 +469,7 @@ struct SkillsTabView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 1)
                             .overlay(
-                                Capsule()
-                                    .strokeBorder(Theme.bg2, lineWidth: 1),
+                                Capsule().strokeBorder(Theme.borderSubtle),
                             )
                     }
                 }
@@ -521,23 +500,12 @@ struct SkillsTabView: View {
             .toggleStyle(.checkbox)
             .font(.system(size: Theme.textSm))
             .disabled(busySkills.contains(skill.name))
-            GhostButton(
-                hoverColor: Theme.error,
-                hoverBackground: Theme.error.opacity(0.12),
-            ) { confirmDelete(skill) } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 11))
-            }
-            .help("删除该技能（不可撤销）")
+            SettingsRemoveButton(title: "删除技能：\(skill.name)（不可撤销）") { confirmDelete(skill) }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         // .skill-row (+ .skill-row.is-disabled dims the whole row)
-        .background(Theme.bg0.opacity(0.45), in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.bg2, lineWidth: 1),
-        )
+        .settingsCardSurface()
         .opacity(skill.disabled == true ? 0.55 : 1)
     }
 }
@@ -574,7 +542,7 @@ struct SystemExtrasView: View {
                                 Image(systemName: tool.found == true
                                     ? "checkmark.circle.fill" : "xmark.circle")
                                     .font(.system(size: 11))
-                                    .foregroundStyle(tool.found == true ? Theme.success : Theme.muted)
+                                    .foregroundStyle(tool.found == true ? Theme.successText : Theme.muted)
                                 Text(tool.name)
                                     .font(.system(size: Theme.textSm, weight: .medium, design: .monospaced))
                                     .foregroundStyle(Theme.fg)
@@ -619,11 +587,7 @@ struct SystemExtrasView: View {
                             .textSelection(.enabled)
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: Theme.radiusSm)
-                                    .strokeBorder(Theme.bg2, lineWidth: 1),
-                            )
+                            .outlinedSurface(Theme.bg0, radius: Theme.radiusSm)
                     }
                 }
             } else if store.environmentError == nil {
@@ -643,22 +607,15 @@ struct SystemExtrasView: View {
     }
 
     private func workspaceCard(_ card: CardDraft) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let name = card.fields["name"]?.textValue ?? ""
+        let title = name.isEmpty ? "（未命名工作区）" : name
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(card.fields["name"]?.textValue.isEmpty == false
-                    ? card.fields["name"]?.textValue ?? ""
-                    : "（未命名工作区）")
+                Text(title)
                     .font(.system(size: Theme.textMd, weight: .semibold))
                     .foregroundStyle(Theme.fg)
                 Spacer()
-                GhostButton(
-                    hoverColor: Theme.error,
-                    hoverBackground: Theme.error.opacity(0.12),
-                ) { store.deleteWorkspaceCard(card) } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11))
-                }
-                .help("移除该工作区（保存后生效）")
+                SettingsRemoveButton(title: "移除工作区：\(title)（保存后生效）") { store.deleteWorkspaceCard(card) }
             }
             FieldRow(
                 spec: FieldSpec("name", label: "名称"),
@@ -675,11 +632,20 @@ struct SystemExtrasView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(Theme.bg0.opacity(0.45), in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.bg2, lineWidth: 1),
-        )
+        .settingsCardSurface()
+    }
+}
+
+private struct SettingsRemoveButton: View {
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        GhostButton(.compact, hoverColor: Theme.errorText, hoverBackground: Theme.error.opacity(0.12), action: action) {
+            Image(systemName: "trash")
+        }
+        .help(title)
+        .accessibilityLabel(title)
     }
 }
 

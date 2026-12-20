@@ -136,15 +136,16 @@ struct ApprovalCard: View {
             actionsRow
                 .padding(.top, 12)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(riskColor.opacity(0.07), in: .rect(cornerRadius: Theme.radiusSm))
+        .padding(Theme.requestCardInset)
+        .frame(maxWidth: Theme.requestCardWidth, alignment: .leading)
+        .background(riskColor.opacity(0.07))
         .overlay(alignment: .leading) {
-            UnevenRoundedRectangle(topLeadingRadius: 2, bottomLeadingRadius: 2)
+            Rectangle()
                 .fill(riskColor.opacity(0.7))
                 .frame(width: 2)
                 .allowsHitTesting(false)
         }
+        .clipShape(.rect(cornerRadius: Theme.radiusMd))
     }
 
     // MARK: Title (.card-title)
@@ -152,7 +153,7 @@ struct ApprovalCard: View {
     private var titleRow: some View {
         HStack(spacing: 8) {
             Label(LoomCopy.awaitingApproval, systemImage: "exclamationmark.shield")
-                .font(.system(size: Theme.textMd, weight: .bold))
+                .font(.system(size: Theme.textMd, weight: .semibold))
 
             // .risk pill: text-xs 600, 1px border, full radius. The
             // label spells out the level so the pill is
@@ -185,7 +186,7 @@ struct ApprovalCard: View {
                 ForEach(writes, id: \.self) { path in
                     Label(path, systemImage: "pencil.line")
                         .font(Theme.monoXs)
-                        .foregroundStyle(Theme.highlight)
+                        .foregroundStyle(Theme.highlightText)
                 }
             }
             .padding(.top, 6)

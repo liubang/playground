@@ -28,15 +28,24 @@ import SwiftUI
 enum TraceRowKind {
     case user, assistant, reasoning, tool, notice, error
 
-    /// trace.css t-* badge: label + pill colors.
-    var badge: (label: String, fg: Color, bg: Color) {
+    var title: String {
         switch self {
-        case .user: ("用户", Theme.onAccent, Theme.info)
-        case .assistant: ("回复", Theme.onAccent, Theme.purple)
-        case .reasoning: ("推理", Theme.muted, Theme.bg2)
-        case .tool: ("工具", Theme.onAccent, Theme.highlight)
-        case .notice: ("系统", Theme.muted, Theme.bg2)
-        case .error: ("错误", Theme.onAccent, Theme.error)
+        case .user: "用户"
+        case .assistant: "回复"
+        case .reasoning: LoomCopy.reasoning
+        case .tool: "工具"
+        case .notice: "系统"
+        case .error: "错误"
+        }
+    }
+
+    var badgeForeground: Color {
+        switch self {
+        case .user: Theme.infoText
+        case .assistant: Theme.purpleText
+        case .reasoning, .notice: Theme.muted
+        case .tool: Theme.highlightText
+        case .error: Theme.errorText
         }
     }
 
@@ -392,7 +401,7 @@ struct SessionTraceView: View {
     }
 
     private func toolbar(metrics m: (turns: Int, calls: Int, duration: Double), hitCount: Int) -> some View {
-        HStack(spacing: 14) {
+        ExecutionToolbar {
             HStack(spacing: 14) {
                 HStack(spacing: 4) {
                     Image(systemName: "clock")
@@ -410,30 +419,31 @@ struct SessionTraceView: View {
             }
             .font(.system(size: Theme.textXs))
             .monospacedDigit()
-            .lineLimit(1)
             .foregroundStyle(Theme.muted)
             Spacer(minLength: 8)
             MiniSearchField(placeholder: "搜索时间线…", text: $query,
                             externalFocus: $searchFocused)
+                .layoutPriority(1)
             if hitCount >= 0 {
                 Text(LoomCopy.matchCount(hitCount))
                     .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.primary)
+                    .foregroundStyle(Theme.primaryText)
+                    .layoutPriority(1)
             }
             if exporting {
                 ProgressView()
                     .controlSize(.small)
-                    .frame(width: 15, height: 15)
+                    .frame(width: ControlDensity.compact.minWidth, height: ControlDensity.compact.minHeight)
+                    .accessibilityLabel("正在导出会话日志")
             } else {
-                MazeButton(
+                CompactActionButton(
                     title: "导出会话日志",
                     systemImage: "arrow.down.to.line",
                     help: "导出原始事件日志（NDJSON）",
                 ) { exportLog() }
+                    .layoutPriority(1)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
     }
 
     /// TracePage downloadLog: GET /v1/sessions/{id}/export → save NDJSON.
@@ -529,11 +539,10 @@ struct SessionTraceView: View {
                             Text("跳到最新事件")
                         }
                         .font(.system(size: Theme.textXs, weight: .medium))
-                        .foregroundStyle(Theme.primary)
+                        .foregroundStyle(Theme.primaryText)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5)
-                        .background(Theme.bg1, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Theme.bg2, lineWidth: 1))
+                        .outlinedSurface(in: Capsule())
                         .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
                     }
                     .buttonStyle(.plain)
@@ -744,16 +753,14 @@ private struct TraceRowView: View {
     let onToggle: () -> Void
     let onLocateInChat: (TraceConversationLocation) -> Void
 
-    @State private var hovered = false
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: onToggle) {
+            RowButton(highlighted: highlighted, hoverBackground: Theme.cardSurface, action: onToggle) {
                 HStack(spacing: 8) {
                     TraceDot(color: row.kind.dotColor, dim: row.kind == .reasoning,
                              live: isActive && isLive)
                         .padding(.leading, 12)
-                    badge
+                    StatusPill(title: row.kind.title, foreground: row.kind.badgeForeground)
                     rowText
                         .frame(maxWidth: .infinity, alignment: .leading)
                     durLabel
@@ -763,15 +770,9 @@ private struct TraceRowView: View {
                 }
                 .padding(.vertical, 3)
                 .padding(.trailing, 8)
-                .contentShape(Rectangle())
-                .background(
-                    highlighted ? Theme.primary.opacity(0.15) : hovered ? Theme.bg1 : Color.clear,
-                    in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-                )
             }
-            .buttonStyle(.plain)
-            .onHover { hovered = $0 }
             .accessibilityLabel(accessibilityText)
+            .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
             if expanded {
                 TraceRowDetail(row: row, onLocateInChat: onLocateInChat)
             }
@@ -791,18 +792,7 @@ private struct TraceRowView: View {
     }
 
     private var accessibilityText: String {
-        "\(row.kind.badge.label)：\(row.tool.map { "\($0.name) \($0.target ?? "")" } ?? row.text)"
-    }
-
-    private var badge: some View {
-        let config = row.kind.badge
-        return Text(config.label)
-            .font(.system(size: 10, weight: .bold))
-            .tracking(0.4)
-            .foregroundStyle(config.fg)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background(config.bg, in: Capsule())
+        "\(row.kind.title)：\(row.tool.map { "\($0.name) \($0.target ?? "")" } ?? row.text)"
     }
 
     @ViewBuilder
@@ -814,7 +804,7 @@ private struct TraceRowView: View {
                 ? ""
                 : Self.firstLine(tool.errorMessage ?? tool.output ?? "")
             (Text(tool.name).font(.system(size: Theme.textXs, design: .monospaced).weight(.semibold))
-                .foregroundStyle(Theme.primary)
+                .foregroundStyle(Theme.primaryText)
                 + Text(" \(Self.firstLine(tool.target ?? ""))")
                 .font(Theme.monoXs)
                 .foregroundStyle(Theme.fg)
@@ -946,15 +936,13 @@ private struct TraceRowDetail: View {
                 pre(row.text)
             }
             if let location = row.conversationLocation {
-                MazeButton(title: "在会话中定位", systemImage: "arrow.turn.down.right") { onLocateInChat(location) }
+                CompactActionButton(title: "在会话中定位", systemImage: "arrow.turn.down.right") { onLocateInChat(location) }
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radiusSm)
-            .strokeBorder(Theme.bg2, lineWidth: 1))
+        .outlinedSurface(radius: Theme.radiusSm)
         .padding(.leading, 24)
         .padding(.bottom, 6)
         .padding(.top, 2)

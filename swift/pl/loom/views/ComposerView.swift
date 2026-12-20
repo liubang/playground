@@ -45,7 +45,6 @@ struct ComposerView: View {
     @State private var choosingImages = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         VStack(spacing: 8) {
@@ -141,14 +140,7 @@ struct ComposerView: View {
             controlBar
         }
         .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusXl))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusXl)
-                .strokeBorder(
-                    editorFocused ? Theme.primaryText.opacity(contrast == .increased ? 1 : 0.45) : Theme.line,
-                    lineWidth: contrast == .increased ? 2 : 1,
-                )
-                .allowsHitTesting(false)
-        }
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusXl), focused: editorFocused, border: Theme.borderStrong)
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.08), radius: 10, y: 3)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: editorFocused)
     }
@@ -184,7 +176,7 @@ struct ComposerView: View {
     }
 
     private var attachImageButton: some View {
-        GhostButton(size: 13, minWidth: 28, minHeight: 30) {
+        GhostButton(.inline, minHeight: 30) {
             choosingImages = true
         } label: {
             if store.importingComposerImages {
@@ -298,10 +290,7 @@ struct ComposerView: View {
                 .frame(maxHeight: 144)
             }
         }
-        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusLg).strokeBorder(Theme.lineSoft).allowsHitTesting(false)
-        }
+        .outlinedSurface(radius: Theme.radiusLg)
     }
 
     private var queuedPrompts: some View {
@@ -335,7 +324,7 @@ struct ComposerView: View {
                     .foregroundStyle(Theme.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            GhostButton(size: Theme.textXs, hoverColor: Theme.errorText, minHeight: 26) {
+            GhostButton(.inline, hoverColor: Theme.errorText) {
                 guard editorActive else { return }
                 Task { await store.withdrawQueuedPrompt(prompt) }
             } label: {
@@ -374,7 +363,7 @@ struct ComposerView: View {
             Text(store.notices.joined(separator: " · "))
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            GhostButton(size: 10, minWidth: 24, minHeight: 24, action: store.dismissNotices) {
+            GhostButton(.compact, action: store.dismissNotices) {
                 Image(systemName: "xmark")
             }
             .help("关闭提示")
@@ -411,7 +400,7 @@ struct ComposerView: View {
                 .foregroundStyle(Theme.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            GhostButton(size: 10, minWidth: 22, minHeight: 22, action: store.dismissError) {
+            GhostButton(.compact, action: store.dismissError) {
                 Image(systemName: "xmark")
             }
             .help("关闭错误提示")
@@ -444,7 +433,7 @@ struct ComposerView: View {
         } else {
             stopping ? LoomCopy.stopping : "停止本轮"
         }
-        return GhostButton(size: 11, hoverColor: Theme.errorText, hoverBackground: Theme.bg3, minWidth: 28, minHeight: 30) {
+        return GhostButton(.inline, hoverColor: Theme.errorText, hoverBackground: Theme.bg3, minHeight: 30) {
             _ = stop()
         } label: {
             HStack(spacing: 4) {
@@ -544,7 +533,7 @@ struct ComposerView: View {
             .contentShape(Capsule())
             .overlay {
                 Capsule()
-                    .strokeBorder(sendFocused ? Theme.primaryText : .clear, lineWidth: 2)
+                    .strokeBorder(sendFocused ? Theme.focusRing : .clear, lineWidth: 2)
                     .padding(-3)
                     .allowsHitTesting(false)
             }
@@ -1006,11 +995,7 @@ private struct ModelReasoningPopover: View {
                 .focusEffectDisabled()
                 .focused($dialFocused)
                 .padding(3)
-                .overlay {
-                    RoundedRectangle(cornerRadius: Theme.radiusLg)
-                        .strokeBorder(dialFocused ? Theme.ring : .clear)
-                        .allowsHitTesting(false)
-                }
+                .controlOutline(in: .rect(cornerRadius: Theme.radiusLg), focused: dialFocused)
                 .onKeyPress(.leftArrow) { moveLevel(-1, dial: dial) }
                 .onKeyPress(.rightArrow) { moveLevel(1, dial: dial) }
                 .onKeyPress(.return) { confirmLevel(dial) }
@@ -1056,7 +1041,7 @@ private struct ModelReasoningPopover: View {
     }
 
     private func modelButton(label: String, ref: String) -> some View {
-        GhostButton(size: Theme.textSm, minHeight: 24) {
+        GhostButton(.inline, font: .system(size: Theme.textSm)) {
             previewLevel = nil
             showingModels = true
         } label: {
@@ -1256,13 +1241,13 @@ private struct ComposerModelBrowser: View {
         let results = visibleModels
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
-                GhostButton(size: 12, minWidth: 26, minHeight: 26, action: goBack) {
+                GhostButton(.inline, action: goBack) {
                     Image(systemName: "chevron.left")
                 }
                 .help("返回推理设置")
                 .accessibilityLabel("返回推理设置")
                 Text("切换模型")
-                    .font(.system(size: Theme.textLg, weight: .semibold))
+                    .font(Theme.sectionTitleFont)
                     .foregroundStyle(Theme.heading)
                     .accessibilityAddTraits(.isHeader)
             }
@@ -1283,7 +1268,7 @@ private struct ComposerModelBrowser: View {
                         }
                     }
                 if !query.isEmpty {
-                    GhostButton(size: 10, minWidth: 21, minHeight: 21) {
+                    GhostButton(.compact) {
                         query = ""
                         searchFocused = true
                     } label: {
@@ -1296,11 +1281,7 @@ private struct ComposerModelBrowser: View {
             .padding(.horizontal, 9)
             .frame(height: 31)
             .background(Theme.bg2, in: .rect(cornerRadius: Theme.radiusMd))
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusMd)
-                    .strokeBorder(searchFocused ? Theme.ring : Theme.line)
-                    .allowsHitTesting(false)
-            }
+            .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: searchFocused, border: Theme.borderStrong)
 
             if results.isEmpty {
                 VStack(spacing: 6) {
@@ -1469,21 +1450,15 @@ private struct ComposerCapsuleStyle: ButtonStyle {
     let isOpen: Bool
     var warns = false
     @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.colorSchemeContrast) private var contrast
-
     func makeBody(configuration: Configuration) -> some View {
         let highlighted = isEnabled && (hovered || isOpen || configuration.isPressed)
         let surface = warns ? Theme.warningText.opacity(highlighted ? 0.16 : 0.08) : (highlighted ? Theme.bg2 : Theme.bg1)
-        let border = focused || isOpen ? Theme.primaryText : warns ? Theme.warningText.opacity(0.42) : Theme.lineSoft
+        let border = isOpen ? Theme.primaryText : (warns ? Theme.warningText.opacity(0.42) : Theme.borderSubtle)
         return configuration.label
             .padding(.horizontal, 9)
             .frame(minHeight: 28)
             .background(surface, in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(border, lineWidth: focused || contrast == .increased ? 2 : 1)
-                    .allowsHitTesting(false)
-            }
+            .controlOutline(in: Capsule(), focused: focused, border: border)
             .contentShape(Capsule())
             .opacity(isEnabled ? 1 : 0.56)
     }
@@ -1503,10 +1478,9 @@ private struct PickerMenuItem: View {
     let action: () -> Void
 
     @Environment(\.isEnabled) private var isEnabled
-    @State private var hovered = false
 
     var body: some View {
-        Button(role: role, action: action) {
+        RowButton(role: role, action: action) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text(title)
@@ -1520,8 +1494,9 @@ private struct PickerMenuItem: View {
                     }
                     Image(systemName: "checkmark")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Theme.primary)
+                        .foregroundStyle(Theme.primaryText)
                         .opacity(isCurrent ? 1 : 0)
+                        .accessibilityHidden(true)
                 }
                 if let desc {
                     Text(desc)
@@ -1533,15 +1508,9 @@ private struct PickerMenuItem: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(
-                hovered && isEnabled ? Theme.bg2 : Color.clear,
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-            )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
         .help(help ?? "")
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 
     private var titleColor: Color {
@@ -1551,7 +1520,7 @@ private struct PickerMenuItem: View {
         if role == .destructive {
             return Theme.errorText
         }
-        return isCurrent ? Theme.primary : Theme.fg
+        return isCurrent ? Theme.primaryText : Theme.fg
     }
 }
 

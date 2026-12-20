@@ -28,8 +28,9 @@ enum Theme {
         dark: mixHex(bg2Hex.dark, primaryHex.dark, by: 0.14),
         light: mixHex(bg2Hex.light, primaryHex.light, by: 0.10),
     )
-    static let line = bg3
-    static let lineSoft = bg2
+    // Subtle outlines separate secondary content; stronger ones define input surfaces.
+    static let borderSubtle = bg2
+    static let borderStrong = bg3
     static let inlineCodeBackground = bg3.opacity(0.26)
 
     static let fg = Color(nsColor: AppKit.fg)
@@ -40,6 +41,7 @@ enum Theme {
         light: mixHex(mutedHex.light, fgHex.light, by: 0.2),
     )
 
+    // Accent fills and foregrounds share a hue; text/icons use the darker light-mode variant.
     static let primary = adaptive(dark: primaryHex.dark, light: primaryHex.light)
     static let primaryText = Color(nsColor: AppKit.primary)
     static let primaryHover = adaptive(
@@ -47,7 +49,14 @@ enum Theme {
         light: primaryTextLightHex,
     )
     static let onAccent = bg0
-    static let ring = primary.opacity(0.35)
+    static let focusRing = primaryText
+
+    /// Opaque plot fills keep their labels readable before filtering or live fades are applied.
+    static let pendingPlotFill = adaptive(
+        dark: mixHex(bg0Hex.dark, primaryHex.dark, by: 0.78),
+        light: mixHex(bg0Hex.light, primaryHex.light, by: 0.72),
+    )
+    static let onBrightFill = Color(nsColor: sRGB(bg0Hex.dark))
 
     static let success = adaptive(dark: 0xA7C080, light: 0x8DA101)
     static let info = adaptive(dark: 0x83C092, light: 0x35A77C)
@@ -69,6 +78,10 @@ enum Theme {
     static let textMd: CGFloat = 13
     static let textLg: CGFloat = 15
 
+    static let proseFont = Font.system(size: textLg, weight: .regular)
+    static let navigationTitleFont = Font.system(size: textMd, weight: .medium)
+    static let sectionTitleFont = Font.system(size: textLg, weight: .semibold)
+
     static let monoSm = Font.system(size: textSm, design: .monospaced)
     static let monoXs = Font.system(size: textXs, design: .monospaced)
     static let monoMd = Font.system(size: textMd, design: .monospaced)
@@ -80,12 +93,12 @@ enum Theme {
     static let radiusXl: CGFloat = 16
 
     static let windowToolbarHeight: CGFloat = 36
-    static let windowToolbarControlHeight: CGFloat = 28
-    static let windowToolbarIconSize: CGFloat = 12
     static let paneToolbarHeight: CGFloat = 34
     static let contentWidth: CGFloat = 784
     static let proseWidth: CGFloat = 640
     static let userMessageWidth: CGFloat = 560
+    static let requestCardWidth: CGFloat = 720
+    static let requestCardInset: CGFloat = 14
     static let minConversationWidth: CGFloat = 500
     static let conversationGutter: CGFloat = 32
     static let compactConversationGutter: CGFloat = 20
@@ -103,6 +116,54 @@ extension View {
         frame(minWidth: 0, maxWidth: Theme.contentWidth)
             .padding(.horizontal, gutter)
             .frame(maxWidth: .infinity)
+    }
+
+    /// Passive surface chrome; spacing and sizing belong to the content.
+    func outlinedSurface(
+        _ fill: Color = Theme.cardSurface,
+        radius: CGFloat = Theme.radiusMd,
+        border: Color = Theme.borderSubtle,
+    ) -> some View {
+        outlinedSurface(fill, in: .rect(cornerRadius: radius), border: border)
+    }
+
+    func outlinedSurface(
+        _ fill: Color = Theme.cardSurface,
+        in shape: some InsettableShape,
+        border: Color = Theme.borderSubtle,
+    ) -> some View {
+        background(fill, in: shape).overlay {
+            shape.strokeBorder(border).allowsHitTesting(false)
+        }
+    }
+
+    /// Keeps keyboard focus distinct from selection and never intercepts input.
+    func controlOutline(
+        in shape: some InsettableShape,
+        focused: Bool,
+        border: Color? = nil,
+        focusTint: Color = Theme.focusRing,
+    ) -> some View {
+        modifier(ControlOutline(shape: shape, focused: focused, border: border, focusTint: focusTint))
+    }
+}
+
+private struct ControlOutline<Outline: InsettableShape>: ViewModifier {
+    let shape: Outline
+    let focused: Bool
+    let border: Color?
+    let focusTint: Color
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        let showsFocus = focused && isEnabled
+        return content.overlay {
+            if let color = showsFocus ? focusTint : border {
+                shape.strokeBorder(color, lineWidth: showsFocus && contrast == .increased ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 
@@ -161,13 +222,17 @@ private func adaptive(dark: UInt32, light: UInt32) -> Color {
 private func adaptiveNS(dark: UInt32, light: UInt32, alpha: CGFloat = 1) -> NSColor {
     NSColor(name: nil) { appearance in
         let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-        return NSColor(
-            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
-            green: CGFloat((hex >> 8) & 0xFF) / 255,
-            blue: CGFloat(hex & 0xFF) / 255,
-            alpha: alpha,
-        )
+        return sRGB(hex, alpha: alpha)
     }
+}
+
+private func sRGB(_ hex: UInt32, alpha: CGFloat = 1) -> NSColor {
+    NSColor(
+        srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+        green: CGFloat((hex >> 8) & 0xFF) / 255,
+        blue: CGFloat(hex & 0xFF) / 255,
+        alpha: alpha,
+    )
 }
 
 extension Theme {
@@ -176,12 +241,12 @@ extension Theme {
         static let muted = adaptiveNS(dark: mutedHex.dark, light: mutedHex.light)
         static let fgSelection = adaptiveNS(dark: primaryHex.dark, light: primaryHex.light, alpha: 0.22)
         static let primary = adaptiveNS(dark: primaryHex.dark, light: primaryTextLightHex)
-        // The darker light-mode variants keep syntax and status text readable on paper surfaces.
-        static let success = adaptiveNS(dark: 0xA7C080, light: 0x5C7501)
-        static let info = adaptiveNS(dark: 0x83C092, light: 0x257A58)
+        // Foreground variants stay readable on the canvas and secondary surfaces.
+        static let success = adaptiveNS(dark: 0xA7C080, light: 0x576E01)
+        static let info = adaptiveNS(dark: 0x83C092, light: 0x227451)
         static let warning = adaptiveNS(dark: 0xDBBC7F, light: 0x8A6100)
-        static let error = adaptiveNS(dark: 0xE67E80, light: 0xC7281F)
-        static let highlight = adaptiveNS(dark: 0xE69875, light: 0xB8510A)
+        static let error = adaptiveNS(dark: 0xEC8A8B, light: 0xC7281F)
+        static let highlight = adaptiveNS(dark: 0xE69875, light: 0xAD4B0A)
         static let purple = adaptiveNS(dark: 0xD699B6, light: 0x9B357A)
     }
 }
@@ -411,7 +476,7 @@ struct PulsingDot: View {
     }
 }
 
-/// The 1px separators the WebUI draws in --bg2 (shell hairlines).
+/// One-point dividers for panels and sections.
 struct Hairline: View {
     enum Axis { case horizontal, vertical }
     let axis: Axis
@@ -419,9 +484,9 @@ struct Hairline: View {
     var body: some View {
         switch axis {
         case .horizontal:
-            Rectangle().fill(Theme.lineSoft).frame(height: 1).frame(maxWidth: .infinity)
+            Rectangle().fill(Theme.borderSubtle).frame(height: 1).frame(maxWidth: .infinity)
         case .vertical:
-            Rectangle().fill(Theme.lineSoft).frame(width: 1).frame(maxHeight: .infinity)
+            Rectangle().fill(Theme.borderSubtle).frame(width: 1).frame(maxHeight: .infinity)
         }
     }
 }
@@ -531,39 +596,194 @@ struct ThinkingDots: View {
 
 // MARK: - Buttons (ui.css .btn variants)
 
-/// maze.css .maze-btn: bordered bg1 button, primary border/text on hover.
-/// Shared by the maze toolbar/detail panel and the trace view.
-struct MazeButton: View {
-    let title: String
-    var systemImage: String?
-    var help: String?
-    let action: () -> Void
-    @State private var hovered = false
+/// Compact and inline controls fit dense content; window controls reserve more hit area.
+enum ControlDensity {
+    case compact, inline, toolbar
 
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                if let systemImage {
-                    Image(systemName: systemImage).font(.system(size: 10))
-                }
-                Text(title)
-            }
-            .font(.system(size: Theme.textXs))
-            .foregroundStyle(hovered ? Theme.primary : Theme.fg)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 3)
-            .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusSm)
-                .strokeBorder(hovered ? Theme.primary : Theme.bg2, lineWidth: 1))
+    var glyphSize: CGFloat {
+        self == .compact ? 11 : 12
+    }
+
+    var minWidth: CGFloat {
+        switch self {
+        case .compact: 24
+        case .inline: 28
+        case .toolbar: 32
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .help(help ?? "")
+    }
+
+    var minHeight: CGFloat {
+        switch self {
+        case .compact: 24
+        case .inline: 26
+        case .toolbar: 28
+        }
+    }
+
+    var insets: EdgeInsets {
+        switch self {
+        case .compact: EdgeInsets(top: 2, leading: 3, bottom: 2, trailing: 3)
+        case .inline: EdgeInsets(top: 3, leading: 5, bottom: 3, trailing: 5)
+        case .toolbar: EdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
+        }
     }
 }
 
-/// maze.css .maze-search: bg1 box with a bg2 border that flips primary
-/// on focus. Shared by the maze and trace toolbars.
+/// A tab in the window chrome or a panel's local toolbar. The fill and
+/// accessibility trait carry selection; the label only steps up to medium.
+struct NavigationTab<Label: View>: View {
+    enum Placement { case window, pane }
+
+    let selected: Bool
+    var placement: Placement = .pane
+    let action: () -> Void
+    @ViewBuilder let label: Label
+
+    @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        let inWindowToolbar = placement == .window
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusSm)
+        Button(action: action) {
+            label
+                .font(.system(size: inWindowToolbar ? Theme.textXs : Theme.textSm, weight: selected ? .medium : .regular))
+                .foregroundStyle(selected ? Theme.heading : Theme.hint)
+                .padding(.horizontal, inWindowToolbar ? 7 : 9)
+                .frame(height: inWindowToolbar ? 22 : ControlDensity.inline.minHeight)
+                .background(selected ? Theme.selection : (hovered && isEnabled ? Theme.bg2 : .clear), in: shape)
+                .controlOutline(in: shape, focused: focused)
+                .frame(minHeight: ControlDensity.toolbar.minHeight)
+                .contentShape(Rectangle())
+                .opacity(isEnabled ? 1 : 0.5)
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// A full-width row action, with hover and keyboard focus kept local to each row.
+struct RowButton<Label: View>: View {
+    var role: ButtonRole?
+    var highlighted = false
+    var hoverBackground = Theme.bg2
+    let action: () -> Void
+    @ViewBuilder let label: Label
+
+    @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusSm)
+        Button(role: role, action: action) {
+            label
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(highlighted ? Theme.selection : (hovered && isEnabled ? hoverBackground : .clear), in: shape)
+                .controlOutline(in: shape, focused: focused)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
+    }
+}
+
+/// Shared chrome for the app and session overflow menus. The menu itself
+/// stays native so keyboard navigation and menu actions are unchanged.
+struct ToolbarOverflowMenu<Items: View>: View {
+    let title: String
+    @ViewBuilder let items: () -> Items
+
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let density = ControlDensity.toolbar
+        Menu(content: items) {
+            Image(systemName: "ellipsis")
+                .font(.system(size: density.glyphSize, weight: .semibold))
+                .foregroundStyle(Theme.muted)
+                .frame(width: density.minWidth, height: density.minHeight)
+                .contentShape(Rectangle())
+                .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focused)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .focused($focused)
+        .help(title)
+        .accessibilityLabel(title)
+    }
+}
+
+/// Secondary action for dense toolbars and detail panels.
+struct CompactActionButton: View {
+    let title: String
+    let systemImage: String
+    var help: String?
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        let emphasized = isEnabled && (hovered || focused)
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusSm)
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.system(size: Theme.textXs))
+                .foregroundStyle(emphasized ? Theme.primaryText : Theme.fg)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .frame(minHeight: ControlDensity.compact.minHeight)
+                .background(Theme.cardSurface, in: shape)
+                .controlOutline(in: shape, focused: focused, border: emphasized ? Theme.primaryText : Theme.borderSubtle)
+                .contentShape(Rectangle())
+                .opacity(isEnabled ? 1 : 0.5)
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .help(help ?? title)
+    }
+}
+
+/// Keep dense execution controls on one row so their labels cannot expand the canvas.
+struct ExecutionToolbar<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(spacing: 14) { content }
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .frame(minHeight: Theme.paneToolbarHeight)
+    }
+}
+
+/// Quiet status label: always pair a readable text tint with the neutral surface.
+struct StatusPill: View {
+    static let surface = Theme.bg2
+
+    let title: String
+    let foreground: Color
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: Theme.textXs, weight: .medium))
+            .foregroundStyle(foreground)
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(Self.surface, in: Capsule())
+    }
+}
+
+/// A compact toolbar search or a full-width sidebar filter with the same focus treatment.
 struct MiniSearchField: View {
     let placeholder: String
     @Binding var text: String
@@ -615,13 +835,9 @@ struct MiniSearchField: View {
         }
         .padding(.horizontal, prominent ? 10 : 8)
         .padding(.vertical, prominent ? 8 : 3)
-        .frame(maxWidth: width ?? .infinity, alignment: .leading)
+        .frame(maxWidth: width ?? .infinity, minHeight: ControlDensity.compact.minHeight, alignment: .leading)
         .background(prominent ? Theme.bg2 : Theme.bg1, in: .rect(cornerRadius: Theme.radiusMd))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(isFocused ? Theme.primary : Theme.lineSoft)
-                .allowsHitTesting(false)
-        }
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: isFocused, border: Theme.borderSubtle)
     }
 }
 
@@ -711,17 +927,13 @@ struct ConfirmDialogHost: View {
 /// its dark-mode destructive button renders low-contrast red-on-maroon,
 /// and everything was crammed into a single bold title line. Here the
 /// title/body hierarchy matches the rest of the app, and the danger
-/// button is solid Theme.errorText with onAccent text (≥4.5:1 — the
-/// base error is only ~3:1 on the light canvas).
+/// button uses the contrast-safe error tint.
 ///
-/// Cancel is the only keyboard-exposed action (Esc / backdrop click) —
-/// destructive confirms stay pointer-only, matching macOS convention.
+/// Escape and backdrop clicks cancel. Confirmation deliberately has no
+/// default keyboard shortcut.
 struct ConfirmDialogView: View {
     let request: ConfirmRequest
     let dismiss: () -> Void
-
-    @State private var confirmHovered = false
-    @State private var cancelHovered = false
 
     var body: some View {
         ZStack {
@@ -744,50 +956,24 @@ struct ConfirmDialogView: View {
                     .padding(.top, 5)
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
-                    Button { dismiss() } label: {
-                        Text(request.cancelTitle)
-                            .font(.system(size: Theme.textSm, weight: .medium))
-                            .foregroundStyle(Theme.fg)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 5)
-                            .background(
-                                cancelHovered ? Theme.bg3 : Theme.bg2,
-                                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { cancelHovered = $0 }
-                    Button {
+                    Button(request.cancelTitle, action: dismiss)
+                        .buttonStyle(OutlineButtonStyle())
+                    Button(request.confirmTitle, role: request.danger ? .destructive : nil) {
                         let action = request.action
                         dismiss()
                         action()
-                    } label: {
-                        Text(request.confirmTitle)
-                            .font(.system(size: Theme.textSm, weight: .semibold))
-                            .foregroundStyle(Theme.onAccent)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 5)
-                            .background(
-                                (request.danger ? Theme.errorText : Theme.primary).opacity(confirmHovered ? 0.85 : 1),
-                                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-                            )
                     }
-                    .buttonStyle(.plain)
-                    .onHover { confirmHovered = $0 }
+                    .buttonStyle(PrimaryButtonStyle(tint: request.danger ? Theme.errorText : Theme.primary))
                 }
                 .padding(.top, 16)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 16)
             .frame(width: 340)
-            .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusLg))
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusLg)
-                    .strokeBorder(Theme.bg2, lineWidth: 1),
-            )
+            .outlinedSurface(radius: Theme.radiusLg)
             .shadow(color: .black.opacity(0.4), radius: 16, y: 6)
             .background {
-                // Esc cancels; the destructive action stays pointer-only.
+                // Esc cancels without making confirmation the default action.
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.escape, modifiers: [])
                     .opacity(0)
@@ -805,14 +991,11 @@ struct ConfirmDialogView: View {
 /// buttons sharing the style. State lives safely in a View instead.
 struct GhostButton<Label: View>: View {
     let action: () -> Void
-    /// Glyph point size — 15 in toolbars, smaller in dense footers.
-    var size: CGFloat = 15
-    /// Hover tint — Theme.error for destructive (trash) affordances,
-    /// so the danger is telegraphed before the click.
-    var hoverColor: Color = Theme.fg
-    var hoverBackground: Color = Theme.bg2
-    var minWidth: CGFloat = 32
-    var minHeight: CGFloat = 28
+    let density: ControlDensity
+    let font: Font
+    let hoverColor: Color
+    let hoverBackground: Color
+    let minHeight: CGFloat
     @ViewBuilder let label: Label
 
     @Environment(\.isEnabled) private var isEnabled
@@ -820,43 +1003,35 @@ struct GhostButton<Label: View>: View {
     @FocusState private var focused: Bool
 
     init(
-        size: CGFloat = 15,
+        _ density: ControlDensity = .toolbar,
+        font: Font? = nil,
         hoverColor: Color = Theme.fg,
         hoverBackground: Color = Theme.bg2,
-        minWidth: CGFloat = 32,
-        minHeight: CGFloat = 28,
+        minHeight: CGFloat? = nil,
         action: @escaping () -> Void,
         @ViewBuilder label: () -> Label,
     ) {
         self.action = action
-        self.size = size
+        self.density = density
+        self.font = font ?? .system(size: density.glyphSize)
         self.hoverColor = hoverColor
         self.hoverBackground = hoverBackground
-        self.minWidth = minWidth
-        self.minHeight = minHeight
+        self.minHeight = minHeight ?? density.minHeight
         self.label = label()
     }
 
     var body: some View {
+        let emphasized = isEnabled && (hovered || focused)
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusSm)
         Button(action: action) {
             label
-                .font(.system(size: size))
-                .foregroundStyle(
-                    isEnabled ? (hovered || focused ? hoverColor : Theme.muted) : Theme.muted.opacity(0.4),
-                )
-                .padding(.horizontal, minWidth < 28 ? 3 : 6)
-                .padding(.vertical, minHeight < 24 ? 2 : 4)
-                .frame(minWidth: minWidth, minHeight: minHeight)
+                .font(font)
+                .foregroundStyle(isEnabled ? (emphasized ? hoverColor : Theme.muted) : Theme.muted.opacity(0.4))
+                .padding(density.insets)
+                .frame(minWidth: density.minWidth, minHeight: minHeight)
                 .contentShape(Rectangle())
-                .background(
-                    isEnabled && (hovered || focused) ? hoverBackground : Color.clear,
-                    in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: Theme.radiusSm)
-                        .strokeBorder(isEnabled && focused ? Theme.primaryText : .clear)
-                        .allowsHitTesting(false)
-                }
+                .background(emphasized ? hoverBackground : .clear, in: shape)
+                .controlOutline(in: shape, focused: focused)
         }
         .buttonStyle(.plain)
         .focused($focused)
@@ -864,51 +1039,55 @@ struct GhostButton<Label: View>: View {
     }
 }
 
-/// .btn-primary: filled primary, on-accent label.
+/// Filled primary action with an on-accent label.
 struct PrimaryButtonStyle: ButtonStyle {
     var tint: Color = Theme.primary
-    var onTint: Color = Theme.onAccent
-    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: Theme.textMd, weight: .medium))
-            .foregroundStyle(onTint)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .contentShape(Rectangle())
-            .background(
-                tint.opacity(configuration.isPressed ? 0.85 : 1),
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-            )
-            .opacity(isEnabled ? 1 : 0.5)
+        configuration.label.modifier(ActionButtonChrome(foreground: Theme.onAccent, fill: tint, pressed: configuration.isPressed))
     }
 }
 
-/// .btn-secondary / .btn-danger: transparent with a colored outline.
-/// The border runs at 55% — a full-strength fg outline reads heavy
-/// against the dark palette; half strength keeps the button crisp
-/// without shouting.
+/// Secondary or destructive action with a quieter, transparent surface.
 struct OutlineButtonStyle: ButtonStyle {
     var color: Color = Theme.fg
-    @Environment(\.isEnabled) private var isEnabled
+    var compact = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: Theme.textMd, weight: .medium))
-            .foregroundStyle(color)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
+        configuration.label.modifier(ActionButtonChrome(foreground: color, compact: compact, pressed: configuration.isPressed))
+    }
+}
+
+private struct ActionButtonChrome: ViewModifier {
+    let foreground: Color
+    var fill: Color?
+    var compact = false
+    let pressed: Bool
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        let emphasized = isEnabled && (hovered || pressed)
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusSm)
+        // Keep solid fills opaque while pressed so label contrast does not drop.
+        let border: Color? = if fill != nil {
+            emphasized ? foreground.opacity(pressed ? 0.45 : 0.25) : nil
+        } else {
+            foreground.opacity(emphasized ? 0.7 : 0.55)
+        }
+        return content
+            .font(.system(size: compact ? Theme.textSm : Theme.textMd, weight: .medium))
+            .foregroundStyle(foreground)
+            .padding(.horizontal, compact ? 10 : 14)
+            .padding(.vertical, compact ? 4 : 7)
+            .frame(minHeight: compact ? ControlDensity.compact.minHeight : ControlDensity.toolbar.minHeight)
+            .background(fill ?? foreground.opacity(emphasized ? (pressed ? 0.12 : 0.07) : 0), in: shape)
+            .controlOutline(in: shape, focused: isFocused, border: border, focusTint: fill == nil ? Theme.focusRing : foreground)
             .contentShape(Rectangle())
-            .background(
-                color.opacity(configuration.isPressed ? 0.12 : 0),
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusSm)
-                    .strokeBorder(color.opacity(0.55), lineWidth: 1),
-            )
             .opacity(isEnabled ? 1 : 0.5)
+            .onHover { hovered = $0 }
     }
 }
 
@@ -1020,23 +1199,18 @@ struct ToastHost: View {
                     Image(systemName: item.info
                         ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.system(size: 13))
-                        .foregroundStyle(item.info ? Theme.success : Theme.error)
+                        .foregroundStyle(item.info ? Theme.successText : Theme.errorText)
                         .padding(.top, 1)
                     Text(item.msg)
                         .font(.system(size: Theme.textSm))
                         .foregroundStyle(Theme.fg)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
+                    GhostButton(.compact, hoverBackground: Theme.bg3) {
                         center.dismiss(item.id)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Theme.muted)
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                     .accessibilityLabel("关闭通知")
                 }
                 .padding(.horizontal, 14)
@@ -1046,14 +1220,7 @@ struct ToastHost: View {
                 // bg1, so a bg1 toast melts into it — bg2 keeps the
                 // elevation contrast the WebUI gets for free from
                 // its bg0 backdrop.
-                .background(Theme.bg2, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.radiusMd)
-                        .strokeBorder(
-                            item.info ? Theme.success.opacity(0.45) : Theme.error.opacity(0.6),
-                            lineWidth: 1,
-                        ),
-                )
+                .outlinedSurface(Theme.bg2, border: item.info ? Theme.success.opacity(0.45) : Theme.error.opacity(0.6))
                 .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
                 .transition(.opacity)
             }
@@ -1077,13 +1244,13 @@ struct WindowToolbar<Content: View>: View {
 
     var body: some View {
         let centerY = isFullScreen ? Theme.windowToolbarHeight / 2 : trafficLights.centerY
-        let controlHeight = Theme.windowToolbarControlHeight
+        let controlHeight = ControlDensity.toolbar.minHeight
         let height = max(Theme.windowToolbarHeight, ceil(centerY + controlHeight / 2 + 2))
         let leadingInset = isFullScreen ? 8 : trafficLights.trailing + 8
         let sidebarTitle = sidebarColumnWidth > 0 ? "隐藏侧栏" : "显示侧栏"
 
         HStack(spacing: 12) {
-            GhostButton(size: Theme.windowToolbarIconSize, minHeight: controlHeight, action: onToggleSidebar) {
+            GhostButton(action: onToggleSidebar) {
                 Image(systemName: "sidebar.left")
             }
             .help("\(sidebarTitle)（⌃⌘S）")
@@ -1126,7 +1293,7 @@ struct WindowToolbarTitle: View {
 
     var body: some View {
         Text(title)
-            .font(.system(size: Theme.textMd, weight: .medium))
+            .font(Theme.navigationTitleFont)
             .foregroundStyle(Theme.heading)
             .lineLimit(1)
             .accessibilityAddTraits(.isHeader)

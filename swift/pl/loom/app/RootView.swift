@@ -451,7 +451,7 @@ struct RootView: View {
                             }
                         }
                         if !list.sessions.isEmpty || !sidebarVisible {
-                            GhostButton(size: Theme.textSm, action: focusSessionSearch) {
+                            GhostButton(font: .system(size: Theme.textSm), action: focusSessionSearch) {
                                 Label("查找会话", systemImage: "magnifyingglass")
                             }
                             .help("搜索会话（⌥⌘F）")

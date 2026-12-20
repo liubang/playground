@@ -2318,6 +2318,42 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(store.draft?.toolModels["h"]?.approvals.pending).isEmpty)
     }
 
+    func testStatusLabelsKeepReadableContrastInBothAppearances() {
+        let kinds: [TraceRowKind] = [.user, .assistant, .reasoning, .tool, .notice, .error]
+        let verdicts: [MazeVerdict] = [.ok, .answer, .error, .deadend, .retry, .pending]
+        let pairs = kinds.map { ("trace \($0)", $0.badgeForeground, StatusPill.surface) }
+            + verdicts.map { ("maze badge \($0)", $0.badgeForeground, StatusPill.surface) }
+            + verdicts.map { ("maze plot \($0)", $0.plotLabelForeground, $0.color) }
+            + [
+                ("untracked file", Theme.successText, StatusPill.surface),
+                ("truncated diff", Theme.warningText, StatusPill.surface),
+                ("primary action", Theme.onAccent, Theme.primary),
+                ("destructive action", Theme.onAccent, Theme.errorText),
+            ]
+
+        // Normal-size text must pass 4.5:1 on each actual surface in both appearances.
+        for scheme in [ColorScheme.light, .dark] {
+            var environment = EnvironmentValues()
+            environment.colorScheme = scheme
+            func luminance(_ color: Color) -> Double {
+                let rgb = color.resolve(in: environment)
+                return 0.2126 * Double(rgb.linearRed) + 0.7152 * Double(rgb.linearGreen) + 0.0722 * Double(rgb.linearBlue)
+            }
+            // Make sure resolution actually exercises both palettes.
+            if scheme == .light {
+                XCTAssertGreaterThan(luminance(Theme.bg0), luminance(Theme.fg))
+            } else {
+                XCTAssertLessThan(luminance(Theme.bg0), luminance(Theme.fg))
+            }
+            for (label, foreground, background) in pairs {
+                let fg = luminance(foreground)
+                let bg = luminance(background)
+                let contrast = (max(fg, bg) + 0.05) / (min(fg, bg) + 0.05)
+                XCTAssertGreaterThanOrEqual(contrast, 4.5, "\(scheme): \(label)")
+            }
+        }
+    }
+
     func testWindowToolbarAlignsWithTheSplitAndKeepsBothTogglesReachable() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }

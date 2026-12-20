@@ -208,12 +208,7 @@ struct SidebarView: View {
                     .padding(.horizontal, 5)
             }
         }
-        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusLg)
-                .strokeBorder(Theme.line)
-                .allowsHitTesting(false)
-        }
+        .outlinedSurface(radius: Theme.radiusLg, border: Theme.borderStrong)
     }
 
     private var workspaceBar: some View {
@@ -221,12 +216,12 @@ struct SidebarView: View {
             // The archived view swaps the bar's title so the listing is
             // unmistakably the read-only history, not the live tree.
             Text(list.showArchived ? "已归档会话" : "工作区")
-                .font(.system(size: Theme.textXs, weight: .semibold))
+                .font(.system(size: Theme.textXs, weight: .medium))
                 .foregroundStyle(Theme.hint)
                 .accessibilityAddTraits(.isHeader)
             Spacer()
             if !list.showArchived {
-                GhostButton(size: 13, minWidth: 26) {
+                GhostButton(.inline) {
                     workspaceToReveal = nil
                     revealedWorkspaceId = nil
                     showsAddWorkspace = true
@@ -279,11 +274,7 @@ struct SidebarView: View {
             hoverBackground: Theme.bg2,
             cornerRadius: Theme.radiusLg,
         ))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusLg)
-                .strokeBorder(newSessionFocused ? Theme.primaryText : .clear)
-                .allowsHitTesting(false)
-        }
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusLg), focused: newSessionFocused)
         .focused($newSessionFocused)
         .onHover { newSessionHovered = $0 }
         .disabled(list.isCreatingSession)
@@ -535,7 +526,7 @@ struct SidebarView: View {
 
     private var footBar: some View {
         HStack(spacing: 3) {
-            GhostButton(size: Theme.textSm, minHeight: 30) {
+            GhostButton(font: .system(size: Theme.textSm), minHeight: 30) {
                 Task { await list.toggleArchivedView() }
             } label: {
                 Label(list.showArchived ? "返回会话" : "归档记录", systemImage: list.showArchived ? "arrow.left" : "archivebox")
@@ -545,13 +536,13 @@ struct SidebarView: View {
 
             Spacer(minLength: 0)
 
-            GhostButton(size: 14, action: onOpenSettings) {
+            GhostButton(action: onOpenSettings) {
                 Image(systemName: "gearshape")
             }
             .help("设置（⌘,）")
             .accessibilityLabel("设置")
 
-            Menu {
+            ToolbarOverflowMenu(title: "更多应用操作") {
                 Button("刷新工作区和会话", systemImage: "arrow.clockwise") {
                     Task {
                         await list.loadWorkspaces()
@@ -566,18 +557,8 @@ struct SidebarView: View {
                 }
                 Divider()
                 Button("断开连接", systemImage: "network.slash", action: onDisconnect)
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Theme.muted)
-                    .frame(width: 26, height: 28)
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
             .menuOrder(.fixed)
-            .fixedSize()
-            .help("更多应用操作")
-            .accessibilityLabel("更多应用操作")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -604,7 +585,7 @@ struct SidebarView: View {
             Button("删除") { confirmBatchDelete() }
                 .buttonStyle(BatchActionStyle(danger: true))
 
-            GhostButton(size: 11) { markedSessions.removeAll() } label: {
+            GhostButton(.inline) { markedSessions.removeAll() } label: {
                 Image(systemName: "xmark")
             }
             .help("清除选择")
@@ -831,11 +812,7 @@ private struct AddWorkspaceView: View {
             .padding(.horizontal, 10)
             .frame(height: 34)
             .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusSm)
-                    .strokeBorder(focusedField == field ? Theme.primary : Theme.line)
-                    .allowsHitTesting(false)
-            }
+            .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focusedField == field, border: Theme.borderStrong)
             .focused($focusedField, equals: field)
     }
 
@@ -941,7 +918,7 @@ private struct BatchActionStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: Theme.textXs, weight: .medium))
-            .foregroundStyle(danger ? Theme.errorText : Theme.primary)
+            .foregroundStyle(danger ? Theme.errorText : Theme.primaryText)
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .contentShape(Rectangle())
@@ -1111,13 +1088,10 @@ struct WorkspaceGroup: View {
             highlightsHeader ? Theme.selection : (headerEngaged ? Theme.bg2 : .clear),
             in: RoundedRectangle(cornerRadius: Theme.radiusMd),
         )
-        .overlay {
-            if focusedControl == .disclosure || isRevealed {
-                RoundedRectangle(cornerRadius: Theme.radiusMd)
-                    .strokeBorder(Theme.primaryText.opacity(focusedControl == .disclosure ? 1 : 0.65))
-                    .allowsHitTesting(false)
-            }
-        }
+        .controlOutline(
+            in: .rect(cornerRadius: Theme.radiusMd), focused: focusedControl == .disclosure,
+            border: isRevealed ? Theme.primaryText.opacity(0.65) : nil,
+        )
         .contentShape(Rectangle())
         .onHover { headerHovered = $0 }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isCollapsed)
@@ -1234,7 +1208,7 @@ struct WorkspaceGroup: View {
             disclosureIcon
 
             Text(name)
-                .font(.system(size: Theme.textMd, weight: .semibold))
+                .font(Theme.navigationTitleFont)
                 .foregroundStyle(highlightsHeader ? Theme.heading : Theme.fg)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -1318,11 +1292,7 @@ private struct SidebarActionGlyph: View {
             .foregroundStyle(focused ? Theme.fg : Theme.muted)
             .frame(width: SidebarRowLayout.actionSize, height: SidebarRowLayout.actionSize)
             .contentShape(Rectangle())
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusSm)
-                    .strokeBorder(focused ? Theme.primaryText : .clear)
-                    .allowsHitTesting(false)
-            }
+            .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focused)
     }
 }
 
@@ -1387,13 +1357,7 @@ struct SessionRow: View {
             isMarked || isActive ? Theme.selection : (hovered ? Theme.bg2 : .clear),
             in: .rect(cornerRadius: Theme.radiusMd),
         )
-        .overlay {
-            if focusedControl == .session {
-                RoundedRectangle(cornerRadius: Theme.radiusMd)
-                    .strokeBorder(Theme.primaryText)
-                    .allowsHitTesting(false)
-            }
-        }
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: focusedControl == .session)
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
         .contextMenu { rowMenuActions }
@@ -1464,7 +1428,7 @@ struct SessionRow: View {
                     if isMarked {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 10))
-                            .foregroundStyle(Theme.primary)
+                            .foregroundStyle(Theme.primaryText)
                     } else if let activity {
                         PulsingDot(color: activity.color, size: 7)
                     } else if isChild {
@@ -1478,7 +1442,7 @@ struct SessionRow: View {
             // Middle truncation: sibling sessions often share a long
             // prompt prefix and only differ at the tail.
             Text(title)
-                .font(.system(size: Theme.textMd, weight: isActive ? .semibold : .regular))
+                .font(isActive ? Theme.navigationTitleFont : .system(size: Theme.textMd))
                 .foregroundStyle(isActive ? Theme.heading : Theme.hint)
                 .lineLimit(1)
                 .truncationMode(.middle)

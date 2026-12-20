@@ -98,7 +98,7 @@ struct SettingsView: View {
     private var header: some View {
         HStack(spacing: 10) {
             Text("设置")
-                .font(.system(size: Theme.textLg, weight: .semibold))
+                .font(Theme.sectionTitleFont)
                 .foregroundStyle(Theme.fg)
             // Abbreviate the home prefix: ~/.loom/config.yaml reads
             // better than the raw absolute path (full path in help).
@@ -111,7 +111,6 @@ struct SettingsView: View {
             Spacer(minLength: 12)
             GhostButton(action: attemptClose) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
             }
             .help("关闭 (Esc)")
             .accessibilityLabel("关闭设置")
@@ -227,7 +226,7 @@ struct SettingsView: View {
             } label: {
                 Label("重新加载", systemImage: "arrow.clockwise")
             }
-            .buttonStyle(SettingsSecondaryButtonStyle())
+            .buttonStyle(OutlineButtonStyle())
             Spacer(minLength: 8)
             // .settings-msg: width-capped, right-aligned against the buttons.
             if !store.msg.isEmpty {
@@ -240,7 +239,7 @@ struct SettingsView: View {
                     .frame(maxWidth: 320, alignment: .trailing)
             }
             Button("取消", action: attemptClose)
-                .buttonStyle(SettingsSecondaryButtonStyle())
+                .buttonStyle(OutlineButtonStyle())
                 .keyboardShortcut(ConfirmCenter.shared.current == nil ? .cancelAction : nil)
             Button { Task { await store.save() } } label: {
                 Label("保存设置", systemImage: "checkmark")
@@ -272,79 +271,41 @@ struct SettingsView: View {
     }
 }
 
-/// WebUI .settings-tab: muted by default, fg + bg2 wash on hover;
-/// active gets primary text over a soft primary tint (more polished
-/// than the flat bg2 block, and it ties the selection to the accent).
+/// Vertical settings navigation uses the same selection and focus tokens as the sidebar.
 private struct SettingsTabButton: View {
     let tab: TabSpec
     let active: Bool
     let action: () -> Void
     @State private var hovered = false
+    @FocusState private var focused: Bool
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: tab.icon)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: Theme.textSm, weight: .medium))
                     .frame(width: 16)
                     .opacity(active || hovered ? 1 : 0.85)
+                    .accessibilityHidden(true)
                 Text(tab.label)
-                    .font(.system(size: Theme.textMd, weight: active ? .semibold : .regular))
+                    .font(active ? Theme.navigationTitleFont : .system(size: Theme.textMd))
                     .lineLimit(1)
                 Spacer()
             }
-            .foregroundStyle(active ? Theme.primary : (hovered ? Theme.fg : Theme.muted))
+            .foregroundStyle(active ? Theme.primaryText : (hovered ? Theme.fg : Theme.muted))
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(
-                active ? Theme.primary.opacity(0.12) : (hovered ? Theme.bg2 : Color.clear),
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
+                active ? Theme.selection : (hovered ? Theme.bg2 : .clear),
+                in: .rect(cornerRadius: Theme.radiusSm),
             )
+            .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focused)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focused($focused)
         .onHover { hovered = $0 }
-    }
-}
-
-/// ui.css .btn-secondary: transparent with a soft muted outline
-/// (full-strength muted reads heavy on the dark palette); pressed
-/// fills fg at 8%.
-private struct SettingsSecondaryButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: Theme.textMd, weight: .medium))
-            .foregroundStyle(Theme.fg)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(
-                Theme.fg.opacity(configuration.isPressed ? 0.08 : 0),
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusSm)
-                    .strokeBorder(Theme.muted.opacity(0.5), lineWidth: 1),
-            )
-    }
-}
-
-/// ui.css .btn-secondary.btn-sm: the compact variant used by the
-/// "+ 添加 xxx" buttons (.set-add).
-private struct SettingsSmallSecondaryButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: Theme.textSm, weight: .medium))
-            .foregroundStyle(Theme.fg)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(
-                Theme.fg.opacity(configuration.isPressed ? 0.08 : 0),
-                in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusSm)
-                    .strokeBorder(Theme.muted.opacity(0.5), lineWidth: 1),
-            )
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 
@@ -585,10 +546,7 @@ struct FieldRow: View {
 
 // MARK: - Card chrome shared by the custom tabs
 
-/// WebUI .set-input: bg0 field with a bg2 border (radius-sm); the
-/// border flips to primary while focused, is-invalid pins it to
-/// error. Both states also get the WebUI's soft glow
-/// (--ring-color box-shadow) so focus reads at a glance.
+/// Shared settings field chrome; validation stays visible while editing.
 struct SettingsControlShell<Content: View>: View {
     var invalid = false
     @ViewBuilder var content: Content
@@ -601,16 +559,10 @@ struct SettingsControlShell<Content: View>: View {
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusSm)
-                    .strokeBorder(
-                        invalid ? Theme.error : (focused ? Theme.primary : Theme.bg2),
-                        lineWidth: 1,
-                    ),
-            )
-            .shadow(
-                color: invalid ? Theme.error.opacity(0.3) : (focused ? Theme.ring : .clear),
-                radius: 3,
+            .controlOutline(
+                in: .rect(cornerRadius: Theme.radiusSm), focused: focused,
+                border: invalid ? Theme.errorText : Theme.borderSubtle,
+                focusTint: invalid ? Theme.errorText : Theme.focusRing,
             )
             .focused($focused)
     }
@@ -650,10 +602,7 @@ struct SettingsSection<Content: View, Trailing: View>: View {
         .padding(.horizontal, 16)
         .padding(.top, 16)
         .padding(.bottom, 14)
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.bg2, lineWidth: 1),
-        )
+        .outlinedSurface(.clear)
         .overlay(alignment: .topTrailing) {
             trailing
                 .padding(.trailing, 8)
@@ -672,10 +621,14 @@ struct SettingsSection<Content: View, Trailing: View>: View {
     }
 }
 
-/// One collapsible card (WebUI .set-card): bg0 at 45% over the bg1
-/// panel with a bg2 border; nested cards (models inside a provider)
-/// use a solid bg0 (.set-card.is-nested). The header shows the summary
-/// line and the delete action; expanding reveals the fields.
+extension View {
+    /// Settings cards are slightly recessed into the sheet; nested cards use the solid canvas.
+    func settingsCardSurface(nested: Bool = false) -> some View {
+        outlinedSurface(nested ? Theme.bg0 : Theme.bg0.opacity(0.45))
+    }
+}
+
+/// Collapsible summary and fields used by providers, models, and MCP servers.
 struct SettingsCard<Header: View, Trailing: View, Content: View>: View {
     let isOpen: Bool
     var nested = false
@@ -686,6 +639,7 @@ struct SettingsCard<Header: View, Trailing: View, Content: View>: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var headerHovered = false
+    @FocusState private var headerFocused: Bool
 
     init(
         isOpen: Bool,
@@ -731,9 +685,11 @@ struct SettingsCard<Header: View, Trailing: View, Content: View>: View {
                         header
                         Spacer(minLength: 0)
                     }
+                    .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: headerFocused)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .focused($headerFocused)
                 .accessibilityValue(isOpen ? LoomCopy.expanded : LoomCopy.collapsed)
                 trailing
             }
@@ -758,14 +714,7 @@ struct SettingsCard<Header: View, Trailing: View, Content: View>: View {
                 .padding(.bottom, 12)
             }
         }
-        .background(
-            nested ? Theme.bg0 : Theme.bg0.opacity(0.45),
-            in: RoundedRectangle(cornerRadius: Theme.radiusMd),
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.bg2, lineWidth: 1),
-        )
+        .settingsCardSurface(nested: nested)
     }
 }
 
@@ -795,6 +744,6 @@ struct SettingsAddButton: View {
         Button(action: action) {
             Label(title, systemImage: "plus")
         }
-        .buttonStyle(SettingsSmallSecondaryButtonStyle())
+        .buttonStyle(OutlineButtonStyle(compact: true))
     }
 }

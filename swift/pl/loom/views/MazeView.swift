@@ -51,17 +51,7 @@ extension MazeVerdict {
         case .error: Theme.error
         case .deadend: Theme.muted
         case .retry: Theme.warning
-        case .pending: Theme.primary
-        }
-    }
-
-    /// Rect-level opacity on top of the group opacity (the .v-deadend /
-    /// .v-pending rules in maze.css).
-    var fillOpacity: Double {
-        switch self {
-        case .deadend: 0.75
-        case .pending: 0.55
-        default: 1
+        case .pending: Theme.pendingPlotFill
         }
     }
 
@@ -76,14 +66,23 @@ extension MazeVerdict {
         }
     }
 
-    /// .maze-badge colors (pending is a quiet bg2 badge; the rest are
-    /// filled verdict color with on-accent text).
-    var badgeBackground: Color {
-        self == .pending ? Theme.bg2 : color
+    /// Text tints for neutral pills, separate from high-chroma plot fills.
+    var badgeForeground: Color {
+        switch self {
+        case .ok: Theme.primaryText
+        case .answer: Theme.infoText
+        case .error: Theme.errorText
+        case .deadend: Theme.muted
+        case .retry: Theme.warningText
+        case .pending: Theme.fg
+        }
     }
 
-    var badgeForeground: Color {
-        self == .pending ? Theme.fg : Theme.onAccent
+    var plotLabelForeground: Color {
+        switch self {
+        case .answer, .error, .retry, .pending: Theme.onBrightFill
+        case .ok, .deadend: Theme.onAccent
+        }
     }
 }
 
@@ -385,15 +384,14 @@ struct SessionMazeView: View {
         // So the legend/toggle text TRUNCATES (.lineLimit(1), never
         // wraps mid-word or grows the row taller) while the functional
         // controls keep their full size via layoutPriority.
-        HStack(spacing: 14) {
+        ExecutionToolbar {
             legend
             Spacer(minLength: 8)
             Toggle("仅看异常", isOn: $failOnly)
                 .help("突出显示错误、无结果和无效重试的步骤")
                 .toggleStyle(.checkbox)
                 .font(.system(size: Theme.textXs))
-                .foregroundStyle(failOnly ? Theme.primary : Theme.muted)
-                .lineLimit(1)
+                .foregroundStyle(failOnly ? Theme.primaryText : Theme.muted)
                 .layoutPriority(1)
             MiniSearchField(placeholder: "搜索命令或结果…", text: $query,
                             externalFocus: $searchFocused)
@@ -403,20 +401,17 @@ struct SessionMazeView: View {
                 if hits >= 0 {
                     Text(LoomCopy.matchCount(hits))
                         .font(.system(size: Theme.textXs))
-                        .foregroundStyle(Theme.primary)
-                        .lineLimit(1)
+                        .foregroundStyle(Theme.primaryText)
                         .layoutPriority(1)
                 }
             }
-            MazeButton(
+            CompactActionButton(
                 title: "显示全图",
                 systemImage: "arrow.up.left.and.arrow.down.right",
                 help: "重置缩放，显示全图（⌘0）",
             ) { window = nil }
                 .layoutPriority(1)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
     }
 
     private var legend: some View {
@@ -436,8 +431,6 @@ struct SessionMazeView: View {
         HStack(spacing: 6) {
             RoundedRectangle(cornerRadius: 5).fill(color).frame(width: 10, height: 10)
             Text(label)
-                // Keep the toolbar one line on narrow windows.
-                .lineLimit(1)
         }
         .help(label)
     }
@@ -799,7 +792,7 @@ struct SessionMazeView: View {
         }
         let y = layout.mainY
         var c = ctx
-        c.opacity = node.v.fillOpacity * (dim ? 0.15 : 1) * (node.live == true ? pulse : 1)
+        c.opacity = (dim ? 0.15 : 1) * (node.live == true ? pulse : 1)
             * fade(lane: layout.lane.key, step: node.step, now: fadeNow)
         let rect = CGRect(x: x, y: y - 9, width: w, height: 18)
         c.fill(Path(roundedRect: rect, cornerRadius: 9), with: .color(node.v.color))
@@ -812,9 +805,8 @@ struct SessionMazeView: View {
         let short = "S\(node.step)"
         let label = w >= CGFloat(mazeEstTextWidth(full)) + 8 ? full : (w >= CGFloat(mazeEstTextWidth(short)) + 8 ? short : "")
         if !label.isEmpty {
-            let color = (node.v == .deadend || node.v == .retry) ? Theme.bg0 : Theme.onAccent
             c.draw(
-                Text(label).font(.system(size: 10)).foregroundStyle(color),
+                Text(label).font(.system(size: 10)).foregroundStyle(node.v.plotLabelForeground),
                 at: CGPoint(x: x + w / 2, y: y),
                 anchor: .center,
             )
@@ -853,7 +845,7 @@ struct SessionMazeView: View {
         let ax = attachNode.map { scene.toX(scene.axis.map(scene.effectiveEnd($0))) }
             ?? MazeMetrics.padX
         let ay = layout.mainY + 10
-        let baseOpacity = node.v.fillOpacity * (dim ? 0.15 : 1) * (node.live == true ? pulse : 1)
+        let baseOpacity = (dim ? 0.15 : 1) * (node.live == true ? pulse : 1)
             * fade(lane: layout.lane.key, step: node.step, now: fadeNow)
 
         var arc = Path()
@@ -894,9 +886,8 @@ struct SessionMazeView: View {
         if isSub {
             drawSubLabel(ctx: c, x: x, w: w, y: y, text: labelText, scene: scene)
         } else if w >= estW {
-            let color = (node.v == .deadend || node.v == .retry) ? Theme.bg0 : Theme.onAccent
             c.draw(
-                Text(labelText).font(.system(size: 10)).foregroundStyle(color),
+                Text(labelText).font(.system(size: 10)).foregroundStyle(node.v.plotLabelForeground),
                 at: CGPoint(x: x + w / 2, y: y),
                 anchor: .center,
             )
@@ -1147,12 +1138,10 @@ struct SessionMazeView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
             Text(label)
                 .font(.system(size: Theme.textXs))
-                .foregroundStyle(Theme.highlight)
+                .foregroundStyle(Theme.highlightText)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 1)
-                .background(Theme.bg2, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-                .overlay(RoundedRectangle(cornerRadius: Theme.radiusSm)
-                    .strokeBorder(Theme.bg0, lineWidth: 1))
+                .outlinedSurface(Theme.bg2, radius: Theme.radiusSm, border: Theme.bg0)
                 .padding(.top, 4)
         }
         .frame(width: max(hi - lo, 1))
@@ -1166,7 +1155,7 @@ struct SessionMazeView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    MazeVerdictBadge(verdict: node.v)
+                    StatusPill(title: node.v.title, foreground: node.v.badgeForeground)
                     Text(nodeTitle(node))
                         .font(.system(size: Theme.textMd, weight: .semibold))
                         .foregroundStyle(Theme.fg)
@@ -1180,7 +1169,7 @@ struct SessionMazeView: View {
                     MazeWhyBlock(text: why)
                 }
                 if node.sub != true, (node.msgSeq ?? 0) > 0 || !node.tools.isEmpty {
-                    MazeButton(
+                    CompactActionButton(
                         title: "在时间线中定位",
                         systemImage: "arrow.turn.down.right",
                         help: "跳转到对应的工具调用或模型回复",
@@ -1254,7 +1243,7 @@ struct SessionMazeView: View {
         } label: {
             Text(summary)
                 .font(.system(size: Theme.textXs))
-                .foregroundStyle(Theme.primary)
+                .foregroundStyle(Theme.primaryText)
         }
         .font(.system(size: Theme.textXs))
         .foregroundStyle(Theme.muted)
@@ -1344,8 +1333,7 @@ private struct MazeHoverOverlay: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(Theme.bg2, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusMd).strokeBorder(Theme.bg0, lineWidth: 1))
+            .outlinedSurface(Theme.bg2, border: Theme.bg0)
             .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
             Group {
                 if needsWrap {
@@ -1403,22 +1391,6 @@ private final class WheelCaptureNSView: NSView {
 
 // MARK: - Small components (maze.css)
 
-/// .maze-badge: verdict pill (sm variant for tool cards).
-private struct MazeVerdictBadge: View {
-    let verdict: MazeVerdict
-    var small = false
-    var title: String? = nil
-
-    var body: some View {
-        Text(title ?? verdict.title)
-            .font(.system(size: Theme.textXs))
-            .foregroundStyle(verdict.badgeForeground)
-            .padding(.horizontal, small ? 6 : 8)
-            .padding(.vertical, small ? 0 : 1)
-            .background(verdict.badgeBackground, in: Capsule())
-    }
-}
-
 /// .maze-detail-why: warning text on bg0.
 private struct MazeWhyBlock: View {
     let text: String
@@ -1464,9 +1436,9 @@ private struct MazeToolCard: View {
                         .font(.system(size: Theme.textXs))
                         .foregroundStyle(Theme.muted)
                 }
-                MazeVerdictBadge(verdict: tool.v, small: true, title: statusTitle)
+                StatusPill(title: statusTitle, foreground: tool.v.badgeForeground)
                 if let locateInTrace {
-                    GhostButton(size: 12, minWidth: 24, minHeight: 24, action: locateInTrace) {
+                    GhostButton(.compact, action: locateInTrace) {
                         Image(systemName: "scope")
                     }
                     .help("在时间线中定位此调用")
@@ -1486,19 +1458,17 @@ private struct MazeToolCard: View {
             if let child = tool.childId, !child.isEmpty {
                 Text("⤴ 子代理会话 \(child)")
                     .font(Theme.monoXs)
-                    .foregroundStyle(Theme.purple)
+                    .foregroundStyle(Theme.purpleText)
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
         .overlay(alignment: .leading) {
-            Rectangle().fill(tool.v.color).frame(width: 3)
+            Rectangle().fill(tool.v.color).frame(width: 3).allowsHitTesting(false)
         }
-        .overlay(RoundedRectangle(cornerRadius: Theme.radiusSm)
-            .strokeBorder(Theme.bg2, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: Theme.radiusSm))
+        .clipShape(.rect(cornerRadius: Theme.radiusSm))
+        .outlinedSurface(Theme.bg0, radius: Theme.radiusSm)
     }
 }
 
@@ -1514,7 +1484,7 @@ private struct MazeToolBlock: View {
                     .font(.system(size: Theme.textXs))
                     .foregroundStyle(Theme.muted)
                 Spacer()
-                GhostButton(size: 11, minWidth: 22, minHeight: 22, action: copy) { Image(systemName: "doc.on.doc") }
+                GhostButton(.compact, action: copy) { Image(systemName: "doc.on.doc") }
                     .help("复制\(title)")
                     .accessibilityLabel("复制\(title)")
             }

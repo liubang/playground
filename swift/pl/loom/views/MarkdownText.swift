@@ -329,10 +329,8 @@ struct MarkdownText: View {
             QuoteText(text: text)
                 .frame(maxWidth: Theme.proseWidth, alignment: .leading)
         case .rule:
-            Rectangle()
-                .fill(Theme.lineSoft)
+            Hairline(axis: .horizontal)
                 .frame(maxWidth: Theme.proseWidth)
-                .frame(height: 1)
         }
     }
 
@@ -806,8 +804,7 @@ private struct ProseText: View {
             text = text + Text(" ▍").foregroundStyle(Theme.primaryText)
         }
         return text
-            // Keep regular-weight prose readable in either appearance.
-            .font(.system(size: Theme.textLg, weight: .regular))
+            .font(Theme.proseFont)
             .foregroundStyle(Theme.fg)
             .lineSpacing(proseLineSpacing)
             .textSelection(.enabled)
@@ -822,7 +819,7 @@ private struct StreamCursorGlyph: View {
 
     var body: some View {
         Text("▍")
-            .font(.system(size: Theme.textLg))
+            .font(Theme.proseFont)
             .foregroundStyle(Theme.primaryText)
             .accessibilityHidden(true)
             .opacity(dim && !reduceMotion ? 0.4 : 1)
@@ -1024,7 +1021,7 @@ private struct QuoteText: View {
 
     var body: some View {
         Text(renderInlineMarkdown(text))
-            .font(.system(size: Theme.textLg, weight: .regular))
+            .font(Theme.proseFont)
             .foregroundStyle(Theme.muted)
             .lineSpacing(proseLineSpacing)
             .textSelection(.enabled)
@@ -1034,7 +1031,7 @@ private struct QuoteText: View {
             .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusMd))
             .overlay(alignment: .leading) {
                 Capsule()
-                    .fill(Theme.line)
+                    .fill(Theme.borderStrong)
                     .frame(width: 2)
                     .padding(.vertical, 8)
                     .allowsHitTesting(false)
@@ -1054,7 +1051,7 @@ private struct MarkdownListView: View {
                     marker(item)
                         .frame(width: markerWidth, alignment: .trailing)
                     Text(renderInlineMarkdown(item.text))
-                        .font(.system(size: Theme.textLg, weight: .regular))
+                        .font(Theme.proseFont)
                         .foregroundStyle(Theme.fg)
                         .lineSpacing(proseLineSpacing)
                         .textSelection(.enabled)
@@ -1338,13 +1335,8 @@ struct CodeBlockView: View {
                     .padding(.vertical, 14)
             }
         }
-        .background(Theme.cardSurface)
         .clipShape(.rect(cornerRadius: Theme.radiusLg))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusLg)
-                .strokeBorder(Theme.lineSoft, lineWidth: 1)
-                .allowsHitTesting(false)
-        }
+        .outlinedSurface(radius: Theme.radiusLg)
         .task(id: copyFeedbackID) {
             guard let feedbackID = copyFeedbackID else { return }
             try? await Task.sleep(for: .seconds(1.5))
@@ -1368,7 +1360,7 @@ struct CodeBlockView: View {
                 .lineLimit(1)
             Spacer(minLength: 6)
 
-            GhostButton(size: Theme.textXs, hoverBackground: Theme.bg3, minHeight: 26, action: copy) {
+            GhostButton(.inline, hoverBackground: Theme.bg3, action: copy) {
                 Label(copied ? LoomCopy.copied : LoomCopy.copy, systemImage: copied ? "checkmark" : "doc.on.doc")
                     .foregroundStyle(copied ? Theme.successText : Theme.hint)
                     .frame(minWidth: 50)

@@ -135,8 +135,12 @@ private struct SessionExecutionView: View {
         VStack(spacing: 0) {
             if isActive {
                 HStack(spacing: 4) {
-                    SessionNavigationTab(title: "时间线", icon: "list.bullet.rectangle", active: mode == .trace) { mode = .trace }
-                    SessionNavigationTab(title: "执行图", icon: "point.3.connected.trianglepath.dotted", active: mode == .maze) { mode = .maze }
+                    NavigationTab(selected: mode == .trace, action: { mode = .trace }) {
+                        Label("时间线", systemImage: "list.bullet.rectangle")
+                    }
+                    NavigationTab(selected: mode == .maze, action: { mode = .maze }) {
+                        Label("执行图", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 7)
@@ -178,44 +182,6 @@ private struct SessionExecutionView: View {
     }
 }
 
-private struct SessionNavigationTab: View {
-    let title: String
-    var icon: String?
-    let active: Bool
-    var compact = false
-    let action: () -> Void
-    @State private var hovered = false
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                if let icon {
-                    Image(systemName: icon).accessibilityHidden(true)
-                }
-                Text(title)
-            }
-            .font(.system(size: compact ? Theme.textXs : Theme.textSm, weight: active ? .semibold : .medium))
-            .foregroundStyle(active ? Theme.heading : Theme.hint)
-            .padding(.horizontal, compact ? 7 : 9)
-            .frame(height: compact ? 22 : 26)
-            .background(active ? (compact ? Theme.selection : Theme.bg3) : hovered ? Theme.bg2 : .clear,
-                        in: .rect(cornerRadius: Theme.radiusSm))
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusSm)
-                    .strokeBorder(focused ? Theme.primaryText : .clear)
-                    .allowsHitTesting(false)
-            }
-            .frame(height: compact ? Theme.windowToolbarControlHeight : 26)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focused($focused)
-        .onHover { hovered = $0 }
-        .accessibilityAddTraits(active ? .isSelected : [])
-    }
-}
-
 private enum LocateRequest: Equatable {
     case trace(TraceConversationLocation)
     case tool(runId: String, callId: String)
@@ -235,7 +201,7 @@ private struct ActivityDock: View {
                 activityContent(activity)
                 Spacer(minLength: 2)
                 if case let .executing(execution, _) = activity {
-                    GhostButton(size: 11, minWidth: 24, minHeight: 26) {
+                    GhostButton(.inline) {
                         locate(execution.callId)
                     } label: {
                         Image(systemName: "scope")
@@ -244,7 +210,7 @@ private struct ActivityDock: View {
                     .accessibilityLabel("定位正在运行的工具")
                 }
                 let expanded = store.showsLiveProcess
-                GhostButton(size: Theme.textXs, minHeight: 26) {
+                GhostButton(.inline) {
                     store.setLiveProcessVisible(!expanded)
                 } label: {
                     HStack(spacing: 5) {
@@ -346,7 +312,7 @@ struct WorkspaceInspectorButton: View {
     }
 
     var body: some View {
-        GhostButton(size: Theme.windowToolbarIconSize, minHeight: Theme.windowToolbarControlHeight, action: action) {
+        GhostButton(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: "sidebar.right")
                     .foregroundStyle(isOpen ? Theme.primaryText : Theme.hint)
@@ -403,9 +369,11 @@ struct SessionToolbarItems: View {
 
     private var navigation: some View {
         HStack(spacing: 0) {
-            SessionNavigationTab(title: "会话", active: viewMode == .chat, compact: true) { viewMode = .chat }
-            SessionNavigationTab(title: "执行", active: viewMode != .chat, compact: true) {
-                viewMode = lastExecutionMode
+            NavigationTab(selected: viewMode == .chat, placement: .window, action: { viewMode = .chat }) {
+                Text("会话")
+            }
+            NavigationTab(selected: viewMode != .chat, placement: .window, action: { viewMode = lastExecutionMode }) {
+                Text("执行")
             }
             .help("查看时间线和执行图")
         }
@@ -413,8 +381,7 @@ struct SessionToolbarItems: View {
 
     private var reviewButton: some View {
         GhostButton(
-            size: Theme.windowToolbarIconSize, hoverColor: Theme.warningText, hoverBackground: Theme.warning.opacity(0.10),
-            minHeight: Theme.windowToolbarControlHeight, action: onReviewRequests,
+            hoverColor: Theme.warningText, hoverBackground: Theme.warning.opacity(0.10), action: onReviewRequests,
         ) {
             HStack(spacing: 4) {
                 Image(systemName: "exclamationmark.bubble")
@@ -428,7 +395,7 @@ struct SessionToolbarItems: View {
     }
 
     private var shareButton: some View {
-        GhostButton(size: Theme.windowToolbarIconSize, minHeight: Theme.windowToolbarControlHeight, action: confirmShare) {
+        GhostButton(action: confirmShare) {
             Group {
                 if updatingShareLink {
                     ProgressView().controlSize(.mini)
@@ -446,7 +413,7 @@ struct SessionToolbarItems: View {
     }
 
     private var sessionMenu: some View {
-        Menu {
+        ToolbarOverflowMenu(title: "更多会话操作") {
             Button("复制会话 ID") {
                 copy(store.sessionId)
                 ToastCenter.shared.post("已复制会话 ID", info: true)
@@ -459,18 +426,7 @@ struct SessionToolbarItems: View {
             Divider()
             Button("撤销公开链接…", role: .destructive, action: confirmUnshare)
                 .disabled(updatingShareLink)
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: Theme.windowToolbarIconSize, weight: .semibold))
-                .foregroundStyle(Theme.muted)
-                .frame(width: 32, height: Theme.windowToolbarControlHeight)
-                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("更多会话操作")
-        .accessibilityLabel("更多会话操作")
     }
 
     private var statusIcons: some View {
@@ -585,9 +541,9 @@ private struct SessionToolbarStatus: View {
 
     var body: some View {
         Image(systemName: symbol)
-            .font(.system(size: Theme.windowToolbarIconSize, weight: .medium))
+            .font(.system(size: ControlDensity.toolbar.glyphSize, weight: .medium))
             .foregroundStyle(tint)
-            .frame(width: 18, height: Theme.windowToolbarControlHeight)
+            .frame(width: 18, height: ControlDensity.toolbar.minHeight)
             .help(detail.flatMap { $0.isEmpty ? nil : "\(text)\n\($0)" } ?? text)
             .accessibilityLabel(text)
             .accessibilityHint(detail ?? "")
@@ -1173,7 +1129,7 @@ private struct TranscriptView: View {
     /// warning, mirroring the two cards' accents.
     @ViewBuilder private var jumpButtonLabel: some View {
         if pendingCount > 0 {
-            let tint = store.pendingApprovals.isEmpty ? Theme.primary : Theme.warningText
+            let tint = store.pendingApprovals.isEmpty ? Theme.primaryText : Theme.warningText
             HStack(spacing: 6) {
                 Image(systemName: store.pendingApprovals.isEmpty ? "questionmark" : "exclamationmark")
                     .font(.system(size: 10, weight: .bold))
@@ -1193,8 +1149,7 @@ private struct TranscriptView: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.muted)
                 .frame(width: 28, height: 28)
-                .background(Theme.bg1, in: Circle())
-                .overlay(Circle().strokeBorder(Theme.bg2, lineWidth: 1))
+                .outlinedSurface(in: Circle())
                 .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
         }
     }
@@ -1613,12 +1568,8 @@ private struct ConversationStarterButton: View {
             .font(.system(size: Theme.textMd, weight: .medium))
             .padding(.horizontal, 11)
             .frame(minWidth: minWidth, maxWidth: .infinity, minHeight: 38)
-            .background(emphasized ? Theme.bg1 : Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.radiusLg)
-                    .strokeBorder(focused && isEnabled ? Theme.primaryText : Theme.lineSoft)
-                    .allowsHitTesting(false)
-            }
+            .background(emphasized ? Theme.bg2 : Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+            .controlOutline(in: .rect(cornerRadius: Theme.radiusLg), focused: focused, border: Theme.borderSubtle)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2202,7 +2153,7 @@ private struct StatusBarView: View {
     }
 
     private var usageButton: some View {
-        GhostButton(size: Theme.textXs, minHeight: 26) {
+        GhostButton(.inline) {
             showingDetails.toggle()
         } label: {
             if let fraction = store.occupancyFraction, let contextPercent {
@@ -2213,7 +2164,7 @@ private struct StatusBarView: View {
                             .accessibilityHidden(true)
                     } else {
                         Circle()
-                            .strokeBorder(Theme.line, lineWidth: 1.5)
+                            .strokeBorder(Theme.borderStrong, lineWidth: 1.5)
                             .overlay {
                                 Circle()
                                     .trim(from: 0, to: min(fraction, 1))

@@ -21,7 +21,6 @@ struct QuestionCard: View {
     let submitting: Bool
     let error: String?
     let onAnswer: (_ selected: [String], _ customText: String?, _ skipped: Bool) -> Void
-    @State private var hoveredOption: String?
     @FocusState private var customFocused: Bool
     @ScaledMetric(relativeTo: .body) private var inputFontSize: CGFloat = Theme.textMd
 
@@ -38,8 +37,8 @@ struct QuestionCard: View {
             // .card-title
             HStack(spacing: 6) {
                 Label("Loom 提问", systemImage: "questionmark.circle")
-                    .font(.system(size: Theme.textMd, weight: .bold))
-                    .foregroundStyle(Theme.primary)
+                    .font(.system(size: Theme.textMd, weight: .semibold))
+                    .foregroundStyle(Theme.primaryText)
                 if allowMultiple {
                     Text("（可多选）")
                         .font(.system(size: Theme.textSm))
@@ -59,32 +58,21 @@ struct QuestionCard: View {
             // .opt rows
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(question.options, id: \.label) { option in
-                    Button {
-                        toggle(option.label)
-                    } label: {
+                    let selected = isSelected(option.label)
+                    RowButton(action: { toggle(option.label) }) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Image(systemName: isSelected(option.label)
+                            Image(systemName: selected
                                 ? (allowMultiple ? "checkmark.square.fill" : "checkmark.circle.fill")
                                 : (allowMultiple ? "square" : "circle"))
-                                .foregroundStyle(isSelected(option.label) ? Theme.primary : Theme.muted)
+                                .foregroundStyle(selected ? Theme.primaryText : Theme.muted)
                             optionLabel(option)
                             Spacer(minLength: 0)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 5)
-                        .background(
-                            hoveredOption == option.label ? Theme.bg2.opacity(0.6) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: Theme.radiusSm),
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        hoveredOption = hovering ? option.label : (hoveredOption == option.label ? nil : hoveredOption)
                     }
                     .accessibilityLabel(option.label)
-                    .accessibilityValue(isSelected(option.label) ? "已选中" : "未选中")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                     .accessibilityHint(option.description ?? (allowMultiple ? "选中或取消此项" : "选择此项"))
                 }
             }
@@ -99,11 +87,7 @@ struct QuestionCard: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(Theme.bg1, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.radiusSm)
-                        .strokeBorder(customFocused ? Theme.primary : Theme.muted, lineWidth: 1),
-                )
-                .shadow(color: customFocused ? Theme.ring : .clear, radius: 2)
+                .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: customFocused, border: Theme.borderStrong)
                 .padding(.top, 8)
                 .padding(.bottom, 4)
                 .onSubmit(submit)
@@ -138,16 +122,9 @@ struct QuestionCard: View {
             }
             .padding(.top, 12)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
-        // Same 720 cap as ApprovalCard: the two cards share the
-        // pending area and must align when both are pending at once.
-        .frame(maxWidth: 720, alignment: .leading)
-        .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusMd))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusMd)
-                .strokeBorder(Theme.primary, lineWidth: 2),
-        )
+        .padding(Theme.requestCardInset)
+        .frame(maxWidth: Theme.requestCardWidth, alignment: .leading)
+        .outlinedSurface(Theme.bg0, border: Theme.primary.opacity(0.65))
     }
 
     /// label + optional inline " — description" (desc: muted, text-sm).
