@@ -32,7 +32,7 @@ struct CalendarMonthPicker: View {
     private func monthButton(_ target: YearMonth) -> some View {
         let selected = target == displayed
         let isCurrent = target == current
-        let secondary = selected ? palette.invertedSecondary : palette.secondary
+        let secondary = selected ? palette.selectionSecondary : palette.secondary
         return Button {
             onSelect(target)
         } label: {
@@ -46,13 +46,13 @@ struct CalendarMonthPicker: View {
                 }
                 Text(isCurrent ? "本月" : "")
                     .font(CalendarTypography.annotation)
-                    .foregroundStyle(selected ? palette.invertedSecondary : palette.accent)
+                    .foregroundStyle(selected ? palette.selectionInk : palette.accent)
                     .frame(height: 12)
             }
-            .foregroundStyle(selected ? palette.invertedInk : palette.primary)
+            .foregroundStyle(selected ? palette.selectionInk : palette.primary)
             .frame(maxWidth: .infinity, minHeight: CalendarMetrics.monthHeight)
         }
-        .buttonStyle(CalendarControlStyle(palette: palette, inverted: selected))
+        .buttonStyle(CalendarControlStyle(palette: palette, appearance: selected ? .selected : .plain))
         .accessibilityLabel(isCurrent ? "\(target.title)，本月" : target.title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }

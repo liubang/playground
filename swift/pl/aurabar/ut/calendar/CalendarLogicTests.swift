@@ -643,30 +643,54 @@ final class CalendarLogicTests: XCTestCase {
 
     func testCalendarInkStaysLegibleAcrossPalettesAndCustomAccents() {
         let environment = EnvironmentValues()
-        let palettes = ThemeKind.allCases.flatMap { [$0.darkTheme, $0.lightTheme ?? $0.darkTheme] }
-        for base in palettes {
-            for accent in [base.accent, base.background, .white, .black, Color(hex: 0x808080)] {
-                var theme = base
-                theme.accent = accent
+        for kind in ThemeKind.allCases {
+            for scheme in [ColorScheme.light, .dark] {
+                let base = ThemePreference.system.theme(for: scheme, kind: kind, accentOverride: nil)
+                for accent in [nil, base.background, .white, .black, Color(hex: 0x808080), Color(hex: 0xB200FF)] as [Color?] {
+                    let theme = ThemePreference.system.theme(for: scheme, kind: kind, accentOverride: accent)
+                    let palette = CalendarPalette(theme: theme)
+                    let variant = "\(kind.label), \(scheme), \(String(describing: accent))"
+                    let panel = PaletteContrast(against: theme.inkSurfaces + [palette.hoverSurface])
+                    for ink in [palette.primary, palette.secondary, palette.adjacent, palette.accent, palette.weekend, palette.rest, palette.work] {
+                        XCTAssertGreaterThanOrEqual(panel.contrast(ink.resolve(in: environment)), 4.5, variant)
+                    }
+                    XCTAssertGreaterThanOrEqual(panel.contrast(palette.accentMark.resolve(in: environment)), 3, variant)
+
+                    let selectionSurfaces = [palette.selectionFill, palette.selectionHover]
+                    let selection = PaletteContrast(against: selectionSurfaces)
+                    for ink in [palette.selectionInk, palette.selectionSecondary, palette.ink(for: .rest, selected: true), palette.ink(for: .work, selected: true)] {
+                        XCTAssertGreaterThanOrEqual(selection.contrast(ink.resolve(in: environment)), 4.5, variant)
+                    }
+                    let selectionEdge = PaletteContrast(against: [palette.plate] + selectionSurfaces)
+                    XCTAssertGreaterThanOrEqual(selectionEdge.contrast(palette.selectionMark.resolve(in: environment)), 3, variant)
+
+                    let summarySurfaces = [palette.summaryFill, palette.summaryHover]
+                    let summary = PaletteContrast(against: summarySurfaces)
+                    for ink in [palette.summaryInk, palette.summarySecondary, palette.summaryAccent] {
+                        XCTAssertGreaterThanOrEqual(summary.contrast(ink.resolve(in: environment)), 4.5, variant)
+                    }
+                    for fill in selectionSurfaces + summarySurfaces {
+                        XCTAssertEqual(luminance(fill.resolve(in: environment)) < 0.3, theme.isDark, variant)
+                    }
+                }
+            }
+        }
+    }
+
+    func testCalendarSurfacesAndHighlightsFollowTheActiveTheme() {
+        for kind in ThemeKind.allCases {
+            for scheme in [ColorScheme.light, .dark] {
+                let theme = ThemePreference.system.theme(for: scheme, kind: kind, accentOverride: nil)
+                let customTheme = ThemePreference.system.theme(for: scheme, kind: kind, accentOverride: theme.rest)
                 let palette = CalendarPalette(theme: theme)
-                let inks = [palette.primary, palette.secondary, palette.adjacent, palette.accent, palette.weekend, palette.rest, palette.work]
-                let invertedSurfaces = [palette.inverted, palette.invertedHover].map { luminance($0.resolve(in: environment)) }
-                for surface in invertedSurfaces {
-                    for ink in [palette.invertedInk, palette.invertedSecondary] {
-                        XCTAssertGreaterThanOrEqual(contrast(luminance(ink.resolve(in: environment)), surface), 4.5)
-                    }
-                }
-                let mark = luminance(palette.accentMark.resolve(in: environment))
-                for surface in theme.inkSurfaces + [palette.plate, palette.hoverSurface] {
-                    let background = luminance(surface.resolve(in: environment))
-                    for ink in inks {
-                        XCTAssertGreaterThanOrEqual(contrast(luminance(ink.resolve(in: environment)), background), 4.5)
-                    }
-                    XCTAssertGreaterThanOrEqual(contrast(mark, background), 3)
-                    for inverted in invertedSurfaces {
-                        XCTAssertGreaterThanOrEqual(contrast(inverted, background), 3)
-                    }
-                }
+                let custom = CalendarPalette(theme: customTheme)
+                let variant = "\(kind.label), \(scheme)"
+                XCTAssertEqual(palette.plate, theme.insetSurface, variant)
+                XCTAssertEqual(custom.plate, palette.plate, variant)
+                XCTAssertNotEqual(custom.selectionFill, palette.selectionFill, variant)
+                XCTAssertNotEqual(custom.selectionMark, palette.selectionMark, variant)
+                XCTAssertNotEqual(custom.summaryFill, palette.summaryFill, variant)
+                XCTAssertNotEqual(custom.summaryAccent, palette.summaryAccent, variant)
             }
         }
     }

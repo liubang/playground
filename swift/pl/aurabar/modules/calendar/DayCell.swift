@@ -53,8 +53,7 @@ struct DayCellData: Equatable, Identifiable, Sendable {
     }
 }
 
-/// Ink & Stone, scaled for a desktop popover: a flat plate, one inverted
-/// selection, and semantic inks from the user's AuraBar theme.
+/// Calendar type scale for a compact desktop popover.
 enum CalendarTypography {
     static let heading = PanelTypography.number(26)
     static let index = PanelTypography.number(28)
@@ -93,14 +92,25 @@ struct CalendarPalette: Equatable {
     let weekend: Color
     let work: Color
     let accentMark: Color
-    let inverted: Color
-    let invertedHover: Color
-    let invertedInk: Color
-    let invertedSecondary: Color
+
+    let selectionFill: Color
+    let selectionHover: Color
+    let selectionInk: Color
+    let selectionSecondary: Color
+    let selectionMark: Color
+    private let selectionRest: Color
+    private let selectionWork: Color
+
+    let summaryFill: Color
+    let summaryHover: Color
+    let summaryInk: Color
+    let summarySecondary: Color
+    let summaryAccent: Color
 
     init(theme: Theme) {
-        plate = theme.isDark ? theme.cardBackground : PaletteContrast.blend(theme.cardBackground, toward: .white, by: 0.32)
-        hoverSurface = PaletteContrast.blend(plate, toward: theme.textPrimary, by: theme.isDark ? 0.08 : 0.10)
+        let isDark = theme.isDark
+        plate = theme.insetSurface
+        hoverSurface = PaletteContrast.blend(plate, toward: theme.textPrimary, by: isDark ? 0.055 : 0.065)
         let contrast = PaletteContrast(against: theme.inkSurfaces + [plate, hoverSurface])
         primary = contrast.text(theme.textPrimary)
         secondary = contrast.text(theme.textSecondary)
@@ -111,34 +121,54 @@ struct CalendarPalette: Equatable {
         work = contrast.text(theme.warning)
         accentMark = contrast.mark(theme.accent)
 
-        let neutral: Color = theme.isDark ? .white : .black
-        inverted = contrast.text(PaletteContrast.blend(theme.textPrimary, toward: neutral, by: 0.86))
-        invertedHover = PaletteContrast.blend(inverted, toward: theme.background, by: 0.05)
-        let onInverted = PaletteContrast(against: [inverted, invertedHover])
-        invertedInk = onInverted.text(theme.background)
-        invertedSecondary = onInverted.text(PaletteContrast.blend(theme.background, toward: inverted, by: 0.24))
+        // A tint keeps the plate's appearance; the outline identifies selection even with low-chroma accents.
+        selectionFill = theme.badgeFill(accentMark)
+        selectionHover = PaletteContrast.blend(selectionFill, toward: accentMark, by: isDark ? 0.035 : 0.07)
+        let onSelection = PaletteContrast(against: [selectionFill, selectionHover])
+        selectionInk = onSelection.text(theme.accent)
+        selectionSecondary = onSelection.text(theme.textSecondary)
+        selectionRest = onSelection.text(theme.rest)
+        selectionWork = onSelection.text(theme.warning)
+        selectionMark = PaletteContrast(against: [plate, selectionFill, selectionHover]).mark(accentMark)
+
+        // Wash the larger summary card more lightly than a selected tile.
+        summaryFill = PaletteContrast.blend(theme.cardBackground, toward: accentMark, by: isDark ? 0.08 : 0.06)
+        summaryHover = PaletteContrast.blend(summaryFill, toward: accentMark, by: isDark ? 0.035 : 0.05)
+        let onSummary = PaletteContrast(against: [summaryFill, summaryHover])
+        summaryInk = onSummary.text(theme.textPrimary)
+        summarySecondary = onSummary.text(theme.textSecondary)
+        summaryAccent = onSummary.text(theme.accent)
     }
 
-    func ink(for kind: Holidays.Kind) -> Color {
-        kind == .rest ? rest : work
+    func ink(for kind: Holidays.Kind, selected: Bool = false) -> Color {
+        switch (kind, selected) {
+        case (.rest, false): rest
+        case (.work, false): work
+        case (.rest, true): selectionRest
+        case (.work, true): selectionWork
+        }
     }
 }
 
 /// Retains the native button semantics without putting a border around every control.
 struct CalendarControlStyle: ButtonStyle {
+    enum Appearance {
+        case plain, selected, summary
+    }
+
     let palette: CalendarPalette
-    var inverted = false
+    var appearance: Appearance = .plain
     var radius = CalendarMetrics.tileRadius
 
     func makeBody(configuration: Configuration) -> some View {
-        Control(label: configuration.label, pressed: configuration.isPressed, palette: palette, inverted: inverted, radius: radius)
+        Control(label: configuration.label, pressed: configuration.isPressed, palette: palette, appearance: appearance, radius: radius)
     }
 
     private struct Control: View {
         let label: Configuration.Label
         let pressed: Bool
         let palette: CalendarPalette
-        let inverted: Bool
+        let appearance: Appearance
         let radius: CGFloat
         @Environment(\.isEnabled) private var enabled
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -147,9 +177,20 @@ struct CalendarControlStyle: ButtonStyle {
         var body: some View {
             let shape = RoundedRectangle(cornerRadius: radius)
             let highlighted = enabled && (hovered || pressed)
-            let fill = inverted ? (highlighted ? palette.invertedHover : palette.inverted) : (highlighted ? palette.hoverSurface : .clear)
+            let fill = switch appearance {
+            case .plain: highlighted ? palette.hoverSurface : Color.clear
+            case .selected: highlighted ? palette.selectionHover : palette.selectionFill
+            case .summary: highlighted ? palette.summaryHover : palette.summaryFill
+            }
             label
                 .background(fill, in: shape)
+                .overlay {
+                    if appearance == .selected {
+                        shape.strokeBorder(palette.selectionMark, lineWidth: 1.25)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
                 .contentShape(shape)
                 .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
                 .onHover { hovered = $0 }
@@ -180,7 +221,7 @@ struct DayCell: View, Equatable {
     /// A shifted workday (班) stays in the regular ink even on a weekend.
     private var numberColor: Color {
         if isSelected {
-            return palette.invertedInk
+            return palette.selectionInk
         }
         if !data.day.isInDisplayedMonth {
             return palette.adjacent
@@ -199,19 +240,16 @@ struct DayCell: View, Equatable {
     }
 
     private var annotationColor: Color {
-        if isSelected {
-            return palette.invertedSecondary
-        }
-        return switch data.annotation {
-        case .festival: palette.rest
-        case .solarTerm: palette.primary
-        case .lunar, nil: palette.secondary
+        switch data.annotation {
+        case .festival: palette.ink(for: .rest, selected: isSelected)
+        case .solarTerm: isSelected ? palette.selectionSecondary : palette.primary
+        case .lunar, nil: isSelected ? palette.selectionSecondary : palette.secondary
         }
     }
 
     private var eventMark: Color {
         if isSelected {
-            return palette.invertedSecondary
+            return palette.selectionMark
         }
         return data.day.isInDisplayedMonth ? palette.accentMark : palette.adjacent
     }
@@ -260,7 +298,7 @@ struct DayCell: View, Equatable {
             .frame(height: CalendarMetrics.dayHeight)
             .overlay(alignment: .topTrailing) { badge }
         }
-        .buttonStyle(CalendarControlStyle(palette: palette, inverted: isSelected))
+        .buttonStyle(CalendarControlStyle(palette: palette, appearance: isSelected ? .selected : .plain))
         .overlay {
             if data.day.isToday, !isSelected {
                 RoundedRectangle(cornerRadius: CalendarMetrics.tileRadius)
@@ -289,10 +327,10 @@ struct DayCell: View, Equatable {
     @ViewBuilder
     private var badge: some View {
         if let holiday = data.holiday {
-            let ink = data.day.isInDisplayedMonth ? palette.ink(for: holiday.kind) : palette.adjacent
+            let ink = data.day.isInDisplayedMonth || isSelected ? palette.ink(for: holiday.kind, selected: isSelected) : palette.adjacent
             Text(holiday.kind.badge)
                 .font(CalendarTypography.marker)
-                .foregroundStyle(isSelected ? palette.invertedSecondary : ink)
+                .foregroundStyle(ink)
                 .padding(.top, 3)
                 .padding(.trailing, 3)
                 .accessibilityHidden(true)

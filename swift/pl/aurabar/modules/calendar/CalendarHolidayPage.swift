@@ -77,13 +77,13 @@ struct CalendarHolidayPage: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(upcoming ? "下个假期" : "假期中")
                         .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.invertedSecondary)
+                        .foregroundStyle(palette.summarySecondary)
                     Text(holiday.name)
                         .font(CalendarTypography.month)
                         .fixedSize(horizontal: false, vertical: true)
                     Text("\(dates) · 共 \(duration) 天")
                         .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.invertedSecondary)
+                        .foregroundStyle(palette.summarySecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
@@ -96,20 +96,21 @@ struct CalendarHolidayPage: View {
                             .font(CalendarTypography.index)
                         Text("天").font(CalendarTypography.metadata)
                     }
+                    .foregroundStyle(palette.summaryAccent)
                     Text(upcoming ? "距放假" : "假期进度")
                         .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.invertedSecondary)
+                        .foregroundStyle(palette.summarySecondary)
                 }
                 .fixedSize()
                 Image(systemName: "chevron.right")
                     .font(CalendarTypography.chevron)
-                    .foregroundStyle(palette.invertedSecondary)
+                    .foregroundStyle(palette.summarySecondary)
                     .accessibilityHidden(true)
             }
-            .foregroundStyle(palette.invertedInk)
+            .foregroundStyle(palette.summaryInk)
             .padding(PanelMetrics.cardInset)
         }
-        .buttonStyle(CalendarControlStyle(palette: palette, inverted: true, radius: CalendarMetrics.plateRadius))
+        .buttonStyle(CalendarControlStyle(palette: palette, appearance: .summary, radius: CalendarMetrics.plateRadius))
         .help("在月历中查看\(holiday.name)")
         .accessibilityLabel("\(holiday.name)，\(timing)，\(dates)，共 \(duration) 天")
         .accessibilityHint("在月历中定位假期首日")
