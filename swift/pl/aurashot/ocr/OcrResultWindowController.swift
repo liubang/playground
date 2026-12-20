@@ -86,7 +86,6 @@ final class OcrPreviewView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.underPageBackgroundColor.cgColor
     }
 
     @available(*, unavailable)
@@ -241,11 +240,13 @@ final class OcrPreviewView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        ShotTheme.Window.rail.setFill()
+        dirtyRect.fill()
         guard !imageRect.isNull, let renderedImage else { return }
         if imageRect.intersects(dirtyRect) {
             renderedImage.draw(in: imageRect)
         }
-        let color = NSColor.controlAccentColor
+        let color = ShotTheme.accent
         for index in blocks.indices {
             let rect = rectForBlock(index)
             let outline = rect.insetBy(dx: -Self.outlineOutset, dy: -Self.outlineOutset)
@@ -256,21 +257,27 @@ final class OcrPreviewView: NSView {
                     guard lineOutline.intersects(dirtyRect), needsToDraw(lineOutline) else { continue }
                     color.withAlphaComponent(0.32).setFill()
                     lineRect.fill()
-                    color.withAlphaComponent(0.95).setStroke()
-                    let path = NSBezierPath(rect: lineRect)
-                    path.lineWidth = 1.5
-                    path.stroke()
+                    drawBlockOutline(lineRect, ink: color, width: 1.5)
                 }
                 continue
             }
             let selected = index == highlightedBlock
-            color.withAlphaComponent(selected ? 0.24 : 0.08).setFill()
-            rect.fill()
-            color.withAlphaComponent(selected ? 1 : 0.45).setStroke()
-            let path = NSBezierPath(rect: rect)
-            path.lineWidth = selected ? 2.5 : 1
-            path.stroke()
+            if selected {
+                color.withAlphaComponent(0.22).setFill()
+                rect.fill()
+            }
+            drawBlockOutline(rect, ink: selected ? color : ShotTheme.Overlay.frame, width: selected ? 2 : 1)
         }
+    }
+
+    private func drawBlockOutline(_ rect: CGRect, ink: NSColor, width: CGFloat) {
+        let path = NSBezierPath(rect: rect)
+        ShotTheme.Overlay.underlay.setStroke()
+        path.lineWidth = width + 1.5
+        path.stroke()
+        ink.setStroke()
+        path.lineWidth = width
+        path.stroke()
     }
 
     private func liveTextRects(index: Int, range: NSRange, blockRect: CGRect) -> [CGRect] {
@@ -386,7 +393,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     private var taskPopup: NSPopUpButton?
     private var zoomPopup: NSPopUpButton?
     private var spinner: NSProgressIndicator?
-    private var copyButton: NSButton?
+    private var copyButton: ShotPrimaryButton?
     private var resultModeSegment: NSSegmentedControl?
     private var translationTargetPopup: NSPopUpButton?
     private var translateButton: NSButton?
@@ -861,7 +868,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
 
     private func setBusy(_ busy: Bool, text: String, failed: Bool = false) {
         statusLabel?.stringValue = text
-        statusLabel?.textColor = failed ? .systemRed : .secondaryLabelColor
+        statusLabel?.textColor = failed ? ShotTheme.Window.error : ShotTheme.Window.secondary
         statusLabel?.toolTip = text
         providerPopup?.isEnabled = !busy
         taskPopup?.isEnabled = !busy
@@ -879,10 +886,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     }
 
     private func updateCopyButtonTitle(_ title: String) {
-        copyButton?.attributedTitle = NSAttributedString(string: title, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: NSColor.white,
-        ])
+        copyButton?.setLabel(title)
     }
 
     private func updateStats() {
@@ -1000,8 +1004,10 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         let outputName = showingTranslation ? "译文" : resolvedTask.outputName
-        statusLabel?.stringValue = "已复制\(range.length > 0 ? "选中内容" : outputName)（\(text.count) 字）"
-        statusLabel?.textColor = .systemGreen
+        let message = "已复制\(range.length > 0 ? "选中内容" : outputName)（\(text.count) 字）"
+        statusLabel?.stringValue = message
+        statusLabel?.toolTip = message
+        statusLabel?.textColor = ShotTheme.accent
     }
 
     private func ensureWindow() {
@@ -1012,8 +1018,8 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
             backing: .buffered,
             defer: false,
         )
+        ShotTheme.configureWindow(panel)
         panel.title = "截图识字"
-        panel.backgroundColor = .underPageBackgroundColor
         panel.minSize = NSSize(width: 860, height: 540)
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
@@ -1026,11 +1032,14 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         }
 
         let title = NSTextField(labelWithString: "识别结果")
-        title.font = .systemFont(ofSize: 17, weight: .semibold)
-        title.textColor = .labelColor
+        title.font = ShotTheme.title
+        title.textColor = ShotTheme.Window.ink
+        if #available(macOS 26.0, *) {
+            title.setAccessibilityRole(.headingRole)
+        }
         let status = NSTextField(labelWithString: "准备识别")
-        status.font = .systemFont(ofSize: 12)
-        status.textColor = .secondaryLabelColor
+        status.font = ShotTheme.caption
+        status.textColor = ShotTheme.Window.secondary
         status.lineBreakMode = .byTruncatingTail
         statusLabel = status
         let spinner = NSProgressIndicator()
@@ -1053,11 +1062,19 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         let top = NSButton(checkboxWithTitle: "置顶", target: self, action: #selector(topChanged(_:)))
         top.font = .systemFont(ofSize: 12)
         topButton = top
-        let topLine = NSStackView(views: [title, status, spinner, NSView(), top, taskMenu, popup])
+        let statusLine = NSStackView(views: [status, spinner])
+        statusLine.alignment = .centerY
+        statusLine.spacing = 6
+        let heading = NSStackView(views: [title, statusLine])
+        heading.orientation = .vertical
+        heading.alignment = .leading
+        heading.spacing = 4
+        let topLine = NSStackView(views: [heading, NSView(), top, taskMenu, popup])
         topLine.orientation = .horizontal
         topLine.alignment = .centerY
         topLine.distribution = .fill
         topLine.spacing = 12
+        heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         status.setContentHuggingPriority(.defaultLow, for: .horizontal)
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -1075,13 +1092,16 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         imageScroll.autohidesScrollers = true
         imageScroll.borderType = .noBorder
         imageScroll.drawsBackground = true
-        imageScroll.backgroundColor = .controlBackgroundColor
+        imageScroll.backgroundColor = ShotTheme.Window.rail
         imageScroll.documentView = preview
         let imageTitle = NSTextField(labelWithString: "原始截图")
-        imageTitle.font = .systemFont(ofSize: 12, weight: .semibold)
-        let imageHint = NSTextField(labelWithString: "划选文字 · 点击定位 · 双击放大")
-        imageHint.font = .systemFont(ofSize: 11)
-        imageHint.textColor = .secondaryLabelColor
+        imageTitle.font = ShotTheme.heading
+        imageTitle.textColor = ShotTheme.Window.ink
+        let imageHint = NSImageView()
+        let instructions = "划选文字 · 点击定位 · 双击放大"
+        imageHint.image = ShotTheme.symbol("info.circle", label: instructions, size: 13)
+        imageHint.contentTintColor = ShotTheme.Window.secondary
+        imageHint.toolTip = instructions
         let imageHeader = NSStackView(views: [imageTitle, imageHint, NSView(), zoom])
         imageHeader.orientation = .horizontal
         imageHeader.alignment = .centerY
@@ -1094,7 +1114,7 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         scroll.borderType = .noBorder
         scroll.wantsLayer = true
         scroll.drawsBackground = true
-        scroll.backgroundColor = .textBackgroundColor
+        scroll.backgroundColor = ShotTheme.Window.surface
         let text = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
         text.minSize = NSSize(width: 0, height: 0)
         text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -1103,13 +1123,19 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         text.autoresizingMask = [.width]
         text.textContainer?.widthTracksTextView = true
         text.textContainerInset = NSSize(width: 16, height: 16)
-        text.font = .systemFont(ofSize: 14)
-        text.textColor = .labelColor
+        let resultFont = NSFont.systemFont(ofSize: 14)
+        text.font = resultFont
+        text.textColor = ShotTheme.Window.ink
+        text.insertionPointColor = ShotTheme.accent
+        text.selectedTextAttributes = [
+            .foregroundColor: ShotTheme.onAccent,
+            .backgroundColor: ShotTheme.accent,
+        ]
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 3
         text.typingAttributes = [
-            .font: NSFont.systemFont(ofSize: 14),
-            .foregroundColor: NSColor.labelColor,
+            .font: resultFont,
+            .foregroundColor: ShotTheme.Window.ink,
             .paragraphStyle: paragraph,
         ]
         text.isRichText = false
@@ -1152,14 +1178,15 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         splitView = split
 
         let stats = NSTextField(labelWithString: "0 行 · 0 字")
-        stats.font = .systemFont(ofSize: 11)
-        stats.textColor = .secondaryLabelColor
+        stats.font = ShotTheme.readout
+        stats.textColor = ShotTheme.Window.secondary
         statsLabel = stats
         let searchStats = NSTextField(labelWithString: "")
-        searchStats.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        searchStats.textColor = .secondaryLabelColor
+        searchStats.font = ShotTheme.readout
+        searchStats.textColor = ShotTheme.Window.secondary
         searchStatsLabel = searchStats
         let search = NSSearchField()
+        search.textColor = ShotTheme.Window.ink
         search.placeholderString = "搜索文本（⌘F）"
         search.target = self
         search.action = #selector(searchChanged(_:))
@@ -1180,40 +1207,34 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
         )
         next.bezelStyle = .rounded
         next.toolTip = "下一个匹配"
-        let copy = NSButton(title: "复制 \(currentTask.outputName)", target: self, action: #selector(copyText))
-        copy.bezelStyle = .rounded
-        copy.bezelColor = .controlAccentColor
-        copy.contentTintColor = .white
-        copy.font = .systemFont(ofSize: 13, weight: .semibold)
+        let copy = ShotPrimaryButton(label: "复制 \(currentTask.outputName)", target: self, action: #selector(copyText))
         copy.toolTip = "⌘↩ 复制 · Esc 关闭"
         copyButton = copy
-        updateCopyButtonTitle(copy.title)
         let bottom = NSStackView(views: [stats, NSView(), searchStats, search, previous, next, copy])
         bottom.orientation = .horizontal
         bottom.alignment = .centerY
         bottom.distribution = .fill
         bottom.spacing = 8
 
-        let content = NSView()
-        content.wantsLayer = true
-        content.layer?.backgroundColor = NSColor.underPageBackgroundColor.cgColor
+        let content = ShotSurfaceView(fill: ShotTheme.Window.canvas)
         for view in [topLine, split, bottom] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
+        let inset = ShotTheme.windowInset
         NSLayoutConstraint.activate([
-            topLine.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
-            topLine.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            topLine.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            topLine.heightAnchor.constraint(equalToConstant: 32),
+            topLine.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+            topLine.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+            topLine.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
+            topLine.heightAnchor.constraint(greaterThanOrEqualToConstant: 50),
 
             split.topAnchor.constraint(equalTo: topLine.bottomAnchor, constant: 16),
-            split.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            split.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            split.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+            split.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
             split.bottomAnchor.constraint(equalTo: bottom.topAnchor, constant: -12),
 
-            bottom.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            bottom.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            bottom.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+            bottom.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
             bottom.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
             bottom.heightAnchor.constraint(equalToConstant: 32),
         ])
@@ -1230,14 +1251,12 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
     }
 
     private func pane(header: NSView, body: NSView) -> NSView {
-        let container = NSView()
-        container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-        container.layer?.cornerRadius = 12
-        container.layer?.borderWidth = 1
-        container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
-        container.layer?.masksToBounds = true
-        for view in [header, body] {
+        let container = ShotSurfaceView(
+            fill: ShotTheme.Window.surface, radius: ShotTheme.panelRadius,
+            stroke: ShotTheme.Window.hairline, clips: true,
+        )
+        let separator = ShotSurfaceView(fill: ShotTheme.Window.hairline)
+        for view in [header, separator, body] {
             view.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(view)
         }
@@ -1245,8 +1264,12 @@ final class OcrResultWindowController: NSObject, NSWindowDelegate, NSSplitViewDe
             header.topAnchor.constraint(equalTo: container.topAnchor),
             header.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
             header.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-            header.heightAnchor.constraint(equalToConstant: 40),
-            body.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
+            header.heightAnchor.constraint(equalToConstant: 42),
+            separator.topAnchor.constraint(equalTo: header.bottomAnchor),
+            separator.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 1),
+            separator.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -1),
+            separator.heightAnchor.constraint(equalToConstant: 1),
+            body.topAnchor.constraint(equalTo: separator.bottomAnchor),
             body.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 1),
             body.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -1),
             body.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -1),

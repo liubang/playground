@@ -21,9 +21,6 @@ import AppKit
 /// pre/post-mutation affected regions — a full-screen veil + snapshot
 /// redraw per mouseMoved event doesn't scale on a 5K display.
 final class SelectionView: NSView {
-    /// The selection frame blue (≈ system blue on a light base).
-    private static let selectionBlue = NSColor(red: 0.04, green: 0.52, blue: 1.0, alpha: 1)
-
     // MARK: - Dependencies (set at arm time)
 
     private var canvas: Canvas?
@@ -201,11 +198,17 @@ final class SelectionView: NSView {
     private let hint: NSTextField = {
         let label = NSTextField(labelWithString: "AuraShot · 正在捕获屏幕… · Esc 取消")
         label.alignment = .center
-        label.textColor = NSColor.white.withAlphaComponent(0.85)
-        label.font = .systemFont(ofSize: 14, weight: .medium)
+        label.textColor = ShotTheme.Overlay.ink
+        label.font = ShotTheme.action
+        label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
         return label
     }()
+
+    private let hintPanel = ShotSurfaceView(
+        fill: ShotTheme.Overlay.module, radius: ShotTheme.controlRadius,
+        stroke: ShotTheme.Overlay.hairline,
+    )
 
     private let toolbar = ToolStripView()
     private let palette = AnnotationPaletteView()
@@ -217,11 +220,18 @@ final class SelectionView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.25).cgColor
-        addSubview(hint)
+        hintPanel.translatesAutoresizingMaskIntoConstraints = false
+        hintPanel.addSubview(hint)
+        addSubview(hintPanel)
         NSLayoutConstraint.activate([
-            hint.centerXAnchor.constraint(equalTo: centerXAnchor),
-            hint.topAnchor.constraint(equalTo: topAnchor, constant: frameRect.height * 0.2),
+            hintPanel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            hintPanel.topAnchor.constraint(equalTo: topAnchor, constant: 52),
+            hintPanel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
+            hintPanel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+            hint.topAnchor.constraint(equalTo: hintPanel.topAnchor, constant: 9),
+            hint.leadingAnchor.constraint(equalTo: hintPanel.leadingAnchor, constant: 14),
+            hint.trailingAnchor.constraint(equalTo: hintPanel.trailingAnchor, constant: -14),
+            hint.bottomAnchor.constraint(equalTo: hintPanel.bottomAnchor, constant: -9),
         ])
 
         toolbar.isHidden = true
@@ -285,8 +295,7 @@ final class SelectionView: NSView {
         }
         snapPolicy = AutoSnapPolicy(roots: roots)
         hoverCandidate = nil
-        hint.isHidden = true
-        layer?.backgroundColor = nil
+        hintPanel.isHidden = true
         phase = .live
         needsDisplay = true
     }
@@ -294,7 +303,7 @@ final class SelectionView: NSView {
     // MARK: - Dirty-rect tracking
 
     /// The region a redraw must cover for the CURRENT state: selection
-    /// chrome (glow band, capsule, close button), the hover preview,
+    /// chrome (tick frame, readout, close button), the hover preview,
     /// the magnifier and every annotation. Invalidating the union of
     /// the pre- and post-mutation regions keeps redraws local; the
     /// veil/cutout fill is state-driven and clips correctly, so a
@@ -302,18 +311,18 @@ final class SelectionView: NSView {
     private func affectedRect() -> CGRect {
         var rect = CGRect.null
         if let selection, selection.width > 0, selection.height > 0 {
-            // Glow halo (blur radius 12 → visual extent ~30pt).
-            rect = rect.union(selection.insetBy(dx: -34, dy: -34))
-            // Size capsule, whether it floats above or tucks inside.
-            rect = rect.union(CGRect(x: selection.minX - 4, y: selection.maxY - 40,
-                                     width: 340, height: 90))
-            rect = rect.union(closeButtonRect(selection).insetBy(dx: -12, dy: -12))
+            rect = rect.union(selection.insetBy(dx: -4, dy: -4))
+            rect = rect.union(dimensionBadge(for: selection).rect.insetBy(dx: -2, dy: -2))
+            if mode == .editing {
+                rect = rect.union(closeButtonRect(selection).insetBy(dx: -2, dy: -2))
+            }
+            if liveTextMode {
+                rect = rect.union(liveTextBadge(for: selection).rect.insetBy(dx: -2, dy: -2))
+            }
         }
         if let hoverCandidate, selection == nil {
-            rect = rect.union(hoverCandidate.rect.insetBy(dx: -34, dy: -34))
-            // App-name chip above the rect.
-            rect = rect.union(CGRect(x: hoverCandidate.rect.minX, y: hoverCandidate.rect.maxY,
-                                     width: 440, height: 44))
+            rect = rect.union(hoverCandidate.rect.insetBy(dx: -3, dy: -3))
+            rect = rect.union(windowBadge(for: hoverCandidate).rect.insetBy(dx: -2, dy: -2))
         }
         if magnifierActive, let cursor {
             rect = rect.union(magnifierDirtyRect(at: cursor))
@@ -529,7 +538,7 @@ final class SelectionView: NSView {
         liveTextHighlightedBlock = nil
         toolbar.setLiveTextConfirmation(false)
         if phase == .live {
-            hint.isHidden = true
+            hintPanel.isHidden = true
         }
         if wasActive {
             needsDisplay = true
@@ -552,7 +561,7 @@ final class SelectionView: NSView {
         toolbar.setTranslation(active: false)
         updateToolbarPlacement()
         if phase == .live {
-            hint.isHidden = true
+            hintPanel.isHidden = true
         }
         return wasActive
     }
@@ -576,7 +585,7 @@ final class SelectionView: NSView {
             onCancel?()
         } else {
             hint.stringValue = "已复制译文文本 · 点击画面按住可对比原图"
-            hint.isHidden = false
+            hintPanel.isHidden = false
         }
         return true
     }
@@ -654,7 +663,7 @@ final class SelectionView: NSView {
         toolbar.setTranslation(active: true)
         updateToolbarPlacement()
         hint.stringValue = cachedBlocks == nil ? "正在识别选区文字…" : "正在重新翻译…"
-        hint.isHidden = false
+        hintPanel.isHidden = false
 
         let overlay = inPlaceTranslationView ?? InPlaceTranslationOverlayView(frame: selection)
         overlay.frame = selection
@@ -694,7 +703,7 @@ final class SelectionView: NSView {
                 guard !blocks.isEmpty else {
                     _ = exitInPlaceTranslation()
                     hint.stringValue = "选区内未检测到可翻译的文字"
-                    hint.isHidden = false
+                    hintPanel.isHidden = false
                     return
                 }
                 inPlaceTranslationState = InPlaceTranslationState(
@@ -732,7 +741,7 @@ final class SelectionView: NSView {
                 toolbar.setTranslation(active: true, ready: true)
                 updateToolbarPlacement()
                 hint.stringValue = "已翻译 · 按住对比 · 右键切语言 · ⇧⏎ 复制译文文本"
-                hint.isHidden = false
+                hintPanel.isHidden = false
             } catch is CancellationError {
                 // Teardown or language switching already restored the state.
             } catch {
@@ -741,7 +750,7 @@ final class SelectionView: NSView {
                 else { return }
                 _ = exitInPlaceTranslation()
                 hint.stringValue = "翻译失败：\(error.localizedDescription)"
-                hint.isHidden = false
+                hintPanel.isHidden = false
                 NSLog("AuraShot in-place translation failed: \(error.localizedDescription)")
             }
         }
@@ -772,7 +781,7 @@ final class SelectionView: NSView {
         activeMosaicIndex = nil
         toolbar.setLiveTextConfirmation(true)
         hint.stringValue = "正在识别文字…"
-        hint.isHidden = false
+        hintPanel.isHidden = false
         needsDisplay = true
 
         let engine = VisionOcrEngine()
@@ -799,7 +808,7 @@ final class SelectionView: NSView {
                     self.liveTextTask = nil
                     self.liveTextLoading = false
                     self.hint.stringValue = "文字识别失败 · Esc 返回截图"
-                    self.hint.isHidden = false
+                    self.hintPanel.isHidden = false
                     NSLog("AuraShot canvas Live Text failed: \(error.localizedDescription)")
                 }
             }
@@ -820,9 +829,9 @@ final class SelectionView: NSView {
         liveTextHighlightedBlock = nil
         if blocks.isEmpty {
             hint.stringValue = "未识别到文字 · Esc 返回截图"
-            hint.isHidden = false
+            hintPanel.isHidden = false
         } else {
-            hint.isHidden = true
+            hintPanel.isHidden = true
             if let pixel = liveTextPixel(for: point),
                let hit = OcrTextMapper.blockIndex(at: pixel, in: blocks)
             {
@@ -976,10 +985,7 @@ final class SelectionView: NSView {
             }
         }
         NSGraphicsContext.restoreGraphicsState()
-        drawChip("Live Text · 划选文字 · Esc 返回", at: CGPoint(
-            x: selection.minX + 8,
-            y: selection.minY + 8,
-        ))
+        liveTextBadge(for: selection).draw()
     }
 
     private func drawLiveTextHighlight(index: Int, range: NSRange, state: LiveTextState) {
@@ -1002,9 +1008,9 @@ final class SelectionView: NSView {
                 width: max((endRatio - startRatio) * rect.width, 2),
                 height: lineHeight,
             )
-            Self.selectionBlue.withAlphaComponent(0.34).setFill()
+            ShotTheme.accent.withAlphaComponent(0.30).setFill()
             NSBezierPath(rect: highlight).fill()
-            Self.selectionBlue.withAlphaComponent(0.9).setStroke()
+            ShotTheme.accent.setStroke()
             let underline = NSBezierPath()
             underline.lineWidth = 1.5
             underline.move(to: CGPoint(x: highlight.minX, y: highlight.minY))
@@ -1014,44 +1020,41 @@ final class SelectionView: NSView {
     }
 
     private func updateToolbarPlacement() {
-        let visible = (phase == .live && mode == .editing && selection != nil)
-        if visible, toolbar.isHidden {
-            fadeIn(toolbar)
-        } else if !visible {
+        guard phase == .live, mode == .editing, let selection else {
             toolbar.isHidden = true
+            palette.isHidden = true
+            return
         }
-        let paletteVisible = visible && activeTool != nil
-        if paletteVisible, palette.isHidden {
-            fadeIn(palette)
-        } else if !paletteVisible {
+        let layout = CaptureChromeLayout(
+            bounds: bounds,
+            selection: selection,
+            toolbarSize: toolbar.fittingSize(maxWidth: bounds.width - 2 * CaptureChromeLayout.margin),
+            paletteSize: activeTool == nil ? nil : palette.intrinsicContentSize,
+        )
+        if toolbar.frame != layout.toolbar {
+            toolbar.frame = layout.toolbar
+            toolbar.needsLayout = true
+        }
+        if toolbar.isHidden {
+            fadeIn(toolbar)
+        }
+        if let frame = layout.palette {
+            palette.frame = frame
+            if palette.isHidden {
+                fadeIn(palette)
+            }
+        } else {
             palette.isHidden = true
         }
-        guard visible, let selection else { return }
-        let size = toolbar.intrinsicContentSize
-        var origin = CGPoint(x: selection.maxX - size.width, y: selection.minY - size.height - 8)
-        if origin.y < 4 { // no room below: float above the selection
-            origin.y = min(selection.maxY + 8, bounds.maxY - size.height - 4)
-        }
-        origin.x = min(max(origin.x, 4), bounds.maxX - size.width - 4)
-        toolbar.frame = CGRect(origin: origin, size: size)
-
-        // The palette hangs under the toolbar; if that would clip, it
-        // goes above it instead.
-        let paletteSize = palette.intrinsicContentSize
-        var paletteOrigin = CGPoint(
-            x: toolbar.frame.midX - paletteSize.width / 2,
-            y: toolbar.frame.minY - paletteSize.height - 6,
-        )
-        if paletteOrigin.y < 4 {
-            paletteOrigin.y = min(toolbar.frame.maxY + 6, bounds.maxY - paletteSize.height - 4)
-        }
-        paletteOrigin.x = min(max(paletteOrigin.x, 4), bounds.maxX - paletteSize.width - 4)
-        palette.frame = CGRect(origin: paletteOrigin, size: paletteSize)
     }
 
     private func fadeIn(_ view: NSView) {
-        view.alphaValue = 0
         view.isHidden = false
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            view.alphaValue = 1
+            return
+        }
+        view.alphaValue = 0
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.12
             view.animator().alphaValue = 1
@@ -1216,8 +1219,7 @@ final class SelectionView: NSView {
             if !palette.isHidden, palette.frame.contains(p) {
                 return
             }
-            // The white ✕ badge at the selection's top-right cancels the
-            // whole session.
+            // The close badge at the selection's top-right cancels the session.
             if mode == .editing, let sel = selection,
                closeButtonRect(sel).insetBy(dx: -6, dy: -6).contains(p)
             {
@@ -1879,12 +1881,12 @@ final class SelectionView: NSView {
     // MARK: - Drawing
 
     override func draw(_: NSRect) {
-        if let snapshotImage {
-            snapshotImage.draw(in: bounds)
-        } else {
-            NSColor.black.withAlphaComponent(0.25).setFill()
+        guard let snapshotImage else {
+            ShotTheme.Overlay.preparationVeil.setFill()
             bounds.fill()
+            return
         }
+        snapshotImage.draw(in: bounds)
 
         // Veil with a cutout for the current selection — or, while
         // hovering a window candidate in idle mode, for that window
@@ -1900,14 +1902,8 @@ final class SelectionView: NSView {
             veil.append(NSBezierPath(rect: cutout))
         }
         veil.windingRule = .evenOdd
-        NSColor.black.withAlphaComponent(0.55).setFill()
+        ShotTheme.Overlay.veil.setFill()
         veil.fill()
-
-        // The blue halo hugging the cutout edge. Drawn before
-        // annotations so it only ever lands on the veil.
-        if let cutout {
-            drawSelectionGlow(cutout)
-        }
 
         // Annotations on top of the revealed region.
         for annotation in annotations {
@@ -1961,16 +1957,14 @@ final class SelectionView: NSView {
 
     private func drawAnnotationSelection(_ annotation: Annotation) {
         let rect = annotation.selectionRect
-        Self.selectionBlue.setStroke()
         let outline = NSBezierPath(rect: rect)
-        outline.lineWidth = 1.2
         outline.setLineDash([4, 3], count: 2, phase: 0)
-        outline.stroke()
+        strokeChrome(outline, ink: ShotTheme.accent, width: 1.2)
         for (_, point) in handlePoints(rect) {
             let handle = CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8)
             NSColor.white.setFill()
             NSBezierPath(ovalIn: handle).fill()
-            Self.selectionBlue.setStroke()
+            ShotTheme.accent.setStroke()
             let border = NSBezierPath(ovalIn: handle)
             border.lineWidth = 1.5
             border.stroke()
@@ -1985,12 +1979,7 @@ final class SelectionView: NSView {
         // dashes readable on any content.
         let outline = NSBezierPath(rect: rect)
         outline.setLineDash([4, 3], count: 2, phase: 0)
-        NSColor.black.withAlphaComponent(0.55).setStroke()
-        outline.lineWidth = 2.8
-        outline.stroke()
-        NSColor.white.withAlphaComponent(0.95).setStroke()
-        outline.lineWidth = 1.4
-        outline.stroke()
+        strokeChrome(outline, ink: ShotTheme.Overlay.ink, width: 1.4)
 
         for (_, point) in handlePoints(rect) {
             let circle = NSBezierPath(ovalIn: CGRect(
@@ -1998,115 +1987,77 @@ final class SelectionView: NSView {
             ))
             NSColor.white.setFill()
             circle.fill()
-            NSColor.black.withAlphaComponent(0.4).setStroke()
+            ShotTheme.Overlay.underlay.setStroke()
             circle.lineWidth = 1
             circle.stroke()
         }
     }
 
     private func drawHoverPreview(_ candidate: (rect: CGRect, name: String, depth: Int)) {
-        // Same blue hairline as the selection frame; the cutout + halo
-        // are already handled in draw(_:).
-        let edge = NSBezierPath(rect: candidate.rect)
-        edge.lineWidth = 1.5
-        Self.selectionBlue.setStroke()
-        edge.stroke()
-        drawChip("\(candidate.name) · L\(candidate.depth) · 滚轮/[ ]", at: CGPoint(
-            x: candidate.rect.minX,
-            y: min(candidate.rect.maxY + 6, bounds.maxY - 24),
-        ))
+        drawViewfinder(candidate.rect, selected: false)
+        windowBadge(for: candidate).draw()
     }
 
-    /// The blue halo hugging the cutout's outer edge.
-    ///
-    /// Trick: clip EVERYTHING except the veil band around the rect,
-    /// then fill the rect with the frame blue under an NSShadow. The
-    /// fill itself is clipped away; only the glow that falls onto the
-    /// veil survives — the cut-out region never picks up a tint.
-    private func drawSelectionGlow(_ rect: CGRect) {
-        NSGraphicsContext.saveGraphicsState()
-        let clip = NSBezierPath(rect: bounds)
-        clip.append(NSBezierPath(rect: rect))
-        clip.windingRule = .evenOdd
-        clip.addClip()
-
-        let glow = NSShadow()
-        glow.shadowColor = Self.selectionBlue.withAlphaComponent(0.85)
-        glow.shadowBlurRadius = 12
-        glow.shadowOffset = .zero
-        glow.set()
-
-        Self.selectionBlue.setFill()
-        NSBezierPath(rect: rect).fill()
-        NSGraphicsContext.restoreGraphicsState()
-    }
-
-    private func drawSelectionChrome(_ sel: CGRect) {
-        // Frame: a crisp full-perimeter blue hairline (the soft
-        // halo behind it comes from drawSelectionGlow), plus four
-        // thick, round-capped L marks at the corners as the resize
-        // affordance. The mid-edge handles stay as invisible hit
-        // zones only.
-        let edge = NSBezierPath(rect: sel)
-        edge.lineWidth = 1.5
-        Self.selectionBlue.setStroke()
-        edge.stroke()
-
-        let arm: CGFloat = 28
-        let corners: [(origin: CGPoint, dx: CGFloat, dy: CGFloat)] = [
-            (CGPoint(x: sel.minX, y: sel.maxY), 1, -1), // top-left
-            (CGPoint(x: sel.maxX, y: sel.maxY), -1, -1), // top-right
-            (CGPoint(x: sel.minX, y: sel.minY), 1, 1), // bottom-left
-            (CGPoint(x: sel.maxX, y: sel.minY), -1, 1), // bottom-right
-        ]
-        for (corner, dx, dy) in corners {
-            let mark = NSBezierPath()
-            mark.lineWidth = 3.5
-            mark.lineCapStyle = .round
-            mark.lineJoinStyle = .round
-            mark.move(to: CGPoint(x: corner.x + dx * arm, y: corner.y))
-            mark.line(to: corner)
-            mark.line(to: CGPoint(x: corner.x, y: corner.y + dy * arm))
-            mark.stroke()
+    private func drawSelectionChrome(_ selection: CGRect) {
+        drawViewfinder(selection, selected: true)
+        dimensionBadge(for: selection).draw()
+        if mode == .editing {
+            drawCloseButton(selection)
         }
-
-        drawSizeCapsule(sel)
-        drawCloseButton(sel)
     }
 
-    /// Blue capsule above the selection's top-left corner with the
-    /// live dimensions in points AND pixels — the pixel figure is the
-    /// one that matters for design specs and bug reports.
-    private func drawSizeCapsule(_ sel: CGRect) {
+    private func drawViewfinder(_ rect: CGRect, selected: Bool) {
+        strokeChrome(NSBezierPath(rect: rect), ink: ShotTheme.Overlay.frame, width: 1)
+        let ticks = NSBezierPath()
+        if min(rect.width, rect.height) >= 28 {
+            for (_, point) in handlePoints(rect) {
+                if point.x == rect.midX {
+                    ticks.move(to: point)
+                    ticks.line(to: CGPoint(x: point.x, y: point.y + (point.y == rect.minY ? 5 : -5)))
+                } else if point.y == rect.midY {
+                    ticks.move(to: point)
+                    ticks.line(to: CGPoint(x: point.x + (point.x == rect.minX ? 5 : -5), y: point.y))
+                }
+            }
+        }
+        strokeChrome(ticks, ink: ShotTheme.Overlay.ink, width: 1)
+        guard selected else { return }
+        let corners = NSBezierPath()
+        let arm = min(12, rect.width / 4, rect.height / 4)
+        for x in [rect.minX, rect.maxX] {
+            for y in [rect.minY, rect.maxY] {
+                let point = CGPoint(x: x, y: y)
+                corners.move(to: CGPoint(x: x + (x == rect.minX ? arm : -arm), y: y))
+                corners.line(to: point)
+                corners.line(to: CGPoint(x: x, y: y + (y == rect.minY ? arm : -arm)))
+            }
+        }
+        strokeChrome(corners, ink: ShotTheme.accent, width: 2)
+    }
+
+    /// A crisp dark under-stroke, not a glow: handles and ticks remain
+    /// visible over both near-white and near-black captured pixels.
+    private func strokeChrome(_ path: NSBezierPath, ink: NSColor, width: CGFloat) {
+        ShotTheme.Overlay.underlay.setStroke()
+        path.lineWidth = width + 2
+        path.stroke()
+        ink.setStroke()
+        path.lineWidth = width
+        path.stroke()
+    }
+
+    private func dimensionBadge(for selection: CGRect) -> Readout {
         let scale = display?.scale ?? 1
-        let text = "\(Int(sel.width)) × \(Int(sel.height)) pt"
-            + " · \(Int((sel.width * scale).rounded())) × \(Int((sel.height * scale).rounded())) px"
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
-            .foregroundColor: NSColor.white,
-        ]
-        let textSize = text.size(withAttributes: attrs)
-        let size = CGSize(width: textSize.width + 20, height: textSize.height + 10)
-        var origin = CGPoint(x: sel.minX, y: sel.maxY + 8)
-        if origin.y + size.height > bounds.maxY - 4 {
-            // No room above: tuck it inside the selection's top-left.
-            origin.y = max(sel.maxY - size.height - 8, sel.minY + 4)
-        }
-        origin.x = min(max(origin.x, 4), bounds.maxX - size.width - 4)
-        let rect = CGRect(origin: origin, size: size)
-        let capsule = NSBezierPath(
-            roundedRect: rect, xRadius: size.height / 2, yRadius: size.height / 2,
-        )
-        Self.selectionBlue.setFill()
-        capsule.fill()
-        text.draw(
-            at: CGPoint(x: rect.minX + 10, y: rect.minY + 5),
-            withAttributes: attrs,
-        )
+        let pixels = "\(Int((selection.width * scale).rounded())) × \(Int((selection.height * scale).rounded())) px"
+        let points = "\(Int(selection.width)) × \(Int(selection.height)) pt"
+        return readout("\(pixels)  /  \(points)", above: selection, accent: true)
     }
 
-    /// White ✕ badge floating off the selection's top-right corner;
-    /// clicking it cancels the session.
+    private func windowBadge(for candidate: (rect: CGRect, name: String, depth: Int)) -> Readout {
+        readout("\(candidate.name) · L\(candidate.depth) · 滚轮 / [ ]", above: candidate.rect)
+    }
+
+    /// A close badge outside the capture area when there is room.
     private static let closeButtonDiameter: CGFloat = 24
 
     private func closeButtonRect(_ sel: CGRect) -> CGRect {
@@ -2119,17 +2070,8 @@ final class SelectionView: NSView {
 
     private func drawCloseButton(_ sel: CGRect) {
         let rect = closeButtonRect(sel)
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
-        shadow.shadowBlurRadius = 6
-        shadow.shadowOffset = NSSize(width: 0, height: -1)
-        shadow.set()
-        NSColor.white.setFill()
-        NSBezierPath(ovalIn: rect).fill()
-        NSGraphicsContext.restoreGraphicsState()
-
-        let inset = rect.insetBy(dx: 7.5, dy: 7.5)
+        Self.drawReadoutSurface(in: rect, radius: ShotTheme.controlRadius)
+        let inset = rect.insetBy(dx: 8.5, dy: 8.5)
         let cross = NSBezierPath()
         cross.lineWidth = 2
         cross.lineCapStyle = .round
@@ -2137,7 +2079,7 @@ final class SelectionView: NSView {
         cross.line(to: CGPoint(x: inset.maxX, y: inset.maxY))
         cross.move(to: CGPoint(x: inset.minX, y: inset.maxY))
         cross.line(to: CGPoint(x: inset.maxX, y: inset.minY))
-        NSColor(white: 0.25, alpha: 1).setStroke()
+        ShotTheme.Overlay.ink.setStroke()
         cross.stroke()
     }
 
@@ -2160,9 +2102,8 @@ final class SelectionView: NSView {
     /// it when there is no room).
     private func magnifierDirtyRect(at p: CGPoint) -> CGRect {
         let dest = magnifierDest(at: p)
-        return dest.insetBy(dx: -4, dy: -4)
-            .union(CGRect(x: dest.minX - 4, y: dest.minY - 32,
-                          width: dest.width + 8, height: dest.height + 72))
+        return CGRect(x: dest.minX - 60, y: dest.minY - 32,
+                      width: dest.width + 120, height: dest.height + 72)
     }
 
     /// Loupe: zoomed pixels around the cursor with a pixel grid,
@@ -2181,13 +2122,13 @@ final class SelectionView: NSView {
         let dest = magnifierDest(at: p)
 
         NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: dest).addClip()
+        NSBezierPath(roundedRect: dest, xRadius: ShotTheme.tagRadius, yRadius: ShotTheme.tagRadius).addClip()
         NSGraphicsContext.current?.imageInterpolation = .none
         NSImage(cgImage: tile, size: dest.size).draw(
             in: dest, from: .zero, operation: .sourceOver, fraction: 1,
         )
         // Pixel grid.
-        NSColor.white.withAlphaComponent(0.12).setStroke()
+        ShotTheme.Overlay.hairline.setStroke()
         let grid = NSBezierPath()
         grid.lineWidth = 0.5
         var gx = dest.minX + zoom
@@ -2206,16 +2147,11 @@ final class SelectionView: NSView {
         // Center-pixel outline.
         let centerCell = CGRect(x: dest.midX - zoom / 2, y: dest.midY - zoom / 2,
                                 width: zoom, height: zoom)
-        NSColor.white.withAlphaComponent(0.9).setStroke()
-        let cell = NSBezierPath(rect: centerCell)
-        cell.lineWidth = 1
-        cell.stroke()
+        strokeChrome(NSBezierPath(rect: centerCell), ink: ShotTheme.accent, width: 1)
         NSGraphicsContext.restoreGraphicsState()
 
-        let border = NSBezierPath(rect: dest)
-        border.lineWidth = 1
-        NSColor.white.withAlphaComponent(0.9).setStroke()
-        border.stroke()
+        let border = NSBezierPath(roundedRect: dest, xRadius: ShotTheme.tagRadius, yRadius: ShotTheme.tagRadius)
+        strokeChrome(border, ink: ShotTheme.Overlay.frame, width: 1)
 
         // Readout: global position (CG space, top-left origin — the
         // convention every other screenshot tool reports) + the center
@@ -2238,29 +2174,60 @@ final class SelectionView: NSView {
         )
         let globalCG = CoordinateSpace.pointToCG(globalNS)
         let readout = "X:\(Int(globalCG.x)) Y:\(Int(globalCG.y))\(colorText)"
-        drawChip(readout, at: CGPoint(
+        self.readout(readout, at: CGPoint(
             x: dest.minX,
-            y: dest.minY > 30 ? dest.minY - 24 : dest.maxY + 6,
-        ))
+            y: dest.minY > 32 ? dest.minY - 28 : dest.maxY + 6,
+        )).draw()
     }
 
-    private func drawChip(_ text: String, at origin: CGPoint) {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: NSColor.white,
-        ]
-        let textSize = text.size(withAttributes: attrs)
+    private struct Readout {
+        let rect: CGRect
+        let text: NSAttributedString
+
+        @MainActor func draw() {
+            SelectionView.drawReadoutSurface(in: rect, radius: ShotTheme.tagRadius)
+            text.draw(in: rect.insetBy(dx: 8, dy: 4))
+        }
+    }
+
+    private func readout(_ text: String, at origin: CGPoint, accent: Bool = false) -> Readout {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let contents = NSAttributedString(string: text, attributes: [
+            .font: ShotTheme.mono,
+            .foregroundColor: accent ? ShotTheme.accent : ShotTheme.Overlay.ink,
+            .paragraphStyle: style,
+        ])
+        let size = CGSize(
+            width: min(ceil(contents.size().width) + 16, max(16, bounds.width - 12)),
+            height: ceil(contents.size().height) + 8,
+        )
         let rect = CGRect(
-            origin: origin,
-            size: CGSize(width: textSize.width + 12, height: textSize.height + 7),
+            x: min(max(origin.x, bounds.minX + 6), max(bounds.minX + 6, bounds.maxX - size.width - 6)),
+            y: min(max(origin.y, bounds.minY + 6), max(bounds.minY + 6, bounds.maxY - size.height - 6)),
+            width: size.width, height: size.height,
         )
-        let chip = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
-        NSColor.black.withAlphaComponent(0.72).setFill()
-        chip.fill()
-        text.draw(
-            at: CGPoint(x: rect.minX + 6, y: rect.minY + 3.5),
-            withAttributes: attrs,
-        )
+        return Readout(rect: rect, text: contents)
+    }
+
+    private func readout(_ text: String, above selection: CGRect, accent: Bool = false) -> Readout {
+        let badge = readout(text, at: CGPoint(x: selection.minX, y: selection.maxY + 7), accent: accent)
+        guard badge.rect.minY < selection.maxY else { return badge }
+        return readout(text, at: CGPoint(x: selection.minX + 8, y: selection.maxY - badge.rect.height - 8),
+                       accent: accent)
+    }
+
+    private func liveTextBadge(for selection: CGRect) -> Readout {
+        readout("Live Text · 划选文字 · Esc 返回", at: CGPoint(x: selection.minX + 8, y: selection.minY + 8))
+    }
+
+    private static func drawReadoutSurface(in rect: CGRect, radius: CGFloat) {
+        let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+        ShotTheme.Overlay.surface.setFill()
+        path.fill()
+        ShotTheme.Overlay.hairline.setStroke()
+        path.lineWidth = 1
+        path.stroke()
     }
 
     override func resetCursorRects() {
@@ -2269,6 +2236,75 @@ final class SelectionView: NSView {
 
     override var acceptsFirstResponder: Bool {
         true
+    }
+}
+
+/// Positions the floating controls, preserving room for the readout above
+/// the selection and using the inside edge only when neither side fits.
+struct CaptureChromeLayout {
+    static let margin: CGFloat = 8
+    private static let gap: CGFloat = 8
+    private static let headerClearance: CGFloat = 38
+
+    let toolbar: CGRect
+    let palette: CGRect?
+
+    init(bounds: CGRect, selection: CGRect, toolbarSize: CGSize, paletteSize: CGSize?) {
+        let safe = bounds.insetBy(dx: Self.margin, dy: Self.margin)
+        let gap = Self.gap
+        let lowerAnchor = selection.minY - gap
+        let upperAnchor = selection.maxY + Self.headerClearance
+        let roomBelow = lowerAnchor - safe.minY
+        let roomAbove = safe.maxY - upperAnchor
+        let stackHeight = toolbarSize.height + (paletteSize.map { gap + $0.height } ?? 0)
+        let below: Bool = if roomBelow >= stackHeight {
+            true
+        } else if roomAbove >= stackHeight {
+            false
+        } else if roomBelow >= toolbarSize.height {
+            true
+        } else if roomAbove >= toolbarSize.height {
+            false
+        } else {
+            roomBelow >= roomAbove
+        }
+
+        func x(_ proposed: CGFloat, width: CGFloat) -> CGFloat {
+            max(safe.minX, min(proposed, safe.maxX - width))
+        }
+        func y(_ proposed: CGFloat, height: CGFloat) -> CGFloat {
+            max(safe.minY, min(proposed, safe.maxY - height))
+        }
+        let toolbarX = x(selection.maxX - toolbarSize.width, width: toolbarSize.width)
+        var toolbarY = y(below ? lowerAnchor - toolbarSize.height : upperAnchor, height: toolbarSize.height)
+        var paletteFrame: CGRect?
+        if let size = paletteSize {
+            let paletteX = x(toolbarX + (toolbarSize.width - size.width) / 2, width: size.width)
+            let spaceBelow = toolbarY - safe.minY
+            let spaceAbove = safe.maxY - toolbarY - toolbarSize.height
+            let needed = size.height + gap
+            let paletteY: CGFloat
+            if spaceBelow >= needed, below || spaceAbove < needed {
+                paletteY = toolbarY - needed
+            } else if spaceAbove >= needed {
+                paletteY = toolbarY + toolbarSize.height + gap
+            } else {
+                // The toolbar is between two short gaps. Move it just
+                // enough to dock the palette without overlapping it.
+                let moveUp = needed - spaceBelow
+                let moveDown = needed - spaceAbove
+                if moveUp < moveDown {
+                    toolbarY = safe.minY + needed
+                    paletteY = safe.minY
+                } else {
+                    toolbarY = safe.maxY - stackHeight
+                    paletteY = safe.maxY - size.height
+                }
+            }
+            paletteFrame = CGRect(origin: CGPoint(x: paletteX, y: paletteY), size: size)
+        }
+        toolbar = CGRect(origin: CGPoint(x: toolbarX, y: toolbarY), size: toolbarSize)
+        palette = paletteFrame
     }
 }
 

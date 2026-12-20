@@ -2,6 +2,63 @@ import AppKit
 @testable import AuraShot
 import XCTest
 
+final class CaptureChromeLayoutTests: XCTestCase {
+    func testToolbarAndPalettePreferSpaceOutsideSelection() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let toolbar = CGSize(width: 654, height: 44)
+        let palette = CGSize(width: 325, height: 88)
+        let center = CGRect(x: 340, y: 270, width: 480, height: 240)
+        let below = CaptureChromeLayout(bounds: bounds, selection: center, toolbarSize: toolbar, paletteSize: palette)
+        let lowerPalette = try XCTUnwrap(below.palette)
+        XCTAssertLessThan(below.toolbar.maxY, center.minY)
+        XCTAssertLessThan(lowerPalette.maxY, below.toolbar.minY)
+
+        let bottom = center.offsetBy(dx: 310, dy: -265)
+        let above = CaptureChromeLayout(bounds: bounds, selection: bottom, toolbarSize: toolbar, paletteSize: palette)
+        let upperPalette = try XCTUnwrap(above.palette)
+        XCTAssertGreaterThan(above.toolbar.minY, bottom.maxY)
+        XCTAssertGreaterThan(upperPalette.minY, above.toolbar.maxY)
+        XCTAssertTrue(bounds.contains(above.toolbar))
+        XCTAssertTrue(bounds.contains(upperPalette))
+    }
+
+    func testFullScreenSelectionStillLeavesBothPanelsReachable() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 640, height: 440)
+        let layout = CaptureChromeLayout(
+            bounds: bounds, selection: bounds,
+            toolbarSize: CGSize(width: 490, height: 80), paletteSize: CGSize(width: 325, height: 88),
+        )
+        let palette = try XCTUnwrap(layout.palette)
+        XCTAssertTrue(bounds.contains(layout.toolbar))
+        XCTAssertTrue(bounds.contains(palette))
+        XCTAssertFalse(layout.toolbar.intersects(palette))
+    }
+
+    @MainActor
+    func testNarrowToolbarKeepsAllControlsVisibleAndDistinct() {
+        let toolbar = ToolStripView(frame: .zero)
+        for width: CGFloat in [340, 600] {
+            toolbar.setTranslation(active: true, ready: true)
+            let size = toolbar.fittingSize(maxWidth: width)
+            XCTAssertLessThanOrEqual(size.width, width)
+            XCTAssertGreaterThan(size.height, toolbar.intrinsicContentSize.height)
+            toolbar.frame = CGRect(origin: .zero, size: size)
+            toolbar.needsLayout = true
+            toolbar.layoutSubtreeIfNeeded()
+            let buttons = toolbar.subviews.compactMap { $0 as? NSButton }
+            XCTAssertEqual(buttons.count, 18)
+            for (index, button) in buttons.enumerated() {
+                XCTAssertFalse(button.frame.isEmpty)
+                XCTAssertTrue(toolbar.bounds.contains(button.frame))
+                XCTAssertNotNil(button.image, button.toolTip ?? "")
+                for earlier in buttons.prefix(index) {
+                    XCTAssertFalse(button.frame.intersects(earlier.frame))
+                }
+            }
+        }
+    }
+}
+
 final class AnnotationDocumentTests: XCTestCase {
     private func rectangle(_ x: CGFloat = 0) -> Annotation {
         Annotation(tool: .rectangle, start: CGPoint(x: x, y: 0), end: CGPoint(x: x + 20, y: 20))

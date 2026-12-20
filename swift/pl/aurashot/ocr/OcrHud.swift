@@ -14,12 +14,17 @@ enum OcrHud {
 
     static func show(_ text: String, spinner: Bool) {
         dismiss()
-        let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let font = ShotTheme.action
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        let maxWidth = min(560, (screen?.visibleFrame.width ?? 584) - 24)
+        let inset: CGFloat = 16
+        let extra = 2 * inset + (spinner ? 26 : 0)
         let measuredWidth = (text as NSString).size(withAttributes: [.font: font]).width
-        let panelWidth = min(max(240, measuredWidth + 72), 560)
-        let wraps = measuredWidth > panelWidth - 72
+        let panelWidth = min(max(200, ceil(measuredWidth) + extra), maxWidth)
+        let wraps = measuredWidth > panelWidth - extra
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: wraps ? 82 : 64),
+            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: wraps ? 62 : 44),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false,
@@ -27,23 +32,23 @@ enum OcrHud {
         panel.level = .floating
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.isReleasedWhenClosed = false
 
         let background = NSView()
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 14
-        background.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.75).cgColor
+        ShotTheme.configureOverlay(background)
 
         let label = NSTextField(labelWithString: text)
-        label.textColor = .white
+        label.textColor = ShotTheme.Overlay.ink
         label.font = font
-        label.alignment = .center
+        label.alignment = spinner ? .left : .center
         // Errors are more useful in full than as an ellipsis. Wrap long
         // diagnostics to two lines instead of truncating their recovery hint.
-        label.lineBreakMode = .byCharWrapping
+        label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 2
-        label.preferredMaxLayoutWidth = panelWidth - (spinner ? 82 : 44)
+        label.preferredMaxLayoutWidth = panelWidth - extra
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.toolTip = text
 
         let stack = NSStackView()
         stack.orientation = .horizontal
@@ -63,13 +68,11 @@ enum OcrHud {
         NSLayoutConstraint.activate([
             stack.centerXAnchor.constraint(equalTo: background.centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: background.centerYAnchor),
-            stack.widthAnchor.constraint(equalToConstant: panelWidth - 28),
+            stack.widthAnchor.constraint(equalToConstant: panelWidth - 2 * inset),
         ])
         panel.contentView = background
 
         // Show on the screen the user is actually looking at.
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
         if let screen {
             panel.setFrameOrigin(CGPoint(
                 x: screen.frame.midX - panel.frame.width / 2,
@@ -78,11 +81,15 @@ enum OcrHud {
         } else {
             panel.center()
         }
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.12
-            panel.animator().alphaValue = 1
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.orderFrontRegardless()
+        } else {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                panel.animator().alphaValue = 1
+            }
         }
         self.panel = panel
     }

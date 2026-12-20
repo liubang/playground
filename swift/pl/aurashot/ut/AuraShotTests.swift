@@ -125,6 +125,267 @@ final class KeyComboTests: XCTestCase {
     }
 }
 
+final class ShotThemeTests: XCTestCase {
+    func testDarkHardPaletteDoesNotFollowTheDrawingAppearance() async throws {
+        try await MainActor.run {
+            let palette: [(NSColor, UInt32)] = [
+                (ShotTheme.Window.canvas, 0x1E2326),
+                (ShotTheme.Window.surface, 0x272E33),
+                (ShotTheme.Window.ink, 0xD3C6AA),
+                (ShotTheme.accent, 0x7FBBB3),
+            ]
+            for name in [NSAppearance.Name.aqua, .darkAqua] {
+                let appearance = try XCTUnwrap(NSAppearance(named: name))
+                appearance.performAsCurrentDrawingAppearance {
+                    for (color, rgb) in palette {
+                        let expected = NSColor(
+                            srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255,
+                            green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                            blue: CGFloat(rgb & 0xFF) / 255,
+                            alpha: 1,
+                        )
+                        XCTAssertEqual(color.usingColorSpace(.sRGB), expected, name.rawValue)
+                    }
+                }
+            }
+        }
+    }
+
+    func testNativeChromeUsesDarkAppearanceEvenUnderAqua() async throws {
+        try await MainActor.run {
+            // Offscreen only: no status item or AuraShot app launch.
+            _ = NSApplication.shared
+            let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = try XCTUnwrap(NSAppearance(named: .aqua))
+            let parent = NSView()
+            window.contentView = parent
+            let toolStrip = ToolStripView(frame: .zero)
+            parent.addSubview(toolStrip)
+            let modes: [NSAppearance.Name] = [.aqua, .darkAqua]
+            XCTAssertEqual(parent.effectiveAppearance.bestMatch(from: modes), .aqua)
+            XCTAssertEqual(toolStrip.effectiveAppearance.bestMatch(from: modes), .darkAqua)
+
+            ShotTheme.configureWindow(window)
+            XCTAssertEqual(parent.effectiveAppearance.bestMatch(from: modes), .darkAqua)
+            XCTAssertEqual(window.backgroundColor, ShotTheme.Window.canvas)
+        }
+    }
+
+    func testTextAndControlsMeetContrastTargets() throws {
+        typealias Window = ShotTheme.Window
+        typealias Preferences = ShotTheme.Preferences
+        let textPairs = [
+            (Window.ink, Window.canvas), (Window.ink, Window.surface),
+            (Window.secondary, Window.surface), (Window.secondary, Window.hover),
+            (Preferences.ink, Preferences.selection), (Preferences.ink, Preferences.key),
+            (Window.success, Window.surface), (Window.warning, Window.surface), (Window.error, Window.surface),
+            (ShotTheme.accent, Window.canvas),
+            (ShotTheme.onAccent, ShotTheme.accent), (ShotTheme.onAccent, ShotTheme.accentHover),
+            (ShotTheme.onAccent, ShotTheme.accentPressed),
+        ]
+        for (ink, fill) in textPairs {
+            XCTAssertGreaterThanOrEqual(try Self.contrast(ink, fill), 4.5, "\(ink) on \(fill)")
+        }
+        let controlPairs = [
+            (Preferences.controlEdge, Preferences.surface), (Preferences.controlEdge, Preferences.hover),
+            (ShotTheme.accent, Window.selection),
+        ]
+        for (edge, fill) in controlPairs {
+            XCTAssertGreaterThanOrEqual(try Self.contrast(edge, fill), 3, "\(edge) on \(fill)")
+        }
+    }
+
+    private static func contrast(_ foreground: NSColor, _ background: NSColor) throws -> CGFloat {
+        func luminance(_ color: NSColor) throws -> CGFloat {
+            let rgb = try XCTUnwrap(color.usingColorSpace(.sRGB))
+            func linear(_ component: CGFloat) -> CGFloat {
+                component <= 0.04045 ? component / 12.92 : pow((component + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
+        }
+        let a = try luminance(foreground)
+        let b = try luminance(background)
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    }
+}
+
+final class SettingsFormLayoutTests: XCTestCase {
+    func testAllPagesFitTheMinimumWidthAndDenseFormsCanScroll() async throws {
+        try await MainActor.run {
+            // Lay out real settings views offscreen; don't launch the menu-bar app.
+            let controller = SettingsWindowController()
+            let content = controller.buildContent()
+            content.frame = NSRect(origin: .zero, size: SettingsWindowController.minimumContentSize)
+
+            let pages: [(title: String, switches: Int, recorders: Int, scrolls: Bool)] = [
+                ("通用", 1, 0, false), ("截图", 1, 3, true), ("存储", 1, 0, true),
+                ("文字识别", 0, 0, true), ("翻译", 0, 0, true),
+            ]
+            for (title, switchCount, recorderCount, scrolls) in pages {
+                let selector = try XCTUnwrap(Self.descendants(of: content, matching: NSButton.self)
+                    .first { $0.title == title })
+                selector.performClick(nil)
+                content.layoutSubtreeIfNeeded()
+
+                let viewport = try XCTUnwrap(Self.descendants(of: content, matching: NSScrollView.self).first)
+                let document = try XCTUnwrap(viewport.documentView)
+                XCTAssertGreaterThan(viewport.contentSize.width, 0, title)
+                XCTAssertEqual(document.frame.width, viewport.contentSize.width, accuracy: 1, title)
+                XCTAssertEqual(document.frame.height > viewport.contentSize.height, scrolls, title)
+                if scrolls {
+                    let bottom = document.frame.height - viewport.contentSize.height
+                    viewport.contentView.scroll(to: NSPoint(x: 0, y: bottom))
+                    viewport.reflectScrolledClipView(viewport.contentView)
+                    content.layoutSubtreeIfNeeded()
+                    XCTAssertEqual(viewport.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1, title)
+                }
+                XCTAssertEqual(Self.descendants(of: document, matching: NSSwitch.self).count, switchCount, title)
+                XCTAssertEqual(Self.descendants(of: document, matching: HotkeyRecorderView.self).count, recorderCount, title)
+                if title == "翻译" {
+                    let key = try XCTUnwrap(Self.descendants(of: document, matching: NSSecureTextField.self).first)
+                    XCTAssertGreaterThan(key.frame.width, 100)
+                    XCTAssertTrue(key.stringValue.isEmpty)
+                }
+            }
+        }
+    }
+
+    func testLocalReadoutsFillTheSpaceBeforeTheirActions() async throws {
+        try await MainActor.run {
+            let controller = SettingsWindowController()
+            let content = controller.buildContent()
+            let minimum = SettingsWindowController.minimumContentSize
+            content.frame = NSRect(origin: .zero, size: minimum)
+
+            let pages: [(title: String, rows: [(title: String, actions: [String], text: String)])] = [
+                ("文字识别", [
+                    ("引擎程序", ["选择 OCR 引擎程序"], "自动选择 mllm_server"),
+                    ("模型目录", ["选择 OCR 模型目录"], "~/Library/Application Support/AuraShot/models/paddleocr-vl-1.8"),
+                    ("服务状态", ["重启本地 OCR 服务"], "运行中 · 本应用 · 端口 18080"),
+                ]),
+                ("翻译", [
+                    ("GGUF 模型", ["选择翻译模型文件", "自动选择翻译模型"], "自动：Hy-MT3-1.8B-Q8_0.gguf"),
+                ]),
+            ]
+            for page in pages {
+                let selector = try XCTUnwrap(Self.descendants(of: content, matching: NSButton.self)
+                    .first { $0.title == page.title })
+                selector.performClick(nil)
+                let viewport = try XCTUnwrap(Self.descendants(of: content, matching: NSScrollView.self).first)
+                let document = try XCTUnwrap(viewport.documentView)
+                let fields = Self.descendants(of: document, matching: NSTextField.self)
+                let buttons = Self.descendants(of: document, matching: NSButton.self)
+                let readouts = try page.rows.map { row in
+                    let title = try XCTUnwrap(fields.first { $0.stringValue == row.title })
+                    let copy = try XCTUnwrap(title.superview)
+                    let value = try XCTUnwrap(Self.descendants(of: copy, matching: NSTextField.self).first { $0 !== title })
+                    let actions = try row.actions.map { label in
+                        try XCTUnwrap(buttons.first { $0.accessibilityLabel() == label })
+                    }
+                    value.stringValue = row.text
+                    return (row.title, value, actions)
+                }
+
+                for width in [minimum.width, 800] {
+                    content.setFrameSize(NSSize(width: width, height: minimum.height))
+                    content.layoutSubtreeIfNeeded()
+                    for (title, value, actions) in readouts {
+                        let action = try XCTUnwrap(actions.first)
+                        let valueRect = try Self.alignmentRect(of: value, in: document)
+                        let actionRect = try Self.alignmentRect(of: action, in: document)
+                        let message = "\(page.title) · \(title) at \(width) pt"
+                        XCTAssertEqual(actionRect.minX - valueRect.maxX, ShotTheme.Preferences.rowInset, accuracy: 1, message)
+                        for button in actions {
+                            XCTAssertGreaterThanOrEqual(button.bounds.width + 1, button.intrinsicContentSize.width, message)
+                        }
+                        // The default OCR directory may need middle truncation at the minimum width.
+                        if title != "模型目录" || width > minimum.width {
+                            XCTAssertGreaterThanOrEqual(value.bounds.width + 1, value.intrinsicContentSize.width, message)
+                        }
+                    }
+                }
+
+                // Very long paths and diagnostics should truncate rather than steal space from actions.
+                content.setFrameSize(minimum)
+                for (_, value, _) in readouts {
+                    value.stringValue += String(repeating: "/long-component", count: 12)
+                }
+                content.layoutSubtreeIfNeeded()
+                for (title, value, actions) in readouts {
+                    let message = "\(page.title) · \(title) with a long value"
+                    let valueRect = try Self.alignmentRect(of: value, in: document)
+                    let firstAction = try XCTUnwrap(actions.first)
+                    let actionRect = try Self.alignmentRect(of: firstAction, in: document)
+                    XCTAssertGreaterThan(valueRect.width, 200, message)
+                    XCTAssertLessThan(value.bounds.width, value.intrinsicContentSize.width, message)
+                    XCTAssertEqual(actionRect.minX - valueRect.maxX, ShotTheme.Preferences.rowInset, accuracy: 1, message)
+                    for button in actions {
+                        XCTAssertGreaterThanOrEqual(button.bounds.width + 1, button.intrinsicContentSize.width, message)
+                    }
+                }
+            }
+        }
+    }
+
+    func testBlankCloudFieldKeepsTheCurrentConfiguration() async throws {
+        try await MainActor.run {
+            let defaults = UserDefaults.standard
+            let keys = ["translation.openAIBaseURL", "translation.openAIModel"]
+            let previous = keys.map { ($0, defaults.object(forKey: $0)) }
+            defer {
+                for (key, value) in previous {
+                    defaults.set(value, forKey: key)
+                }
+            }
+            let settings = Settings.shared
+            let existingURL = "https://translation.example.com/v1"
+            settings.openAIBaseURL = existingURL
+            settings.openAIModel = "configured-model"
+
+            let controller = SettingsWindowController()
+            let content = controller.buildContent()
+            let translation = try XCTUnwrap(Self.descendants(of: content, matching: NSButton.self)
+                .first { $0.title == "翻译" })
+            translation.performClick(nil)
+            let fields = Self.descendants(of: content, matching: NSTextField.self)
+            let address = try XCTUnwrap(fields.first { $0.isEditable && $0.accessibilityLabel() == "API 地址" })
+            let model = try XCTUnwrap(fields.first { $0.isEditable && $0.accessibilityLabel() == "模型名称" })
+
+            address.stringValue = "   "
+            address.sendAction(address.action, to: address.target)
+            XCTAssertEqual(address.stringValue, existingURL)
+            XCTAssertTrue(address.toolTip?.hasPrefix(existingURL) == true)
+            XCTAssertEqual(address.lineBreakMode, .byTruncatingMiddle)
+            XCTAssertEqual(settings.openAIBaseURL, existingURL)
+            XCTAssertEqual(settings.openAIModel, "configured-model")
+
+            let replacementURL = "https://translation.example.com/very/long/api/prefix/for/testing/v1/chat/completions"
+            address.stringValue = " \(replacementURL) "
+            address.sendAction(address.action, to: address.target)
+            XCTAssertEqual(address.stringValue, replacementURL)
+            XCTAssertTrue(address.toolTip?.hasPrefix(replacementURL) == true)
+            XCTAssertEqual(settings.openAIBaseURL, replacementURL)
+
+            model.stringValue = " replacement-model "
+            model.sendAction(model.action, to: model.target)
+            XCTAssertEqual(model.stringValue, "replacement-model")
+            XCTAssertEqual(settings.openAIModel, "replacement-model")
+            XCTAssertEqual(settings.openAIBaseURL, replacementURL)
+        }
+    }
+
+    @MainActor private static func alignmentRect(of view: NSView, in container: NSView) throws -> NSRect {
+        try XCTUnwrap(view.superview).convert(view.alignmentRect(forFrame: view.frame), to: container)
+    }
+
+    @MainActor private static func descendants<T: NSView>(of view: NSView, matching type: T.Type) -> [T] {
+        view.subviews.flatMap { child in
+            (child as? T).map { [$0] } ?? descendants(of: child, matching: type)
+        }
+    }
+}
+
 /// CG↔NS coordinate conversions (design doc §6.2: "单元测试覆盖（含
 /// 主屏在左/右/上、负坐标排列）"). The pure primaryHeight-taking
 /// overloads keep NSScreen out of the test process.

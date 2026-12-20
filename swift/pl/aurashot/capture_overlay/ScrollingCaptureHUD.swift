@@ -14,13 +14,13 @@ final class ScrollingCaptureHUD: NSObject {
     var onAction: ((Action) -> Void)?
 
     private let panel: NSPanel
-    private let statusLabel = NSTextField(labelWithString: "正在准备滚动截图…")
+    private let statusLabel = NSTextField(labelWithString: "正在准备…")
     private var actionButtons: [NSButton] = []
     private var finishing = false
 
     init(screenFrame: NSRect) {
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 64),
+            contentRect: NSRect(x: 0, y: 0, width: min(480, screenFrame.width - 24), height: 62),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false,
@@ -30,31 +30,39 @@ final class ScrollingCaptureHUD: NSObject {
         panel.level = .floating
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
         let background = NSView()
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 14
-        background.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.82).cgColor
+        ShotTheme.configureOverlay(background)
 
         let spinner = NSProgressIndicator()
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.startAnimation(nil)
 
-        statusLabel.textColor = .white
-        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        statusLabel.lineBreakMode = .byTruncatingMiddle
+        let title = NSTextField(labelWithString: "滚动截图")
+        title.font = ShotTheme.heading
+        title.textColor = ShotTheme.Overlay.ink
+        statusLabel.textColor = ShotTheme.Overlay.secondary
+        statusLabel.font = ShotTheme.readout
+        statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let readout = NSStackView(views: [title, statusLabel])
+        readout.orientation = .vertical
+        readout.alignment = .leading
+        readout.spacing = 2
+        readout.setHuggingPriority(.defaultLow, for: .horizontal)
+        title.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let copy = Self.button(title: "完成并复制", action: #selector(copyClicked), target: self)
+        let copy = ShotPrimaryButton(label: "完成并复制", target: self, action: #selector(copyClicked))
         let save = Self.button(title: "保存", action: #selector(saveClicked), target: self)
         let cancel = Self.button(title: "取消", action: #selector(cancelClicked), target: self)
         actionButtons = [copy, save]
 
-        let stack = NSStackView(views: [spinner, statusLabel, copy, save, cancel])
+        let stack = NSStackView(views: [spinner, readout, cancel, save, copy])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 10

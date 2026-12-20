@@ -62,7 +62,7 @@ final class AnnotationPaletteView: NSView {
     private(set) var activeTool: AnnotationTool?
     private var styles: [AnnotationTool: ToolStyle] = [:]
     private var customColor: NSColor?
-    private var hoverIndex: Int? // encoded: 0..2 variant, 100+ color row, 99 = "+"
+    private var hoverIndex: Int? // 0...2 variant; 100 and up for colors
 
     // Font pickers: real AppKit controls on the custom-drawn panel,
     // shown only while the text tool is armed.
@@ -74,11 +74,14 @@ final class AnnotationPaletteView: NSView {
 
     // Layout metrics (points).
     private let rowHeight: CGFloat = 30
-    private let cellWidth: CGFloat = 30
+    private let cellWidth: CGFloat = 29
     private let padding: CGFloat = 10
-    private let rowGap: CGFloat = 4
+    private let rowGap: CGFloat = 8
+    private let labelWidth: CGFloat = 38
 
-    private static let accentBlue = NSColor(red: 0.04, green: 0.52, blue: 1.0, alpha: 1)
+    private var controlsX: CGFloat {
+        padding + labelWidth
+    }
 
     // MARK: - Public API
 
@@ -158,7 +161,7 @@ final class AnnotationPaletteView: NSView {
         let width = max(
             variantWidth,
             CGFloat(colorCellCount) * cellWidth,
-        ) + padding * 2
+        ) + labelWidth + padding * 2
         let height = padding * 2 + CGFloat(rowCount) * rowHeight
             + (rowCount == 2 ? rowGap : 0)
         return CGSize(width: width, height: height)
@@ -166,22 +169,17 @@ final class AnnotationPaletteView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.cornerRadius = 12
-        layer?.backgroundColor = NSColor(white: 0.99, alpha: 0.98).cgColor
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
-        shadow.shadowOffset = NSSize(width: 0, height: -2)
-        shadow.shadowBlurRadius = 12
-        self.shadow = shadow
+        ShotTheme.configureOverlay(self)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("标注样式")
         buildFontPopUps()
     }
 
     private func buildFontPopUps() {
         for popUp in [fontFamilyPopUp, fontStylePopUp] {
             popUp.pullsDown = false
-            popUp.isBordered = false
-            popUp.font = .systemFont(ofSize: 11)
+            popUp.controlSize = .small
+            popUp.font = ShotTheme.caption
             popUp.isHidden = true
             addSubview(popUp)
         }
@@ -189,6 +187,8 @@ final class AnnotationPaletteView: NSView {
             fontFamilyPopUp.addItem(withTitle: family.title)
         }
         fontStylePopUp.addItems(withTitles: ["常规", "粗体"])
+        fontFamilyPopUp.setAccessibilityLabel("字体")
+        fontStylePopUp.setAccessibilityLabel("字重")
         fontFamilyPopUp.target = self
         fontFamilyPopUp.action = #selector(fontFamilyChanged(_:))
         fontStylePopUp.target = self
@@ -216,7 +216,7 @@ final class AnnotationPaletteView: NSView {
         fontStylePopUp.isHidden = !show
         guard show else { return }
         let y = bounds.maxY - padding - rowHeight + (rowHeight - popUpHeight) / 2
-        var x = padding + 3 * cellWidth + 8
+        var x = controlsX + 3 * cellWidth + 8
         fontFamilyPopUp.frame = CGRect(x: x, y: y, width: familyPopUpWidth, height: popUpHeight)
         x += familyPopUpWidth + 6
         fontStylePopUp.frame = CGRect(x: x, y: y, width: stylePopUpWidth, height: popUpHeight)
@@ -232,14 +232,14 @@ final class AnnotationPaletteView: NSView {
     /// Top row sits at the top (maxY side); color row below it.
     private func variantCellCenter(_ index: Int) -> CGPoint {
         CGPoint(
-            x: padding + cellWidth * (CGFloat(index) + 0.5),
+            x: controlsX + cellWidth * (CGFloat(index) + 0.5),
             y: bounds.maxY - padding - rowHeight / 2,
         )
     }
 
     private func colorCellCenter(_ index: Int) -> CGPoint {
         CGPoint(
-            x: padding + cellWidth * (CGFloat(index) + 0.5),
+            x: controlsX + cellWidth * (CGFloat(index) + 0.5),
             y: bounds.minY + padding + rowHeight / 2,
         )
     }
@@ -372,9 +372,28 @@ final class AnnotationPaletteView: NSView {
 
     override func draw(_: NSRect) {
         if hasVariantRow {
+            let label = switch activeTool {
+            case .text: "字号"
+            case .mosaic: "像素"
+            default: "线宽"
+            }
+            drawRowLabel(label, at: variantCellCenter(0).y)
+            ShotTheme.Overlay.hairline.setFill()
+            NSRect(x: padding, y: padding + rowHeight + rowGap / 2,
+                   width: bounds.width - 2 * padding, height: 1).fill()
             drawVariantRow()
         }
+        drawRowLabel("颜色", at: colorCellCenter(0).y)
         drawColorRow()
+    }
+
+    private func drawRowLabel(_ label: String, at centerY: CGFloat) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: ShotTheme.caption,
+            .foregroundColor: ShotTheme.Overlay.secondary,
+        ]
+        label.draw(at: NSPoint(x: padding + 2, y: centerY - label.size(withAttributes: attrs).height / 2),
+                   withAttributes: attrs)
     }
 
     private func drawVariantRow() {
@@ -382,17 +401,24 @@ final class AnnotationPaletteView: NSView {
         for index in 0 ..< 3 {
             let center = variantCellCenter(index)
             let selected = isVariantSelected(index)
-            if selected {
-                drawSelectionRing(at: center, radius: 13)
-            } else if hoverIndex == index {
-                drawHoverRing(at: center, radius: 13)
+            if selected || hoverIndex == index {
+                let chip = NSBezierPath(
+                    roundedRect: NSRect(x: center.x - 13, y: center.y - 13, width: 26, height: 26),
+                    xRadius: ShotTheme.tagRadius, yRadius: ShotTheme.tagRadius,
+                )
+                (selected ? ShotTheme.Overlay.selection : ShotTheme.Overlay.hover).setFill()
+                chip.fill()
+                (selected ? ShotTheme.accent : ShotTheme.Overlay.hairline).setStroke()
+                chip.lineWidth = 1
+                chip.stroke()
             }
+            let ink = selected ? ShotTheme.accent : ShotTheme.Overlay.ink
             switch activeTool {
             case .text:
-                let size = Self.fontSizes[index]
+                let size = Self.fontSizes[index] * 0.82
                 let attributes: [NSAttributedString.Key: Any] = [
                     .font: currentFont(size: size),
-                    .foregroundColor: style.color,
+                    .foregroundColor: ink,
                 ]
                 let glyph = "A"
                 let glyphSize = glyph.size(withAttributes: attributes)
@@ -402,15 +428,15 @@ final class AnnotationPaletteView: NSView {
                     withAttributes: attributes,
                 )
             case .mosaic:
-                drawMosaicPreview(at: center, level: index)
+                drawMosaicPreview(at: center, level: index, ink: ink)
             default:
-                // Stroke width: a real line segment in the current color.
+                // Keep the weight preview legible regardless of the output color.
                 let line = NSBezierPath()
                 line.lineWidth = Self.widths[index]
                 line.lineCapStyle = .round
                 line.move(to: CGPoint(x: center.x - 8, y: center.y))
                 line.line(to: CGPoint(x: center.x + 8, y: center.y))
-                style.color.setStroke()
+                ink.setStroke()
                 line.stroke()
             }
         }
@@ -424,10 +450,11 @@ final class AnnotationPaletteView: NSView {
         }
     }
 
-    private func drawMosaicPreview(at center: CGPoint, level: Int) {
+    private func drawMosaicPreview(at center: CGPoint, level: Int, ink: NSColor) {
         // 3×3 checkerboard whose blocks grow with the level.
         let block: CGFloat = [3, 4.5, 6][level]
         let origin = CGPoint(x: center.x - block * 1.5, y: center.y - block * 1.5)
+        ink.setFill()
         for row in 0 ..< 3 {
             for col in 0 ..< 3 where (row + col) % 2 == 0 {
                 let rect = CGRect(
@@ -435,8 +462,7 @@ final class AnnotationPaletteView: NSView {
                     y: origin.y + CGFloat(row) * block,
                     width: block, height: block,
                 )
-                NSColor(white: 0.35, alpha: 1).setFill()
-                NSBezierPath(rect: rect).fill()
+                rect.fill()
             }
         }
     }
@@ -453,7 +479,7 @@ final class AnnotationPaletteView: NSView {
             let ring = NSBezierPath(ovalIn: CGRect(
                 x: center.x - 8, y: center.y - 8, width: 16, height: 16,
             ))
-            NSColor(white: 0.45, alpha: 1).setStroke()
+            ShotTheme.Overlay.secondary.setStroke()
             ring.lineWidth = 1
             ring.stroke()
             let plus = NSBezierPath()
@@ -474,8 +500,8 @@ final class AnnotationPaletteView: NSView {
         let dot = NSBezierPath(ovalIn: rect)
         color.setFill()
         dot.fill()
-        // Border so white/light swatches stay visible on the white pill.
-        NSColor.black.withAlphaComponent(0.2).setStroke()
+        // A neutral edge keeps black and white selectable against the panel.
+        ShotTheme.Overlay.frame.setStroke()
         dot.lineWidth = 0.5
         dot.stroke()
         if selected {
@@ -490,8 +516,8 @@ final class AnnotationPaletteView: NSView {
             x: center.x - radius, y: center.y - radius,
             width: radius * 2, height: radius * 2,
         ))
-        Self.accentBlue.setStroke()
-        ring.lineWidth = 2
+        ShotTheme.accent.setStroke()
+        ring.lineWidth = 1.5
         ring.stroke()
     }
 
@@ -500,7 +526,7 @@ final class AnnotationPaletteView: NSView {
             x: center.x - radius, y: center.y - radius,
             width: radius * 2, height: radius * 2,
         ))
-        NSColor.black.withAlphaComponent(0.15).setStroke()
+        ShotTheme.Overlay.frame.setStroke()
         ring.lineWidth = 1
         ring.stroke()
     }

@@ -1,8 +1,7 @@
 import AppKit
 
-/// The floating toolbar shown below the selection once it is placed:
-/// a white capsule with monoline gray glyphs, quiet separators and
-/// a single blue confirmation button. Cancel turns red only on hover.
+/// Capture tools, history, text utilities and output, in that order.
+/// Groups wrap as a unit where possible on narrow displays.
 final class ToolStripView: NSView {
     enum Action {
         case tool(AnnotationTool)
@@ -21,86 +20,83 @@ final class ToolStripView: NSView {
     var onAction: ((Action) -> Void)?
     private(set) var activeTool: AnnotationTool?
 
-    /// Same frame blue as the selection chrome.
-    private static let selectionBlue = NSColor(red: 0.04, green: 0.52, blue: 1.0, alpha: 1)
-    private static let iconTint = NSColor(srgbRed: 0.078, green: 0.098, blue: 0.137, alpha: 1)
-    private static let secondaryIconTint = NSColor(srgbRed: 0.318, green: 0.357, blue: 0.427, alpha: 1)
-    private static let primaryButtonWidth: CGFloat = 64
-    private static let translatedPrimaryButtonWidth: CGFloat = 88
+    private struct Item {
+        let symbol: String
+        let tip: String
+        let action: Action
 
-    private var currentPrimaryButtonWidth: CGFloat {
-        translationReady ? Self.translatedPrimaryButtonWidth : Self.primaryButtonWidth
+        init(_ symbol: String, _ tip: String, _ action: Action) {
+            self.symbol = symbol
+            self.tip = tip
+            self.action = action
+        }
     }
 
-    private enum Item {
-        case button(symbol: String, tip: String, action: Action)
-        case separator
-    }
-
-    private let items: [Item] = [
-        .button(symbol: "square", tip: "矩形", action: .tool(.rectangle)),
-        .button(symbol: "circle", tip: "椭圆", action: .tool(.ellipse)),
-        .button(symbol: "line.diagonal", tip: "直线", action: .tool(.line)),
-        .button(symbol: "arrow.up.right", tip: "箭头", action: .tool(.arrow)),
-        .button(symbol: "pencil", tip: "手绘", action: .tool(.freehand)),
-        .button(symbol: "checkerboard.rectangle", tip: "马赛克", action: .tool(.mosaic)),
-        // NB: NOT SF Symbols' "character" — that glyph is locale
-        // aware and renders as 字 on Chinese systems. "A" is special
-        // cased in buildButtons() to a hand-drawn Latin letter.
-        .button(symbol: "A", tip: "文字", action: .tool(.text)),
-        .button(symbol: "1.circle", tip: "序号", action: .tool(.step)),
-        .separator,
-        .button(symbol: "arrow.uturn.backward", tip: "撤销 (⌘Z)", action: .undo),
-        .button(symbol: "arrow.uturn.forward", tip: "重做 (⇧⌘Z)", action: .redo),
-        .button(symbol: "trash", tip: "清空标注", action: .clearAll),
-        .separator,
-        .button(symbol: "xmark", tip: "取消 (Esc)", action: .cancel),
-        .button(symbol: "rectangle.expand.vertical", tip: "滚动截图", action: .scrolling),
-        .button(symbol: "translate", tip: "原位翻译 (Y) · 右键画面切换语言", action: .translate),
-        .button(symbol: "text.viewfinder", tip: "高级文字校对 (OCR)", action: .ocr),
-        .button(symbol: "square.and.arrow.down", tip: "保存到文件 (⌘S)", action: .save),
-        .button(symbol: "pin", tip: "贴图 (⌘P)", action: .pin),
-        .button(symbol: "checkmark", tip: "复制到剪贴板并关闭 (⏎)", action: .done),
+    private let groups: [[Item]] = [
+        [
+            Item("square", "矩形", .tool(.rectangle)),
+            Item("circle", "椭圆", .tool(.ellipse)),
+            Item("line.diagonal", "直线", .tool(.line)),
+            Item("arrow.up.right", "箭头", .tool(.arrow)),
+            Item("pencil", "手绘", .tool(.freehand)),
+            Item("checkerboard.rectangle", "马赛克", .tool(.mosaic)),
+            Item("textformat", "文字", .tool(.text)),
+            Item("1.circle", "序号", .tool(.step)),
+        ],
+        [
+            Item("arrow.uturn.backward", "撤销 (⌘Z)", .undo),
+            Item("arrow.uturn.forward", "重做 (⇧⌘Z)", .redo),
+            Item("trash", "清空标注", .clearAll),
+        ],
+        [
+            Item("rectangle.expand.vertical", "滚动截图", .scrolling),
+            Item("translate", "原位翻译 (Y) · 右键画面切换语言", .translate),
+            Item("text.viewfinder", "高级文字校对 (OCR)", .ocr),
+        ],
+        [
+            Item("xmark", "取消 (Esc)", .cancel),
+            Item("square.and.arrow.down", "保存到文件 (⌘S)", .save),
+            Item("pin", "贴图 (⌘P)", .pin),
+            Item("checkmark", "复制图片到剪贴板并关闭 (⏎)", .done),
+        ],
     ]
 
-    private let buttonSize = CGSize(width: 34, height: 34)
-    private let spacing: CGFloat = 4
-    private let padding: CGFloat = 12
-    private let stripHeight: CGFloat = 46
-    private var buttons: [Int: NSButton] = [:]
+    private let buttonSide: CGFloat = 32
+    private let padding: CGFloat = 6
+    private let spacing: CGFloat = 2
+    private let dividerWidth: CGFloat = 10
+    private let rowGap: CGFloat = 4
+    private var controls: [(item: Item, button: NSButton)] = []
+    private var dividers: [NSView] = []
+    private var history: (undo: Bool, redo: Bool, clear: Bool)?
     private var hoveredButton: NSButton?
+    private let primaryButton = ShotPrimaryButton(frame: .zero)
     private var scrollingConfirmation = false
     private var liveTextConfirmation = false
     private var translationActive = false
     private var translationReady = false
 
-    override var intrinsicContentSize: CGSize {
-        var width = padding * 2
-        for item in items {
-            switch item {
-            case let .button(_, _, action):
-                if case .done = action {
-                    width += currentPrimaryButtonWidth + spacing
-                } else {
-                    width += buttonSize.width + spacing
-                }
-            case .separator: width += 10 + spacing
-            }
-        }
-        return CGSize(width: width - spacing, height: stripHeight)
+    private var primaryWidth: CGFloat {
+        translationReady ? 92 : 66
+    }
+
+    override var intrinsicContentSize: NSSize {
+        fittingSize(maxWidth: .infinity)
+    }
+
+    func fittingSize(maxWidth: CGFloat) -> NSSize {
+        let rows = arrangedRows(maxWidth: maxWidth)
+        return NSSize(
+            width: (rows.map(\.width).max() ?? 0) + 2 * padding,
+            height: CGFloat(rows.count) * (buttonSide + rowGap) - rowGap + 2 * padding,
+        )
     }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        // Stadium pill: fully rounded ends, no border, soft shadow.
-        layer?.cornerRadius = stripHeight / 2
-        layer?.backgroundColor = NSColor(white: 0.99, alpha: 0.98).cgColor
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
-        shadow.shadowOffset = NSSize(width: 0, height: -2)
-        shadow.shadowBlurRadius = 12
-        self.shadow = shadow
+        ShotTheme.configureOverlay(self)
+        setAccessibilityRole(.toolbar)
+        setAccessibilityLabel("截图工具栏")
         buildButtons()
     }
 
@@ -110,8 +106,7 @@ final class ToolStripView: NSView {
     }
 
     /// Scrolling capture and Live Text temporarily change what the primary
-    /// button confirms. Both states share one renderer so leaving Live Text
-    /// cannot accidentally erase the scrolling mode (or vice versa).
+    /// button confirms. Leaving one mode must not erase the other.
     func setScrollingConfirmation(_ scrolling: Bool) {
         scrollingConfirmation = scrolling
         updatePrimaryButton()
@@ -129,165 +124,186 @@ final class ToolStripView: NSView {
         updateButtonStyles()
     }
 
-    private func updatePrimaryButton() {
-        for (index, item) in items.enumerated() {
-            guard case .button(_, _, .done) = item,
-                  let button = buttons[index] else { continue }
-            let tip: String
-            let title: String
-            let symbol: String
-            if translationReady {
-                tip = "复制翻译图片并关闭 (⏎) · ⇧⏎ 复制译文文本"
-                title = "复制译图"
-                symbol = "checkmark"
-            } else if liveTextConfirmation {
-                tip = "复制所选文字并关闭 (⏎)"
-                title = "复制"
-                symbol = "checkmark"
-            } else if scrollingConfirmation {
-                tip = "开始滚动截图 (⏎)"
-                title = "开始"
-                symbol = "play"
-            } else {
-                tip = "复制图片到剪贴板并关闭 (⏎)"
-                title = "复制"
-                symbol = "checkmark"
-            }
-            button.frame.size.width = currentPrimaryButtonWidth
-            button.image = Self.symbolImage(symbol, description: tip)
-            button.attributedTitle = Self.primaryTitle(title)
-            button.toolTip = tip
-            button.setAccessibilityLabel(tip)
-        }
-        invalidateIntrinsicContentSize()
+    func setActiveTool(_ tool: AnnotationTool?) {
+        activeTool = tool
+        updateButtonStyles()
     }
 
     func updateHistory(canUndo: Bool, canRedo: Bool, hasAnnotations: Bool) {
-        for (index, item) in items.enumerated() {
-            guard let button = buttons[index], case let .button(_, _, action) = item else { continue }
-            switch action {
+        if let history, history == (canUndo, canRedo, hasAnnotations) {
+            return
+        }
+        history = (canUndo, canRedo, hasAnnotations)
+        for (item, button) in controls {
+            switch item.action {
             case .undo: button.isEnabled = canUndo
             case .redo: button.isEnabled = canRedo
             case .clearAll: button.isEnabled = hasAnnotations
             default: break
             }
         }
+        updateButtonStyles()
+    }
+
+    private func updatePrimaryButton() {
+        let title: String
+        let tip: String
+        let symbol: String
+        if translationReady {
+            title = "复制译图"
+            tip = "复制翻译图片并关闭 (⏎) · ⇧⏎ 复制译文文本"
+            symbol = "checkmark"
+        } else if liveTextConfirmation {
+            title = "复制"
+            tip = "复制所选文字并关闭 (⏎)"
+            symbol = "checkmark"
+        } else if scrollingConfirmation {
+            title = "开始"
+            tip = "开始滚动截图 (⏎)"
+            symbol = "play"
+        } else {
+            title = "复制"
+            tip = "复制图片到剪贴板并关闭 (⏎)"
+            symbol = "checkmark"
+        }
+        primaryButton.frame.size.width = primaryWidth
+        primaryButton.image = ShotTheme.symbol(symbol, label: tip, size: 12, weight: .semibold)
+        primaryButton.setLabel(title)
+        primaryButton.toolTip = tip
+        primaryButton.setAccessibilityLabel(tip)
+        invalidateIntrinsicContentSize()
+        needsLayout = true
     }
 
     private func buildButtons() {
-        var x = padding
-        let y = (stripHeight - buttonSize.height) / 2
-        for (index, item) in items.enumerated() {
-            switch item {
-            case let .button(symbol, tip, action):
-                let isPrimary = if case .done = action {
-                    true
-                } else {
-                    false
-                }
-                let width = isPrimary ? currentPrimaryButtonWidth : buttonSize.width
-                let button = NSButton(frame: CGRect(
-                    origin: CGPoint(x: x, y: y),
-                    size: CGSize(width: width, height: buttonSize.height),
-                ))
-                button.isBordered = false
-                button.wantsLayer = true
-                button.layer?.cornerRadius = 7
-                if symbol == "A" {
-                    button.image = Self.letterImage(symbol)
-                } else {
-                    button.image = Self.symbolImage(symbol, description: tip)
-                }
-                if isPrimary {
-                    button.attributedTitle = Self.primaryTitle("复制")
+        for (groupIndex, group) in groups.enumerated() {
+            if groupIndex > 0 {
+                let divider = ShotSurfaceView(fill: ShotTheme.Overlay.hairline)
+                addSubview(divider)
+                dividers.append(divider)
+            }
+            for item in group {
+                let button: NSButton
+                if case .done = item.action {
+                    button = primaryButton
                     button.imagePosition = .imageLeading
                     button.imageHugsTitle = true
                     button.cell?.lineBreakMode = .byClipping
+                } else {
+                    button = NSButton(frame: .zero)
+                    button.title = ""
+                    button.isBordered = false
+                    button.setButtonType(.momentaryChange)
+                    button.imagePosition = .imageOnly
+                    button.wantsLayer = true
+                    button.layer?.cornerRadius = ShotTheme.controlRadius
+                    button.layer?.cornerCurve = .continuous
+                    let image = ShotTheme.symbol(item.symbol, label: item.tip, size: 16)
+                    button.image = image ?? ShotTheme.symbol("character.bubble", label: item.tip, size: 16)
+                    switch item.action {
+                    case .tool, .translate: button.setAccessibilityRole(.checkBox)
+                    default: break
+                    }
+                    let area = NSTrackingArea(
+                        rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeAlways],
+                        owner: self, userInfo: ["index": controls.count],
+                    )
+                    button.addTrackingArea(area)
                 }
-                button.contentTintColor = Self.iconTint
-                button.toolTip = tip
-                button.setAccessibilityLabel(tip)
+                button.toolTip = item.tip
+                button.setAccessibilityLabel(item.tip)
                 button.target = self
                 button.action = #selector(buttonClicked(_:))
-                button.tag = index
+                button.tag = controls.count
                 addSubview(button)
-                buttons[index] = button
-                x += width + spacing
-            case .separator:
-                // Quiet hairlines divide the groups without competing
-                // with the glyphs or the blue confirmation button.
-                let line = NSView(frame: CGRect(
-                    x: x + (10 - 1) / 2, y: (stripHeight - 16) / 2,
-                    width: 1, height: 16,
-                ))
-                line.wantsLayer = true
-                line.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.12).cgColor
-                line.layer?.cornerRadius = 0.5
-                addSubview(line)
-                x += 10 + spacing
+                controls.append((item, button))
             }
         }
-        updateButtonStyles()
+        updatePrimaryButton()
         updateHistory(canUndo: false, canRedo: false, hasAnnotations: false)
     }
 
-    /// SF Symbols have different amounts of ink at the same nominal
-    /// point size. These small per-glyph corrections keep the row
-    /// optically aligned instead of mechanically identical.
-    private static func symbolImage(_ name: String, description: String) -> NSImage? {
-        let (delta, weight): (CGFloat, NSFont.Weight) = switch name {
-        case "pencil", "arrow.up.right": (1, .semibold)
-        case "xmark": (-0.5, .semibold)
-        case "checkmark", "play": (-3, .semibold)
-        case "text.viewfinder": (1, .medium)
-        case "checkerboard.rectangle", "pin", "square.and.arrow.down": (0.5, .medium)
-        default: name.hasSuffix(".circle") ? (1, .medium) : (0, .medium)
-        }
-        return NSImage(
-            systemSymbolName: name,
-            accessibilityDescription: description,
-        )?.withSymbolConfiguration(.init(pointSize: 18 + delta, weight: weight))
+    private enum Slot {
+        case button(Int)
+        case divider(Int)
     }
 
-    private static func primaryTitle(_ title: String) -> NSAttributedString {
-        NSAttributedString(string: title, attributes: [
-            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor.white,
-        ])
+    private struct Row {
+        var slots: [Slot] = []
+        var width: CGFloat = 0
+
+        mutating func append(_ slot: Slot, width: CGFloat, spacing: CGFloat) {
+            self.width += (slots.isEmpty ? 0 : spacing) + width
+            slots.append(slot)
+        }
     }
 
-    /// A hand-drawn Latin "A" in the same optical size/weight as the
-    /// SF Symbol glyphs around it. Rendered as a template image so the
-    /// button's contentTintColor drives idle/hover/active coloring.
-    private static func letterImage(_ text: String) -> NSImage {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 18.5, weight: .semibold),
-            .foregroundColor: NSColor.black,
-        ]
-        let size = text.size(withAttributes: attrs)
-        let image = NSImage(size: size, flipped: false) { rect in
-            text.draw(at: rect.origin, withAttributes: attrs)
-            return true
+    private func width(for slot: Slot) -> CGFloat {
+        switch slot {
+        case let .button(index): controls[index].button === primaryButton ? primaryWidth : buttonSide
+        case .divider: dividerWidth
         }
-        image.isTemplate = true
-        return image
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for (_, button) in buttons {
-            button.trackingAreas.forEach { button.removeTrackingArea($0) }
-            button.addTrackingArea(NSTrackingArea(
-                rect: button.bounds,
-                options: [.mouseEnteredAndExited, .activeInKeyWindow],
-                owner: self,
-                userInfo: ["button": button],
-            ))
+    private func arrangedRows(maxWidth: CGFloat) -> [Row] {
+        let available = max(maxWidth - 2 * padding, primaryWidth)
+        var rows: [Row] = []
+        var row = Row()
+        var index = 0
+        for (groupIndex, group) in groups.enumerated() {
+            let slots = group.indices.map { Slot.button(index + $0) }
+            index += group.count
+            let groupWidth = slots.map(width(for:)).reduce(0, +) + CGFloat(slots.count - 1) * spacing
+            if !row.slots.isEmpty {
+                if row.width + dividerWidth + 2 * spacing + groupWidth > available {
+                    rows.append(row)
+                    row = Row()
+                } else {
+                    row.append(.divider(groupIndex - 1), width: dividerWidth, spacing: spacing)
+                }
+            }
+            for slot in slots {
+                let width = width(for: slot)
+                if !row.slots.isEmpty, row.width + spacing + width > available {
+                    rows.append(row)
+                    row = Row()
+                }
+                row.append(slot, width: width, spacing: spacing)
+            }
         }
+        rows.append(row)
+        return rows
+    }
+
+    override func layout() {
+        super.layout()
+        let rows = arrangedRows(maxWidth: bounds.width > 0 ? bounds.width : .infinity)
+        dividers.forEach { $0.isHidden = true }
+        for (rowIndex, row) in rows.enumerated() {
+            var x = padding
+            let y = CGFloat(rows.count - rowIndex - 1) * (buttonSide + rowGap) + padding
+            for slot in row.slots {
+                let width = width(for: slot)
+                switch slot {
+                case let .button(index):
+                    controls[index].button.frame = NSRect(x: x, y: y, width: width, height: buttonSide)
+                case let .divider(index):
+                    let divider = dividers[index]
+                    divider.frame = NSRect(x: x + (width - 1) / 2, y: y + 7, width: 1, height: buttonSide - 14)
+                    divider.isHidden = false
+                }
+                x += width + spacing
+            }
+        }
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .arrow)
     }
 
     override func mouseEntered(with event: NSEvent) {
-        hoveredButton = event.trackingArea?.userInfo?["button"] as? NSButton
+        guard let index = event.trackingArea?.userInfo?["index"] as? Int else { return }
+        hoveredButton = controls[index].button
         updateButtonStyles()
     }
 
@@ -296,64 +312,49 @@ final class ToolStripView: NSView {
         updateButtonStyles()
     }
 
+    override func mouseDown(with _: NSEvent) {
+        // A click between controls must not start a new selection.
+    }
+
     @objc private func buttonClicked(_ sender: NSButton) {
-        guard sender.tag < items.count, case let .button(_, _, action) = items[sender.tag] else { return }
+        guard controls.indices.contains(sender.tag) else { return }
+        let action = controls[sender.tag].item.action
         if case let .tool(tool) = action {
             setActiveTool(activeTool == tool ? nil : tool)
         }
         onAction?(action)
     }
 
-    func setActiveTool(_ tool: AnnotationTool?) {
-        activeTool = tool
-        updateButtonStyles()
-    }
-
     private func updateButtonStyles() {
-        for (index, button) in buttons {
-            guard case let .button(_, _, action) = items[index] else { continue }
-
-            // The single filled button is the primary action. Keeping
-            // every other action monoline makes the output hierarchy
-            // readable without relying on tooltips.
-            button.layer?.borderWidth = 0
-            button.layer?.borderColor = nil
-            if case .done = action {
-                let background = button == hoveredButton
-                    ? Self.selectionBlue.blended(withFraction: 0.12, of: .black)
-                    : Self.selectionBlue
-                button.layer?.backgroundColor = background?.cgColor
-                button.contentTintColor = .white
-                continue
+        for (item, button) in controls where button !== primaryButton {
+            let active: Bool = switch item.action {
+            case let .tool(tool): tool == activeTool
+            case .translate: translationActive
+            default: false
             }
-
-            var active = false
-            if case let .tool(t) = action, t == activeTool {
-                active = true
-            } else if case .translate = action, translationActive {
-                active = true
+            switch item.action {
+            case .tool, .translate: button.setAccessibilityValue(NSNumber(value: active))
+            default: break
             }
-
-            if active {
-                button.layer?.backgroundColor = Self.selectionBlue.withAlphaComponent(0.13).cgColor
-                button.layer?.borderWidth = 1
-                button.layer?.borderColor = Self.selectionBlue.withAlphaComponent(0.35).cgColor
-                button.contentTintColor = Self.selectionBlue
-            } else if button == hoveredButton {
-                if case .cancel = action {
-                    button.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.09).cgColor
-                    button.contentTintColor = .systemRed
-                } else {
-                    button.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.06).cgColor
-                    button.contentTintColor = Self.iconTint
-                }
+            let hovered = button.isEnabled && hoveredButton === button
+            let fill = if hovered {
+                ShotTheme.Overlay.hover
+            } else if active {
+                ShotTheme.Overlay.selection
             } else {
-                button.layer?.backgroundColor = nil
-                if case .cancel = action {
-                    button.contentTintColor = Self.secondaryIconTint
-                } else {
-                    button.contentTintColor = Self.iconTint
-                }
+                ShotTheme.Overlay.module
+            }
+            button.layer?.backgroundColor = fill.cgColor
+            button.layer?.borderWidth = active ? 1 : 0
+            button.layer?.borderColor = active ? ShotTheme.accent.cgColor : nil
+            button.contentTintColor = if !button.isEnabled {
+                ShotTheme.Overlay.disabled
+            } else if active {
+                ShotTheme.accent
+            } else if case .cancel = item.action, !hovered {
+                ShotTheme.Overlay.secondary
+            } else {
+                ShotTheme.Overlay.ink
             }
         }
     }

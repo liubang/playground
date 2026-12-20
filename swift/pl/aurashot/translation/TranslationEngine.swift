@@ -1254,6 +1254,7 @@ final class InPlaceTranslationOverlayView: NSView {
 
     override func menu(for _: NSEvent) -> NSMenu? {
         let menu = NSMenu()
+        menu.appearance = ShotTheme.appearance
         let header = NSMenuItem(title: "切换目标语言并重新翻译", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)

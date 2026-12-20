@@ -1,8 +1,7 @@
 import AppKit
 
-/// The menu-bar presence: a camera-viewfinder icon with a minimal menu
-/// (capture / pin / settings / quit). The global hotkey is the primary
-/// trigger; the menu exists for discoverability and as a fallback.
+/// The native status menu mirrors the global shortcuts without registering
+/// a second set of key equivalents in AppKit.
 @MainActor
 final class StatusItemController: NSObject {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -34,80 +33,61 @@ final class StatusItemController: NSObject {
         self.onRetryHotkeys = onRetryHotkeys
         super.init()
 
-        // A stable autosave name lets Tahoe persist this item's
-        // menubar position/visibility across launches.
+        // Preserve the user’s system-managed menu-bar position and visibility.
         statusItem.autosaveName = "AuraShot"
-        // camera.viewfinder's default metrics leave generous padding
-        // inside the glyph box — bump the point size and weight so it
-        // reads as large as the other menu-bar icons it sits next to.
-        statusItem.button?.image = NSImage(
-            systemSymbolName: "camera.viewfinder",
-            accessibilityDescription: "AuraShot",
-        )?.withSymbolConfiguration(.init(pointSize: 17, weight: .medium))
-        statusItem.button?.image?.isTemplate = true
+        statusItem.button?.image = ShotTheme.symbol("camera.viewfinder", label: "AuraShot", size: 17)
 
-        let menu = NSMenu()
-        // Shown only while a Carbon registration is failing (occupied
-        // by another app) — design doc §6.4's visible conflict signal.
-        let warning = NSMenuItem(
-            title: "⚠️ 快捷键被占用，点此重试",
-            action: #selector(retryHotkeysClicked),
-            keyEquivalent: "",
-        )
-        warning.target = self
+        let menu = NSMenu(title: "AuraShot")
+        menu.appearance = ShotTheme.appearance
+        menu.addItem(.sectionHeader(title: "AuraShot"))
+        let warning = makeItem("快捷键被占用，点此重试", symbol: "exclamationmark.triangle", action: #selector(retryHotkeysClicked))
         warning.isHidden = true
         menu.addItem(warning)
         hotkeyWarningItem = warning
 
-        // Menu key equivalents only fire while the app is active, which
-        // a menu-bar app rarely is — the Carbon hotkey is the real one,
-        // so the shortcut is shown in the title instead. The titles are
-        // refreshed from Settings on every (re)registration.
-        let capture = NSMenuItem(title: "", action: #selector(captureClicked), keyEquivalent: "")
-        capture.target = self
-        menu.addItem(capture)
+        let capture = makeItem("区域截图", symbol: "viewfinder", action: #selector(captureClicked))
+        let scrolling = makeItem("滚动截图", symbol: "rectangle.expand.vertical", action: #selector(scrollingClicked))
+        let ocr = makeItem("截图并识别文字", symbol: "text.viewfinder", action: #selector(ocrClicked))
         captureItem = capture
-        let scrolling = NSMenuItem(
-            title: "",
-            action: #selector(scrollingClicked),
-            keyEquivalent: "",
-        )
-        scrolling.target = self
-        menu.addItem(scrolling)
         scrollingItem = scrolling
-        let ocr = NSMenuItem(title: "", action: #selector(ocrClicked), keyEquivalent: "")
-        ocr.target = self
-        menu.addItem(ocr)
         ocrItem = ocr
+        for item in [capture, scrolling, ocr] {
+            menu.addItem(item)
+        }
+
         menu.addItem(.separator())
-        let pin = NSMenuItem(title: "贴出剪贴板图片", action: #selector(pinClicked), keyEquivalent: "")
-        pin.target = self
-        menu.addItem(pin)
-        let reveal = NSMenuItem(title: "打开截图目录", action: #selector(revealClicked), keyEquivalent: "")
-        reveal.target = self
-        menu.addItem(reveal)
+        menu.addItem(makeItem("贴出剪贴板图片", symbol: "pin", action: #selector(pinClicked)))
+        menu.addItem(makeItem("打开截图目录", symbol: "folder", action: #selector(revealClicked)))
         menu.addItem(.separator())
-        let settings = NSMenuItem(title: "偏好设置…", action: #selector(settingsClicked), keyEquivalent: ",")
-        settings.target = self
-        menu.addItem(settings)
-        menu.addItem(.separator())
-        let quit = NSMenuItem(title: "退出 AuraShot", action: #selector(quitClicked), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
+        menu.addItem(makeItem("偏好设置…", symbol: "gearshape", action: #selector(settingsClicked), key: ","))
+        menu.addItem(makeItem("退出 AuraShot", symbol: "power", action: #selector(quitClicked), key: "q"))
         statusItem.menu = menu
 
         refreshShortcutTitles()
     }
 
-    /// Menu titles mirror the CURRENT combos from Settings — the user
-    /// can rebind them, and hardcoded titles would lie after that.
-    func refreshShortcutTitles() {
-        captureItem?.title = "截图（\(Settings.shared.captureCombo.display)）"
-        scrollingItem?.title = "滚动截图（\(Settings.shared.scrollingCombo.display)）"
-        ocrItem?.title = "截图并识别文字（\(Settings.shared.ocrCombo.display)）"
+    private func makeItem(_ title: String, symbol: String, action: Selector, key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.image = ShotTheme.symbol(symbol, label: title, size: 13)
+        item.target = self
+        return item
     }
 
-    /// Shows/hides the registration-failure warning row.
+    func refreshShortcutTitles() {
+        updateShortcut(captureItem, title: "区域截图", combo: Settings.shared.captureCombo)
+        updateShortcut(scrollingItem, title: "滚动截图", combo: Settings.shared.scrollingCombo)
+        updateShortcut(ocrItem, title: "截图并识别文字", combo: Settings.shared.ocrCombo)
+    }
+
+    private func updateShortcut(_ item: NSMenuItem?, title: String, combo: KeyCombo) {
+        // Carbon owns the binding. Keep the shortcut as a visible readout
+        // so the native menu does not dispatch it again while AuraShot is key.
+        item?.title = "\(title)　\(combo.display)"
+        let label = NSMutableAttributedString(string: "\(title)　")
+        label.append(NSAttributedString(string: combo.display, attributes: [.font: ShotTheme.readout]))
+        item?.attributedTitle = label
+    }
+
     func setHotkeyWarningVisible(_ visible: Bool) {
         hotkeyWarningItem?.isHidden = !visible
     }
