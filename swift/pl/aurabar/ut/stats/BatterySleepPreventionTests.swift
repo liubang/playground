@@ -740,6 +740,61 @@ final class StatsSamplingTests: XCTestCase {
     }
 }
 
+final class MenuBarLayoutTests: XCTestCase {
+    private struct StoredLayout: Encodable {
+        let placements: [MenuBarModule: MenuBarPlacement]
+        let style: MenuBarStyle
+        var groupedOrder: [String]?
+    }
+
+    func testLegacySettingsKeepTheirPlacementsAndDefaultOrder() throws {
+        let stored = StoredLayout(placements: [.calendar: .hidden, .gpu: .grouped], style: .icons)
+        let layout = try JSONDecoder().decode(MenuBarLayout.self, from: JSONEncoder().encode(stored))
+        XCTAssertEqual(layout.placements, stored.placements)
+        XCTAssertEqual(layout.style, .icons)
+        XCTAssertEqual(layout.resolve(hasBattery: false).grouped, [.cpu, .gpu, .memory, .network])
+    }
+
+    func testPartialOrderIgnoresDuplicateAndUnrecognizedItems() throws {
+        let stored = StoredLayout(placements: [:], style: .readings, groupedOrder: ["network", "weather", "network", "future"])
+        let layout = try JSONDecoder().decode(MenuBarLayout.self, from: JSONEncoder().encode(stored))
+        XCTAssertEqual(layout.resolve(hasBattery: true).grouped, [.network, .cpu, .memory])
+    }
+
+    func testGroupedOrderMovesInBothDirectionsAndSurvivesSavingAndPresets() throws {
+        var layout = MenuBarLayout()
+        let initial = layout.resolve(hasBattery: true)
+        layout.moveGroupedMonitor(.network, to: .cpu, hasBattery: true)
+        XCTAssertEqual(layout.resolve(hasBattery: true).grouped, [.network, .cpu, .memory])
+        layout.moveGroupedMonitor(.cpu, to: .memory, hasBattery: true)
+        let reordered = layout.resolve(hasBattery: true)
+        XCTAssertEqual(reordered.grouped, [.network, .memory, .cpu])
+        XCTAssertEqual(reordered.entries, initial.entries)
+
+        var restored = try JSONDecoder().decode(MenuBarLayout.self, from: JSONEncoder().encode(layout))
+        restored.apply(.standalone)
+        XCTAssertTrue(restored.resolve(hasBattery: true).grouped.isEmpty)
+        restored.apply(.compact)
+        XCTAssertEqual(restored.resolve(hasBattery: true), reordered)
+    }
+
+    func testReorderingOnlyChangesVisibleGroupedSlots() {
+        var layout = MenuBarLayout()
+        layout.placements[.gpu] = .standalone
+        layout.placements[.battery] = .grouped
+        let original = layout
+        layout.moveGroupedMonitor(.gpu, to: .cpu, hasBattery: false)
+        layout.moveGroupedMonitor(.network, to: .battery, hasBattery: false)
+        layout.moveGroupedMonitor(.cpu, to: .cpu, hasBattery: false)
+        XCTAssertEqual(layout, original)
+
+        layout.moveGroupedMonitor(.network, to: .cpu, hasBattery: false)
+        XCTAssertEqual(layout.resolve(hasBattery: false).grouped, [.network, .cpu, .memory])
+        layout.placements[.gpu] = .grouped
+        XCTAssertEqual(layout.resolve(hasBattery: true).grouped, [.network, .gpu, .cpu, .memory, .battery])
+    }
+}
+
 final class StatsGlyphTests: XCTestCase {
     func testTemplateFramesDoNotJumpBetweenTypicalReadings() async throws {
         try await MainActor.run {
@@ -817,6 +872,7 @@ final class StatsGlyphTests: XCTestCase {
         try await MainActor.run {
             var configuration = MenuBarLayout()
             configuration.placements[.gpu] = .grouped
+            configuration.moveGroupedMonitor(.network, to: .cpu, hasBattery: true)
             let layout = configuration.resolve(hasBattery: true)
             let values: [MenuBarModule: MenuBarValue] = [
                 .cpu: .load(100, .live),
@@ -829,7 +885,8 @@ final class StatsGlyphTests: XCTestCase {
             XCTAssertTrue(live.image.isTemplate)
             XCTAssertEqual(live.image.size, waiting.image.size)
             let overview = StatsGlyphs.reading(for: .overview, value: nil, style: layout.style)
-            let chips = layout.grouped.map { StatsGlyphs.reading(for: $0, value: values[$0], style: layout.style, grouped: true) }
+            let order: [MenuBarModule] = [.network, .cpu, .gpu, .memory]
+            let chips = order.map { StatsGlyphs.reading(for: $0, value: values[$0], style: layout.style, grouped: true) }
             XCTAssertEqual(live.description, ([overview] + chips).map(\.description).joined(separator: " · "))
 
             let bitmap = try rasterize(live.image, at: 2)

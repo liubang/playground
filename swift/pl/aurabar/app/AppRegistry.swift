@@ -106,6 +106,14 @@ struct MenuBarLayout: Codable, Equatable {
 
     var placements: [MenuBarModule: MenuBarPlacement] = [:]
     var style: MenuBarStyle = .readings
+    /// Optional for older layouts. Unknown IDs do not invalidate saved placements or style.
+    private var groupedOrder: [String]?
+
+    private var orderedMonitors: [MenuBarModule] {
+        let saved = (groupedOrder ?? []).compactMap(MenuBarModule.init(rawValue:))
+        var seen: Set<MenuBarModule> = []
+        return (saved + MenuBarModule.monitors).filter { $0.canGroup && seen.insert($0).inserted }
+    }
 
     func placement(for module: MenuBarModule) -> MenuBarPlacement {
         let fallback: MenuBarPlacement = MenuBarModule.utilities.contains(module) ? .standalone : MenuBarPreset.compact.placement(for: module)
@@ -125,10 +133,30 @@ struct MenuBarLayout: Codable, Equatable {
         }
     }
 
+    mutating func moveGroupedMonitor(_ source: MenuBarModule, to target: MenuBarModule, hasBattery: Bool) {
+        guard source != target else { return }
+        var order = orderedMonitors
+        let slots = order.indices.filter { isGrouped(order[$0], hasBattery: hasBattery) }
+        var visible = slots.map { order[$0] }
+        guard let from = visible.firstIndex(of: source), let to = visible.firstIndex(of: target) else { return }
+        visible.remove(at: from)
+        visible.insert(source, at: to)
+        // Only reorder the visible group: hidden or standalone monitors keep their slots.
+        for (slot, module) in zip(slots, visible) {
+            order[slot] = module
+        }
+        groupedOrder = order == MenuBarModule.monitors ? nil : order.map(\.rawValue)
+    }
+
+    private func isGrouped(_ module: MenuBarModule, hasBattery: Bool) -> Bool {
+        (module != .battery || hasBattery) && placement(for: module) == .grouped
+    }
+
     func resolve(hasBattery: Bool) -> ResolvedMenuBarLayout {
-        let supported = MenuBarModule.allCases.filter { $0 != .battery || hasBattery }
-        let grouped = supported.filter { placement(for: $0) == .grouped }
-        let standalone = supported.filter { placement(for: $0) == .standalone }
+        let grouped = orderedMonitors.filter { isGrouped($0, hasBattery: hasBattery) }
+        let standalone = MenuBarModule.allCases.filter {
+            ($0 != .battery || hasBattery) && placement(for: $0) == .standalone
+        }
         let requested = Set(standalone).union(grouped.isEmpty ? [] : [.overview])
         return ResolvedMenuBarLayout(
             entries: requested.isEmpty ? [.overview] : MenuBarModule.allCases.filter { requested.contains($0) },

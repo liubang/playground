@@ -128,6 +128,8 @@ struct RefreshButton: View {
             .font(.callout)
             .frame(width: 18, height: 18)
             .scaleEffect(hover && !isLoading ? 1.15 : 1)
+            .frame(width: 28, height: 26)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isLoading)
@@ -443,15 +445,25 @@ struct PanelBadge: View {
     }
 }
 
-struct PanelFooter<Leading: View>: View {
+struct PanelFooter<Leading: View, Actions: View>: View {
     @ViewBuilder let leading: Leading
+    @ViewBuilder let actions: Actions
 
     var body: some View {
         HStack(spacing: 8) {
             leading
             Spacer(minLength: 4)
-            SettingsGearMenu()
+            HStack(spacing: 4) {
+                actions
+                SettingsGearMenu()
+            }
         }
+    }
+}
+
+extension PanelFooter where Actions == EmptyView {
+    init(@ViewBuilder leading: () -> Leading) {
+        self.init(leading: leading) { EmptyView() }
     }
 }
 

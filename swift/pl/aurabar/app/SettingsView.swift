@@ -1,5 +1,7 @@
 import AppKit
+import CoreTransferable
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The standalone settings window, styled after macOS System Settings:
 /// an icon sidebar on the left, themed section cards with icon-badge
@@ -640,6 +642,11 @@ private struct MenuBarTab: View {
                 note("预设只调整系统监控，不改变日历和天气入口。")
             }
 
+            let grouped = resolved.grouped
+            if grouped.count > 1 {
+                GroupedMonitorOrder(modules: grouped, move: moveGroupedMonitor)
+            }
+
             SettingsSection(title: "显示样式") {
                 SettingsRow(icon: "textformat.123", color: theme.accent, label: "菜单栏样式") {
                     ThemedSegmented(
@@ -702,6 +709,12 @@ private struct MenuBarTab: View {
         }
     }
 
+    private func moveGroupedMonitor(_ source: MenuBarModule, to target: MenuBarModule) -> Bool {
+        let previous = layout
+        registry.updateLayout { $0.moveGroupedMonitor(source, to: target, hasBattery: registry.hasBattery) }
+        return layout != previous
+    }
+
     private func placement(_ module: MenuBarModule) -> Binding<MenuBarPlacement> {
         Binding(
             get: { layout.placement(for: module) },
@@ -758,6 +771,98 @@ private struct MenuBarTab: View {
     }
 }
 
+private struct GroupedMonitorDrag: Codable, Transferable {
+    let module: MenuBarModule
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "cc.liubang.aurabar.grouped-monitor", conformingTo: .data))
+            .visibility(.ownProcess)
+    }
+}
+
+private struct GroupedMonitorOrder: View {
+    let modules: [MenuBarModule]
+    let move: (MenuBarModule, MenuBarModule) -> Bool
+
+    @State private var dropTarget: MenuBarModule?
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        SettingsSection(title: "组合内顺序") {
+            HStack(spacing: 6) {
+                ForEach(Array(modules.enumerated()), id: \.element) { index, module in
+                    chip(module, at: index)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: modules)
+            .padding(.vertical, 5)
+
+            Text("拖动指标调整菜单栏从左到右的顺序；聚焦后也可用方向键。")
+                .font(.caption)
+                .foregroundStyle(theme.textSecondary)
+                .padding(.bottom, 5)
+        }
+    }
+
+    private func chip(_ module: MenuBarModule, at index: Int) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
+        let targeted = dropTarget == module
+        return HStack(spacing: 5) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(theme.textSecondary)
+            Text(module.title)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .frame(minWidth: 48, minHeight: 28)
+        .background(theme.insetSurface, in: shape)
+        .overlay {
+            shape.strokeBorder(
+                targeted ? theme.markInk(theme.accent, on: theme.insetSurface) : theme.rule,
+                lineWidth: targeted ? 1.5 : 1,
+            )
+            .allowsHitTesting(false)
+        }
+        .contentShape(Rectangle())
+        .contentShape(.dragPreview, shape)
+        .draggable(GroupedMonitorDrag(module: module))
+        .dropDestination(for: GroupedMonitorDrag.self) { items, _ in
+            dropTarget = nil
+            guard items.count == 1, let source = items.first?.module else { return false }
+            return move(source, module)
+        } isTargeted: { active in
+            if active {
+                dropTarget = module
+            } else if dropTarget == module {
+                dropTarget = nil
+            }
+        }
+        .focusable()
+        .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
+            move(module, by: press.key == .leftArrow ? -1 : 1) ? .handled : .ignored
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(module.title)
+        .accessibilityValue("第 \(index + 1) 项，共 \(modules.count) 项")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .decrement: _ = move(module, by: -1)
+            case .increment: _ = move(module, by: 1)
+            @unknown default: break
+            }
+        }
+        .help("拖动 \(module.title) 调整组合顺序")
+    }
+
+    private func move(_ module: MenuBarModule, by offset: Int) -> Bool {
+        guard let index = modules.firstIndex(of: module), modules.indices.contains(index + offset) else { return false }
+        return move(module, modules[index + offset])
+    }
+}
+
 private struct MenuBarPreview: View {
     let layout: ResolvedMenuBarLayout
 
@@ -770,7 +875,7 @@ private struct MenuBarPreview: View {
             HStack {
                 PanelSectionTitle("菜单栏预览")
                 Spacer(minLength: 4)
-                Text("原尺寸图标 · 默认顺序 · 示例数据")
+                Text("原尺寸图标 · 示例数据")
                     .font(PanelTypography.caption)
                     .foregroundStyle(theme.textSecondary)
             }

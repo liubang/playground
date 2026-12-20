@@ -439,7 +439,7 @@ struct WeatherPopover: View {
     private var footer: some View {
         PanelFooter {
             Text(store.snapshot.map { "更新于 \($0.clockTime(for: $0.fetchedAt))" } ?? "未更新")
-                .font(.caption)
+                .font(.caption.monospacedDigit())
                 .foregroundStyle(theme.textSecondary)
                 .contentTransition(reduceMotion ? .identity : .numericText())
                 .help("更新时间按预报地当地时间显示")
@@ -452,7 +452,7 @@ struct WeatherPopover: View {
                     .font(.caption2)
                     .foregroundStyle(theme.textSecondary)
             }
-            Spacer(minLength: 4)
+        } actions: {
             RefreshButton(isLoading: store.isLoading, justRefreshed: store.justRefreshed) {
                 Task { await store.refresh() }
             }
