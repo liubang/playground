@@ -276,7 +276,7 @@ export function createApi({ getToken, onUnauthorized }: ApiOptions) {
       images: { media_type: string; data: string }[] = [],
       followup = false,
     ) =>
-      req<{ queue_id?: string; queue_revision?: number }>(
+      req<{ steered?: boolean; queue_id?: string; queue_revision?: number }>(
         'POST',
         `/v1/sessions/${id}/prompts`,
         { prompt, ...(images.length ? { images } : {}), ...(followup ? { followup: true } : {}) },

@@ -123,13 +123,18 @@ struct MetaModels: Decodable, Sendable {
         let name: String
         let contextWindow: Int?
         let reasoning: ReasoningOptions?
+        var modalities: [String]? = nil
 
         var id: String {
             "\(provider)/\(name)"
         }
 
+        var supportsImageInput: Bool {
+            modalities?.contains("image") == true
+        }
+
         enum CodingKeys: String, CodingKey {
-            case provider, name, reasoning
+            case provider, name, reasoning, modalities
             case contextWindow = "context_window"
         }
     }
@@ -794,7 +799,17 @@ struct ContextWindow: Decodable, Sendable, Equatable {
     }
 }
 
-// MARK: - Turn control responses
+// MARK: - Turn control
+
+struct PromptImage: Encodable, Sendable, Equatable {
+    let mediaType: String
+    let data: Data
+
+    enum CodingKeys: String, CodingKey {
+        case mediaType = "media_type"
+        case data
+    }
+}
 
 struct PromptResponse: Decodable, Sendable {
     let turn: Int?

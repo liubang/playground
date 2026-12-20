@@ -119,11 +119,19 @@ struct APIClient: Sendable {
     // MARK: - Turn control
 
     @discardableResult
-    func sendPrompt(_ id: String, prompt: String, idempotencyKey: String) async throws -> PromptResponse {
-        try await post(
-            "/v1/sessions/\(id)/prompts",
-            json: ["prompt": prompt],
-            headers: ["Idempotency-Key": idempotencyKey],
+    func sendPrompt(
+        _ id: String, prompt: String, images: [PromptImage] = [], idempotencyKey: String,
+    ) async throws -> PromptResponse {
+        struct Body: Encodable {
+            let prompt: String
+            let images: [PromptImage]?
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return try await request(
+            "POST", "/v1/sessions/\(id)/prompts",
+            body: encoder.encode(Body(prompt: prompt, images: images.isEmpty ? nil : images)),
+            headers: ["Idempotency-Key": idempotencyKey], timeout: images.isEmpty ? 30 : 120,
         )
     }
 
@@ -553,10 +561,10 @@ struct APIClient: Sendable {
 
     private func request<T: Decodable>(
         _ method: String, _ path: String,
-        query: [URLQueryItem] = [], body: Data?, headers: [String: String],
+        query: [URLQueryItem] = [], body: Data?, headers: [String: String], timeout: TimeInterval = 30,
     ) async throws -> T {
         var request = authorizedRequest(method, path, query: query)
-        request.timeoutInterval = 30
+        request.timeoutInterval = timeout
         if let body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

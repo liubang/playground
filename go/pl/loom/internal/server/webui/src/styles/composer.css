@@ -366,6 +366,14 @@
   background: color-mix(in srgb, var(--error) 88%, var(--on-accent));
 }
 
+.composer-attachment-hint {
+  max-width: var(--content-width);
+  margin: 0 auto 6px;
+  padding-inline: 12px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
 /* Image attachment strip: thumbnail previews after paste/drag/pick */
 .attach-strip {
   display: flex;

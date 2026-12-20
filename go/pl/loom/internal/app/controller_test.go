@@ -1057,6 +1057,14 @@ func TestControllerSteerWhileBusyAndRelayAfterCancel(t *testing.T) {
 	}
 	<-model.started // the first model call is in flight: the turn is busy
 
+	images := []domain.ImageContent{{MediaType: "image/png", Data: tinyPNGBase64}}
+	for _, prompt := range []string{"", "with image"} {
+		_, err := controller.SubmitPromptWithImages(ctx, prompt, images)
+		if invalid, ok := errors.AsType[*domain.AgentError](err); !ok || invalid.Code != domain.ErrInvalidInput {
+			t.Fatalf("busy image submission (%q) = %v, want invalid_input", prompt, err)
+		}
+	}
+
 	result, err := controller.SubmitPrompt(ctx, "two")
 	if err != nil {
 		t.Fatalf("SubmitPrompt(two): %v", err)

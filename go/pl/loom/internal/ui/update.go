@@ -91,10 +91,11 @@ var slashCommands = []slashCommand{
 
 // promptSubmittedMsg reports the controller's ack for a submitted prompt.
 type promptSubmittedMsg struct {
-	prompt     string
-	result     app.SubmitResult
-	err        error
-	imageCount int
+	prompt string
+	result app.SubmitResult
+	err    error
+	images []domain.ImageContent
+	paths  []string
 }
 
 // sessionAction describes an asynchronous new/resume session operation.
@@ -1345,8 +1346,12 @@ func (m Model) submitUserInput(raw string) (tea.Model, tea.Cmd) {
 // finishSubmitUserInput is the tail of submitUserInput, called once all
 // image loading is complete (or immediately if no images needed loading).
 func (m Model) finishSubmitUserInput(raw string) (tea.Model, tea.Cmd) {
+	if m.isBusy() && len(m.attachedImages) > 0 {
+		m.setStatus("Image attachments cannot be queued; wait for the current turn to finish", true)
+		return m, nil
+	}
 	// Capture attached images for this submission, then clear.
-	images := m.attachedImages
+	images, paths := m.attachedImages, m.attachedPaths
 	m.attachedImages = nil
 	m.attachedPaths = nil
 	// Image-only submissions (empty text) get a placeholder so the
@@ -1362,7 +1367,7 @@ func (m Model) finishSubmitUserInput(raw string) (tea.Model, tea.Cmd) {
 	m.setStatus("Prompt submitted", false)
 	m.setActivity("Waiting for the model")
 	m.quitConfirm = false
-	return m, m.submitPromptWithImagesCmd(raw, images)
+	return m, m.submitPromptWithImagesCmd(raw, images, paths)
 }
 
 // imageAttachedMsg reports the result of loading an image from a file path.
@@ -1510,12 +1515,12 @@ func (m Model) handlePromptSubmitted(msg promptSubmittedMsg) tea.Model {
 			if msg.result.Followup {
 				status = "Queued as followup"
 			}
-			droppedImages := msg.result.Steered && msg.imageCount > 0
-			if droppedImages {
-				// Steer messages are text-only; warn if attachments were dropped.
-				status += fmt.Sprintf(" — %d image%s dropped (steer is text-only)", msg.imageCount, pluralS(msg.imageCount))
+			keptImages := msg.result.Steered && len(msg.images) > 0
+			if keptImages {
+				m.restorePromptImages(msg)
+				status += " — the server queued only the text; images are kept in the draft"
 			}
-			m.setStatus(status, droppedImages)
+			m.setStatus(status, keptImages)
 		}
 		m.pendingSubmitID, m.pendingSubmitPrompt = "", ""
 		return m
@@ -1525,11 +1530,26 @@ func (m Model) handlePromptSubmitted(msg promptSubmittedMsg) tea.Model {
 	if m.pendingSubmitID != "" {
 		m.blocks.Remove(m.pendingSubmitID)
 	}
-	m.textArea.SetValue(msg.prompt)
+	if msg.prompt != "" {
+		draft := m.textArea.Value()
+		if draft == "" {
+			m.textArea.SetValue(msg.prompt)
+		} else {
+			m.textArea.SetValue(msg.prompt + "\n" + draft)
+		}
+	}
+	m.restorePromptImages(msg)
 	m.pendingSubmitID, m.pendingSubmitPrompt = "", ""
 	m.setStatus(fmt.Sprintf("Submit failed: %v (draft restored)", msg.err), true)
 	m.setActivity("Ready")
 	return m
+}
+
+func (m *Model) restorePromptImages(msg promptSubmittedMsg) {
+	if len(msg.images) > 0 {
+		m.attachedImages = append(slices.Clone(msg.images), m.attachedImages...)
+		m.attachedPaths = append(slices.Clone(msg.paths), m.attachedPaths...)
+	}
 }
 
 func (m Model) handleSlashCommand(cmd string) (tea.Model, tea.Cmd) {
@@ -3231,13 +3251,11 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 
 // --- async controller commands ---
 
-// submitPromptWithImagesCmd submits a prompt with optional image attachments.
-// Image loading is done asynchronously; on failure a warning is posted to the
-// status line but the text prompt still goes through.
-func (m Model) submitPromptWithImagesCmd(prompt string, images []domain.ImageContent) tea.Cmd {
+// submitPromptWithImagesCmd keeps the original attachments for draft recovery.
+func (m Model) submitPromptWithImagesCmd(prompt string, images []domain.ImageContent, paths []string) tea.Cmd {
 	return func() tea.Msg {
 		result, err := m.controller.SubmitPrompt(context.Background(), prompt, images)
-		return promptSubmittedMsg{prompt: prompt, result: result, err: err, imageCount: len(images)}
+		return promptSubmittedMsg{prompt: prompt, result: result, err: err, images: images, paths: paths}
 	}
 }
 

@@ -3757,23 +3757,61 @@ func TestImagePathDedupWithAlreadyAttached(t *testing.T) {
 	}
 }
 
-func TestSteeredSubmissionWarnsAboutDroppedImages(t *testing.T) {
+func TestBusyImageSubmissionKeepsDraft(t *testing.T) {
+	m := NewModel(newTestController(t), "model", "/ws")
+	m.phase = "model"
+	images := []domain.ImageContent{{MediaType: "image/png", Data: "aGVsbG8="}}
+	paths := []string{"clipboard.png"}
+	m.attachedImages, m.attachedPaths = images, paths
+	m.textArea.SetValue("look at this")
+
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if cmd != nil || len(m.blocks.Order) != 0 || !m.statusIsError {
+		t.Fatal("a busy turn must not accept a prompt with images")
+	}
+	if m.textArea.Value() != "look at this" || !slices.Equal(m.attachedImages, images) || !slices.Equal(m.attachedPaths, paths) {
+		t.Fatal("the blocked submission must leave the draft and attachments intact")
+	}
+}
+
+func TestRejectedImageSubmissionRestoresDraft(t *testing.T) {
+	m := NewModel(newTestController(t), "model", "/ws")
+	m.pendingSubmitID = m.blocks.AddPendingUserBlock("look at this")
+	m.textArea.SetValue("new text")
+	images := []domain.ImageContent{{MediaType: "image/png", Data: "aGVsbG8="}}
+	paths := []string{"clipboard.png"}
+	m = m.handlePromptSubmitted(promptSubmittedMsg{
+		prompt: "look at this",
+		err:    errors.New("image attachments cannot be queued"),
+		images: images,
+		paths:  paths,
+	}).(Model)
+	if m.textArea.Value() != "look at this\nnew text" || !slices.Equal(m.attachedImages, images) || !slices.Equal(m.attachedPaths, paths) {
+		t.Fatal("a failed submission must restore attachments and text without overwriting newer edits")
+	}
+	if len(m.blocks.Order) != 0 || !m.statusIsError {
+		t.Fatal("a failed submission must remove its optimistic echo and report the error")
+	}
+}
+
+func TestLegacySteeredSubmissionKeepsImages(t *testing.T) {
 	ctrl := newTestController(t)
 	m := NewModel(ctrl, "model", "/ws")
 	m.pendingSubmitID = m.blocks.AddPendingUserBlock("queued with image")
+	images := []domain.ImageContent{{MediaType: "image/png", Data: "aGVsbG8="}}
+	paths := []string{"clipboard.png"}
 	m = m.handlePromptSubmitted(promptSubmittedMsg{
-		prompt:     "queued with image",
-		result:     app.SubmitResult{Steered: true, QueueLen: 1},
-		imageCount: 2,
+		prompt: "queued with image",
+		result: app.SubmitResult{Steered: true, QueueLen: 1},
+		images: images,
+		paths:  paths,
 	}).(Model)
-	if !strings.Contains(m.statusMessage, "2 images dropped") {
-		t.Fatalf("status should warn about dropped images, got %q", m.statusMessage)
+	if !slices.Equal(m.attachedImages, images) || !slices.Equal(m.attachedPaths, paths) {
+		t.Fatal("the legacy server accepted only the text: keep the images attached")
 	}
-	if !m.statusIsError {
-		t.Fatal("dropped-image warning should be flagged as an error status")
-	}
-	if len(m.blocks.Order) != 0 {
-		t.Fatal("steered submission must not leave an optimistic block")
+	if !strings.Contains(m.statusMessage, "images are kept in the draft") || !m.statusIsError || len(m.blocks.Order) != 0 {
+		t.Fatalf("steered submission must warn and remove the optimistic echo: %q, %v", m.statusMessage, m.blocks.Order)
 	}
 
 	// Without images the queued status stays informational.
@@ -3783,7 +3821,7 @@ func TestSteeredSubmissionWarnsAboutDroppedImages(t *testing.T) {
 		prompt: "plain queued",
 		result: app.SubmitResult{Steered: true, QueueLen: 1},
 	}).(Model)
-	if strings.Contains(m.statusMessage, "dropped") || m.statusIsError {
+	if m.statusMessage != "Queued for steering" || m.statusIsError {
 		t.Fatalf("text-only steer should not warn: %q err=%v", m.statusMessage, m.statusIsError)
 	}
 }

@@ -138,11 +138,12 @@ struct TurnStartedPayload: Decodable, Sendable {
     let turnIndex: Int?
     let turnId: String?
     let prompt: String?
+    let images: [ContentPart.Artifact]?
 
     enum CodingKeys: String, CodingKey {
         case turnIndex = "turn_index"
         case turnId = "turn_id"
-        case prompt
+        case prompt, images
     }
 }
 

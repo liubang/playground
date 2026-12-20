@@ -541,10 +541,11 @@ struct TranscriptModel: Equatable {
         func indexTurn(includeReply: Bool) {
             guard let prompt else { return }
             let hasImage = prompt.parts.contains { part in
-                if case .image = part {
-                    return true
+                switch part {
+                case .image: true
+                case let .artifact(artifact): !artifact.modelOnly && artifact.mediaType?.hasPrefix("image/") == true
+                default: false
                 }
-                return false
             }
             turnIndex.append(TurnIndexEntry(
                 id: prompt.id, number: turnIndex.count + 1,

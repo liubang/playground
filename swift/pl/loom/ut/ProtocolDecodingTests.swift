@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import AppKit
+import CoreGraphics
 @testable import Loom
 import Observation
 import XCTest
@@ -626,6 +628,190 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertEqual(protocolMock.requests.count, 2)
         XCTAssertNotEqual(protocolMock.requests[0].value(forHTTPHeaderField: "Idempotency-Key"),
                           protocolMock.requests[1].value(forHTTPHeaderField: "Idempotency-Key"))
+    }
+
+    @MainActor
+    func testImageOnlyPromptRestoresDraftAndRetriesExactBytes() async throws {
+        let protocolMock = PromptURLProtocol.self
+        protocolMock.requests = []
+        protocolMock.reply = { request in
+            if request.url?.path.hasSuffix("/snapshot") == true {
+                return (200, Data(#"{"state":"idle","session_id":"s","provider_name":"p","model_name":"vision","turn_count":0,"event_seq":0}"#.utf8))
+            }
+            if protocolMock.requests.count <= 2 {
+                throw URLError(.networkConnectionLost)
+            }
+            return (202, Data(#"{"turn":1}"#.utf8))
+        }
+        defer { protocolMock.reply = nil; protocolMock.requests = [] }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [protocolMock]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let store = try SessionStore(sessionId: "s", api: APIClient(
+            baseURL: XCTUnwrap(URL(string: "http://localhost")), token: "", session: session,
+        ))
+        store.modelCatalog = try LoomJSON.decoder.decode(MetaModels.self, from: Data(#"""
+        {"default":"q/vision","models":[{"provider":"q","name":"vision"},{"provider":"p","name":"vision","modalities":["text","image"]}]}
+        """#.utf8))
+        await store.refresh()
+        XCTAssertTrue(store.supportsImageInput)
+        let first = try XCTUnwrap(store.importComposerImages([.clipboard(makeComposerImage(color: CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)))]))
+        XCTAssertFalse(store.canSendDraft)
+        await first.value
+        let original = try XCTUnwrap(store.composerImages.first)
+        XCTAssertTrue(store.canSendDraft)
+        XCTAssertFalse(store.canApplyStarterPrompt)
+
+        await store.sendComposerDraft()?.value
+        XCTAssertEqual(store.composerImages.map(\.id), [original.id])
+        XCTAssertEqual(store.composerDraft, "")
+        XCTAssertNotNil(store.lastError)
+        let firstRequest = try XCTUnwrap(protocolMock.requests.first)
+        XCTAssertEqual(try jsonBody(firstRequest), .object([
+            "prompt": .string(""), "images": .array([.object([
+                "media_type": .string(original.image.mediaType), "data": .string(original.image.data.base64EncodedString()),
+            ])]),
+        ]))
+
+        await store.sendComposerDraft()?.value
+        XCTAssertEqual(store.composerImages.map(\.id), [original.id])
+        XCTAssertEqual(protocolMock.requests.count, 2)
+        XCTAssertEqual(protocolMock.requests[1].value(forHTTPHeaderField: "Idempotency-Key"),
+                       firstRequest.value(forHTTPHeaderField: "Idempotency-Key"))
+
+        store.removeComposerImage(original.id)
+        try await store.importComposerImages([.clipboard(makeComposerImage(color: CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)))])?.value
+        XCTAssertNotEqual(store.composerImages.first?.image, original.image)
+        await store.sendComposerDraft()?.value
+        XCTAssertEqual(protocolMock.requests.count, 3)
+        XCTAssertNotEqual(protocolMock.requests[2].value(forHTTPHeaderField: "Idempotency-Key"),
+                          firstRequest.value(forHTTPHeaderField: "Idempotency-Key"))
+        XCTAssertTrue(store.composerImages.isEmpty)
+    }
+
+    @MainActor
+    func testImageImportAndSendingFollowActiveModelAndTurn() async throws {
+        let protocolMock = PromptURLProtocol.self
+        protocolMock.requests = []
+        var busy = false
+        protocolMock.reply = { request in
+            switch request.url?.lastPathComponent {
+            case "snapshot":
+                let state = busy ? "running" : "idle"
+                return (200, Data(#"{"state":"\#(state)","session_id":"s","provider_name":"p","model_name":"text","turn_count":0,"event_seq":1}"#.utf8))
+            case "model": return (200, Data(#"{"Reasoning":{"event_seq":2,"model":{"provider":"p","name":"vision"}}}"#.utf8))
+            case "prompts" where protocolMock.requests.count == 1:
+                return (400, Data(#"{"error":{"code":"invalid_input","message":"image attachments cannot be queued"}}"#.utf8))
+            default: return (202, Data(#"{"steered":true,"queue_revision":1}"#.utf8))
+            }
+        }
+        defer { protocolMock.reply = nil; protocolMock.requests = [] }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [protocolMock]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let store = try SessionStore(sessionId: "s", api: APIClient(
+            baseURL: XCTUnwrap(URL(string: "http://localhost")), token: "", session: session,
+        ))
+        let vision = MetaModels.ModelInfo(provider: "p", name: "vision", contextWindow: nil, reasoning: nil, modalities: ["image"])
+        let text = MetaModels.ModelInfo(provider: "p", name: "text", contextWindow: nil, reasoning: nil)
+        store.modelCatalog = MetaModels(models: [vision, text], default: vision.id)
+        let png = try makeComposerImage(color: CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+        await store.refresh()
+        XCTAssertFalse(store.supportsImageInput, "the global default is not this session's model")
+        XCTAssertNil(store.importComposerImages([.clipboard(png)]))
+        let switched = await store.pickModel(vision)?.value
+        XCTAssertEqual(switched, true)
+        XCTAssertTrue(store.supportsImageInput)
+        await store.importComposerImages([.clipboard(png)])?.value
+        let attachment = try XCTUnwrap(store.composerImages.first)
+
+        store.composerDraft = "look at this"
+        busy = true
+        await store.refresh()
+        XCTAssertTrue(store.isBusy)
+        XCTAssertFalse(store.canSendDraft)
+        XCTAssertNil(store.sendComposerDraft())
+        XCTAssertTrue(protocolMock.requests.isEmpty)
+        XCTAssertEqual(store.composerImages.first?.id, attachment.id)
+
+        busy = false
+        await store.refresh()
+        store.modelCatalog = MetaModels(models: [text, MetaModels.ModelInfo(provider: "p", name: "vision", contextWindow: nil, reasoning: nil)], default: text.id)
+        XCTAssertFalse(store.canSendDraft)
+        XCTAssertEqual(store.composerImages.first?.id, attachment.id)
+        store.modelCatalog = MetaModels(models: [text], default: text.id)
+        XCTAssertTrue(store.canSendDraft, "an unknown model is validated by the server, not the catalog default")
+        store.modelCatalog = nil
+        XCTAssertTrue(store.canSendDraft, "a catalog fetch failure must not make the image draft unsendable")
+        await store.sendComposerDraft()?.value
+        XCTAssertEqual(store.composerDraft, "look at this", "a server rejection after a busy-state race restores the text")
+        XCTAssertEqual(store.composerImages.first?.id, attachment.id)
+        XCTAssertNotNil(store.lastError)
+
+        store.modelCatalog = MetaModels(models: [vision, text], default: text.id)
+        await store.sendComposerDraft()?.value
+        XCTAssertEqual(store.composerDraft, "")
+        XCTAssertEqual(store.composerImages.first?.id, attachment.id, "legacy servers can accept only the text")
+        XCTAssertNotNil(store.lastError)
+        XCTAssertEqual(protocolMock.requests.count, 2)
+        XCTAssertEqual(try jsonBody(protocolMock.requests[1])["prompt"], .string("look at this"))
+    }
+
+    @MainActor
+    func testComposerExtractsImagePasteboardWithoutConsumingPlainText() throws {
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 160, height: 80))
+        storage.addLayoutManager(layout)
+        layout.addTextContainer(container)
+        let editor = ComposerNSTextView(frame: .zero, textContainer: container)
+        editor.string = "existing text"
+        XCTAssertEqual(editor.string, "existing text")
+        var imported: [ComposerImageSource] = []
+        editor.onImportImages = { imported = $0 }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        XCTAssertTrue(pasteboard.setString("pasted code", forType: .string))
+        XCTAssertFalse(editor.importImages(from: pasteboard))
+        XCTAssertTrue(imported.isEmpty)
+
+        pasteboard.clearContents()
+        let data = try makeComposerImage(color: CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1), type: .tiff, width: 1700)
+        XCTAssertTrue(pasteboard.setData(data, forType: .tiff))
+        XCTAssertTrue(editor.importImages(from: pasteboard))
+        let image = try XCTUnwrap(imported.first).load()
+        let decoded = try XCTUnwrap(NSBitmapImageRep(data: image.image.data))
+        XCTAssertEqual(decoded.pixelsWide, 1568)
+        XCTAssertEqual(image.thumbnail.width, 144)
+        XCTAssertEqual(editor.string, "existing text")
+        XCTAssertThrowsError(try ComposerImageSource.clipboard(Data("not an image".utf8)).load())
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("dragged image.tiff")
+        try data.write(to: file)
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([file as NSURL]))
+        XCTAssertTrue(editor.importImages(from: pasteboard))
+        guard case let .file(url) = imported.first else { return XCTFail("expected the dragged file URL") }
+        XCTAssertEqual(url.path, file.path)
+        XCTAssertEqual(try imported[0].load().name, "dragged image.tiff")
+        XCTAssertEqual(editor.string, "existing text")
+    }
+
+    @MainActor
+    private func makeComposerImage(color: CGColor, type: NSBitmapImageRep.FileType = .png, width: Int = 1) throws -> Data {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: 10, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue,
+        ))
+        context.setFillColor(color)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: 10))
+        let bitmap = try NSBitmapImageRep(cgImage: XCTUnwrap(context.makeImage()))
+        return try XCTUnwrap(bitmap.representation(using: type, properties: [:]))
     }
 
     @MainActor

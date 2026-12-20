@@ -23,7 +23,7 @@ import { PlanPanel } from './blocks/PlanPanel'
 import { confirmDialog } from './ui/Confirm'
 import { toast } from './ui/Toast'
 
-// MAX_ATTACHMENTS matches the backend maxImageAttachments.
+// Match the TUI's per-draft attachment limit.
 const MAX_ATTACHMENTS = 5
 // Per-image source size cap (pre-compression); same as the TUI's maxImageLoadBytes.
 const MAX_SOURCE_BYTES = 20 * 1024 * 1024
@@ -433,11 +433,10 @@ export function Composer({ controller }: { controller: AppController }) {
       t,
       sentAttachments.map((a) => ({ media_type: a.mediaType, data: a.data })),
       followup,
-      () => {
+      (imagesAccepted) => {
         if (textRevision.current === submittedRevision) setDraftText('')
-        // A text-only follow-up never consumes images. A regular send consumes
-        // only its own attachments, not files pasted in while it was pending.
-        if (followup || !sentAttachments.length) return
+        // Consume only the attachments the server received, not files pasted in later.
+        if (!imagesAccepted || !sentAttachments.length) return
         attachmentsRef.current = attachmentsRef.current.filter((attachment) => {
           if (!sentAttachments.includes(attachment)) return true
           URL.revokeObjectURL(attachment.previewUrl)
@@ -465,6 +464,13 @@ export function Composer({ controller }: { controller: AppController }) {
   return (
     <div className="composer">
       <PlanPanel plan={plan} />
+      {attachments.length > 0 && (busy || !imagesEnabled) && (
+        <p className="composer-attachment-hint" role="status">
+          {imagesEnabled
+            ? 'Images stay in the draft. Send them after the current turn finishes.'
+            : 'Switch to a model that supports image input, or remove the attachments.'}
+        </p>
+      )}
       <div
         className={'composer-box' + (dragover ? ' is-dragover' : '')}
         id="composer-box"
@@ -706,7 +712,8 @@ export function Composer({ controller }: { controller: AppController }) {
                   : permissionsUnready ||
                     !!modelSettingPending ||
                     promptSubmitting ||
-                    creatingDraftSession)
+                    creatingDraftSession ||
+                    (attachments.length > 0 && !imagesEnabled))
               }
               onClick={() => {
                 if (stopTarget) void controller.stopTurn(stopTarget)

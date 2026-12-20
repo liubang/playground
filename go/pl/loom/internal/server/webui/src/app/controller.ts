@@ -81,6 +81,7 @@ function canControlTurn(s: AppState): boolean {
 }
 
 type ModelSettingChange = 'model' | 'reasoning'
+type PromptImage = { media_type: string; data: string }
 
 function reasoningProjection(source: ProjectedReasoning) {
   return {
@@ -268,7 +269,13 @@ export class AppController {
   private sessCursor = ''
   private sessLoading = false
   private sessSig = ''
-  private lastSubmit: { fp: string; key: string } | null = null // idempotent resend
+  private lastSubmit: {
+    sessionId: string | null
+    text: string
+    images: PromptImage[]
+    followup: boolean
+    key: string
+  } | null = null
   private eventQueue: RuntimeEvent[] = []
   private eventFlushScheduled = false
   private sessionLoad = 0 // invalidates older snapshots, even after switching away and back
@@ -1638,9 +1645,9 @@ export class AppController {
 
   submitPrompt = async (
     text: string,
-    images: { media_type: string; data: string }[] = [],
+    images: PromptImage[] = [],
     followup = false,
-    onAccepted?: () => void,
+    onAccepted?: (imagesAccepted: boolean) => void,
   ) => {
     const s = this.store.get()
     if (s.readOnly) {
@@ -1660,24 +1667,23 @@ export class AppController {
     ) {
       return
     }
-    // followup is text-only: images go with a normal prompt (the backend also
-    // rejects followup+images)
-    if (followup && images.length) {
-      toast('Queued messages are text-only; images stay in the draft')
-      if (!text) return
-      images = []
-    }
-    // Idempotency key: resending the same "text + image set + delivery mode"
-    // shares one key (double-click / network retry won't create duplicate turns)
-    const fp = (followup ? 'F:' : '') + text + '#' + images.map((i) => i.data.length).join('+')
-    let key: string
-    if (this.lastSubmit && this.lastSubmit.fp === fp) {
-      key = this.lastSubmit.key
-    } else {
-      key = randomId()
-    }
-    this.lastSubmit = { fp, key }
+    // Busy turns can only accept text, even via the explicit follow-up shortcut.
+    if (images.length && this.imageSubmissionBlockReason(s, followup)) return
     let sid = s.sessionId
+    const last = this.lastSubmit
+    // Reuse the key only for the same session and the exact same prompt and images.
+    const sameDraft =
+      last &&
+      last.sessionId === sid &&
+      last.text === text &&
+      last.followup === followup &&
+      last.images.length === images.length &&
+      last.images.every(
+        (image, i) => image.media_type === images[i].media_type && image.data === images[i].data,
+      )
+    const key = sameDraft ? last.key : randomId()
+    const submission = { sessionId: sid, text, images, followup, key }
+    this.lastSubmit = submission
     let load = this.sessionLoad
     this.promptSubmissions.add(sid)
     this.store.set({ promptSubmitting: true })
@@ -1692,6 +1698,7 @@ export class AppController {
         this.promptSubmissions.delete(null)
         this.promptSubmissions.add(id)
         sid = id
+        submission.sessionId = id
         load = this.sessionLoad + 1
         await this.openSession(id, { adoptDraft: true })
         if (!this.isCurrentWritableSession(id, load)) return
@@ -1700,13 +1707,17 @@ export class AppController {
       // the user navigated to while creation was in flight.
       const current = this.store.get()
       if (!isCurrent() || !canControlTurn(current) || current.modelSettingPending) return
+      if (images.length && this.imageSubmissionBlockReason(current, followup)) return
       const result = await this.api.submitPrompt(sid, text, key, images, followup)
       if (isCurrent()) {
         if (result?.queue_id !== undefined || result?.queue_revision !== undefined) {
           this.noteVersionedTurnControl()
         }
-        onAccepted?.()
-        this.lastSubmit = null
+        const imagesAccepted = !images.length || !result?.steered
+        if (!imagesAccepted)
+          toast('The server queued only the text; images stay in the draft', true)
+        onAccepted?.(imagesAccepted)
+        if (this.lastSubmit === submission) this.lastSubmit = null
       }
       void this.refreshSessions()
     } catch (e) {
@@ -1726,6 +1737,21 @@ export class AppController {
       this.promptSubmissions.delete(sid)
       if (this.store.get().sessionId === sid) this.store.set({ promptSubmitting: false })
     }
+  }
+
+  private imageSubmissionBlockReason(s: AppState, followup: boolean): boolean {
+    if (!s.imagesEnabled) {
+      toast(s.imagesDisabledReason || 'Switch to a model that supports image input')
+      return true
+    }
+    if (followup || s.busy) {
+      toast(
+        'Queued messages are text-only. Wait for the current turn to finish, or remove the images.',
+        true,
+      )
+      return true
+    }
+    return false
   }
 
   stopTurn = async (target: StopTarget, clearQueue = false) => {

@@ -14,6 +14,7 @@
 
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The composer's text editor: a hand-rolled NSTextView instead of
 /// SwiftUI's TextEditor. Two AppKit behaviors made the TextEditor port
@@ -53,6 +54,8 @@ struct ComposerTextView: NSViewRepresentable {
     /// old onKeyPress's .ignored.
     var onSubmit: () -> Bool
     var onStop: () -> Bool
+    var imageImportBlockReason: String?
+    var onImportImages: ([ComposerImageSource]) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -99,6 +102,8 @@ struct ComposerTextView: NSViewRepresentable {
         textView.delegate = context.coordinator
 
         scrollView.documentView = textView
+        // A plain-text NSTextView must still accept the image and Finder drag types.
+        textView.registerForDraggedTypes(textView.acceptableDragTypes)
         scrollView.composerTextView = textView
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
@@ -118,6 +123,8 @@ struct ComposerTextView: NSViewRepresentable {
         textView.onSubmit = onSubmit
         textView.onStop = onStop
         textView.onFocusChange = onFocusChange
+        textView.onImportImages = onImportImages
+        textView.imageImportBlockReason = imageImportBlockReason
         textView.isActive = isActive
         if !isActive {
             nsView.desiredFocus = false
@@ -276,6 +283,8 @@ final class ComposerNSTextView: NSTextView {
     var onSubmit: (() -> Bool)?
     var onStop: (() -> Bool)?
     var isActive = true
+    var imageImportBlockReason: String?
+    var onImportImages: (([ComposerImageSource]) -> Void)?
 
     override var acceptsFirstResponder: Bool {
         isActive && super.acceptsFirstResponder
@@ -475,6 +484,71 @@ final class ComposerNSTextView: NSTextView {
         }
     }
 
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)), isActive, isEditable, !hasMarkedText(),
+           ComposerImagePasteboard.containsImages(.general)
+        {
+            return true
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    override func paste(_ sender: Any?) {
+        guard isActive else { return }
+        if !hasMarkedText(), importImages(from: .general) {
+            return
+        }
+        super.paste(sender)
+    }
+
+    override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+        super.acceptableDragTypes + ComposerImagePasteboard.dragTypes
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        imageDragOperation(sender) ?? super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        imageDragOperation(sender) ?? super.draggingUpdated(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if let operation = imageDragOperation(sender) {
+            return operation == .copy
+        }
+        return super.prepareForDragOperation(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if let operation = imageDragOperation(sender) {
+            return operation == .copy && importImages(from: sender.draggingPasteboard)
+        }
+        return super.performDragOperation(sender)
+    }
+
+    private func imageDragOperation(_ sender: any NSDraggingInfo) -> NSDragOperation? {
+        guard ComposerImagePasteboard.containsImages(sender.draggingPasteboard) else { return nil }
+        return isActive && isEditable && !hasMarkedText() && onImportImages != nil && imageImportBlockReason == nil
+            && sender.draggingSourceOperationMask.contains(.copy) ? .copy : NSDragOperation()
+    }
+
+    @discardableResult
+    func importImages(from pasteboard: NSPasteboard) -> Bool {
+        guard isActive, isEditable, let onImportImages, ComposerImagePasteboard.containsImages(pasteboard) else { return false }
+        if let imageImportBlockReason {
+            ToastCenter.shared.post(imageImportBlockReason, info: true)
+            return true
+        }
+        let sources = ComposerImagePasteboard.sources(pasteboard)
+        if sources.isEmpty {
+            ToastCenter.shared.post("无法读取剪贴板或拖入的图片。")
+        } else {
+            onImportImages(sources)
+        }
+        return true
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if isActive, window?.firstResponder === self, !hasMarkedText(),
            event.keyCode == 36 || event.keyCode == 76,
@@ -517,5 +591,47 @@ final class ComposerNSTextView: NSTextView {
             }
         }
         super.keyDown(with: event)
+    }
+}
+
+@MainActor
+private enum ComposerImagePasteboard {
+    private static let imageTypes = [UTType.png, .tiff, .jpeg, .gif, .webP, .heic, .heif, .bmp].map {
+        NSPasteboard.PasteboardType($0.identifier)
+    }
+
+    static let dragTypes = [.fileURL] + imageTypes
+
+    static func containsImages(_ pasteboard: NSPasteboard) -> Bool {
+        pasteboard.pasteboardItems?.contains { imageFile($0) != nil || imageType($0) != nil } == true
+    }
+
+    static func sources(_ pasteboard: NSPasteboard) -> [ComposerImageSource] {
+        var result: [ComposerImageSource] = []
+        for item in pasteboard.pasteboardItems ?? [] {
+            if let url = imageFile(item) {
+                result.append(.file(url))
+            } else if let type = imageType(item), let data = item.data(forType: type) {
+                result.append(.clipboard(data))
+            }
+            // Keep one extra item so the store can report selection beyond its limit.
+            if result.count > ComposerImageSource.maxAttachments {
+                break
+            }
+        }
+        return result
+    }
+
+    private static func imageFile(_ item: NSPasteboardItem) -> URL? {
+        guard let value = item.string(forType: .fileURL), let url = URL(string: value), url.isFileURL else { return nil }
+        if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
+            return url
+        }
+        return (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)?.conforms(to: .image) == true ? url : nil
+    }
+
+    private static func imageType(_ item: NSPasteboardItem) -> NSPasteboard.PasteboardType? {
+        let available = item.types
+        return imageTypes.first { available.contains($0) }
     }
 }

@@ -44,8 +44,10 @@ final class SessionListStore {
     var loadError: String?
 
     /// Composer model picker catalog (GET /v1/meta/models).
-    private(set) var models: [MetaModels.ModelInfo] = []
-    private(set) var defaultModelRef: String?
+    private var modelCatalog: MetaModels?
+    var models: [MetaModels.ModelInfo] {
+        modelCatalog?.models ?? []
+    }
 
     /// Live stores keyed by session id; created lazily on selection and
     /// reused across switches so a session keeps streaming in background.
@@ -237,12 +239,9 @@ final class SessionListStore {
         do {
             let catalog = try await api.metaModels()
             guard !stopped, !Task.isCancelled else { return }
-            models = catalog.models
-            defaultModelRef = catalog.default
-            // Live stores read the default ref for their picker
-            // checkmark fallback (WebUI applySnapshotMeta).
+            modelCatalog = catalog
             for store in stores.values {
-                store.defaultModelRef = defaultModelRef
+                store.modelCatalog = catalog
             }
         } catch {
             // The picker simply stays on the session's current model.
@@ -282,7 +281,7 @@ final class SessionListStore {
         }
         let workspaceId = sessions.first { $0.id == sessionId }?.workspaceId
         let store = SessionStore(sessionId: sessionId, workspaceId: workspaceId, api: api)
-        store.defaultModelRef = defaultModelRef
+        store.modelCatalog = modelCatalog
         // The store's turn activity (first prompt → derived title,
         // turn end → state) feeds the list the sidebar renders.
         store.onTurnActivity = { [weak self] in
@@ -312,9 +311,9 @@ final class SessionListStore {
         }
     }
 
-    func reloadActiveApprovalMode() {
+    func reloadActiveApprovalMode(force: Bool = false) {
         for store in stores.values where store.isStreaming {
-            store.reloadApprovalMode()
+            store.reloadApprovalMode(force: force)
         }
     }
 
@@ -344,7 +343,7 @@ final class SessionListStore {
                 && (stores[row.id]?.publicLinkRevision ?? 0) == (shareRevisions[row.id] ?? 0)
         }
         let existing = candidates.first { $0.id == preferredSessionId }
-            ?? candidates.first { stores[$0.id]?.composerDraft.isEmpty == false }
+            ?? candidates.first { stores[$0.id]?.hasComposerDraft == true }
             ?? candidates.first
         if let existing {
             return showActiveSession(existing)

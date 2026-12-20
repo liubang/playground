@@ -169,7 +169,7 @@ struct RootView: View {
         let store = SettingsStore(api: list.api)
         // Saving config can change both the model catalog and session permission availability.
         store.onConfigSaved = {
-            list.reloadActiveApprovalMode()
+            list.reloadActiveApprovalMode(force: true)
             Task { await list.loadModels() }
         }
         settingsStore = store

@@ -12,7 +12,117 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+// MARK: - Composer image attachments
+
+struct ComposerImageAttachment: Identifiable, Sendable {
+    let id = UUID()
+    let name: String
+    let image: PromptImage
+    let thumbnail: CGImage
+}
+
+enum ComposerImageSource: Sendable {
+    case file(URL)
+    case clipboard(Data)
+
+    static let maxAttachments = 5
+    private static let maxSourceBytes = 20 * 1024 * 1024
+    // Five base64-encoded attachments of this size leave room for the prompt within the 32 MiB body limit.
+    private static let maxUploadBytes = 4 * 1024 * 1024
+    private static let maxSourcePixels = 100_000_000
+
+    var name: String {
+        switch self {
+        case let .file(url): url.lastPathComponent
+        case .clipboard: "剪贴板图片"
+        }
+    }
+
+    func load() throws -> ComposerImageAttachment {
+        let data = try read()
+        guard data.count <= Self.maxSourceBytes else { throw LoadError.sourceTooLarge }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let rawType = CGImageSourceGetType(source),
+              let type = UTType(rawType as String), type.conforms(to: .image),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0
+        else { throw LoadError.unreadable }
+        guard width <= Self.maxSourcePixels / height else { throw LoadError.sourceTooLarge }
+
+        // ImageIO applies EXIF orientation, strips source metadata on re-encode, and
+        // avoids decoding full-sized bitmaps onto the main actor. Use a small separate preview.
+        guard let preview = Self.thumbnail(source, longestEdge: 144) else { throw LoadError.unreadable }
+        for edge in [1568, 1024, 768] {
+            guard let bitmap = Self.thumbnail(source, longestEdge: edge) else { throw LoadError.unreadable }
+            let hasAlpha = switch bitmap.alphaInfo {
+            case .first, .last, .premultipliedFirst, .premultipliedLast: true
+            default: false
+            }
+            let format: UTType = hasAlpha || type == .png ? .png : .jpeg
+            let encoded = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(encoded, format.identifier as CFString, 1, nil) else {
+                throw LoadError.unreadable
+            }
+            let options = [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary
+            CGImageDestinationAddImage(destination, bitmap, format == .jpeg ? options : nil)
+            guard CGImageDestinationFinalize(destination) else { throw LoadError.unreadable }
+            if encoded.length <= Self.maxUploadBytes {
+                let image = PromptImage(mediaType: format == .png ? "image/png" : "image/jpeg", data: encoded as Data)
+                return ComposerImageAttachment(name: name, image: image, thumbnail: preview)
+            }
+        }
+        throw LoadError.uploadTooLarge
+    }
+
+    private func read() throws -> Data {
+        switch self {
+        case let .file(url):
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true else { throw LoadError.unreadable }
+            if let size = values.fileSize, size > Self.maxSourceBytes {
+                throw LoadError.sourceTooLarge
+            }
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            return try file.read(upToCount: Self.maxSourceBytes + 1) ?? Data()
+        case let .clipboard(data):
+            return data
+        }
+    }
+
+    private static func thumbnail(_ source: CGImageSource, longestEdge: Int) -> CGImage? {
+        CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: longestEdge,
+            kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary)
+    }
+
+    private enum LoadError: LocalizedError {
+        case unreadable, sourceTooLarge, uploadTooLarge
+
+        var errorDescription: String? {
+            switch self {
+            case .unreadable: "无法读取或识别这张图片。"
+            case .sourceTooLarge: "图片不能超过 20 MB 或 1 亿像素。"
+            case .uploadTooLarge: "缩小后仍超出上传大小限制。"
+            }
+        }
+    }
+}
 
 // MARK: - Draft turn (live streaming projection)
 
@@ -396,17 +506,37 @@ final class SessionStore {
     private var modelSettingsRevision = 0
     /// Unlike loopEpoch, this stays valid across pause and reattach of the same broker.
     private var modelSettingsGeneration = 0
+    /// Last confirmed mode for display; it can outlive its write eligibility.
     private(set) var approvalModeStatus: SessionApprovalModeResponse?
+    private(set) var approvalModeNeedsRefresh = true
     private(set) var approvalModeLoadError: String?
     private(set) var changingApprovalMode = false
     /// Invalidates delayed responses and confirmation actions on reattach or resync.
     private(set) var approvalModeGeneration = 0
     private var approvalModeLoadTask: Task<Void, Never>?
-    /// Catalog default model ref ("provider/model", the WebUI's
-    /// defaultModelRef) — pushed in by SessionListStore; lets the
-    /// composer mark the active row when the snapshot carries only a
-    /// bare model name.
-    var defaultModelRef: String?
+    /// Shared catalog refreshed by SessionListStore after config changes.
+    var modelCatalog: MetaModels?
+
+    var modelRef: String {
+        currentModelReference(provider: providerName, model: modelName, defaultRef: modelCatalog?.default)
+    }
+
+    var catalogModel: MetaModels.ModelInfo? {
+        guard let models = modelCatalog?.models else { return nil }
+        if !modelName.isEmpty, providerName.isEmpty {
+            let matches = models.filter { $0.name == modelName }
+            return matches.count == 1 ? matches.first : nil
+        }
+        let ref = modelRef
+        return models.first { $0.id == ref }
+    }
+
+    var supportsImageInput: Bool {
+        // A known catalog entry with no image modality is text-only. If a loaded
+        // session's model is missing from the catalog, let the server validate it.
+        catalogModel?.supportsImageInput ?? hasLoaded
+    }
+
     private(set) var messages: [Message] = [] {
         didSet {
             if !applyingSnapshot {
@@ -477,6 +607,8 @@ final class SessionStore {
     /// switches (SessionListStore keeps stores warm; the chat view
     /// itself is destroyed on every switch via .id(sessionId)).
     var composerDraft = ""
+    private(set) var composerImages: [ComposerImageAttachment] = []
+    private(set) var importingComposerImages = false
     private(set) var composerFocusRequest = UUID()
     /// The prompt POST can complete before the first turn reaches the stream or list.
     private var hasAcknowledgedPrompt = false
@@ -486,7 +618,7 @@ final class SessionStore {
     private(set) var sendingPrompt = false
     private(set) var requestingStop = false
     /// Retain the key only when the outcome is unknown and the exact request is retried.
-    private var uncertainPrompt: (text: String, key: String)?
+    private var uncertainPrompt: (text: String, images: [PromptImage], key: String)?
     private(set) var draft: DraftTurn?
     /// The terminal event can arrive before the canonical history. Show its
     /// review after the retained draft until a snapshot replaces both.
@@ -830,7 +962,7 @@ final class SessionStore {
         loopEpoch += 1
         loopTask?.cancel()
         loopTask = nil
-        invalidateApprovalMode()
+        invalidateApprovalMode(keepingStatus: true)
         deltaFlushTask?.cancel()
         deltaFlushTask = nil
         // Buffered deltas are safe to drop: the restart's snapshot refresh
@@ -856,7 +988,7 @@ final class SessionStore {
     // MARK: Commands
 
     /// Local state can rule out an empty summary before the next list refresh.
-    /// Unsent composer text is not a turn and stays with this store on reuse.
+    /// An unsent composer draft is not a turn and stays with this store on reuse.
     var canReuseAsEmptySession: Bool {
         !stopped && !readOnly && (state == .booting || state == .idle || state == .closed)
             && turnCount == 0 && messages.isEmpty && draft == nil
@@ -870,8 +1002,12 @@ final class SessionStore {
             && !sendingPrompt && !hasAcknowledgedPrompt && !mayHaveQueuedPrompts
     }
 
+    var hasComposerDraft: Bool {
+        !composerDraft.isEmpty || !composerImages.isEmpty || importingComposerImages
+    }
+
     var canApplyStarterPrompt: Bool {
-        acceptsPrompt && isEmptyConversation && composerDraft.isEmpty
+        acceptsPrompt && isEmptyConversation && !hasComposerDraft
     }
 
     func applyStarterPrompt(_ prompt: String) {
@@ -889,10 +1025,80 @@ final class SessionStore {
             && (state == .idle || state == .running || state == .awaitingApproval)
     }
 
+    var composerImageSendBlockReason: String? {
+        guard !composerImages.isEmpty else { return nil }
+        if !supportsImageInput {
+            return "当前模型不支持图片输入。请切换模型，或移除图片后发送。"
+        }
+        if isBusy {
+            return "队列只支持文字。图片会留在草稿中，本轮结束后可发送。"
+        }
+        return nil
+    }
+
+    var composerImageImportBlockReason: String? {
+        if stopped || readOnly || connection == .drained {
+            return "当前会话无法添加图片。"
+        }
+        if changingModelSetting != nil {
+            return "请等模型设置更新后再添加图片。"
+        }
+        if !supportsImageInput {
+            return "请切换到支持图片输入的模型，或在设置中为支持图片的模型启用图像输入。"
+        }
+        if sendingPrompt || importingComposerImages {
+            return sendingPrompt ? "正在发送消息，请稍候。" : "正在处理图片，请稍候。"
+        }
+        if composerImages.count >= ComposerImageSource.maxAttachments {
+            return "每条消息最多添加 \(ComposerImageSource.maxAttachments) 张图片。"
+        }
+        return nil
+    }
+
+    @discardableResult
+    func importComposerImages(_ sources: [ComposerImageSource]) -> Task<Void, Never>? {
+        guard !sources.isEmpty, composerImageImportBlockReason == nil else { return nil }
+        let available = ComposerImageSource.maxAttachments - composerImages.count
+        let batch = sources.prefix(available)
+        let exceedsLimit = sources.count > available
+        importingComposerImages = true
+        return Task { [self] in
+            defer { importingComposerImages = false }
+            let result = await Task.detached(priority: .userInitiated) {
+                var attachments: [ComposerImageAttachment] = []
+                var errors: [String] = []
+                for source in batch {
+                    do {
+                        try attachments.append(source.load())
+                    } catch {
+                        errors.append("\(source.name)：\(error.localizedDescription)")
+                    }
+                }
+                return (attachments, errors)
+            }.value
+            guard !stopped else { return }
+            // A batch belongs to this session even if the user switches views or models.
+            composerImages.append(contentsOf: result.0)
+            var errors = result.1
+            if exceedsLimit {
+                errors.append("每条消息最多添加 \(ComposerImageSource.maxAttachments) 张图片。")
+            }
+            if !errors.isEmpty {
+                let summary = result.0.isEmpty ? "未能添加图片。" : "部分图片未能添加。"
+                lastError = ([summary] + errors).joined(separator: "\n")
+            }
+        }
+    }
+
+    func removeComposerImage(_ id: UUID) {
+        composerImages.removeAll { $0.id == id }
+    }
+
     var canSendDraft: Bool {
         acceptsPrompt && !resetCursorOnSnapshot && !sendingPrompt && !requestingStop
-            && !changingApprovalMode && changingModelSetting == nil
-            && !composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !changingApprovalMode && changingModelSetting == nil && !importingComposerImages
+            && composerImageSendBlockReason == nil
+            && (!composerImages.isEmpty || !composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     var canStopTurn: Bool {
@@ -928,10 +1134,13 @@ final class SessionStore {
         guard canSendDraft else { return nil }
         let text = composerDraft
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachments = composerImages
+        let images = attachments.map(\.image)
         sendingPrompt = true
         lastError = nil
         composerDraft = ""
-        let key: String = if let uncertainPrompt, uncertainPrompt.text == trimmed {
+        composerImages = []
+        let key: String = if let uncertainPrompt, uncertainPrompt.text == trimmed, uncertainPrompt.images == images {
             uncertainPrompt.key
         } else {
             UUID().uuidString
@@ -940,7 +1149,12 @@ final class SessionStore {
         uncertainPrompt = nil
         return Task { [self] in
             do {
-                let response = try await api.sendPrompt(sessionId, prompt: trimmed, idempotencyKey: key)
+                let response = try await api.sendPrompt(sessionId, prompt: trimmed, images: images, idempotencyKey: key)
+                if response.steered == true, !attachments.isEmpty {
+                    // Legacy servers can queue the text without accepting the attachments.
+                    composerImages = attachments
+                    lastError = "服务器只将文字加入队列，图片已保留在草稿中。"
+                }
                 hasAcknowledgedPrompt = true
                 if let revision = response.queueRevision {
                     acknowledgedQueueRevision = max(acknowledgedQueueRevision, revision)
@@ -954,13 +1168,14 @@ final class SessionStore {
                 // allow the next attempt to use a fresh key.
                 let rejected = Self.isDefinitePromptRejection(error)
                 if !rejected {
-                    uncertainPrompt = (trimmed, key)
+                    uncertainPrompt = (trimmed, images, key)
                 }
                 let summary = rejected ? "消息未发送，已恢复草稿。"
                     : "未能确认消息是否发送成功，已恢复草稿。"
                 lastError = "\(summary)\n\(error.localizedDescription)"
                 let draft = composerDraft
-                composerDraft = draft.isEmpty ? text : text + "\n" + draft
+                composerDraft = text.isEmpty ? draft : (draft.isEmpty ? text : text + "\n" + draft)
+                composerImages = attachments
             }
             sendingPrompt = false
         }
@@ -1272,7 +1487,8 @@ final class SessionStore {
 
     var canChangeApprovalMode: Bool {
         isStreaming && !reconcileNeeded && !readOnly && state == .idle && connection != .drained
-            && !sendingPrompt && !requestingStop && !changingApprovalMode && approvalModeStatus != nil
+            && !sendingPrompt && !requestingStop && !changingApprovalMode
+            && !approvalModeNeedsRefresh && approvalModeStatus != nil
     }
 
     func canPickApprovalMode(_ mode: SessionApprovalMode) -> Bool {
@@ -1305,27 +1521,38 @@ final class SessionStore {
             guard generation == approvalModeGeneration else { return }
             lastError = "无法切换审批模式：\(error.localizedDescription)"
             // Capabilities may have changed, or a failed response may have followed a committed write.
-            invalidateApprovalMode()
+            invalidateApprovalMode(keepingStatus: true)
         }
     }
 
-    func reloadApprovalMode() {
-        invalidateApprovalMode()
+    /// Focus changes can share a pending read; config saves need a request sent after the change.
+    func reloadApprovalMode(force: Bool = false) {
+        guard isStreaming, !readOnly, connection != .drained else { return }
+        if changingApprovalMode {
+            // Recheck after the write settles instead of discarding its result on focus.
+            approvalModeNeedsRefresh = true
+            return
+        }
+        guard force || approvalModeLoadTask == nil else { return }
+        invalidateApprovalMode(keepingStatus: true)
         loadApprovalModeIfNeeded()
     }
 
-    private func invalidateApprovalMode() {
+    private func invalidateApprovalMode(keepingStatus: Bool = false) {
+        approvalModeNeedsRefresh = true
         approvalModeGeneration += 1
         approvalModeLoadTask?.cancel()
         approvalModeLoadTask = nil
-        approvalModeStatus = nil
+        if !keepingStatus {
+            approvalModeStatus = nil
+        }
         approvalModeLoadError = nil
     }
 
     private func loadApprovalModeIfNeeded() {
         // Wait for the snapshot: it resumes cold sessions before their policy can be read.
         guard isStreaming, !reconcileNeeded, !readOnly, connection != .drained, !changingApprovalMode,
-              approvalModeStatus == nil, approvalModeLoadError == nil, approvalModeLoadTask == nil else { return }
+              approvalModeNeedsRefresh, approvalModeLoadError == nil, approvalModeLoadTask == nil else { return }
         let generation = approvalModeGeneration
         approvalModeLoadTask = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
@@ -1337,7 +1564,10 @@ final class SessionStore {
             do {
                 let status = try await api.sessionApprovalMode(sessionId)
                 guard generation == approvalModeGeneration, !Task.isCancelled else { return }
-                approvalModeStatus = status
+                if approvalModeStatus != status {
+                    approvalModeStatus = status
+                }
+                approvalModeNeedsRefresh = false
             } catch {
                 guard generation == approvalModeGeneration, !Task.isCancelled else { return }
                 approvalModeLoadError = error.localizedDescription
@@ -1458,7 +1688,7 @@ final class SessionStore {
 
     var canContinueTurn: Bool {
         visibleTurnFailure != nil && state == .idle && acceptsPrompt
-            && !sendingPrompt && composerDraft.isEmpty
+            && !sendingPrompt && !hasComposerDraft
     }
 
     /// Prepares a new instruction against the existing conversation, without
@@ -2187,10 +2417,15 @@ final class SessionStore {
             pendingApprovals = []
             approvalSubmissions = [:]
             clearPendingQuestions()
+            var parts: [ContentPart] = []
             if let prompt = payload?.prompt, !prompt.isEmpty {
+                parts.append(.text(prompt))
+            }
+            parts.append(contentsOf: (payload?.images ?? []).map(ContentPart.artifact))
+            if !parts.isEmpty {
                 messages.append(Message(
                     id: "local-\(event.sequence)", role: .user,
-                    status: .final, parts: [.text(prompt)], createdAt: nil,
+                    status: .final, parts: parts, createdAt: nil,
                 ))
             }
             draft = DraftTurn(turnIndex: payload?.turnIndex)

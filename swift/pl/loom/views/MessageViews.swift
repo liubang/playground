@@ -52,7 +52,7 @@ struct MessageRow: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(message.parts.enumerated()), id: \.offset) { _, part in
                     switch part {
-                    case let .text(text):
+                    case let .text(text) where !text.isEmpty:
                         Text(text)
                             .font(.system(size: Theme.textLg))
                             .lineSpacing(5)
@@ -61,6 +61,14 @@ struct MessageRow: View {
                             .fixedSize(horizontal: false, vertical: true)
                     case let .image(image):
                         InlineImageView(mediaType: image.mediaType, data: image.data, maxDim: 320)
+                    case let .artifact(artifact) where !artifact.modelOnly:
+                        if let artifactLoader {
+                            ArtifactBlockView(artifact: artifact, loader: artifactLoader)
+                        } else {
+                            Label("图片附件", systemImage: "photo")
+                                .font(.system(size: Theme.textXs))
+                                .foregroundStyle(Theme.muted)
+                        }
                     default:
                         EmptyView()
                     }

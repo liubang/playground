@@ -14,13 +14,14 @@
 
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The plan sits above the writing surface. Settings are secondary to the editor,
 /// with distinct send, queue, and stop actions on the trailing edge.
 /// Return sends, ⇧Return inserts a newline (⌘Return also sends). While
 /// a turn is busy the prompt is steered into the session queue by the
-/// server. The input text lives in SessionStore.composerDraft so an
-/// unfinished message survives switching to another session and back
+/// server. Text and images live in SessionStore so an unfinished message
+/// survives switching to another session and back
 /// (the chat view itself is destroyed on every switch).
 struct ComposerView: View {
     @Bindable var store: SessionStore
@@ -41,6 +42,7 @@ struct ComposerView: View {
     @State private var approvalControlsOpen = false
     @State private var approvalConfirmationID: UUID?
     @State private var sendHovered = false
+    @State private var choosingImages = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -76,6 +78,12 @@ struct ComposerView: View {
         .padding(.top, 6)
         .padding(.bottom, 4)
         .background(Theme.bg0)
+        .fileImporter(isPresented: $choosingImages, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+            switch result {
+            case let .success(urls): addImages(urls.map(ComposerImageSource.file))
+            case let .failure(error): ToastCenter.shared.post("无法打开图片：\(error.localizedDescription)")
+            }
+        }
         .onAppear {
             if editorActive {
                 focusToken += 1
@@ -114,16 +122,19 @@ struct ComposerView: View {
 
     private var editorCard: some View {
         VStack(spacing: 4) {
+            if !store.composerImages.isEmpty {
+                imageStrip
+            }
             ComposerTextView(
                 text: $store.composerDraft, fontSize: inputFontSize, placeholder: placeholder,
                 focusRequest: focusToken, isActive: editorActive, onFocusChange: { editorFocused = $0 },
-                onSubmit: send, onStop: stop,
+                onSubmit: send, onStop: stop, imageImportBlockReason: imageImportBlockReason, onImportImages: addImages,
             )
             // TextKit clamps its own intrinsic size; this keeps the SwiftUI slot in agreement.
             .frame(minHeight: ComposerScrollView.minHeight, maxHeight: ComposerScrollView.maxHeight)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 11)
-            .padding(.top, 8)
+            .padding(.top, store.composerImages.isEmpty ? 8 : 0)
             .accessibilityLabel(LoomCopy.messageInput)
             .accessibilityHint(inputHint)
 
@@ -144,9 +155,13 @@ struct ComposerView: View {
 
     private var controlBar: some View {
         HStack(spacing: 7) {
+            attachImageButton
+                .fixedSize()
             modelPicker
             approvalPicker
+                .layoutPriority(1)
             Spacer(minLength: 2)
+                .layoutPriority(-1)
             HStack(spacing: 6) {
                 if store.isBusy || store.requestingStop || store.canStopAndClearQueue {
                     stopButton
@@ -157,6 +172,74 @@ struct ComposerView: View {
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 9)
+    }
+
+    // MARK: Images
+
+    private var imageImportBlockReason: String? {
+        if !editorActive || modelControlsOpen || approvalControlsOpen || stopSelection != nil || ConfirmCenter.shared.current != nil {
+            return "请先返回输入框。"
+        }
+        return store.composerImageImportBlockReason
+    }
+
+    private var attachImageButton: some View {
+        GhostButton(size: 13, minWidth: 28, minHeight: 30) {
+            choosingImages = true
+        } label: {
+            if store.importingComposerImages {
+                ProgressView().controlSize(.mini)
+                    .frame(width: 13, height: 13)
+            } else {
+                Image(systemName: "photo")
+            }
+        }
+        .disabled(imageImportBlockReason != nil)
+        .help(imageImportBlockReason ?? "添加图片，也可以粘贴或拖入输入框")
+        .accessibilityLabel("添加图片")
+    }
+
+    private var imageStrip: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(store.composerImages) { attachment in
+                    Image(decorative: attachment.thumbnail, scale: 2)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 64, height: 52)
+                        .background(Theme.bg2, in: .rect(cornerRadius: Theme.radiusMd))
+                        .clipShape(.rect(cornerRadius: Theme.radiusMd))
+                        .help(attachment.name)
+                        .overlay(alignment: .topTrailing) {
+                            Button {
+                                store.removeComposerImage(attachment.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundStyle(Theme.fg)
+                                    .frame(width: 20, height: 20)
+                                    .background(Theme.cardSurface, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(2)
+                            .accessibilityLabel("移除图片：\(attachment.name)")
+                            .help("移除图片：\(attachment.name)")
+                        }
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+    }
+
+    private func addImages(_ sources: [ComposerImageSource]) {
+        guard editorActive, !sources.isEmpty else { return }
+        if let reason = imageImportBlockReason {
+            ToastCenter.shared.post(reason, info: true)
+        } else if store.importComposerImages(sources) != nil {
+            store.focusComposer()
+        }
     }
 
     // MARK: Queued steering
@@ -472,7 +555,7 @@ struct ComposerView: View {
         .disabled(!canSend)
         // When the editor is focused it handles the shortcuts itself, including IME preedit.
         .keyboardShortcut(windowShortcutsEnabled ? KeyboardShortcut(.return, modifiers: .command) : nil)
-        .help(queues ? "加入队列（↩）· 换行（⇧↩）" : "发送消息（↩）· 换行（⇧↩）")
+        .help(store.composerImageSendBlockReason ?? (queues ? "加入队列（↩）· 换行（⇧↩）" : "发送消息（↩）· 换行（⇧↩）"))
         .accessibilityLabel(store.sendingPrompt ? "正在发送消息" : queues ? "将消息加入队列" : "发送消息")
     }
 
@@ -485,6 +568,12 @@ struct ComposerView: View {
         }
         if store.sendingPrompt {
             return "正在发送消息…"
+        }
+        if store.importingComposerImages {
+            return "正在处理图片…"
+        }
+        if let reason = store.composerImageSendBlockReason {
+            return reason
         }
         if store.hasLoaded, !store.acceptsPrompt, store.state != .cancelling {
             return "暂时无法发送，草稿会保留。"
@@ -499,7 +588,6 @@ struct ComposerView: View {
             guard editorActive, ConfirmCenter.shared.current == nil else { return }
             focusToken += 1
         }
-        .frame(maxWidth: 244)
         .disabled(!editorActive || stopSelection != nil || approvalControlsOpen)
     }
 
@@ -509,18 +597,23 @@ struct ComposerView: View {
         let generation = store.approvalModeGeneration
         let unavailable = store.approvalModeLoadError != nil || store.connection == .drained
         let label = mode?.label ?? (unavailable ? "审批不可用" : "正在加载审批…")
+        let helpTitle = status != nil && store.approvalModeNeedsRefresh ? "上次确认的审批模式" : "审批模式"
         return PickerCapsule(
             title: "审批模式",
             icon: mode?.icon ?? "shield",
             label: label,
             isWarn: mode == .fullAccess,
-            popoverWidth: 320, help: "审批模式：\(label)（仅限此会话）", isOpen: $approvalControlsOpen,
+            popoverWidth: 320, help: "\(helpTitle)：\(label)（仅限此会话）", isOpen: $approvalControlsOpen,
         ) { close in
             if store.changingApprovalMode {
                 approvalPickerNotice(LoomCopy.updatingApprovalMode)
             } else if let error = store.approvalModeLoadError {
-                approvalPickerNotice("无法加载审批模式：\(error)")
+                approvalPickerNotice(status == nil
+                    ? "无法加载审批模式：\(error)"
+                    : "无法确认当前审批模式，显示的是上次确认的模式：\(error)")
                 PickerMenuItem(title: "重试", isCurrent: false) { store.reloadApprovalMode() }
+            } else if status != nil, store.approvalModeNeedsRefresh {
+                approvalPickerNotice("正在确认审批模式，暂时无法切换。")
             } else if store.isBusy {
                 approvalPickerNotice("本轮结束后才能切换审批模式。")
             }
@@ -581,6 +674,9 @@ struct ComposerView: View {
     }
 
     private var inputHint: String {
+        if let reason = store.composerImageSendBlockReason {
+            return reason
+        }
         if !store.acceptsPrompt {
             return "可继续编辑草稿，暂时无法发送"
         }
@@ -608,7 +704,7 @@ struct ComposerView: View {
 
     private func send() -> Bool {
         guard canHandleComposerAction, stopSelection == nil else { return false }
-        if store.changingModelSetting != nil {
+        if store.changingModelSetting != nil || store.importingComposerImages || store.composerImageSendBlockReason != nil {
             return true
         }
         return store.sendComposerDraft() != nil
@@ -739,16 +835,11 @@ private struct ComposerModelSelection {
     let models: [MetaModels.ModelInfo]
 
     var ref: String {
-        currentModelReference(provider: store.providerName, model: store.modelName, defaultRef: store.defaultModelRef)
+        store.modelRef
     }
 
     var model: MetaModels.ModelInfo? {
-        if !store.modelName.isEmpty, store.providerName.isEmpty {
-            let matches = models.filter { $0.name == store.modelName }
-            return matches.count == 1 ? matches.first : nil
-        }
-        let currentRef = ref
-        return models.first { $0.id == currentRef }
+        store.catalogModel
     }
 
     var label: String {
@@ -767,6 +858,20 @@ private struct ComposerModelSelection {
             options: store.reasoningOptions ?? model?.reasoning, override: store.reasoningOverride,
             effective: store.effectiveReasoningEffort, fallbackFrom: store.reasoningFallbackFrom,
         )
+    }
+}
+
+/// Propose a ceiling to the text without making the label fill that width.
+private struct CappedComposerLabel: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
+        let width = min(proposal.width ?? maxWidth, maxWidth)
+        return subviews.first?.sizeThatFits(.init(width: width, height: proposal.height)) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
+        subviews.first?.place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading, proposal: .init(bounds.size))
     }
 }
 
@@ -790,27 +895,29 @@ private struct ModelReasoningControl: View {
         return Button {
             isOpen.toggle()
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "cpu")
                     .font(.system(size: Theme.textXs, weight: .medium))
                     .foregroundStyle(Theme.muted)
                     .fixedSize()
                     .accessibilityHidden(true)
-                Text(modelLabel)
-                    .font(.system(size: Theme.textSm, weight: .medium))
-                    .foregroundStyle(Theme.fg)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                CappedComposerLabel(maxWidth: 168) {
+                    Text(modelLabel)
+                        .font(.system(size: Theme.textSm, weight: .medium))
+                        .foregroundStyle(Theme.fg)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
                 Capsule()
                     .fill(Theme.muted.opacity(0.65))
                     .frame(width: 2, height: 2)
-                Text(effortLabel)
-                    .font(.system(size: Theme.textXs, weight: .semibold))
-                    .foregroundStyle(dial.override == nil ? Theme.muted : Theme.primaryText)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(maxWidth: 66, alignment: .leading)
-                    .clipped()
+                CappedComposerLabel(maxWidth: 66) {
+                    Text(effortLabel)
+                        .font(.system(size: Theme.textXs, weight: .semibold))
+                        .foregroundStyle(dial.override == nil ? Theme.muted : Theme.primaryText)
+                        .lineLimit(1)
+                }
+                .layoutPriority(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(Theme.muted)
@@ -1253,6 +1360,13 @@ private struct ComposerModelBrowser: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                if model.supportsImageInput {
+                    Image(systemName: "photo")
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.hint)
+                        .help("支持图片输入")
+                        .accessibilityLabel("支持图片输入")
+                }
                 if let window = model.contextWindow, window > 0 {
                     Text(formatTokenCount(Int64(window)))
                         .font(Theme.monoXs)

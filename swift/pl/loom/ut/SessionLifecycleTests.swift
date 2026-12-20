@@ -29,8 +29,8 @@ private final class LifecycleURLProtocol: URLProtocol {
         var pending: [Int: LifecycleURLProtocol] = [:]
         var commands: [String] = []
         var commandReplies: [String: (Int, Data)] = [:]
-        var heldPosts: Set<String> = []
-        var pendingPosts: [String: LifecycleURLProtocol] = [:]
+        var heldCommands: Set<String> = []
+        var pendingCommands: [String: LifecycleURLProtocol] = [:]
     }
 
     private static let state = State()
@@ -59,13 +59,21 @@ private final class LifecycleURLProtocol: URLProtocol {
     }
 
     static func holdPost(to path: String) {
-        state.lock.withLock { _ = state.heldPosts.insert(path) }
+        holdCommand("POST \(path)")
     }
 
     static func replyToPost(to path: String, status: Int = 200, json: String) {
+        replyToCommand("POST \(path)", status: status, json: json)
+    }
+
+    static func holdCommand(_ command: String) {
+        state.lock.withLock { _ = state.heldCommands.insert(command) }
+    }
+
+    static func replyToCommand(_ command: String, status: Int = 200, json: String) {
         let pending = state.lock.withLock {
-            _ = state.heldPosts.remove(path)
-            return state.pendingPosts.removeValue(forKey: path)
+            _ = state.heldCommands.remove(command)
+            return state.pendingCommands.removeValue(forKey: command)
         }
         pending?.finish(status, Data(json.utf8))
     }
@@ -93,8 +101,8 @@ private final class LifecycleURLProtocol: URLProtocol {
             state.pending = [:]
             state.commands = []
             state.commandReplies = [:]
-            state.heldPosts = []
-            state.pendingPosts = [:]
+            state.heldCommands = []
+            state.pendingCommands = [:]
         }
     }
 
@@ -122,12 +130,12 @@ private final class LifecycleURLProtocol: URLProtocol {
                 finish(reply.0, reply.1)
             }
         } else {
-            let method = request.httpMethod ?? "GET"
+            let command = "\(request.httpMethod ?? "GET") \(path)"
             let missing = (404, Data(#"{"error":{"code":"not_found","message":"n/a"}}"#.utf8))
             let reply: (Int, Data)? = Self.state.lock.withLock {
-                Self.state.commands.append("\(method) \(path)")
-                if method == "POST", Self.state.heldPosts.contains(path) {
-                    Self.state.pendingPosts[path] = self
+                Self.state.commands.append(command)
+                if Self.state.heldCommands.remove(command) != nil {
+                    Self.state.pendingCommands[command] = self
                     return nil
                 }
                 return Self.state.commandReplies[path] ?? missing
@@ -470,6 +478,21 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(store.processState.expandedRuns.contains("r"))
         XCTAssertFalse(other.processState.expandedRuns.contains("r"))
         other.stop()
+    }
+
+    func testImageOnlyTurnShowsAnArtifactBeforeTheAnswerStreams() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        frames.yield(event(2, "turn.started", #"{"turn_index":1,"turn_id":"t","images":[{"id":"photo","size":42,"media_type":"image/png"}]}"#))
+        try await waitFor { store.messages.last?.id == "local-2" }
+        let image = ContentPart.Artifact(id: "photo", size: 42, mediaType: "image/png")
+        XCTAssertEqual(store.messages.last?.parts, [.artifact(image)])
+        XCTAssertEqual(store.transcript.turnIndex.last?.prompt, "图片消息")
     }
 
     func testAnswerImageMovesFromLiveToolToTerminalSnapshotWithoutProcessDuplicate() async throws {
@@ -2027,6 +2050,127 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(store.occupancyFraction), 0.6, accuracy: 0.0001)
     }
 
+    func testApprovalModeRemainsVisibleWhileReattachingTheSession() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        let path = "/v1/sessions/s/approval-mode"
+        let get = "GET \(path)"
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"mode":"request-approval","full_access_allowed":true}"#)
+        store.start()
+        try await waitFor { store.canPickApprovalMode(.fullAccess) && frames.attachments.count == 1 }
+        let generation = store.approvalModeGeneration
+
+        store.pause()
+        XCTAssertEqual(store.approvalModeStatus?.mode, .requestApproval)
+        XCTAssertFalse(store.canChangeApprovalMode)
+        LifecycleURLProtocol.hold([2])
+        LifecycleURLProtocol.holdCommand(get)
+        store.start()
+        try await waitFor { LifecycleURLProtocol.snapshotHits == 2 }
+        XCTAssertEqual(store.approvalModeStatus?.mode, .requestApproval)
+        XCTAssertEqual(LifecycleURLProtocol.commands, [get])
+
+        LifecycleURLProtocol.release(2)
+        try await waitFor { LifecycleURLProtocol.commands == [get, get] && frames.attachments.count == 2 }
+        XCTAssertEqual(store.approvalModeStatus?.mode, .requestApproval)
+        XCTAssertFalse(store.canChangeApprovalMode)
+        await store.pickApprovalMode(.fullAccess, expectedGeneration: store.approvalModeGeneration, confirmFullAccess: true)
+        XCTAssertEqual(LifecycleURLProtocol.commands, [get, get])
+
+        LifecycleURLProtocol.replyToCommand(get, json: #"{"mode":"auto-review","full_access_allowed":true}"#)
+        try await waitFor { store.approvalModeStatus?.mode == .autoReview && store.canPickApprovalMode(.fullAccess) }
+        await store.pickApprovalMode(.fullAccess, expectedGeneration: generation, confirmFullAccess: true)
+        XCTAssertEqual(LifecycleURLProtocol.commands, [get, get])
+    }
+
+    func testApprovalModeFocusRefreshKeepsTheLabelEvenIfTheRequestFails() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let store = makeStore(api, frames: LifecycleFrames())
+        defer { store.stop() }
+        let path = "/v1/sessions/s/approval-mode"
+        let get = "GET \(path)"
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"mode":"auto-review","full_access_allowed":true}"#)
+        store.start()
+        try await waitFor { store.canPickApprovalMode(.fullAccess) }
+        let status = store.approvalModeStatus
+
+        LifecycleURLProtocol.holdCommand(get)
+        store.reloadApprovalMode()
+        try await waitFor { LifecycleURLProtocol.commands == [get, get] }
+        XCTAssertEqual(store.approvalModeStatus, status)
+        XCTAssertFalse(store.canChangeApprovalMode)
+        let generation = store.approvalModeGeneration
+        store.reloadApprovalMode()
+        XCTAssertEqual(store.approvalModeGeneration, generation)
+        LifecycleURLProtocol.replyToCommand(get, status: 503, json: #"{"error":{"code":"unavailable","message":"Try again"}}"#)
+        try await waitFor { store.approvalModeLoadError != nil }
+        XCTAssertEqual(store.approvalModeStatus, status)
+        XCTAssertFalse(store.canChangeApprovalMode)
+
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"mode":"request-approval","full_access_allowed":false}"#)
+        store.reloadApprovalMode()
+        try await waitFor { store.approvalModeStatus?.mode == .requestApproval && store.canChangeApprovalMode }
+        XCTAssertNil(store.approvalModeLoadError)
+        XCTAssertFalse(store.canPickApprovalMode(.fullAccess))
+        XCTAssertEqual(LifecycleURLProtocol.commands, [get, get, get])
+    }
+
+    func testApprovalModeConfigRefreshSupersedesAnEarlierRead() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let store = makeStore(api, frames: LifecycleFrames())
+        defer { store.stop() }
+        let path = "/v1/sessions/s/approval-mode"
+        let get = "GET \(path)"
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"mode":"auto-review","full_access_allowed":true}"#)
+        store.start()
+        try await waitFor { store.canPickApprovalMode(.fullAccess) }
+
+        LifecycleURLProtocol.holdCommand(get)
+        store.reloadApprovalMode()
+        try await waitFor { LifecycleURLProtocol.commands == [get, get] }
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"mode":"auto-review","full_access_allowed":false}"#)
+        store.reloadApprovalMode(force: true)
+        try await waitFor { store.approvalModeStatus?.fullAccessAllowed == false && store.canChangeApprovalMode }
+        XCTAssertEqual(LifecycleURLProtocol.commands, [get, get, get])
+    }
+
+    func testApprovalModeFocusDefersRefreshUntilAnInFlightWriteSettles() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let store = makeStore(api, frames: LifecycleFrames())
+        defer { store.stop() }
+        let path = "/v1/sessions/s/approval-mode"
+        let get = "GET \(path)"
+        let post = "POST \(path)"
+        LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"mode":"request-approval","full_access_allowed":true}"#)
+        store.start()
+        try await waitFor { store.canPickApprovalMode(.autoReview) }
+
+        LifecycleURLProtocol.holdPost(to: path)
+        let write = Task { await store.pickApprovalMode(.autoReview, expectedGeneration: store.approvalModeGeneration) }
+        try await waitFor { LifecycleURLProtocol.commands == [get, post] }
+        let generation = store.approvalModeGeneration
+        store.reloadApprovalMode()
+        XCTAssertEqual(store.approvalModeGeneration, generation)
+        XCTAssertTrue(store.changingApprovalMode)
+        XCTAssertEqual(store.approvalModeStatus?.mode, .requestApproval)
+
+        LifecycleURLProtocol.holdCommand(get)
+        LifecycleURLProtocol.replyToPost(to: path, json: #"{"mode":"auto-review","full_access_allowed":true}"#)
+        await write.value
+        try await waitFor { LifecycleURLProtocol.commands == [get, post, get] }
+        XCTAssertEqual(store.approvalModeStatus?.mode, .autoReview)
+        XCTAssertFalse(store.canChangeApprovalMode)
+
+        LifecycleURLProtocol.replyToCommand(get, json: #"{"mode":"auto-review","full_access_allowed":false}"#)
+        try await waitFor { store.approvalModeStatus?.fullAccessAllowed == false && store.canChangeApprovalMode }
+    }
+
     func testApprovalModeWriteCannotCrossSessionsOrOverwriteReattachedState() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
@@ -2063,21 +2207,24 @@ final class SessionLifecycleTests: XCTestCase {
         storeA.pause()
         storeB.start()
         try await waitFor { storeB.approvalModeStatus?.mode == .autoReview }
-        XCTAssertNil(storeA.approvalModeStatus)
+        XCTAssertEqual(storeA.approvalModeStatus?.mode, .requestApproval)
+        XCTAssertFalse(storeA.canChangeApprovalMode)
         XCTAssertFalse(storeB.canPickApprovalMode(.fullAccess))
         await storeB.pickApprovalMode(.fullAccess, expectedGeneration: storeB.approvalModeGeneration, confirmFullAccess: true)
 
         storeB.pause()
         storeA.start()
         try await waitFor { framesA.attachments.count == 2 }
-        XCTAssertNil(storeA.approvalModeStatus)
+        XCTAssertEqual(storeA.approvalModeStatus?.mode, .requestApproval)
+        XCTAssertFalse(storeA.canChangeApprovalMode)
         XCTAssertEqual(LifecycleURLProtocol.commands, ["GET \(pathA)", "POST \(pathA)", "GET \(pathB)"])
         let reloaded = #"{"mode":"auto-review","full_access_allowed":true}"#
         LifecycleURLProtocol.respond(to: pathA, status: 200, json: reloaded)
         LifecycleURLProtocol.replyToPost(to: pathA, json: #"{"mode":"full-access","full_access_allowed":true}"#)
         await write.value
         try await waitFor { storeA.approvalModeStatus?.mode == .autoReview }
-        XCTAssertNil(storeB.approvalModeStatus)
+        XCTAssertEqual(storeB.approvalModeStatus?.mode, .autoReview)
+        XCTAssertFalse(storeB.canChangeApprovalMode)
         XCTAssertEqual(storeA.composerDraft, "keep this draft")
         XCTAssertNil(storeA.lastError)
         await storeA.pickApprovalMode(.fullAccess, expectedGeneration: generation, confirmFullAccess: true)

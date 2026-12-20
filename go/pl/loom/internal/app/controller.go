@@ -515,9 +515,8 @@ func (c *Controller) SubmitPrompt(ctx context.Context, prompt string) (SubmitRes
 
 // SubmitPromptWithImages submits a user prompt with optional image attachments.
 // Images are encoded as ContentPart items alongside the text prompt in the
-// user message sent to the model. While the controller is busy, images are
-// dropped and only the text prompt is queued for steering (steer messages
-// are text-only).
+// user message sent to the model. Image submissions require an idle session:
+// steer messages are text-only.
 func (c *Controller) SubmitPromptWithImages(ctx context.Context, prompt string, images []domain.ImageContent) (SubmitResult, error) {
 	return c.submit(ctx, prompt, images, false)
 }
@@ -1172,9 +1171,7 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	// persist the raw bytes as artifacts BEFORE the turn starts — a bad
 	// image must fail the submission, not the turn. The user message then
 	// carries references (media.Materialize derives the wire image at every
-	// model call), so no base64 ever lands in the transcript. Note the
-	// steer path above keeps its text-only semantics: images submitted
-	// while busy are dropped before this point.
+	// model call), so no base64 ever lands in the transcript.
 	if len(cmd.Images) > 0 {
 		if !meta.SupportsImages() {
 			cmd.ResultCh <- controllerResult{Err: domain.NewError(domain.ErrInvalidInput,
@@ -1302,6 +1299,11 @@ func (c *Controller) storeImageAttachments(images []domain.ImageContent) ([]doma
 // SteerCell and notifies the frontend. A full cell rejects so the UI can
 // restore the draft.
 func (c *Controller) handleSteer(cmd controllerCommand) {
+	if len(cmd.Images) > 0 {
+		cmd.ResultCh <- controllerResult{Err: domain.NewError(domain.ErrInvalidInput,
+			"image attachments cannot be queued; wait for the current turn to finish")}
+		return
+	}
 	cell := c.steerCell()
 	if cell == nil {
 		cmd.ResultCh <- controllerResult{Err: fmt.Errorf("cannot steer without a configured steer cell")}
