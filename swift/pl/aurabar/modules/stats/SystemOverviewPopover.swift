@@ -14,6 +14,7 @@ struct SystemOverviewPopover: View {
         if let module = route.detail {
             detail(for: module)
                 .environment(\.overviewRoute, route)
+                .environment(\.panelWidth, OverviewMetrics.width)
         } else {
             LiveSystemOverview(stats: stats, gpu: gpu, disk: disk, battery: battery, audio: audio, select: route.showDetail)
         }
@@ -70,12 +71,10 @@ private struct LiveSystemOverview: View {
                 diskIO: disk.transfer.snapshot,
                 battery: battery.presence == .present ? battery.charge : nil,
             ),
+            sleepPrevention: battery.sleepPrevention,
+            audio: audio,
             select: select,
-        ) {
-            KeepAwakeRow(prevention: battery.sleepPrevention)
-        } audioOutput: {
-            AudioOutputCard(store: audio)
-        }
+        )
     }
 }
 
@@ -89,19 +88,15 @@ struct SystemOverviewAppearancePreview: View {
     @StateObject private var audio = AudioOutputStore(backend: PreviewAudioOutputBackend())
 
     var body: some View {
-        SystemOverviewSummary(readings: Self.sample) {
-            KeepAwakeRow(prevention: power)
-        } audioOutput: {
-            AudioOutputCard(store: audio)
-        }
-        .onAppear { audio.setActive(true) }
-        .onDisappear {
-            audio.setActive(false, finishPendingSelection: false)
-            power.stopForTermination()
-        }
+        SystemOverviewSummary(readings: Self.sample, sleepPrevention: power, audio: audio)
+            .onAppear { audio.setActive(true) }
+            .onDisappear {
+                audio.setActive(false, finishPendingSelection: false)
+                power.stopForTermination()
+            }
     }
 
-    private static let sample: SystemOverviewReadings = {
+    static let sample: SystemOverviewReadings = {
         let now = ContinuousClock.now
         var network = MetricSnapshot<TransferReadings.Rates>()
         network.record(.init(incoming: 1_572_864, outgoing: 131_072), at: now)
@@ -175,47 +170,61 @@ struct SystemOverviewReadings {
     let battery: MetricSnapshot<BatteryInfo>?
 }
 
-struct SystemOverviewSummary<PowerControl: View, AudioOutput: View>: View {
+enum OverviewMetrics {
+    static let width: CGFloat = 400
+    static let controlHeight: CGFloat = 28
+}
+
+struct SystemOverviewSummary: View {
     let readings: SystemOverviewReadings
+    let sleepPrevention: BatterySleepPrevention
+    let audio: AudioOutputStore
     var select: ((MenuBarModule) -> Void)?
-    @ViewBuilder let powerControl: PowerControl
-    @ViewBuilder let audioOutput: AudioOutput
 
     @Environment(\.theme) private var theme
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: PanelMetrics.gridGap, alignment: .top), count: 2)
+    private static let gridGap: CGFloat = 10
+    private static let columns = Array(repeating: GridItem(.flexible(), spacing: gridGap, alignment: .top), count: 2)
 
     var body: some View {
-        PopoverPanel {
-            PanelHeader(title: MenuBarModule.overview.title, subtitle: "资源、传输与系统控制", symbol: MenuBarModule.overview.symbol)
+        PopoverPanel(overflow: .native) {
+            PanelHeader(title: MenuBarModule.overview.title, subtitle: "实时读数与设备控制", symbol: MenuBarModule.overview.symbol)
         } content: {
-            OverviewSection(title: "资源用量") {
-                LazyVGrid(columns: columns, spacing: PanelMetrics.gridGap) {
-                    resource(.cpu, reading: readings.cpu, style: .ring)
-                    resource(.gpu, reading: readings.gpu, style: .ring)
-                    memoryTile
-                    resource(.disk, reading: readings.disk, style: .bar)
-                }
-            }
-            OverviewSection(title: "传输速率") {
-                LazyVGrid(columns: columns, spacing: PanelMetrics.gridGap) {
-                    OverviewTransferTile(metric: .network, snapshot: readings.network, action: action(for: .network))
-                    OverviewTransferTile(metric: .disk, snapshot: readings.diskIO, action: action(for: .disk))
-                }
-            }
-            OverviewSection(title: "电源管理") {
-                PanelCard {
-                    if let charge = readings.battery {
-                        batteryRow(charge)
-                        PanelRule()
-                    }
-                    powerControl
-                }
-            }
-            audioOutput
+            quickControls
+            systemStatus
         } footer: {
             PanelFooter {
                 let destination = PerformanceDestination.activityMonitor
                 PanelFooterLink(title: destination.title, action: destination.open)
+            }
+        }
+        .environment(\.panelWidth, OverviewMetrics.width)
+    }
+
+    private var quickControls: some View {
+        OverviewSection(title: "快捷控制") {
+            VStack(spacing: 0) {
+                OverviewAudioRow(store: audio).padding(.vertical, 4)
+                PanelRule()
+                KeepAwakeRow(prevention: sleepPrevention, compact: true).padding(.vertical, 4)
+            }
+            .padding(.horizontal, PanelMetrics.cardInset)
+            .padding(.vertical, 2)
+            .panelCardSurface()
+        }
+    }
+
+    private var systemStatus: some View {
+        OverviewSection(title: "系统状态") {
+            LazyVGrid(columns: Self.columns, spacing: Self.gridGap) {
+                resource(.cpu, reading: readings.cpu)
+                resource(.gpu, reading: readings.gpu)
+                memoryTile
+                resource(.disk, reading: readings.disk)
+                OverviewTransferTile(metric: .network, snapshot: readings.network, action: action(for: .network))
+                OverviewTransferTile(metric: .disk, snapshot: readings.diskIO, action: action(for: .disk))
+            }
+            if let charge = readings.battery {
+                batteryRow(charge)
             }
         }
     }
@@ -224,13 +233,8 @@ struct SystemOverviewSummary<PowerControl: View, AudioOutput: View>: View {
         select.map { select in { select(module) } }
     }
 
-    private func resource(
-        _ module: MenuBarModule,
-        reading: SystemOverviewReadings.Resource,
-        style: OverviewGaugeTile.Style,
-        color: Color? = nil,
-    ) -> some View {
-        OverviewGaugeTile(module: module, reading: reading, color: color ?? module.panelColor(in: theme), style: style, action: action(for: module))
+    private func resource(_ module: MenuBarModule, reading: SystemOverviewReadings.Resource, color: Color? = nil) -> some View {
+        OverviewResourceTile(module: module, reading: reading, color: color ?? module.panelColor(in: theme), action: action(for: module))
     }
 
     private var memoryTile: some View {
@@ -241,7 +245,7 @@ struct SystemOverviewSummary<PowerControl: View, AudioOutput: View>: View {
         default: (memory.caption, MenuBarModule.memory.panelColor(in: theme))
         }
         let reading = SystemOverviewReadings.Resource(fraction: memory.fraction, caption: caption, state: memory.state)
-        return resource(.memory, reading: reading, style: .bar, color: color)
+        return resource(.memory, reading: reading, color: color)
     }
 
     private func batteryRow(_ charge: MetricSnapshot<BatteryInfo>) -> some View {
@@ -259,27 +263,21 @@ struct SystemOverviewSummary<PowerControl: View, AudioOutput: View>: View {
         let isLow = charge.liveValue.map { $0.powerState == .batteryPower && $0.percentage <= 20 } == true
         let color = isLow ? theme.rest : MenuBarModule.battery.panelColor(in: theme)
         let action = action(for: .battery)
-        let row = HStack(spacing: 8) {
-            PanelSymbolBadge(
-                symbol: charge.liveValue?.isCharging == true ? "battery.100.bolt" : MenuBarModule.battery.symbol,
-                color: color, size: 26,
-            )
-            Text("电池").font(PanelTypography.label)
-            Spacer(minLength: 6)
-            Text(detail)
-                .font(PanelTypography.caption)
-                .foregroundStyle(theme.textSecondary)
-            PerformanceBar(fraction: charge.value.map { Double($0.percentage) / 100 }, color: charge.state == .stale ? theme.warning : color, height: 5)
-                .frame(width: 46)
-            Text(value ?? "—").font(PanelTypography.rowValue)
-            OverviewChevron(visible: action != nil)
-        }
-        return Group {
-            if let action {
-                Button(action: action) { row }.buttonStyle(.hoverablePlain)
-                    .padding(.horizontal, -6)
-            } else {
-                row.padding(.vertical, 3).accessibilityElement(children: .ignore)
+        return OverviewTile(action: action) {
+            HStack(spacing: 8) {
+                PanelSymbolBadge(
+                    symbol: charge.liveValue?.isCharging == true ? "battery.100.bolt" : MenuBarModule.battery.symbol,
+                    color: color,
+                )
+                Text("电池").font(PanelTypography.label)
+                Spacer(minLength: 6)
+                Text(detail)
+                    .font(.callout)
+                    .foregroundStyle(isLow || charge.state == .stale ? theme.textInk(isLow ? theme.rest : theme.warning) : theme.textSecondary)
+                Text(value ?? "—")
+                    .font(PanelTypography.number(16))
+                    .foregroundStyle(charge.state == .live ? theme.textPrimary : theme.textSecondary)
+                OverviewChevron(visible: action != nil)
             }
         }
         .accessibilityLabel("电池")
@@ -294,7 +292,7 @@ private struct OverviewSection<Content: View>: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             PanelSectionTitle(title)
                 .foregroundStyle(theme.textSecondary)
                 .padding(.leading, 2)
@@ -310,7 +308,8 @@ private struct OverviewTile<Content: View>: View {
     var body: some View {
         let label = content
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(PanelMetrics.cardInset)
+            .padding(.horizontal, PanelMetrics.cardInset)
+            .padding(.vertical, 8)
         if let action {
             Button(action: action) { label }.buttonStyle(.panelCard)
         } else {
@@ -319,40 +318,33 @@ private struct OverviewTile<Content: View>: View {
     }
 }
 
-private struct OverviewGaugeTile: View {
-    enum Style { case ring, bar }
-
+private struct OverviewResourceTile: View {
     let module: MenuBarModule
     let reading: SystemOverviewReadings.Resource
     let color: Color
-    let style: Style
     let action: (() -> Void)?
 
     @Environment(\.theme) private var theme
 
     var body: some View {
-        let fraction = reading.fraction.flatMap { $0.isFinite ? $0 : nil }
+        let fraction = reading.fraction.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
         let value = fraction.map { Formatters.percent($0 * 100) }
         let note = reading.state == .live ? reading.caption : reading.state.title
         let ink = reading.state == .stale ? theme.warning : color
         OverviewTile(action: action) {
-            VStack(alignment: .leading, spacing: 6) {
-                OverviewCardHeader(title: module.title, symbol: module.symbol, color: color, opensDetail: action != nil)
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
-                    PerformanceReading(value: value.map { String($0.dropLast()) }, suffix: "%", size: 28, state: reading.state)
-                    if style == .ring {
-                        Spacer(minLength: 0)
-                        OverviewRing(fraction: fraction, color: ink)
-                    }
+                    OverviewMetricLabel(title: module.title, module: module, color: color)
+                    Spacer(minLength: 2)
+                    PerformanceReading(value: value.map { String($0.dropLast()) }, suffix: "%", size: 24, state: reading.state)
+                        .fixedSize(horizontal: true, vertical: false)
+                    OverviewChevron(visible: action != nil)
                 }
-                .frame(minHeight: 32)
-                if style == .bar {
-                    PerformanceBar(fraction: fraction, color: ink, height: 5)
-                }
+                PerformanceBar(fraction: fraction, color: ink, height: 5)
                 Text(note)
-                    .font(PanelTypography.caption)
+                    .font(.callout)
                     .monospacedDigit()
-                    .foregroundStyle(theme.textSecondary)
+                    .foregroundStyle(reading.state == .stale ? theme.textInk(ink) : theme.textSecondary)
                     .lineLimit(1)
             }
         }
@@ -360,34 +352,6 @@ private struct OverviewGaugeTile: View {
         .accessibilityLabel(module.title)
         .accessibilityValue(reading.state.describe(value) + (reading.state == .live ? "，\(reading.caption)" : ""))
         .accessibilityHint(action == nil ? "" : "打开\(module.title)详情")
-    }
-}
-
-private struct OverviewRing: View {
-    let fraction: Double?
-    let color: Color
-
-    @Environment(\.theme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        ZStack {
-            if let fraction {
-                Circle().strokeBorder(theme.track, lineWidth: 3.5)
-                if fraction > 0 {
-                    Circle()
-                        .inset(by: 1.75)
-                        .trim(from: 0, to: min(fraction, 1))
-                        .stroke(theme.gaugeInk(color), style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                }
-            } else {
-                Circle().strokeBorder(theme.textSecondary, style: StrokeStyle(lineWidth: 2, dash: [2, 3]))
-            }
-        }
-        .frame(width: 32, height: 32)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: fraction)
-        .accessibilityHidden(true)
     }
 }
 
@@ -400,66 +364,105 @@ private struct OverviewTransferTile: View {
 
     var body: some View {
         let title = metric == .network ? "网络" : "磁盘读写"
-        let down = snapshot.value.map { Formatters.rate($0.incoming, expanded: true) }
-        let up = snapshot.value.map { Formatters.rate($0.outgoing, expanded: true) }
+        let color = metric.module.panelColor(in: theme)
+        let amounts = snapshot.value.map { (
+            incoming: Formatters.rateAmount($0.incoming),
+            outgoing: Formatters.rateAmount($0.outgoing),
+        ) }
+        let summary = snapshot.state.describe(amounts.map { values in
+            "\(metric.incomingLabel) \(values.incoming.number) \(values.incoming.unit)，\(metric.outgoingLabel) \(values.outgoing.number) \(values.outgoing.unit)"
+        })
         OverviewTile(action: action) {
-            VStack(alignment: .leading, spacing: 5) {
-                OverviewCardHeader(
-                    title: title, symbol: metric.module.symbol, color: metric.module.panelColor(in: theme),
-                    opensDetail: action != nil, status: snapshot.state == .live ? nil : snapshot.state.title,
-                )
-                rate(metric.incomingLabel, value: snapshot.value?.incoming, symbol: "arrow.down", color: metric.module.panelColor(in: theme))
-                rate(metric.outgoingLabel, value: snapshot.value?.outgoing, symbol: "arrow.up", color: theme.orange)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    OverviewMetricLabel(title: title, module: metric.module, color: color)
+                    Spacer(minLength: 0)
+                    if snapshot.state != .live {
+                        Text(snapshot.state.title)
+                            .font(PanelTypography.caption)
+                            .foregroundStyle(snapshot.state == .stale ? theme.textInk(theme.warning) : theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    OverviewChevron(visible: action != nil)
+                }
+                // Keep both cards the same height, even when a rate gains digits or changes units.
+                VStack(spacing: 2) {
+                    rate(amounts?.incoming, incoming: true, color: color)
+                    rate(amounts?.outgoing, incoming: false, color: theme.orange)
+                }
             }
         }
+        .help(summary)
         .accessibilityLabel(metric == .network ? "网络速率" : "磁盘读写速率")
-        .accessibilityValue(snapshot.state.describe(down.flatMap { down in up.map { "\(metric.incomingLabel) \(down)，\(metric.outgoingLabel) \($0)" } }))
+        .accessibilityValue(summary)
         .accessibilityHint(action == nil ? "" : "打开\(metric.module.title)详情")
     }
 
-    private func rate(_ title: String, value: Double?, symbol: String, color: Color) -> some View {
-        let amount = value.map(Formatters.rateAmount)
-        return HStack(spacing: 4) {
-            Image(systemName: symbol)
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(theme.markInk(color))
-                .frame(width: 9)
+    private func rate(_ amount: (number: String, unit: String)?, incoming: Bool, color: Color) -> some View {
+        HStack(spacing: 4) {
+            if metric == .network {
+                Image(systemName: incoming ? "arrow.down" : "arrow.up")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.markInk(color))
+            } else {
+                Text(incoming ? "读" : "写")
+                    .font(PanelTypography.badge)
+                    .foregroundStyle(theme.textInk(color))
+            }
+            Spacer(minLength: 6)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(amount?.number ?? "—")
+                    .font(PanelTypography.number(15))
+                    .foregroundStyle(snapshot.state == .live ? theme.textPrimary : theme.textSecondary)
+                if let amount {
+                    Text(amount.unit)
+                        .font(PanelTypography.caption)
+                        .foregroundStyle(theme.textSecondary)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .lineLimit(1)
+    }
+}
+
+private struct OverviewMetricLabel: View {
+    let title: String
+    let module: MenuBarModule
+    let color: Color
+
+    var body: some View {
+        HStack(spacing: 7) {
+            PanelSymbolBadge(symbol: module.symbol, color: color)
             Text(title)
-                .font(PanelTypography.caption)
-                .foregroundStyle(theme.textSecondary)
-                .fixedSize()
-            Spacer(minLength: 2)
-            PerformanceReading(value: amount?.number, suffix: amount?.unit ?? "", size: 16, state: snapshot.state)
+                .font(PanelTypography.label)
+                .lineLimit(1)
         }
     }
 }
 
-private struct OverviewCardHeader: View {
+struct OverviewMenuLabel: View {
     let title: String
-    let symbol: String
-    let color: Color
-    let opensDetail: Bool
-    var status: String?
+    var highlighted = false
 
     @Environment(\.theme) private var theme
 
     var body: some View {
-        HStack(spacing: 5) {
-            PanelSymbolBadge(symbol: symbol, color: color, size: 22)
+        HStack(spacing: 6) {
             Text(title)
-                .font(PanelTypography.label)
+                .font(PanelTypography.label.monospacedDigit())
+                .foregroundStyle(highlighted ? theme.textInk(theme.warning, on: theme.insetSurface) : theme.textPrimary)
                 .lineLimit(1)
-                .layoutPriority(1)
-            Spacer(minLength: 0)
-            if let status {
-                Text(status)
-                    .font(.caption2)
-                    .foregroundStyle(theme.textSecondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
-            OverviewChevron(visible: opensDetail)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize()
+                .accessibilityHidden(true)
         }
+        .padding(.horizontal, 8)
+        .frame(minHeight: OverviewMetrics.controlHeight)
+        .background(theme.insetSurface, in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
     }
 }
 
@@ -469,7 +472,7 @@ private struct OverviewChevron: View {
 
     var body: some View {
         Image(systemName: "chevron.forward")
-            .font(.system(size: 9, weight: .medium))
+            .font(.system(size: 10, weight: .medium))
             .foregroundStyle(theme.textSecondary)
             // Keep the same spacing in the preview, without implying navigation.
             .opacity(visible ? 1 : 0)

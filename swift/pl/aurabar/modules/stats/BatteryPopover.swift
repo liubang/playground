@@ -144,18 +144,71 @@ struct BatteryPopover: View {
 
 struct KeepAwakeRow: View {
     @ObservedObject var prevention: BatterySleepPrevention
+    var compact = false
     @Environment(\.theme) private var theme
     @Environment(\.isPanelPreview) private var isPreview
 
     var body: some View {
+        if compact {
+            compactRow
+        } else {
+            detailedRow
+        }
+    }
+
+    private var compactRow: some View {
+        let active = prevention.mode != .off
+        return HStack(spacing: 8) {
+            PanelSymbolBadge(
+                symbol: active ? "moon.zzz.fill" : "moon.zzz",
+                color: active ? theme.warning : theme.textSecondary,
+                size: OverviewMetrics.controlHeight,
+            )
+            Text("防休眠").font(PanelTypography.label).accessibilityHidden(true)
+            Spacer(minLength: 6)
+            if case let .timed(session) = prevention.mode {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    modeMenu(countdown(session), detail: session.keepDisplayAwake ? "锁屏后可熄屏" : "仅保持系统唤醒")
+                }
+            } else {
+                modeMenu(active ? "持续开启" : "已关闭")
+            }
+        }
+        .frame(minHeight: OverviewMetrics.controlHeight)
+    }
+
+    private func modeMenu(_ title: String, detail: String? = nil) -> some View {
+        let active = prevention.mode != .off
+        let hint = isPreview
+            ? "仅演示防休眠，不改变系统状态。"
+            : detail ?? "仅防止自动休眠，不阻止手动休眠或合盖。"
+        return Menu {
+            if active {
+                Button("关闭防休眠") { prevention.setEnabled(false) }
+            } else {
+                Button("持续开启") { prevention.setEnabled(true) }
+                timedOptions
+            }
+        } label: {
+            OverviewMenuLabel(title: title, highlighted: active)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .menuOrder(.fixed)
+        .accessibilityLabel("防休眠")
+        .accessibilityValue(Text(detail.map { "\(title)，\($0)" } ?? title))
+        .help(hint)
+    }
+
+    @ViewBuilder
+    private var detailedRow: some View {
         if case let .timed(session) = prevention.mode {
             HStack(spacing: 8) {
                 PanelSymbolBadge(symbol: "timer", color: theme.warning, size: 26)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("定时防休眠").font(PanelTypography.label)
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        let remaining = session.remainingSeconds()
-                        Text("剩余 \(remaining / 60):\(String(format: "%02d", remaining % 60))")
+                        Text(countdown(session))
                             .font(PanelTypography.caption.monospacedDigit())
                             .foregroundStyle(theme.textSecondary)
                     }
@@ -175,8 +228,7 @@ struct KeepAwakeRow: View {
                 ))
                 if prevention.mode == .off {
                     Menu {
-                        Section("仅保持系统唤醒") { durationOptions(keepDisplayAwake: false) }
-                        Section("同时保持屏幕常亮") { durationOptions(keepDisplayAwake: true) }
+                        timedOptions
                     } label: {
                         Label("定时开启", systemImage: "timer")
                             .font(PanelTypography.caption)
@@ -188,6 +240,17 @@ struct KeepAwakeRow: View {
                 }
             }
         }
+    }
+
+    private func countdown(_ session: BatterySleepPrevention.TimedSession) -> String {
+        let remaining = session.remainingSeconds()
+        return "剩余 \(remaining / 60):\(String(format: "%02d", remaining % 60))"
+    }
+
+    @ViewBuilder
+    private var timedOptions: some View {
+        Section("仅保持系统唤醒") { durationOptions(keepDisplayAwake: false) }
+        Section("同时保持屏幕常亮") { durationOptions(keepDisplayAwake: true) }
     }
 
     private func durationOptions(keepDisplayAwake: Bool) -> some View {

@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// rows on the right. Replaces the cramped per-popover gear menus.
 struct SettingsView: View {
     /// Content sizes used by SettingsWindowController, excluding the title bar.
-    static let preferredSize = NSSize(width: 864, height: 620)
+    static let preferredSize = NSSize(width: 864, height: 680)
     static let minimumSize = NSSize(width: 600, height: 420)
 
     enum Tab: String, CaseIterable {
@@ -576,7 +576,7 @@ private struct PanelAppearancePreview: View {
                 canvas.environment(\.panelHeightBudget, nil)
             }
         }
-        .frame(width: PanelMetrics.width + 2 * inset)
+        .frame(width: OverviewMetrics.width + 2 * inset)
         .padding(.bottom, bounded ? 18 : 0)
     }
 
@@ -602,6 +602,7 @@ private struct PanelAppearancePreview: View {
             .background(theme.insetSurface)
         }
         .clipShape(frame)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -610,6 +611,7 @@ private struct PanelAppearancePreview: View {
 private struct MenuBarTab: View {
     @ObservedObject private var registry = AppRegistry.shared
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var layout: MenuBarLayout {
         registry.layout
@@ -637,11 +639,6 @@ private struct MenuBarTab: View {
                 note("预设只调整系统监控，不改变日历和天气入口。")
             }
 
-            let grouped = resolved.grouped
-            if grouped.count > 1 {
-                GroupedMonitorOrder(modules: grouped, move: moveGroupedMonitor)
-            }
-
             SettingsSection(title: "显示样式") {
                 SettingsRow(icon: "textformat.123", color: theme.accent, label: "菜单栏样式") {
                     ThemedSegmented(
@@ -657,32 +654,7 @@ private struct MenuBarTab: View {
                 }
             }
 
-            SettingsSection(title: "系统监控") {
-                SettingsRow(icon: MenuBarModule.overview.symbol, color: theme.accent, label: MenuBarModule.overview.title) {
-                    ThemedSegmented(
-                        options: [MenuBarPlacement.standalone, .hidden],
-                        label: { $0 == .standalone ? "始终显示" : "自动" },
-                        selection: placement(.overview),
-                        compact: true,
-                    )
-                    .accessibilityLabel("系统概览显示方式")
-                }
-                ForEach(resolved.availableMonitors) { module in
-                    RowDivider()
-                    SettingsRow(icon: module.symbol, color: theme.accent, label: module.title) {
-                        ThemedSegmented(
-                            options: MenuBarPlacement.allCases,
-                            label: { $0.title },
-                            selection: placement(module),
-                            compact: true,
-                        )
-                        .accessibilityLabel("\(module.title)摆放方式")
-                    }
-                }
-                note("「自动」会在有并入项时显示概览。隐藏的指标仍可通过系统概览查看。")
-                    .padding(.leading, SettingsMetrics.rowIndent)
-                    .padding(.vertical, 7)
-            }
+            monitorSettings
 
             SettingsSection(title: "日历与天气") {
                 ForEach(MenuBarModule.utilities) { module in
@@ -701,6 +673,39 @@ private struct MenuBarTab: View {
             }
             note("按住 ⌘ 在系统菜单栏拖动，可调整各独立项目的位置。")
                 .padding(.horizontal, 4)
+        }
+    }
+
+    private var monitorSettings: some View {
+        let layout = resolved
+        return SettingsSection(title: "系统监控") {
+            SettingsRow(icon: MenuBarModule.overview.symbol, color: theme.accent, label: MenuBarModule.overview.title) {
+                ThemedSegmented(
+                    options: [MenuBarPlacement.standalone, .hidden],
+                    label: { $0 == .standalone ? "始终显示" : "自动" },
+                    selection: placement(.overview),
+                    compact: true,
+                )
+                .accessibilityLabel("系统概览显示方式")
+            }
+            VStack(spacing: 0) {
+                ForEach(layout.availableMonitors) { module in
+                    VStack(spacing: 0) {
+                        RowDivider()
+                        MonitorPlacementRow(module: module, group: layout.grouped, placement: placement(module), move: moveGroupedMonitor)
+                    }
+                }
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: layout.availableMonitors)
+
+            VStack(alignment: .leading, spacing: 4) {
+                if layout.grouped.count > 1 {
+                    note("拖动带手柄的指标行排序：列表从上到下，对应菜单栏从左到右。")
+                }
+                note("「自动」会在有并入项时显示概览。隐藏的指标仍可通过系统概览查看。")
+            }
+            .padding(.leading, SettingsMetrics.rowIndent)
+            .padding(.vertical, 7)
         }
     }
 
@@ -775,86 +780,91 @@ private struct GroupedMonitorDrag: Codable, Transferable {
     }
 }
 
-private struct GroupedMonitorOrder: View {
-    let modules: [MenuBarModule]
+private struct MonitorPlacementRow: View {
+    let module: MenuBarModule
+    let group: [MenuBarModule]
+    @Binding var placement: MenuBarPlacement
     let move: (MenuBarModule, MenuBarModule) -> Bool
 
-    @State private var dropTarget: MenuBarModule?
+    @State private var isDropTarget = false
     @Environment(\.theme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        SettingsSection(title: "组合内顺序") {
-            HStack(spacing: 6) {
-                ForEach(Array(modules.enumerated()), id: \.element) { index, module in
-                    chip(module, at: index)
+        HStack(spacing: 10) {
+            Group {
+                if group.count > 1, let index = group.firstIndex(of: module) {
+                    dragLabel(at: index)
+                } else {
+                    title.padding(.vertical, 7)
                 }
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: modules)
-            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            ThemedSegmented(options: MenuBarPlacement.allCases, label: { $0.title }, selection: $placement, compact: true)
+                .padding(.vertical, 7)
+                .accessibilityLabel("\(module.title)摆放方式")
+        }
+        .overlay {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(theme.markInk(theme.accent, on: theme.cardBackground), lineWidth: 1.5)
+                    .padding(.horizontal, -4)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: group) { _, _ in isDropTarget = false }
+    }
 
-            Text("拖动指标调整菜单栏从左到右的顺序；聚焦后也可用方向键。")
-                .font(.caption)
-                .foregroundStyle(theme.textSecondary)
-                .padding(.bottom, 5)
+    private var title: some View {
+        HStack(spacing: 10) {
+            PanelSymbolBadge(symbol: module.symbol, color: theme.accent, size: 22)
+            Text(module.title).font(PanelTypography.label)
         }
     }
 
-    private func chip(_ module: MenuBarModule, at index: Int) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 6)
-        let targeted = dropTarget == module
-        return HStack(spacing: 5) {
+    private func dragLabel(at index: Int) -> some View {
+        HStack(spacing: 8) {
+            title
+            Spacer(minLength: 4)
             Image(systemName: "line.3.horizontal")
-                .font(.system(size: 9, weight: .medium))
+                .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(theme.textSecondary)
-            Text(module.title)
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
+                .frame(width: 18)
         }
-        .padding(.horizontal, 8)
-        .frame(minWidth: 48, minHeight: 28)
-        .background(theme.insetSurface, in: shape)
-        .overlay {
-            shape.strokeBorder(
-                targeted ? theme.markInk(theme.accent, on: theme.insetSurface) : theme.rule,
-                lineWidth: targeted ? 1.5 : 1,
-            )
-            .allowsHitTesting(false)
-        }
+        // Keep drag and drop on the label side so the placement buttons stay independent.
+        .padding(.vertical, 7)
         .contentShape(Rectangle())
-        .contentShape(.dragPreview, shape)
-        .draggable(GroupedMonitorDrag(module: module))
+        .draggable(GroupedMonitorDrag(module: module)) {
+            title
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .panelCardSurface()
+                .contentShape(.dragPreview, RoundedRectangle(cornerRadius: PanelMetrics.cardRadius))
+        }
         .dropDestination(for: GroupedMonitorDrag.self) { items, _ in
-            dropTarget = nil
+            isDropTarget = false
             guard items.count == 1, let source = items.first?.module else { return false }
             return move(source, module)
-        } isTargeted: { active in
-            if active {
-                dropTarget = module
-            } else if dropTarget == module {
-                dropTarget = nil
-            }
-        }
+        } isTargeted: { isDropTarget = $0 }
         .focusable()
-        .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
-            move(module, by: press.key == .leftArrow ? -1 : 1) ? .handled : .ignored
+        .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { press in
+            move(by: press.key == .upArrow ? -1 : 1) ? .handled : .ignored
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(module.title)
-        .accessibilityValue("第 \(index + 1) 项，共 \(modules.count) 项")
+        .accessibilityValue("组合中第 \(index + 1) 项，共 \(group.count) 项")
         .accessibilityAdjustableAction { direction in
             switch direction {
-            case .decrement: _ = move(module, by: -1)
-            case .increment: _ = move(module, by: 1)
+            case .decrement: _ = move(by: -1)
+            case .increment: _ = move(by: 1)
             @unknown default: break
             }
         }
-        .help("拖动 \(module.title) 调整组合顺序")
+        .help("拖动排序，或聚焦后按上下方向键")
     }
 
-    private func move(_ module: MenuBarModule, by offset: Int) -> Bool {
-        guard let index = modules.firstIndex(of: module), modules.indices.contains(index + offset) else { return false }
-        return move(module, modules[index + offset])
+    private func move(by offset: Int) -> Bool {
+        guard let index = group.firstIndex(of: module), group.indices.contains(index + offset) else { return false }
+        return move(module, group[index + offset])
     }
 }
 

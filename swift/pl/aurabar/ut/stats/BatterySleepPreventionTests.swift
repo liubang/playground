@@ -6,6 +6,7 @@ import Foundation
 import IOKit.ps
 import Metal
 import os
+import SwiftUI
 import SystemConfiguration
 import XCTest
 
@@ -484,6 +485,61 @@ final class AudioOutputStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testOverviewFitsWithBatteryAndAudioWithoutExpandingControls() async {
+        let audio = AudioOutputStore(backend: Backend())
+        audio.setActive(true)
+        defer { audio.setActive(false) }
+        guard await waitForSnapshot(audio, matching: { $0.controlTarget != nil && $0.volume != nil }) else {
+            return XCTFail("Missing audio controls in overview fixture")
+        }
+
+        let power = BatterySleepPrevention(
+            sessionState: .init(screenLocked: false, isActive: true),
+            beginActivity: { _, _ in NSObject() }, endActivity: { _ in },
+        )
+        defer { power.stopForTermination() }
+
+        let sample = SystemOverviewAppearancePreview.sample
+        func idealSize(
+            isPreview: Bool = false,
+            network: MetricSnapshot<TransferReadings.Rates>? = nil,
+            diskIO: MetricSnapshot<TransferReadings.Rates>? = nil,
+        ) -> CGSize {
+            // Measure all content, not a scroller already clipped to its budget.
+            let panel = SystemOverviewSummary(
+                readings: .init(
+                    cpu: sample.cpu, gpu: sample.gpu, memory: sample.memory, memoryPressure: sample.memoryPressure,
+                    disk: sample.disk, network: network ?? sample.network, diskIO: diskIO ?? sample.diskIO, battery: sample.battery,
+                ),
+                sleepPrevention: power, audio: audio, select: isPreview ? nil : { _ in },
+            )
+            .environment(\.isPanelPreview, isPreview)
+            .environment(\.panelHeightBudget, nil)
+            return NSHostingView(rootView: panel).fittingSize
+        }
+
+        // The full overview should fit even when there are only 560 pt below the menu bar.
+        let budget = PanelMetrics.heightBudget(anchorBottom: 560, visibleBottom: 0)
+        let size = idealSize()
+        XCTAssertEqual(size.width, OverviewMetrics.width, accuracy: 1)
+        XCTAssertGreaterThan(size.height, 0)
+        XCTAssertLessThanOrEqual(size.height, budget, "The default overview should not require a tall viewport")
+
+        let preview = idealSize(isPreview: true)
+        XCTAssertEqual(preview.width, size.width, accuracy: 1)
+        XCTAssertEqual(preview.height, size.height, accuracy: 1)
+
+        let idle = MetricSnapshot(result: TransferReadings.Rates(incoming: 0, outgoing: 0))
+        let active = MetricSnapshot(result: TransferReadings.Rates(incoming: 1023 * 1024, outgoing: 144 * 1024))
+        XCTAssertEqual(idealSize(network: idle, diskIO: idle).height, size.height, accuracy: 1)
+        XCTAssertEqual(idealSize(network: active, diskIO: idle).height, size.height, accuracy: 1)
+        XCTAssertEqual(idealSize(network: .init(), diskIO: active).height, size.height, accuracy: 1)
+
+        power.startTimed(.halfHour, keepDisplayAwake: false)
+        XCTAssertLessThanOrEqual(idealSize().height, budget, "The countdown should also fit without scrolling")
+    }
+
+    @MainActor
     func testVolumeUsesTheHardwareReadbackEvenWhenTheDriverRounds() async throws {
         let store = AudioOutputStore(backend: Backend())
         store.setActive(true)
@@ -752,7 +808,9 @@ final class MenuBarLayoutTests: XCTestCase {
         let layout = try JSONDecoder().decode(MenuBarLayout.self, from: JSONEncoder().encode(stored))
         XCTAssertEqual(layout.placements, stored.placements)
         XCTAssertEqual(layout.style, .icons)
-        XCTAssertEqual(layout.resolve(hasBattery: false).grouped, [.cpu, .gpu, .memory, .network])
+        let resolved = layout.resolve(hasBattery: false)
+        XCTAssertEqual(resolved.availableMonitors, [.cpu, .gpu, .memory, .network, .disk])
+        XCTAssertEqual(resolved.grouped, [.cpu, .gpu, .memory, .network])
     }
 
     func testPartialOrderIgnoresDuplicateAndUnrecognizedItems() throws {
@@ -769,6 +827,7 @@ final class MenuBarLayoutTests: XCTestCase {
         layout.moveGroupedMonitor(.cpu, to: .memory, hasBattery: true)
         let reordered = layout.resolve(hasBattery: true)
         XCTAssertEqual(reordered.grouped, [.network, .memory, .cpu])
+        XCTAssertEqual(reordered.availableMonitors, [.network, .gpu, .memory, .cpu, .disk, .battery])
         XCTAssertEqual(reordered.entries, initial.entries)
 
         var restored = try JSONDecoder().decode(MenuBarLayout.self, from: JSONEncoder().encode(layout))
@@ -789,9 +848,16 @@ final class MenuBarLayoutTests: XCTestCase {
         XCTAssertEqual(layout, original)
 
         layout.moveGroupedMonitor(.network, to: .cpu, hasBattery: false)
-        XCTAssertEqual(layout.resolve(hasBattery: false).grouped, [.network, .cpu, .memory])
+        let desktop = layout.resolve(hasBattery: false)
+        XCTAssertEqual(desktop.availableMonitors, [.network, .gpu, .cpu, .memory, .disk])
+        XCTAssertEqual(desktop.grouped, [.network, .cpu, .memory])
+        XCTAssertEqual(desktop.entries, original.resolve(hasBattery: false).entries)
+        XCTAssertEqual(layout.placements, original.placements)
+
         layout.placements[.gpu] = .grouped
-        XCTAssertEqual(layout.resolve(hasBattery: true).grouped, [.network, .gpu, .cpu, .memory, .battery])
+        let laptop = layout.resolve(hasBattery: true)
+        XCTAssertEqual(laptop.availableMonitors, desktop.availableMonitors + [.battery])
+        XCTAssertEqual(laptop.grouped, [.network, .gpu, .cpu, .memory, .battery])
     }
 }
 

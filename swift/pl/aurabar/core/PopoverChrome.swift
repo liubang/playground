@@ -252,29 +252,38 @@ enum PanelTypography {
 extension EnvironmentValues {
     // An unbounded settings sample can use the settings page's own scroller.
     @Entry var panelHeightBudget: CGFloat? = PanelMetrics.maximumHeight
+    @Entry var panelWidth: CGFloat = PanelMetrics.width
     @Entry var isPanelPreview = false
     @Entry var panelSurface: PanelSurface = .material
     @Entry var cardSurface: PanelSurface = .solid
     @Entry var overviewRoute: OverviewRoute? = nil
 }
 
+enum PanelOverflow: Sendable {
+    case paging, native
+}
+
 /// A single native scroll surface between a fixed header and footer. Short
 /// content hugs its natural height without replacing the ScrollView on overflow.
 struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
+    let overflow: PanelOverflow
     let header: Header
     let content: Content
     let footer: Footer
 
     @Environment(\.panelHeightBudget) private var heightBudget
+    @Environment(\.panelWidth) private var width
     @Environment(\.panelSurface) private var surface
     @State private var headerHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
 
     init(
+        overflow: PanelOverflow = .paging,
         @ViewBuilder header: () -> Header,
         @ViewBuilder content: () -> Content,
         @ViewBuilder footer: () -> Footer,
     ) {
+        self.overflow = overflow
         self.header = header()
         self.content = content()
         self.footer = footer()
@@ -291,7 +300,7 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
                 .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { headerHeight = $0 }
 
             if let heightBudget {
-                PanelScrollBody(heightBudget: max(0, heightBudget - headerHeight - footerHeight)) {
+                PanelScrollBody(heightBudget: max(0, heightBudget - headerHeight - footerHeight), overflow: overflow) {
                     sections
                 }
             } else {
@@ -308,7 +317,7 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
             .fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { footerHeight = $0 }
         }
-        .frame(width: PanelMetrics.width)
+        .frame(width: width)
         .background { PanelBackdrop() }
         .environment(\.cardSurface, surface)
     }
@@ -346,6 +355,7 @@ private struct PanelScrollBody<Content: View>: View {
     private enum Target { case content }
 
     let heightBudget: CGFloat
+    let overflow: PanelOverflow
     @ViewBuilder let content: Content
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -353,24 +363,18 @@ private struct PanelScrollBody<Content: View>: View {
 
     private let controlsHeight: CGFloat = 20
 
-    private var canFitControls: Bool {
-        heightBudget >= controlsHeight * 2
-    }
-
-    private var showsPaging: Bool {
-        // Test against the full budget, not the already reduced viewport.
-        canFitControls && (extent?.contentHeight ?? 0) > heightBudget + 0.5
-    }
-
     var body: some View {
+        // Test against the full budget, not the already reduced viewport.
+        let overflows = (extent?.contentHeight ?? 0) > heightBudget + 0.5
+        let showsPaging = overflows && overflow == .paging && heightBudget >= controlsHeight * 2
         let available = heightBudget - (showsPaging ? controlsHeight : 0)
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 ScrollView {
                     content
                         .id(Target.content)
-                        .onGeometryChange(for: PanelScrollExtent.self) { geometry in
-                            let visible = geometry.bounds(of: .scrollView(axis: .vertical))
+                        .onGeometryChange(for: PanelScrollExtent.self) { [overflow] geometry in
+                            let visible = overflow == .paging ? geometry.bounds(of: .scrollView(axis: .vertical)) : nil
                             return PanelScrollExtent(
                                 contentHeight: geometry.size.height,
                                 visibleTop: visible?.minY ?? 0,
@@ -379,7 +383,7 @@ private struct PanelScrollBody<Content: View>: View {
                         } action: { extent = $0 }
                 }
                 .scrollContentBackground(.hidden)
-                .scrollIndicators(canFitControls ? .never : .automatic, axes: .vertical)
+                .scrollIndicators(overflows && !showsPaging ? .automatic : .never, axes: .vertical)
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(height: extent.map { min(ceil($0.contentHeight), available) })
                 .frame(maxHeight: available)
@@ -605,6 +609,7 @@ struct PanelDisclosureButton: View {
     let title: String
     let expandedTitle: String
     @Binding var isExpanded: Bool
+    var compact = true
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -615,11 +620,12 @@ struct PanelDisclosureButton: View {
             HStack(spacing: 5) {
                 Text(isExpanded ? expandedTitle : title)
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(.system(size: compact ? 8 : 10, weight: .semibold))
                     .accessibilityHidden(true)
             }
-            .font(.caption.weight(.medium))
+            .font(compact ? .caption.weight(.medium) : PanelTypography.label)
             .foregroundStyle(theme.textSecondary)
+            .frame(minHeight: compact ? nil : 22)
         }
         .buttonStyle(.hoverablePlain)
         .accessibilityValue(isExpanded ? "已展开" : "已折叠")

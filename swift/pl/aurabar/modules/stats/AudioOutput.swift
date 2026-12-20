@@ -1029,35 +1029,57 @@ private final class AudioHALListeners {
     }
 }
 
-// MARK: - Overview card
+// MARK: - Overview audio row
 
 @MainActor
-struct AudioOutputCard: View {
+struct OverviewAudioRow: View {
     @ObservedObject var store: AudioOutputStore
     @Environment(\.theme) private var theme
+    /// The popover host may retain this view between openings. A new audio
+    /// session should always start with the device picker, not the slider.
+    @State private var expandedActivation: UUID?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            PanelSectionTitle("音频输出")
-                .foregroundStyle(theme.textSecondary)
-                .padding(.leading, 2)
-            PanelCard {
-                HStack(spacing: 8) {
-                    PanelSymbolBadge(symbol: "speaker.wave.2", color: theme.accent, size: 26)
-                    route
+        let snapshot = store.snapshot
+        let target = snapshot.flatMap { $0.volume != nil || $0.muted != nil ? $0.controlTarget : nil }
+        let activation = store.activationID
+        let isExpanded = activation != nil && expandedActivation == activation
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                PanelSymbolBadge(symbol: "speaker.wave.2", color: theme.accent, size: OverviewMetrics.controlHeight)
+                Text("音频输出").font(PanelTypography.label).fixedSize()
+                Spacer(minLength: 0)
+                route
+                if target != nil, let activation {
+                    let control = snapshot?.volume == nil ? "静音" : "音量"
+                    let title = snapshot?.muted == true ? "已静音" : control
+                    PanelDisclosureButton(
+                        title: title,
+                        expandedTitle: title,
+                        isExpanded: Binding(
+                            get: { expandedActivation == activation },
+                            set: { expandedActivation = $0 ? activation : nil },
+                        ),
+                        compact: false,
+                    )
+                    .fixedSize()
+                    .disabled(store.switchingTo != nil)
+                    .help(isExpanded ? "收起\(control)控制" : "展开\(control)控制")
                 }
-                if let snapshot = store.snapshot, let target = snapshot.controlTarget, store.switchingTo == nil {
-                    controls(for: target, muted: snapshot.muted)
-                }
-                if let issue = store.issue {
-                    Label(issue.rawValue, systemImage: "exclamationmark.circle")
-                        .font(PanelTypography.caption)
-                        .foregroundStyle(theme.textInk(theme.warning, on: theme.cardBackground))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let snapshot = store.snapshot, !snapshot.liveUpdates, store.switchingTo == nil {
-                    retryRow("未能订阅部分音频变化", action: "刷新")
-                }
+            }
+            .frame(minHeight: OverviewMetrics.controlHeight)
+            if isExpanded, let target, store.switchingTo == nil {
+                PanelRule()
+                controls(for: target, muted: snapshot?.muted)
+            }
+            if let issue = store.issue {
+                Label(issue.rawValue, systemImage: "exclamationmark.circle")
+                    .font(PanelTypography.caption)
+                    .foregroundStyle(theme.textInk(theme.warning, on: theme.cardBackground))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let snapshot, !snapshot.liveUpdates, store.switchingTo == nil {
+                retryRow("未能订阅部分音频变化", action: "刷新")
             }
         }
     }
@@ -1066,44 +1088,39 @@ struct AudioOutputCard: View {
     private var route: some View {
         switch store.phase {
         case .inactive:
-            note("音频监测未开启")
+            note("未开启监听")
         case .loading:
-            note("正在读取音频输出…")
-            ProgressView().controlSize(.small)
+            note("读取中…")
+            ProgressView().controlSize(.small).accessibilityHidden(true)
         case .unavailable:
             if store.switchingTo != nil {
                 note("正在确认输出切换…")
                 ProgressView().controlSize(.small).accessibilityHidden(true)
             } else {
-                retryRow("无法读取音频输出", action: "重试")
+                note("无法读取输出")
+                Button("重试", action: store.refresh)
+                    .buttonStyle(.hoverablePlain)
+                    .font(PanelTypography.caption)
+                    .accessibilityLabel("重新读取音频输出")
             }
         case let .ready(snapshot):
-            let name = snapshot.current?.name ?? (snapshot.devices.isEmpty ? "没有可用的输出设备" : "未检测到当前输出")
-            VStack(alignment: .leading, spacing: 2) {
-                Text("当前输出")
-                    .font(PanelTypography.caption)
-                    .foregroundStyle(theme.textSecondary)
+            if let target = store.switchingTo {
+                let name = snapshot.devices.first(where: { $0.id == target })?.name
+                let message = name.map { "正在切换至 \($0)…" } ?? "正在切换…"
+                note(message).lineLimit(1).help(message)
+                ProgressView().controlSize(.small).accessibilityHidden(true)
+            } else {
+                let name = snapshot.current?.name ?? (snapshot.devices.isEmpty ? "没有可用的输出设备" : "未检测到当前输出")
                 if let activation = store.activationID, snapshot.canSwitch,
                    snapshot.devices.contains(where: { $0.id != snapshot.current?.id })
                 {
                     deviceMenu(snapshot, name: name, activation: activation)
                 } else {
-                    deviceName(name).help(name)
+                    deviceName(name)
+                        .help(!snapshot.canSwitch && !snapshot.devices.isEmpty ? "\(name) · 系统当前不允许切换输出" : name)
+                        .accessibilityLabel("当前音频输出")
+                        .accessibilityValue(Text(name))
                 }
-                if let target = store.switchingTo, let device = snapshot.devices.first(where: { $0.id == target }) {
-                    Text("正在切换至 \(device.name)…")
-                        .font(PanelTypography.caption)
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(1)
-                        .help(device.name)
-                } else if !snapshot.canSwitch, !snapshot.devices.isEmpty {
-                    note("系统当前不允许切换输出")
-                }
-            }
-            .layoutPriority(1)
-            Spacer(minLength: 0)
-            if store.switchingTo != nil {
-                ProgressView().controlSize(.small).accessibilityHidden(true)
             }
         }
     }
@@ -1127,18 +1144,11 @@ struct AudioOutputCard: View {
                 .disabled(device.id == snapshot.current?.id)
             }
         } label: {
-            HStack(spacing: 5) {
-                deviceName(name)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(theme.textSecondary)
-                    .accessibilityHidden(true)
-            }
+            OverviewMenuLabel(title: name)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .menuOrder(.fixed)
-        .disabled(store.switchingTo != nil)
         .help(name)
         .accessibilityLabel("切换音频输出")
         .accessibilityValue(Text(name))
@@ -1152,53 +1162,46 @@ struct AudioOutputCard: View {
             .truncationMode(.tail)
     }
 
-    @ViewBuilder
     private func controls(for target: AudioOutputControlTarget, muted: Bool?) -> some View {
-        if store.volume != nil || muted != nil {
-            PanelRule()
-            HStack(spacing: 8) {
-                if let muted {
-                    let title = muted ? "取消静音" : "静音"
-                    Button {
-                        store.toggleMute(for: target)
-                    } label: {
-                        Image(systemName: muted ? "speaker.slash" : "speaker.wave.2")
-                            .font(PanelTypography.label)
-                            .foregroundStyle(theme.textPrimary)
-                            .frame(minWidth: 16, minHeight: 18)
-                    }
-                    .buttonStyle(.hoverablePlain)
-                    .disabled(store.isMuting)
-                    .help(title)
-                    .accessibilityLabel(Text(title))
-                    .accessibilityValue(Text(muted ? "已静音" : "未静音"))
+        HStack(spacing: 8) {
+            if let muted {
+                let title = muted ? "取消静音" : "静音"
+                Button {
+                    store.toggleMute(for: target)
+                } label: {
+                    Image(systemName: muted ? "speaker.slash" : "speaker.wave.2")
+                        .font(PanelTypography.label)
+                        .foregroundStyle(theme.textPrimary)
+                        .frame(minWidth: 22, minHeight: 22)
                 }
-                if let volume = store.volume {
-                    let percent = "\(Int((volume * 100).rounded()))%"
-                    Slider(value: Binding<Double>(
-                        get: {
-                            guard store.snapshot?.controlTarget == target else { return volume }
-                            return store.volume ?? volume
-                        },
-                        set: { store.setVolume($0, for: target) },
-                    ), in: 0 ... 1)
-                        .controlSize(.small)
-                        .tint(theme.markInk(theme.accent))
-                        .accessibilityLabel("输出音量")
-                        .accessibilityValue(Text(percent))
-                    Text(percent)
-                        .font(PanelTypography.rowValue)
-                        .foregroundStyle(theme.textSecondary)
-                        .frame(minWidth: 36, alignment: .trailing)
-                        .accessibilityHidden(true)
-                } else {
-                    note("音量由设备控制")
-                }
+                .buttonStyle(.hoverablePlain)
+                .disabled(store.isMuting)
+                .help(title)
+                .accessibilityLabel(Text(title))
+                .accessibilityValue(Text(muted ? "已静音" : "未静音"))
             }
-            .id(target)
-        } else {
-            note("此输出不提供音量或静音控制")
+            if let volume = store.volume {
+                let percent = "\(Int((volume * 100).rounded()))%"
+                Slider(value: Binding<Double>(
+                    get: {
+                        guard store.snapshot?.controlTarget == target else { return volume }
+                        return store.volume ?? volume
+                    },
+                    set: { store.setVolume($0, for: target) },
+                ), in: 0 ... 1)
+                    .tint(theme.markInk(theme.accent))
+                    .accessibilityLabel("输出音量")
+                    .accessibilityValue(Text(percent))
+                Text(percent)
+                    .font(PanelTypography.rowValue)
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(minWidth: 36, alignment: .trailing)
+                    .accessibilityHidden(true)
+            } else {
+                note("音量由设备控制")
+            }
         }
+        .id(target)
     }
 
     private func retryRow(_ message: String, action: String) -> some View {

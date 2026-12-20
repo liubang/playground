@@ -153,13 +153,15 @@ struct MenuBarLayout: Codable, Equatable {
     }
 
     func resolve(hasBattery: Bool) -> ResolvedMenuBarLayout {
-        let grouped = orderedMonitors.filter { isGrouped($0, hasBattery: hasBattery) }
+        let availableMonitors = orderedMonitors.filter { $0 != .battery || hasBattery }
+        let grouped = availableMonitors.filter { placement(for: $0) == .grouped }
         let standalone = MenuBarModule.allCases.filter {
             ($0 != .battery || hasBattery) && placement(for: $0) == .standalone
         }
         let requested = Set(standalone).union(grouped.isEmpty ? [] : [.overview])
         return ResolvedMenuBarLayout(
             entries: requested.isEmpty ? [.overview] : MenuBarModule.allCases.filter { requested.contains($0) },
+            availableMonitors: availableMonitors,
             grouped: grouped,
             style: style,
             usesFallback: requested.isEmpty,
@@ -170,14 +172,12 @@ struct MenuBarLayout: Codable, Equatable {
 
 struct ResolvedMenuBarLayout: Equatable {
     let entries: [MenuBarModule]
+    /// Settings rows in saved order, including the fixed slots of non-grouped monitors.
+    let availableMonitors: [MenuBarModule]
     let grouped: [MenuBarModule]
     let style: MenuBarStyle
     let usesFallback: Bool
     let hasBattery: Bool
-
-    var availableMonitors: [MenuBarModule] {
-        MenuBarModule.monitors.filter { $0 != .battery || hasBattery }
-    }
 
     func samplesInMenuBar(_ module: MenuBarModule) -> Bool {
         style == .readings && (entries.contains(module) || grouped.contains(module))
