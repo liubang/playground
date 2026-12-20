@@ -113,9 +113,8 @@ final class MenuBarClock: ObservableObject {
     @Published private(set) var labelText = ""
 
     /// Fires once per local-day rollover while ticking (and on the first
-    /// update after a wake/format change that crosses midnight). The
-    /// calendar popover rebuilds its grid from this instead of observing
-    /// `labelText`, which changes every second in the withSeconds format.
+    /// update after a wake/format change that crosses midnight). Sends the
+    /// sample instant so the popover can resolve it in its own calendar.
     let dayChanged = PassthroughSubject<Date, Never>()
 
     @Published var format: ClockFormat {
@@ -203,7 +202,7 @@ final class MenuBarClock: ObservableObject {
         let today = CalendarModel.calendar.startOfDay(for: now)
         if today != lastDay {
             lastDay = today
-            dayChanged.send(today)
+            dayChanged.send(now)
         }
     }
 }

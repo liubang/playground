@@ -1,5 +1,6 @@
 import AppKit
 @testable import AuraBar
+import os
 import SwiftUI
 import XCTest
 
@@ -15,6 +16,10 @@ final class CalendarLogicTests: XCTestCase {
             return Date()
         }
         return date
+    }
+
+    private func nextHoliday(from date: Date) -> Holidays.HolidayBlock? {
+        Holidays.embedded.upcomingBlocks(from: date, limit: 1, calendar: cal).first
     }
 
     // MARK: - YearMonth
@@ -49,38 +54,90 @@ final class CalendarLogicTests: XCTestCase {
 
     // MARK: - monthGrid
 
-    func testMonthGridAlways42CellsStartingOnWeekStart() throws {
-        for weekStart in [WeekStart.monday, .sunday] {
-            for month in [YearMonth(year: 2026, month: 2), YearMonth(year: 2026, month: 9)] {
-                let grid = CalendarModel.monthGrid(month, weekStart: weekStart)
-                XCTAssertEqual(grid.count, 42)
-                XCTAssertEqual(
-                    try cal.component(.weekday, from: XCTUnwrap(grid.first).date),
-                    weekStart.rawValue,
-                )
-                // Cells are consecutive calendar days.
-                for (a, b) in zip(grid, grid.dropFirst()) {
-                    XCTAssertEqual(b.date, cal.date(byAdding: .day, value: 1, to: a.date))
-                }
+    func testMonthGridShowsOnlyTheWeeksNeededToCoverTheMonth() throws {
+        let cases: [(YearMonth, WeekStart, Int)] = [
+            (.init(year: 2026, month: 2), .sunday, 28),
+            (.init(year: 2021, month: 2), .monday, 28),
+            (.init(year: 2026, month: 2), .monday, 35),
+            (.init(year: 2026, month: 5), .sunday, 42),
+            (.init(year: 2026, month: 11), .monday, 42),
+        ]
+        for (month, weekStart, count) in cases {
+            let grid = CalendarModel.monthGrid(month, weekStart: weekStart)
+            XCTAssertEqual(grid.count, count, month.title)
+            let first = try XCTUnwrap(grid.first).date
+            XCTAssertEqual(cal.component(.weekday, from: first), weekStart.rawValue)
+            XCTAssertTrue(grid.prefix(7).contains(where: \.isInDisplayedMonth))
+            XCTAssertTrue(grid.suffix(7).contains(where: \.isInDisplayedMonth))
+            for (a, b) in zip(grid, grid.dropFirst()) {
+                XCTAssertEqual(b.date, cal.dateInterval(of: .day, for: a.date)?.end)
             }
         }
     }
 
-    func testMonthGridCoversWholeDisplayedMonth() {
-        // February 2026 (non-leap): exactly 28 in-month cells, 1st–28th.
-        let grid = CalendarModel.monthGrid(YearMonth(year: 2026, month: 2), weekStart: .monday)
-        let inMonth = grid.filter(\.isInDisplayedMonth)
-        XCTAssertEqual(inMonth.count, 28)
-        XCTAssertEqual(inMonth.first?.day, 1)
-        XCTAssertEqual(inMonth.last?.day, 28)
-        XCTAssertEqual(inMonth.first?.date, date(2026, 2, 1))
-        XCTAssertEqual(inMonth.last?.date, date(2026, 2, 28))
+    func testVisibleGridIntervalIncludesAdjacentDatesForBothWeekStarts() throws {
+        let month = YearMonth(year: 2026, month: 12)
+        let cases: [(WeekStart, Date, Date)] = [
+            (.monday, date(2026, 11, 30), date(2027, 1, 4)),
+            (.sunday, date(2026, 11, 29), date(2027, 1, 3)),
+        ]
+        for (weekStart, start, end) in cases {
+            let interval = try XCTUnwrap(CalendarModel.monthGridInterval(month, weekStart: weekStart))
+            XCTAssertEqual(interval.start, start)
+            XCTAssertEqual(interval.end, end)
+            let cells = CalendarModel.monthGrid(month, weekStart: weekStart)
+            XCTAssertEqual(cells.count, 35)
+            XCTAssertEqual(cells.first?.date, start)
+            XCTAssertEqual(cells.last?.date, cal.date(byAdding: .day, value: -1, to: end))
+        }
+    }
+
+    func testVisibleGridIntervalUsesCalendarDaysAroundDaylightSaving() throws {
+        var calendar = cal
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let month = YearMonth(year: 2026, month: 3)
+        let interval = try XCTUnwrap(CalendarModel.monthGridInterval(month, weekStart: .sunday, calendar: calendar))
+        let cells = CalendarModel.monthGrid(month, weekStart: .sunday, calendar: calendar)
+        XCTAssertEqual(interval.duration, 35 * 24 * 3600 - 3600)
+        XCTAssertEqual(cells.count, 35)
+        XCTAssertEqual(cells.first?.date, interval.start)
+        let last = try XCTUnwrap(cells.last?.date)
+        XCTAssertEqual(calendar.dateInterval(of: .day, for: last)?.end, interval.end)
+    }
+
+    func testGridAndAgendaShareDayBoundariesWhenLocalMidnightIsSkipped() throws {
+        var calendar = cal
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Sao_Paulo"))
+        let noon = try XCTUnwrap(calendar.date(from: DateComponents(year: 2018, month: 11, day: 4, hour: 12)))
+        let day = calendar.startOfDay(for: noon)
+        XCTAssertEqual(calendar.component(.hour, from: day), 1)
+
+        let month = YearMonth(year: 2018, month: 11)
+        let interval = try XCTUnwrap(CalendarModel.monthGridInterval(month, weekStart: .sunday, calendar: calendar))
+        let grid = CalendarModel.monthGrid(month, weekStart: .sunday, relativeTo: noon, calendar: calendar)
+        XCTAssertEqual(grid.count, 35)
+        XCTAssertEqual(grid.filter(\.isToday).map(\.date), [day])
+        for (current, next) in zip(grid, grid.dropFirst()) {
+            XCTAssertEqual(next.date, calendar.dateInterval(of: .day, for: current.date)?.end)
+        }
+        let agenda = EventStore.grouped([event("morning", start: day, end: noon)], in: interval, calendar: calendar)
+        XCTAssertEqual(agenda[day]?.map(\.identifier), ["morning"])
+    }
+
+    func testMonthGridCoversTheWholeDisplayedMonthIncludingLeapDay() {
+        for (year, days) in [(2026, 28), (2024, 29)] {
+            let grid = CalendarModel.monthGrid(YearMonth(year: year, month: 2), weekStart: .monday)
+            let inMonth = grid.filter(\.isInDisplayedMonth)
+            XCTAssertEqual(inMonth.map(\.day), Array(1 ... days))
+            XCTAssertEqual(inMonth.first?.date, date(year, 2, 1))
+            XCTAssertEqual(inMonth.last?.date, date(year, 2, days))
+        }
     }
 
     func testGridOnlyLabelsTheStartOfAHolidayRun() {
         let month = YearMonth(year: 2026, month: 10)
         let grid = CalendarModel.monthGrid(month, weekStart: .monday, relativeTo: date(2026, 10, 3))
-        let cells = DayCellData.month(grid, showLunar: false)
+        let cells = DayCellData.month(grid, showLunar: false, calendar: cal, holidays: Holidays.embedded)
         XCTAssertEqual(cells.filter(\.day.isToday).map(\.id), [date(2026, 10, 3)])
         XCTAssertEqual(cells.filter { $0.annotation == .festival("国庆节") }.map(\.id), [date(2026, 10, 1)])
         XCTAssertEqual(cells.filter { $0.holiday?.kind == .rest }.count, 7)
@@ -89,13 +146,13 @@ final class CalendarLogicTests: XCTestCase {
     }
 
     func testAdjacentMonthCellsKeepHolidayBadgesWithoutAnnotations() {
-        let cases: [(month: YearMonth, rest: Date, work: Date)] = [
-            (.init(year: 2025, month: 2), date(2025, 1, 28), date(2025, 1, 26)),
-            (.init(year: 2025, month: 12), date(2026, 1, 1), date(2026, 1, 4)),
+        let cases: [(YearMonth, WeekStart, Date, Date)] = [
+            (.init(year: 2025, month: 2), .sunday, date(2025, 1, 28), date(2025, 1, 26)),
+            (.init(year: 2025, month: 12), .monday, date(2026, 1, 1), date(2026, 1, 4)),
         ]
-        for (month, rest, work) in cases {
-            let grid = CalendarModel.monthGrid(month, weekStart: .sunday)
-            let adjacent = DayCellData.month(grid, showLunar: true).filter { !$0.day.isInDisplayedMonth }
+        for (month, weekStart, rest, work) in cases {
+            let grid = CalendarModel.monthGrid(month, weekStart: weekStart)
+            let adjacent = DayCellData.month(grid, showLunar: true, calendar: cal, holidays: Holidays.embedded).filter { !$0.day.isInDisplayedMonth }
             XCTAssertTrue(adjacent.allSatisfy { $0.annotation == nil })
             XCTAssertEqual(adjacent.first { $0.id == rest }?.holiday?.kind, .rest)
             XCTAssertEqual(adjacent.first { $0.id == work }?.holiday?.kind, .work)
@@ -104,12 +161,55 @@ final class CalendarLogicTests: XCTestCase {
 
     func testLunarToggleKeepsHolidayBadgesAndControlsSolarTerms() {
         let grid = CalendarModel.monthGrid(.init(year: 2026, month: 2), weekStart: .sunday)
-        let visible = DayCellData.month(grid, showLunar: true)
-        let hidden = DayCellData.month(grid, showLunar: false)
+        let visible = DayCellData.month(grid, showLunar: true, calendar: cal, holidays: Holidays.embedded)
+        let hidden = DayCellData.month(grid, showLunar: false, calendar: cal, holidays: Holidays.embedded)
         let termDay = date(2026, 2, 4)
         XCTAssertEqual(visible.first { $0.id == termDay }?.annotation, .solarTerm("立春"))
         XCTAssertNil(hidden.first { $0.id == termDay }?.annotation)
         XCTAssertEqual(visible.map(\.holiday), hidden.map(\.holiday))
+    }
+
+    func testEventDotsStayOnTheTileCenterlineWithATodayRingAndHolidayAnnotation() async throws {
+        let newYear = date(2026, 1, 1)
+        let grid = CalendarModel.monthGrid(.init(year: 2026, month: 1), weekStart: .monday, relativeTo: newYear)
+        let cell = try XCTUnwrap(DayCellData.month(grid, showLunar: true, calendar: cal, holidays: Holidays.embedded).first { $0.id == newYear })
+        XCTAssertEqual(cell.annotation, .festival("元旦"))
+        XCTAssertEqual(cell.holiday?.kind, .rest)
+
+        try await MainActor.run {
+            let theme = Theme.auraLight
+            let palette = CalendarPalette(theme: theme)
+            for width in [42.0, 46.0] {
+                for selected in [false, true] {
+                    @MainActor func bitmap(eventCount: Int) throws -> NSBitmapImageRep {
+                        let view = DayCell(data: cell, isSelected: selected, eventCount: eventCount, calendar: cal, palette: palette) {}
+                            .frame(width: width)
+                            .background(theme.background)
+                        let renderer = ImageRenderer(content: view)
+                        renderer.scale = 2
+                        return try NSBitmapImageRep(cgImage: XCTUnwrap(renderer.cgImage))
+                    }
+
+                    let withoutDots = try bitmap(eventCount: 0)
+                    let centerX = CGFloat(withoutDots.pixelsWide) / 2
+                    for count in [1, 3] {
+                        let withDots = try bitmap(eventCount: count)
+                        var changed: [CGFloat] = []
+                        for y in 0 ..< withDots.pixelsHigh {
+                            for x in 0 ..< withDots.pixelsWide where withDots.colorAt(x: x, y: y) != withoutDots.colorAt(x: x, y: y) {
+                                changed.append(CGFloat(x) + 0.5)
+                            }
+                        }
+                        XCTAssertFalse(changed.isEmpty, "The event marker must remain visible under the date number")
+                        let centroid = changed.reduce(0, +) / CGFloat(changed.count)
+                        XCTAssertLessThan(abs(centroid - centerX), 1.5)
+                        let spread = try XCTUnwrap(changed.max()) - XCTUnwrap(changed.min())
+                        // One dot stays narrow; three dots widen the marker without leaving the centerline.
+                        XCTAssertTrue(count == 1 ? spread < 12 : spread > 20, "unexpected marker width \(spread) for \(count) dots")
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Day keys
@@ -130,6 +230,25 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(CalendarModel.dayKeyShifted(from: 20_240_228, by: 1), 20_240_229)
     }
 
+    func testDayKeysRejectDatesThatCannotBeRepresented() throws {
+        let apia = try CalendarModel.calendar(in: XCTUnwrap(TimeZone(identifier: "Pacific/Apia")))
+        XCTAssertFalse(CalendarModel.isValidDayKey(20_260_229))
+        XCTAssertTrue(CalendarModel.isValidDayKey(20_240_229))
+        XCTAssertNil(CalendarModel.date(forDayKey: 20_111_230, calendar: apia))
+        XCTAssertEqual(CalendarModel.dayKeyShifted(from: 20_111_229, by: 1), 20_111_230)
+        XCTAssertEqual(CalendarModel.dayKeyShifted(from: 20_111_230, by: 1), 20_111_231)
+    }
+
+    func testCivilDayDifferenceIgnoresDaylightSavingAndTimeOfDay() throws {
+        let calendar = try CalendarModel.calendar(in: XCTUnwrap(TimeZone(identifier: "America/Sao_Paulo")))
+        let start = try XCTUnwrap(CalendarModel.date(forDayKey: 20_181_104, calendar: calendar))
+        let end = try XCTUnwrap(CalendarModel.date(forDayKey: 20_181_105, calendar: calendar))
+        XCTAssertEqual(end.timeIntervalSince(start), 23 * 3600)
+        XCTAssertEqual(CalendarModel.days(from: start, to: end, calendar: calendar), 1)
+        XCTAssertEqual(CalendarModel.days(from: end, to: start, calendar: calendar), -1)
+        XCTAssertEqual(CalendarModel.days(from: start, to: start.addingTimeInterval(3600), calendar: calendar), 0)
+    }
+
     // MARK: - SolarTerms
 
     func testSolarTermLookup() {
@@ -142,88 +261,171 @@ final class CalendarLogicTests: XCTestCase {
     func testLunarDayTextAroundSpringFestival() {
         // 2025-01-29 is Chinese New Year — lunar 正月初一 shows the
         // month name; the day after is 初二.
-        XCTAssertEqual(Lunar.dayText(for: date(2025, 1, 29)), "正月")
-        XCTAssertEqual(Lunar.dayText(for: date(2025, 1, 30)), "初二")
+        XCTAssertEqual(Lunar.dayText(for: date(2025, 1, 29), timeZone: cal.timeZone), "正月")
+        XCTAssertEqual(Lunar.dayText(for: date(2025, 1, 30), timeZone: cal.timeZone), "初二")
     }
 
-    func testLunarTextPrefersSolarTerm() {
-        // 2026-02-04 is 立春; text() surfaces the term, dayText() the
-        // plain lunar annotation.
-        XCTAssertEqual(Lunar.text(for: date(2026, 2, 4)), "立春")
-        XCTAssertNotEqual(Lunar.dayText(for: date(2026, 2, 4)), "立春")
+    func testLongLunarTextIncludesTheSolarTerm() {
+        let from = date(2026, 2, 4)
+        XCTAssertTrue(Lunar.longText(for: from, calendar: cal).hasSuffix(" · 立春"))
+        XCTAssertNotEqual(Lunar.dayText(for: from, timeZone: cal.timeZone), "立春")
     }
 
     // MARK: - Holidays
 
+    func testShiftedWeekendWorkdayUsesTheRegularDayClassification() throws {
+        let grid = CalendarModel.monthGrid(.init(year: 2026, month: 10), weekStart: .monday, calendar: cal)
+        let cells = DayCellData.month(grid, showLunar: false, calendar: cal, holidays: Holidays.embedded)
+        let workday = try XCTUnwrap(cells.first { $0.id == date(2026, 10, 10) })
+        XCTAssertTrue(workday.day.isWeekend)
+        XCTAssertEqual(workday.holiday?.kind, .work)
+        XCTAssertFalse(workday.isDayOff)
+        XCTAssertEqual(cells.first { $0.id == date(2026, 10, 11) }?.isDayOff, true)
+        XCTAssertEqual(cells.first { $0.id == date(2026, 10, 8) }?.isDayOff, false)
+        XCTAssertEqual(cells.first { $0.id == date(2026, 10, 1) }?.isDayOff, true)
+    }
+
+    func testGridAndHolidayQueriesKeepTheirCapturedSnapshotAfterSync() throws {
+        let embedded = Holidays.embedded
+        let synced = Holidays.Snapshot(overrides: [20_261_010: .init(name: "补充假期", kind: .rest)])
+        let day = date(2026, 10, 10)
+        let grid = CalendarModel.monthGrid(.init(year: 2026, month: 10), weekStart: .monday, calendar: cal)
+        for (snapshot, kind) in [(embedded, Holidays.Kind.work), (synced, .rest)] {
+            for showLunar in [false, true] {
+                let cells = DayCellData.month(grid, showLunar: showLunar, calendar: cal, holidays: snapshot)
+                let cell = try XCTUnwrap(cells.first { $0.id == day })
+                XCTAssertEqual(cell.holiday, snapshot.entry(for: day, calendar: cal))
+                XCTAssertEqual(cell.holiday?.kind, kind)
+                XCTAssertEqual(cell.isDayOff, kind == .rest)
+            }
+        }
+        let before = date(2026, 10, 8)
+        XCTAssertTrue(embedded.upcomingBlocks(from: before, limit: 1, calendar: cal).isEmpty)
+        XCTAssertEqual(synced.upcomingBlocks(from: before, limit: 1, calendar: cal).map(\.start), [day])
+        XCTAssertEqual(embedded.upcomingWorkdays(from: before, for: nil, calendar: cal).map(\.date), [day])
+        XCTAssertTrue(synced.upcomingWorkdays(from: before, for: nil, calendar: cal).isEmpty)
+    }
+
     func testHolidayEntry() {
         XCTAssertEqual(
-            Holidays.entry(for: date(2026, 9, 25)),
+            Holidays.embedded.entry(for: date(2026, 9, 25), calendar: cal),
             Holidays.Entry(name: "中秋节", kind: .rest),
         )
         XCTAssertEqual(
-            Holidays.entry(for: date(2026, 9, 20)),
+            Holidays.embedded.entry(for: date(2026, 9, 20), calendar: cal),
             Holidays.Entry(name: "国庆调休", kind: .work),
         )
-        XCTAssertNil(Holidays.entry(for: date(2026, 9, 24)))
+        XCTAssertNil(Holidays.embedded.entry(for: date(2026, 9, 24), calendar: cal))
     }
 
     func testHolidayCrossYearBlock() {
         // 2026 元旦: 1.1–1.3 rest, 1.4 shifted workday; from late
         // December the countdown already points at 元旦.
-        XCTAssertEqual(Holidays.entry(for: date(2026, 1, 3))?.kind, .rest)
-        XCTAssertEqual(Holidays.entry(for: date(2026, 1, 4))?.kind, .work)
+        XCTAssertEqual(Holidays.embedded.entry(for: date(2026, 1, 3), calendar: cal)?.kind, .rest)
+        XCTAssertEqual(Holidays.embedded.entry(for: date(2026, 1, 4), calendar: cal)?.kind, .work)
         XCTAssertEqual(
-            Holidays.nextHoliday(from: date(2025, 12, 30))?.name,
+            nextHoliday(from: date(2025, 12, 30))?.name,
             "元旦",
         )
     }
 
+    func testOngoingHolidayKeepsTheFullCrossYearBlock() throws {
+        let day = date(2024, 1, 1)
+        let block = try XCTUnwrap(nextHoliday(from: day))
+        XCTAssertEqual(block.start, date(2023, 12, 30))
+        XCTAssertEqual(block.end, day)
+        XCTAssertEqual(block.days(in: cal), 3)
+        XCTAssertEqual(block.daysUntil(from: day, calendar: cal), -2)
+    }
+
     func testNextHolidayBeforeBlock() throws {
         // 2026-09-06 → next holiday is 中秋节, 9.25–9.27, 3 days.
-        let block = try XCTUnwrap(Holidays.nextHoliday(from: date(2026, 9, 6)))
+        let block = try XCTUnwrap(nextHoliday(from: date(2026, 9, 6)))
         XCTAssertEqual(block.name, "中秋节")
         XCTAssertEqual(block.start, date(2026, 9, 25))
         XCTAssertEqual(block.end, date(2026, 9, 27))
-        XCTAssertEqual(block.days, 3)
+        XCTAssertEqual(block.days(in: cal), 3)
     }
 
     func testNextHolidayInsideBlockReportsWholeBlock() throws {
-        let block = try XCTUnwrap(Holidays.nextHoliday(from: date(2026, 9, 26)))
+        let block = try XCTUnwrap(nextHoliday(from: date(2026, 9, 26)))
         XCTAssertEqual(block.name, "中秋节")
         XCTAssertEqual(block.start, date(2026, 9, 25))
         XCTAssertEqual(block.end, date(2026, 9, 27))
-        XCTAssertEqual(block.days, 3)
+        XCTAssertEqual(block.days(in: cal), 3)
+    }
+
+    func testUpcomingBlocksListHolidaysInChronologicalOrder() {
+        let blocks = Holidays.embedded.upcomingBlocks(from: date(2026, 9, 6), limit: 3, calendar: cal)
+        XCTAssertEqual(blocks.map(\.name), ["中秋节", "国庆节"])
+        XCTAssertEqual(blocks.map(\.start), [date(2026, 9, 25), date(2026, 10, 1)])
+        XCTAssertEqual(blocks.map { $0.days(in: cal) }, [3, 7])
+        XCTAssertEqual(Holidays.embedded.upcomingBlocks(from: date(2026, 9, 6), limit: 1, calendar: cal).map(\.name), ["中秋节"])
+        XCTAssertTrue(Holidays.embedded.upcomingBlocks(from: date(2026, 9, 6), limit: 0, calendar: cal).isEmpty)
+    }
+
+    func testUpcomingBlocksStartWithTheBlockTodayFallsInside() {
+        let blocks = Holidays.embedded.upcomingBlocks(from: date(2026, 10, 3), limit: 1, calendar: cal)
+        XCTAssertEqual(blocks.map(\.name), ["国庆节"])
+        XCTAssertEqual(blocks.first?.start, date(2026, 10, 1))
+        XCTAssertEqual(blocks.first?.end, date(2026, 10, 7))
+    }
+
+    func testUpcomingBlocksKeepSeparateRunsOfTheSameHolidayApart() {
+        let holidays = Holidays.Snapshot(overrides: [
+            20_270_101: Holidays.Entry(name: "元旦", kind: .rest),
+            20_270_102: Holidays.Entry(name: "元旦", kind: .rest),
+            20_270_104: Holidays.Entry(name: "元旦", kind: .rest),
+        ])
+        let blocks = holidays.upcomingBlocks(from: date(2026, 12, 20), limit: 2, calendar: cal)
+        XCTAssertEqual(blocks.map(\.start), [date(2027, 1, 1), date(2027, 1, 4)])
+        XCTAssertEqual(blocks.map { $0.days(in: cal) }, [2, 1])
+    }
+
+    func testHolidayDateRangeIncludesYearWhenLookingAheadOrCrossingNewYear() {
+        let newYear = Holidays.HolidayBlock(name: "元旦", start: date(2027, 1, 1), end: date(2027, 1, 3))
+        XCTAssertEqual(newYear.dateRangeLabel(relativeTo: date(2026, 12, 20), calendar: cal), "2027年1月1日–3日")
+        XCTAssertEqual(newYear.dateRangeLabel(relativeTo: date(2027, 1, 2), calendar: cal), "1月1日–3日")
+
+        let crossesYear = Holidays.HolidayBlock(name: "元旦", start: date(2026, 12, 31), end: date(2027, 1, 2))
+        XCTAssertEqual(crossesYear.dateRangeLabel(relativeTo: date(2026, 12, 20), calendar: cal), "2026年12月31日–2027年1月2日")
+
+        let crossesMonth = Holidays.HolidayBlock(name: "国庆节", start: date(2026, 9, 30), end: date(2026, 10, 6))
+        XCTAssertEqual(crossesMonth.dateRangeLabel(relativeTo: date(2026, 9, 1), calendar: cal), "9月30日–10月6日")
+
+        let singleDay = Holidays.HolidayBlock(name: "元旦", start: date(2027, 1, 1), end: date(2027, 1, 1))
+        XCTAssertEqual(singleDay.dateRangeLabel(relativeTo: date(2026, 12, 20), calendar: cal), "2027年1月1日")
     }
 
     func testUpcomingWorkdaysIncludeHolidayShiftsBeforeAndAfterTheBreak() throws {
         let early = date(2026, 1, 30)
-        XCTAssertTrue(Holidays.upcomingWorkdays(from: early, for: Holidays.nextHoliday(from: early)).isEmpty)
+        XCTAssertTrue(Holidays.embedded.upcomingWorkdays(from: early, for: nextHoliday(from: early), calendar: cal).isEmpty)
 
         let lastDayBeforeTheHolidayWindow = date(2026, 1, 31)
         let before = date(2026, 2, 1)
-        let holiday = try XCTUnwrap(Holidays.nextHoliday(from: before))
+        let holiday = try XCTUnwrap(nextHoliday(from: before))
         XCTAssertEqual(
-            Holidays.upcomingWorkdays(from: lastDayBeforeTheHolidayWindow, for: holiday).map(\.date),
+            Holidays.embedded.upcomingWorkdays(from: lastDayBeforeTheHolidayWindow, for: holiday, calendar: cal).map(\.date),
             [date(2026, 2, 14)],
         )
-        let workdays = Holidays.upcomingWorkdays(from: before, for: holiday)
+        let workdays = Holidays.embedded.upcomingWorkdays(from: before, for: holiday, calendar: cal)
         XCTAssertEqual(workdays.map(\.date), [date(2026, 2, 14), date(2026, 2, 28)])
         XCTAssertTrue(workdays.allSatisfy { $0.belongs(to: holiday) })
 
         let firstShift = date(2026, 2, 14)
-        XCTAssertEqual(Holidays.upcomingWorkdays(from: firstShift, for: holiday).first?.date, firstShift)
-        XCTAssertEqual(Holidays.upcomingWorkdays(from: date(2026, 2, 15), for: holiday).map(\.date), [date(2026, 2, 28)])
+        XCTAssertEqual(Holidays.embedded.upcomingWorkdays(from: firstShift, for: holiday, calendar: cal).first?.date, firstShift)
+        XCTAssertEqual(Holidays.embedded.upcomingWorkdays(from: date(2026, 2, 15), for: holiday, calendar: cal).map(\.date), [date(2026, 2, 28)])
     }
 
     func testNearbyShiftKeepsItsOwnHolidayInsteadOfTheNearestBreak() throws {
         let before = date(2026, 9, 15)
-        let midAutumn = try XCTUnwrap(Holidays.nextHoliday(from: before))
-        let workdays = Holidays.upcomingWorkdays(from: before, for: midAutumn)
+        let midAutumn = try XCTUnwrap(nextHoliday(from: before))
+        let workdays = Holidays.embedded.upcomingWorkdays(from: before, for: midAutumn, calendar: cal)
         XCTAssertEqual(workdays, [.init(date: date(2026, 9, 20), holidayName: "国庆")])
         XCTAssertFalse(try XCTUnwrap(workdays.first).belongs(to: midAutumn))
 
         let afterNationalDay = date(2026, 10, 8)
-        XCTAssertEqual(Holidays.upcomingWorkdays(from: afterNationalDay, for: nil).map(\.date), [date(2026, 10, 10)])
+        XCTAssertEqual(Holidays.embedded.upcomingWorkdays(from: afterNationalDay, for: nil, calendar: cal).map(\.date), [date(2026, 10, 10)])
     }
 
     func testIsStatutoryFestival() {
@@ -277,6 +479,20 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(agenda[first]?.map(\.identifier), ["vacation", "standup"])
     }
 
+    func testAgendaGroupsBothAdjacentMonthsWithinTheVisibleGrid() throws {
+        let interval = try XCTUnwrap(CalendarModel.monthGridInterval(.init(year: 2026, month: 12), weekStart: .monday))
+        let newYear = date(2027, 1, 1)
+        let agenda = EventStore.grouped([
+            event("leading", start: interval.start, end: interval.start),
+            event("midnight", start: date(2026, 12, 31), end: newYear),
+            event("trailing", start: newYear, end: newYear),
+            event("outside", start: interval.end, end: interval.end),
+        ], in: interval)
+        XCTAssertEqual(agenda[interval.start]?.map(\.identifier), ["leading"])
+        XCTAssertEqual(agenda[newYear]?.map(\.identifier), ["trailing"])
+        XCTAssertNil(agenda[interval.end])
+    }
+
     func testTimingDescribesOnlyTheSelectedDay() {
         let first = date(2026, 9, 6)
         let middle = date(2026, 9, 7)
@@ -289,6 +505,17 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(spanning.timing(on: last), .ends(end))
         XCTAssertEqual(event("all-day", start: first, end: last, allDay: true).timing(on: middle), .allDay)
         XCTAssertEqual(event("instant", start: end, end: end).timing(on: last), .range(end, end))
+    }
+
+    func testEventEndingAtMidnightShowsItsEndOnThePreviousDayOnly() {
+        let calendar = CalendarModel.calendar(in: .gmt)
+        let midnight = Date(timeIntervalSince1970: 0)
+        let start = midnight.addingTimeInterval(-3600)
+        let day = calendar.startOfDay(for: start)
+        let overnight = day.addingTimeInterval(-3600)
+        XCTAssertEqual(event("meeting", start: start, end: midnight).timing(on: day, calendar: calendar), .range(start, midnight))
+        XCTAssertEqual(event("overnight", start: overnight, end: midnight).timing(on: day, calendar: calendar), .ends(midnight))
+        XCTAssertEqual(EventStore.daysSpanned(from: start, to: midnight, calendar: calendar), [day])
     }
 
     func testTodayAgendaKeepsNextInTheFirstTwoRowsEvenWithOverlaps() {
@@ -309,9 +536,27 @@ final class CalendarLogicTests: XCTestCase {
         ]
         let rows = CalendarAgenda.rows(for: events, on: day, relativeTo: at(12))
         XCTAssertEqual(rows.map(\.event.identifier), [
-            "overnight", "next", "ongoing-1", "ongoing-2", "ongoing-3", "starts-now", "all-day", "ended", "later",
+            "overnight", "next", "ongoing-1", "ongoing-2", "ongoing-3", "starts-now", "later", "all-day", "ended",
         ])
-        XCTAssertEqual(rows.map(\.highlight), [.inProgress, .next, .inProgress, .inProgress, .inProgress, .inProgress, nil, nil, nil])
+        XCTAssertEqual(rows.map(\.state), [.inProgress, .next, .inProgress, .inProgress, .inProgress, .inProgress, .scheduled, .scheduled, .ended])
+        XCTAssertEqual(CalendarAgenda.preview(rows).map(\.event.identifier), ["overnight", "next", "ongoing-1"])
+    }
+
+    func testTodayAgendaPreviewPrefersUpcomingAndKeepsEndedEventsBehindDisclosure() {
+        let day = date(2026, 9, 6)
+        func eventAt(_ name: String, _ startHour: Int) -> CalendarEvent {
+            let start = day.addingTimeInterval(TimeInterval(startHour * 3600))
+            return event(name, start: start, end: start.addingTimeInterval(3600))
+        }
+        let ended = [eventAt("breakfast", 9), eventAt("standup", 10)]
+        let now = day.addingTimeInterval(12 * 3600)
+        let rows = CalendarAgenda.rows(for: ended + [eventAt("review", 13), eventAt("planning", 15)], on: day, relativeTo: now)
+        XCTAssertEqual(CalendarAgenda.preview(rows).map(\.event.identifier), ["review", "planning"])
+        XCTAssertEqual(rows.filter(\.hasEnded).map(\.event.identifier), ["breakfast", "standup"])
+
+        let endedRows = CalendarAgenda.rows(for: ended, on: day, relativeTo: now)
+        XCTAssertTrue(CalendarAgenda.preview(endedRows).isEmpty)
+        XCTAssertEqual(endedRows.count, 2)
     }
 
     func testTodayAgendaTransitionsAtEventBoundaries() {
@@ -320,10 +565,10 @@ final class CalendarLogicTests: XCTestCase {
         let start = instant.addingTimeInterval(3600)
         let end = start.addingTimeInterval(3600)
         let events = [event("instant", start: instant, end: instant), event("meeting", start: start, end: end)]
-        XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: day).map(\.highlight), [.next, nil])
+        XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: day).map(\.state), [.next, .scheduled])
         XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: instant).map(\.event.identifier), ["meeting", "instant"])
-        XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: start).map(\.highlight), [.inProgress, nil])
-        XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: end).map(\.highlight), [nil, nil])
+        XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: start).map(\.state), [.inProgress, .ended])
+        XCTAssertEqual(CalendarAgenda.rows(for: events, on: day, relativeTo: end).map(\.state), [.ended, .ended])
     }
 
     func testAgendaOnAnotherDayKeepsItsOriginalOrder() {
@@ -337,7 +582,8 @@ final class CalendarLogicTests: XCTestCase {
         for now in [date(2026, 9, 5), following] {
             let rows = CalendarAgenda.rows(for: events, on: day, relativeTo: now)
             XCTAssertEqual(rows.map(\.event.identifier), ["all-day", "meeting"])
-            XCTAssertEqual(rows.map(\.highlight), [nil, nil])
+            XCTAssertEqual(rows.map(\.state), [.scheduled, .scheduled])
+            XCTAssertEqual(CalendarAgenda.preview(rows).map(\.event.identifier), ["all-day", "meeting"])
         }
     }
 
@@ -345,23 +591,19 @@ final class CalendarLogicTests: XCTestCase {
         let environment = EnvironmentValues()
         let palettes = ThemeKind.allCases.flatMap { [$0.darkTheme, $0.lightTheme ?? $0.darkTheme] }
         for base in palettes {
-            for accent in [base.accent, base.background, .white, .black] {
+            for accent in [base.accent, base.background, .white, .black, Color(hex: 0x808080)] {
                 var theme = base
                 theme.accent = accent
                 let palette = CalendarPalette(theme: theme)
-                let inks = [palette.primary, palette.secondary, palette.annotation, palette.accent, palette.rest, palette.work]
-                for ink in inks {
-                    let foreground = luminance(ink.resolve(in: environment))
-                    for color in theme.inkSurfaces + [palette.monthSelection] {
-                        let background = luminance(color.resolve(in: environment))
-                        XCTAssertGreaterThanOrEqual(contrast(foreground, background), 4.5)
+                let inks = [palette.primary, palette.secondary, palette.annotation, palette.adjacent, palette.accent, palette.rest, palette.work]
+                let fill = luminance(palette.accentMark.resolve(in: environment))
+                XCTAssertGreaterThanOrEqual(contrast(luminance(palette.selectedInk.resolve(in: environment)), fill), 4.5)
+                for surface in theme.inkSurfaces + [palette.selectionSurface, palette.hoverSurface] {
+                    let background = luminance(surface.resolve(in: environment))
+                    for ink in inks {
+                        XCTAssertGreaterThanOrEqual(contrast(luminance(ink.resolve(in: environment)), background), 4.5)
                     }
-                }
-                let fill = luminance(palette.selectedFill.resolve(in: environment))
-                let ink = luminance(palette.selectedInk.resolve(in: environment))
-                XCTAssertGreaterThanOrEqual(contrast(ink, fill), 4.5)
-                for surface in theme.inkSurfaces {
-                    XCTAssertGreaterThanOrEqual(contrast(fill, luminance(surface.resolve(in: environment))), 3)
+                    XCTAssertGreaterThanOrEqual(contrast(fill, background), 3)
                 }
             }
         }
@@ -643,7 +885,7 @@ final class SettingsWindowLayoutTests: XCTestCase {
 }
 
 private final class HolidayURLProtocol: URLProtocol {
-    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    static let handler = OSAllocatedUnfairLock<(@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?>(initialState: nil)
 
     override class func canInit(with _: URLRequest) -> Bool {
         true
@@ -654,7 +896,7 @@ private final class HolidayURLProtocol: URLProtocol {
     }
 
     override func startLoading() {
-        guard let handler = Self.handler else {
+        guard let handler = Self.handler.withLock({ $0 }) else {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
@@ -673,32 +915,33 @@ private final class HolidayURLProtocol: URLProtocol {
 
 @MainActor
 final class HolidaySyncTests: XCTestCase {
+    private let calendar = CalendarModel.calendar(in: .current)
     private var defaults: UserDefaults!
     private var suiteName: String!
-    private let syncedAt = CalendarModel.calendar.date(
-        from: DateComponents(year: 2026, month: 12, day: 14, hour: 12),
-    )!
+    private let syncedAt = CalendarModel.calendar.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 12))!
 
     override func setUp() {
         super.setUp()
         suiteName = "HolidaySyncTests.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)
-        Holidays.installRemote([:])
     }
 
     override func tearDown() {
-        HolidayURLProtocol.handler = nil
-        Holidays.installRemote([:])
+        HolidayURLProtocol.handler.withLock { $0 = nil }
         defaults.removePersistentDomain(forName: suiteName)
         defaults = nil
         suiteName = nil
         super.tearDown()
     }
 
+    private func stub(_ handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
+        HolidayURLProtocol.handler.withLock { $0 = handler }
+    }
+
     func testRefreshNowInstallsCurrentAndNextYear() async throws {
-        HolidayURLProtocol.handler = { request in
+        stub { request in
             let year = request.url!.lastPathComponent == "2026.json" ? 2026 : 2027
-            return try Self.response(url: request.url!, year: year)
+            return Self.response(url: request.url!, year: year)
         }
         let sync = makeSync()
 
@@ -707,17 +950,62 @@ final class HolidaySyncTests: XCTestCase {
         XCTAssertEqual(sync.status, .success)
         XCTAssertEqual(sync.remoteYears, [2026, 2027])
         XCTAssertEqual(sync.lastSyncAt, syncedAt)
-        XCTAssertEqual(
-            try Holidays.entry(for: XCTUnwrap(CalendarModel.date(forDayKey: 20_270_101))),
-            Holidays.Entry(name: "元旦", kind: .rest),
-        )
+        let day = try date(20_270_101)
+        XCTAssertEqual(sync.snapshot.entry(for: day, calendar: calendar), .init(name: "元旦", kind: .rest))
+        XCTAssertNil(Holidays.embedded.entry(for: day, calendar: calendar))
         XCTAssertNotNil(defaults.data(forKey: "AuraBar.calendar.holidayCache"))
     }
 
+    func testRefreshIfStaleChecksAgainAfterACalendarOpenOnTheNextDay() async {
+        stub { request in
+            let year = request.url!.lastPathComponent == "2026.json" ? 2026 : 2027
+            return Self.response(url: request.url!, year: year)
+        }
+        var now = syncedAt
+        let sync = makeSync(now: { now })
+        XCTAssertTrue(sync.hasData(for: 2026))
+        XCTAssertFalse(sync.hasData(for: 2027))
+        await sync.refreshIfStale()
+        XCTAssertTrue(sync.hasData(for: 2027))
+        let initial = sync.snapshot
+
+        now = syncedAt.addingTimeInterval(23 * 3600)
+        await sync.refreshIfStale()
+        XCTAssertEqual(sync.lastSyncAt, syncedAt)
+        XCTAssertEqual(sync.snapshot, initial)
+
+        now = syncedAt.addingTimeInterval(24 * 3600)
+        await sync.refreshIfStale()
+        XCTAssertEqual(sync.lastSyncAt, now)
+    }
+
+    func testFailedAutomaticRefreshBacksOffButManualRefreshStillWorks() async {
+        stub { _ in throw URLError(.notConnectedToInternet) }
+        var now = syncedAt
+        let sync = makeSync(now: { now })
+        await sync.refreshIfStale()
+        guard case .failure = sync.status else { return XCTFail("expected offline failure") }
+        XCTAssertNil(sync.lastSyncAt)
+
+        stub { request in
+            let year = request.url!.lastPathComponent == "2026.json" ? 2026 : 2027
+            return Self.response(url: request.url!, year: year)
+        }
+        now = syncedAt.addingTimeInterval(60)
+        await sync.refreshIfStale()
+        XCTAssertNil(sync.lastSyncAt)
+        XCTAssertFalse(sync.hasData(for: 2027))
+
+        await sync.refreshNow()
+        XCTAssertEqual(sync.status, .success)
+        XCTAssertEqual(sync.lastSyncAt, now)
+        XCTAssertTrue(sync.hasData(for: 2027))
+    }
+
     func testRefreshNowKeepsPartialDataAndReportsFailure() async throws {
-        HolidayURLProtocol.handler = { request in
+        stub { request in
             if request.url!.lastPathComponent == "2026.json" {
-                return try Self.response(url: request.url!, year: 2026)
+                return Self.response(url: request.url!, year: 2026)
             }
             return (
                 HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!,
@@ -735,7 +1023,7 @@ final class HolidaySyncTests: XCTestCase {
         XCTAssertTrue(message.contains("404"))
         XCTAssertEqual(sync.remoteYears, [2026])
         XCTAssertEqual(sync.lastSyncAt, syncedAt)
-        XCTAssertNil(try Holidays.entry(for: XCTUnwrap(CalendarModel.date(forDayKey: 20_270_101))))
+        XCTAssertNil(try sync.snapshot.entry(for: date(20_270_101), calendar: calendar))
     }
 
     func testPartialRefreshRetainsCachedFailedYear() async throws {
@@ -746,13 +1034,13 @@ final class HolidaySyncTests: XCTestCase {
         ]
         """
         defaults.set(Data(cachedJSON.utf8), forKey: "AuraBar.calendar.holidayCache")
-        HolidayURLProtocol.handler = { request in
+        stub { request in
             if request.url!.lastPathComponent == "2026.json" {
-                return try Self.response(url: request.url!, year: 2026)
+                return Self.response(url: request.url!, year: 2026)
             }
             return (
                 HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
-                Data(#"{"days":[]}"#.utf8),
+                Data(#"{"year":2027,"days":[]}"#.utf8),
             )
         }
         let sync = makeSync()
@@ -765,29 +1053,24 @@ final class HolidaySyncTests: XCTestCase {
         XCTAssertTrue(message.contains("2027"))
         XCTAssertTrue(message.contains("空数据"))
         XCTAssertEqual(sync.remoteYears, [2026, 2027])
-        XCTAssertEqual(
-            try Holidays.entry(for: XCTUnwrap(CalendarModel.date(forDayKey: 20_270_206))),
-            Holidays.Entry(name: "春节", kind: .rest),
-        )
+        let springFestival = try date(20_270_206)
+        XCTAssertEqual(sync.snapshot.entry(for: springFestival, calendar: calendar), .init(name: "春节", kind: .rest))
 
-        // The retained year must survive in UserDefaults too, not just in
-        // the in-memory merged table.
-        let restored = HolidaySync(defaults: defaults, automaticallyRefresh: false)
+        let restored = makeSync()
         XCTAssertEqual(restored.remoteYears, [2026, 2027])
-        XCTAssertEqual(
-            try Holidays.entry(for: XCTUnwrap(CalendarModel.date(forDayKey: 20_270_206))),
-            Holidays.Entry(name: "春节", kind: .rest),
-        )
+        XCTAssertEqual(restored.lastSyncAt, syncedAt)
+        XCTAssertEqual(restored.snapshot, sync.snapshot)
+        XCTAssertFalse(restored.hasData(for: 2027), "Flat legacy entries are usable, but do not establish full coverage")
     }
 
     func testRefreshNowPublishesSyncingBeforeCompleting() async {
         let responseGate = DispatchSemaphore(value: 0)
-        HolidayURLProtocol.handler = { request in
+        stub { request in
             if request.url!.lastPathComponent == "2026.json" {
-                responseGate.wait()
+                guard responseGate.wait(timeout: .now() + 5) == .success else { throw URLError(.timedOut) }
             }
             let year = request.url!.lastPathComponent == "2026.json" ? 2026 : 2027
-            return try Self.response(url: request.url!, year: year)
+            return Self.response(url: request.url!, year: year)
         }
         let sync = makeSync()
 
@@ -812,7 +1095,7 @@ final class HolidaySyncTests: XCTestCase {
     }
 
     func testRefreshNowFailureRetainsEmbeddedFallback() async throws {
-        HolidayURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        stub { _ in throw URLError(.notConnectedToInternet) }
         let sync = makeSync()
 
         await sync.refreshNow()
@@ -822,10 +1105,7 @@ final class HolidaySyncTests: XCTestCase {
         }
         XCTAssertTrue(sync.remoteYears.isEmpty)
         XCTAssertNil(sync.lastSyncAt)
-        XCTAssertEqual(
-            try Holidays.entry(for: XCTUnwrap(CalendarModel.date(forDayKey: 20_260_101))),
-            Holidays.Entry(name: "元旦", kind: .rest),
-        )
+        XCTAssertEqual(try sync.snapshot.entry(for: date(20_260_101), calendar: calendar), .init(name: "元旦", kind: .rest))
     }
 
     func testCachedDataRestoresYearsAndTimestamp() {
@@ -843,7 +1123,8 @@ final class HolidaySyncTests: XCTestCase {
         XCTAssertEqual(sync.status, .idle)
         XCTAssertEqual(sync.remoteYears, [2026, 2027])
         XCTAssertEqual(sync.lastSyncAt, syncedAt)
-        XCTAssertEqual(sync.revision, 1)
+        XCTAssertTrue(sync.hasData(for: 2026))
+        XCTAssertFalse(sync.hasData(for: 2027))
         XCTAssertEqual(HolidaySync.sourceURL.host, "github.com")
         XCTAssertEqual(HolidaySync.dataURL(for: 2027).lastPathComponent, "2027.json")
     }
@@ -860,32 +1141,154 @@ final class HolidaySyncTests: XCTestCase {
         let sync = HolidaySync(defaults: defaults, automaticallyRefresh: false)
         XCTAssertEqual(sync.remoteYears, [2027])
 
-        let today = try XCTUnwrap(CalendarModel.date(forDayKey: 20_270_920))
-        let holiday = try XCTUnwrap(Holidays.nextHoliday(from: today))
-        let workdays = Holidays.upcomingWorkdays(from: today, for: holiday)
-        XCTAssertEqual(workdays.map { CalendarModel.dayKey(for: $0.date) }, [20_270_926, 20_271_009])
+        let today = try date(20_270_920)
+        let holiday = try XCTUnwrap(sync.snapshot.upcomingBlocks(from: today, limit: 1, calendar: calendar).first)
+        let workdays = sync.snapshot.upcomingWorkdays(from: today, for: holiday, calendar: calendar)
+        XCTAssertEqual(workdays.map { CalendarModel.dayKey(for: $0.date, calendar: calendar) }, [20_270_926, 20_271_009])
         XCTAssertTrue(workdays.allSatisfy { $0.belongs(to: holiday) })
     }
 
-    private func makeSync() -> HolidaySync {
+    func testPartialRefreshRetriesOnlyTheFailedYearAfterCooldown() async {
+        stub { request in
+            let url = request.url!
+            guard url.lastPathComponent == "2026.json" else { throw URLError(.notConnectedToInternet) }
+            return Self.response(url: url, year: 2026)
+        }
+        var now = syncedAt
+        let sync = makeSync(now: { now })
+        await sync.refreshIfStale()
+        guard case .partialSuccess = sync.status else { return XCTFail("expected partial success") }
+        XCTAssertFalse(sync.hasData(for: 2027))
+
+        let requests = OSAllocatedUnfairLock(initialState: [String]())
+        stub { request in
+            let url = request.url!
+            requests.withLock { $0.append(url.lastPathComponent) }
+            return Self.response(url: url, year: 2027)
+        }
+        now = syncedAt.addingTimeInterval(14 * 60)
+        await sync.refreshIfStale()
+        XCTAssertTrue(requests.withLock { $0.isEmpty })
+
+        now = syncedAt.addingTimeInterval(15 * 60)
+        await sync.refreshIfStale()
+        XCTAssertEqual(requests.withLock { $0 }, ["2027.json"])
+        XCTAssertEqual(sync.status, .success)
+        XCTAssertTrue(sync.hasData(for: 2027))
+        XCTAssertEqual(sync.lastSyncAt, now)
+    }
+
+    func testYearRolloverFetchesTheNewNextYearAndPreservesHistory() async throws {
+        let lastYearDate = try date(20_261_231)
+        var now = lastYearDate.addingTimeInterval(23 * 3600)
+        stub { request in
+            let url = request.url!
+            let year = url.lastPathComponent == "2026.json" ? 2026 : 2027
+            return Self.response(url: url, year: year)
+        }
+        let sync = makeSync(now: { now })
+        await sync.refreshIfStale()
+        XCTAssertEqual(sync.remoteYears, [2026, 2027])
+
+        let requests = OSAllocatedUnfairLock(initialState: [String]())
+        stub { request in
+            let url = request.url!
+            requests.withLock { $0.append(url.lastPathComponent) }
+            return Self.response(url: url, year: 2028)
+        }
+        now = try date(20_270_101)
+        await sync.refreshIfStale()
+        XCTAssertEqual(requests.withLock { $0 }, ["2028.json"])
+        XCTAssertEqual(sync.remoteYears, [2026, 2027, 2028])
+        XCTAssertEqual(makeSync().snapshot, sync.snapshot)
+    }
+
+    func testInvalidOrWrongYearResponsesDoNotReplaceAValidCache() async {
+        stub { request in
+            let url = request.url!
+            return Self.response(url: url, year: url.lastPathComponent == "2026.json" ? 2026 : 2027)
+        }
+        let sync = makeSync()
+        await sync.refreshNow()
+        let original = sync.snapshot
+
+        for json in [
+            #"{"year":2027,"days":[{"name":"坏日期","date":"2027-02-29","isOffDay":true}]}"#,
+            #"{"year":2028,"days":[{"name":"错误年份","date":"2028-01-01","isOffDay":true}]}"#,
+            #"{"year":2027,"days":[{"name":"仅相邻年份","date":"2026-12-31","isOffDay":true}]}"#,
+        ] {
+            stub { request in
+                let url = request.url!
+                guard url.lastPathComponent == "2027.json" else { throw URLError(.notConnectedToInternet) }
+                return Self.response(url: url, json: json)
+            }
+            await sync.refreshNow()
+            guard case let .failure(message) = sync.status else { return XCTFail("expected validation failure") }
+            XCTAssertTrue(message.contains("2027"))
+            XCTAssertEqual(sync.snapshot, original)
+            XCTAssertEqual(sync.lastSyncAt, syncedAt)
+        }
+        XCTAssertEqual(makeSync().snapshot, original)
+        XCTAssertTrue(sync.hasData(for: 2027))
+    }
+
+    func testCrossYearEntriesDoNotEstablishCoverageOrOverrideTheirOwnYear() async throws {
+        let nextYear = try date(20_270_101)
+        stub { request in
+            let url = request.url!
+            guard url.lastPathComponent == "2026.json" else { throw URLError(.notConnectedToInternet) }
+            return Self.response(url: url, json: #"""
+            {"year":2026,"days":[
+              {"name":"元旦","date":"2026-12-31","isOffDay":true},
+              {"name":"元旦","date":"2027-01-01","isOffDay":true}
+            ]}
+            """#)
+        }
+        let sync = makeSync()
+        await sync.refreshNow()
+        let before = sync.snapshot
+        XCTAssertEqual(before.entry(for: nextYear, calendar: calendar)?.kind, .rest)
+        XCTAssertFalse(sync.hasData(for: 2027))
+        XCTAssertEqual(sync.remoteYears, [2026])
+
+        stub { request in
+            let url = request.url!
+            guard url.lastPathComponent == "2027.json" else { throw URLError(.notConnectedToInternet) }
+            return Self.response(url: url, json: #"""
+            {"year":2027,"days":[
+              {"name":"元旦","date":"2027-01-01","isOffDay":false},
+              {"name":"元旦","date":"2027-01-02","isOffDay":true}
+            ]}
+            """#)
+        }
+        await sync.refreshNow()
+        XCTAssertTrue(sync.hasData(for: 2027))
+        XCTAssertEqual(sync.snapshot.entry(for: nextYear, calendar: calendar)?.kind, .work)
+        XCTAssertEqual(before.entry(for: nextYear, calendar: calendar)?.kind, .rest)
+        XCTAssertEqual(makeSync().snapshot, sync.snapshot)
+    }
+
+    private func date(_ key: Int) throws -> Date {
+        try XCTUnwrap(CalendarModel.date(forDayKey: key, calendar: calendar))
+    }
+
+    private func makeSync(now: (() -> Date)? = nil) -> HolidaySync {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HolidayURLProtocol.self]
         return HolidaySync(
             session: URLSession(configuration: config),
             defaults: defaults,
-            now: { self.syncedAt },
+            now: now ?? { self.syncedAt },
             automaticallyRefresh: false,
         )
     }
 
-    private static func response(url: URL, year: Int) throws -> (HTTPURLResponse, Data) {
-        let json = """
-        {"days":[{"name":"元旦","date":"\(year)-01-01","isOffDay":true}]}
-        """
-        return (
-            HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
-            Data(json.utf8),
-        )
+    private nonisolated static func response(url: URL, year: Int) -> (HTTPURLResponse, Data) {
+        response(url: url, json: #"{"year":\#(year),"days":[{"name":"元旦","date":"\#(year)-01-01","isOffDay":true}]}"#)
+    }
+
+    private nonisolated static func response(url: URL, json: String) -> (HTTPURLResponse, Data) {
+        (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
     }
 }
 

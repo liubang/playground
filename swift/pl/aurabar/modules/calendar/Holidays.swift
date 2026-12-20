@@ -1,13 +1,10 @@
 import Foundation
 
-/// Chinese statutory holidays and shifted workdays (调休), maintained
-/// manually per the State Council's annual announcement. Entries are
-/// keyed by `yyyymmdd` day keys (see CalendarModel.dayKey), not Dates —
-/// day keys are timezone-agnostic, so the embedded and remote-synced
-/// tables stay valid when the user crosses time zones mid-session.
-/// Dates outside covered years simply render nothing.
+/// Mainland China's statutory holidays and shifted workdays (调休).
+/// The built-in and remote tables use civil `yyyymmdd` keys, so they
+/// stay valid across viewer time-zone changes.
 enum Holidays {
-    enum Kind: Sendable, Equatable {
+    enum Kind: String, Codable, Sendable {
         /// Statutory holiday or weekend merged into a holiday block — red "休".
         case rest
         /// Weekend day shifted into a workday (补班) — yellow "班".
@@ -21,59 +18,54 @@ enum Holidays {
         }
     }
 
-    struct Entry: Sendable, Equatable {
+    static func isDayOff(isWeekend: Bool, kind: Kind?) -> Bool {
+        kind.map { $0 == .rest } ?? isWeekend
+    }
+
+    struct Entry: Codable, Equatable, Sendable {
         let name: String
         let kind: Kind
 
-        /// A statutory festival day (元旦 / 春节 / X节) — the grid shows
-        /// the festival name in rest red as the day's headline annotation.
+        /// A named statutory festival (元旦 / 春节 / X节) can replace the
+        /// lunar annotation. The separate 休 badge carries the rest-day state.
         var isStatutoryFestival: Bool {
             kind == .rest && (name.hasSuffix("节") || ["元旦", "春节", "除夕"].contains(name))
         }
     }
 
-    // MARK: - Remote override layer
+    /// Full years covered offline; a few adjacent dates may also be present.
+    static let embeddedYears = 2024 ... 2026
 
-    /// Guards every mutable static below (remote table + derived caches).
-    /// Lookups run on background rebuilds while installs happen on main.
-    private static let lock = NSLock()
+    static let embedded = Snapshot(overrides: [:])
 
-    /// Override layer installed by HolidaySync; empty until the first
-    /// successful sync (cache or network).
-    private static var remoteTable: [Int: Entry] = [:]
-
-    /// Merged view (remote wins) plus the sorted rest-day key list used
-    /// by nextHoliday; rebuilt lazily after each install.
-    private static var mergedCache: (table: [Int: Entry], restDays: [Int])?
-
-    static func installRemote(_ entries: [Int: Entry]) {
-        lock.lock()
-        remoteTable = entries
-        mergedCache = nil
-        lock.unlock()
-    }
-
-    /// Caller must hold `lock`.
-    private static func merged() -> (table: [Int: Entry], restDays: [Int]) {
-        if let mergedCache {
-            return mergedCache
+    /// An immutable view shared by the month grid, day card and holiday page.
+    /// Passing it by value keeps background rebuilds independent of later syncs.
+    struct Snapshot: Equatable, Sendable {
+        private struct RestBlock: Equatable, Sendable {
+            let name: String
+            let start: Int
+            var end: Int
         }
-        var merged = table
-        merged.merge(remoteTable) { _, remote in remote }
-        let result = (merged, merged.filter { $0.value.kind == .rest }.keys.sorted())
-        mergedCache = result
-        return result
-    }
 
-    // MARK: - Lookups
+        private let table: [Int: Entry]
+        private let restBlocks: [RestBlock]
 
-    /// Lookup by date (any time of day); remote-synced entries win over
-    /// the embedded table.
-    static func entry(for date: Date) -> Entry? {
-        let key = CalendarModel.dayKey(for: date)
-        lock.lock()
-        defer { lock.unlock() }
-        return merged().table[key]
+        init(overrides: [Int: Entry]) {
+            table = Holidays.table.merging(overrides) { _, remote in remote }
+            var blocks: [RestBlock] = []
+            for (key, entry) in table.sorted(by: { $0.key < $1.key }) where entry.kind == .rest {
+                if let last = blocks.last, last.name == entry.name, CalendarModel.dayKeyShifted(from: last.end, by: 1) == key {
+                    blocks[blocks.count - 1].end = key
+                } else {
+                    blocks.append(RestBlock(name: entry.name, start: key, end: key))
+                }
+            }
+            restBlocks = blocks
+        }
+
+        func entry(for date: Date, calendar: Calendar) -> Entry? {
+            table[CalendarModel.dayKey(for: date, calendar: calendar)]
+        }
     }
 
     /// A consecutive run of rest days sharing one name.
@@ -82,8 +74,27 @@ enum Holidays {
         let start: Date
         let end: Date
 
-        var days: Int {
-            (CalendarModel.calendar.dateComponents([.day], from: start, to: end).day ?? 0) + 1
+        func days(in calendar: Calendar) -> Int {
+            CalendarModel.days(from: start, to: end, calendar: calendar) + 1
+        }
+
+        func daysUntil(from date: Date, calendar: Calendar) -> Int {
+            CalendarModel.days(from: date, to: start, calendar: calendar)
+        }
+
+        func dateRangeLabel(relativeTo date: Date, calendar: Calendar) -> String {
+            let firstYear = calendar.component(.year, from: start)
+            let lastYear = calendar.component(.year, from: end)
+            let crossesYear = firstYear != lastYear
+            let showYear = crossesYear || firstYear != calendar.component(.year, from: date)
+            let firstDate = CalendarModel.dateLabel(start, includeYear: showYear, calendar: calendar)
+            guard !calendar.isDate(start, inSameDayAs: end) else { return firstDate }
+            let lastDate = if calendar.isDate(start, equalTo: end, toGranularity: .month) {
+                "\(calendar.component(.day, from: end))日"
+            } else {
+                CalendarModel.dateLabel(end, includeYear: crossesYear, calendar: calendar)
+            }
+            return "\(firstDate)–\(lastDate)"
         }
     }
 
@@ -97,27 +108,26 @@ enum Holidays {
             return holidayName == holiday.name || holidayName == stem
         }
     }
+}
 
+extension Holidays.Snapshot {
     /// List confirmed shifts in the next two weeks. Once the shown holiday is
     /// that close, also include its later shifts through two weeks after it ends.
-    static func upcomingWorkdays(from date: Date, for holiday: HolidayBlock?) -> [ShiftedWorkday] {
-        let today = CalendarModel.dayKey(for: date)
+    func upcomingWorkdays(from date: Date, for holiday: Holidays.HolidayBlock?, calendar: Calendar) -> [Holidays.ShiftedWorkday] {
+        let today = CalendarModel.dayKey(for: date, calendar: calendar)
         guard let soon = CalendarModel.dayKeyShifted(from: today, by: 14) else { return [] }
         let holidayLimit = holiday.flatMap { block in
-            CalendarModel.dayKey(for: block.start) <= soon
-                ? CalendarModel.dayKeyShifted(from: CalendarModel.dayKey(for: block.end), by: 14)
+            CalendarModel.dayKey(for: block.start, calendar: calendar) <= soon
+                ? CalendarModel.dayKeyShifted(from: CalendarModel.dayKey(for: block.end, calendar: calendar), by: 14)
                 : nil
         }
-        lock.lock()
-        let table = merged().table
-        lock.unlock()
-
-        return table.compactMap { key, entry -> ShiftedWorkday? in
-            guard key >= today, key <= max(soon, holidayLimit ?? soon), entry.kind == .work,
-                  let workDate = CalendarModel.date(forDayKey: key)
+        let limit = max(soon, holidayLimit ?? soon)
+        return table.compactMap { key, entry -> Holidays.ShiftedWorkday? in
+            guard key >= today, key <= limit, entry.kind == .work,
+                  let workDate = CalendarModel.date(forDayKey: key, calendar: calendar)
             else { return nil }
             let name = entry.name.hasSuffix("调休") ? String(entry.name.dropLast(2)) : entry.name
-            let workday = ShiftedWorkday(date: workDate, holidayName: name)
+            let workday = Holidays.ShiftedWorkday(date: workDate, holidayName: name)
             if key <= soon {
                 return workday
             }
@@ -127,33 +137,18 @@ enum Holidays {
         }.sorted { $0.date < $1.date }
     }
 
-    /// The holiday block `date` falls inside of, or the next one after
-    /// it. Rest-kind entries only — shifted workdays are ignored.
-    static func nextHoliday(from date: Date) -> HolidayBlock? {
-        let cal = CalendarModel.calendar
-        let today = CalendarModel.dayKey(for: cal.startOfDay(for: date))
-        lock.lock()
-        defer { lock.unlock() }
-        let merged = merged()
-        guard let first = merged.restDays.first(where: { $0 >= today }) else { return nil }
-
-        let name = merged.table[first]?.name ?? ""
-        // If today sits inside a block, walk back to its first day.
-        var startKey = first
-        while let prev = CalendarModel.dayKeyShifted(from: startKey, by: -1),
-              merged.table[prev]?.name == name, merged.table[prev]?.kind == .rest
-        {
-            startKey = prev
+    /// The next `limit` rest blocks in chronological order, including the
+    /// whole block containing `date` if a holiday is already underway.
+    func upcomingBlocks(from date: Date, limit: Int, calendar: Calendar) -> [Holidays.HolidayBlock] {
+        guard limit > 0 else { return [] }
+        let today = CalendarModel.dayKey(for: date, calendar: calendar)
+        let upcoming = restBlocks.lazy.drop { $0.end < today }.compactMap { block -> Holidays.HolidayBlock? in
+            guard let start = CalendarModel.date(forDayKey: block.start, calendar: calendar),
+                  let end = CalendarModel.date(forDayKey: block.end, calendar: calendar)
+            else { return nil }
+            return Holidays.HolidayBlock(name: block.name, start: start, end: end)
         }
-        var endKey = first
-        while let next = CalendarModel.dayKeyShifted(from: endKey, by: 1),
-              merged.table[next]?.name == name, merged.table[next]?.kind == .rest
-        {
-            endKey = next
-        }
-        guard let start = CalendarModel.date(forDayKey: startKey),
-              let end = CalendarModel.date(forDayKey: endKey) else { return nil }
-        return HolidayBlock(name: name, start: start, end: end)
+        return Array(upcoming.prefix(limit))
     }
 }
 
@@ -209,9 +204,9 @@ extension Holidays {
         range(2025, 5, 1, 2025, 5, 5, "劳动节")
         put(2025, 4, 27, "劳动节调休", .work)
         range(2025, 5, 31, 2025, 6, 2, "端午节")
-        range(2025, 10, 1, 2025, 10, 8, "国庆节")
-        put(2025, 9, 28, "国庆调休", .work)
-        put(2025, 10, 11, "国庆调休", .work)
+        range(2025, 10, 1, 2025, 10, 8, "国庆节、中秋节")
+        put(2025, 9, 28, "国庆节、中秋节调休", .work)
+        put(2025, 10, 11, "国庆节、中秋节调休", .work)
 
         // MARK: 2026
 

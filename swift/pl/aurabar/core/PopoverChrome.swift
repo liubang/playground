@@ -263,6 +263,11 @@ enum PanelOverflow: Sendable {
     case paging, native
 }
 
+/// Identifies the entire scroll body, including its bottom inset.
+enum PanelScrollTarget: Hashable {
+    case content
+}
+
 /// A single native scroll surface between a fixed header and footer. Short
 /// content hugs its natural height without replacing the ScrollView on overflow.
 struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
@@ -352,8 +357,6 @@ struct PanelScrollExtent: Equatable, Sendable {
 }
 
 private struct PanelScrollBody<Content: View>: View {
-    private enum Target { case content }
-
     let heightBudget: CGFloat
     let overflow: PanelOverflow
     @ViewBuilder let content: Content
@@ -372,7 +375,7 @@ private struct PanelScrollBody<Content: View>: View {
             VStack(spacing: 0) {
                 ScrollView {
                     content
-                        .id(Target.content)
+                        .id(PanelScrollTarget.content)
                         .onGeometryChange(for: PanelScrollExtent.self) { [overflow] geometry in
                             let visible = overflow == .paging ? geometry.bounds(of: .scrollView(axis: .vertical)) : nil
                             return PanelScrollExtent(
@@ -404,7 +407,7 @@ private struct PanelScrollBody<Content: View>: View {
         return Button {
             guard let anchor else { return }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                proxy.scrollTo(Target.content, anchor: anchor)
+                proxy.scrollTo(PanelScrollTarget.content, anchor: anchor)
             }
         } label: {
             Image(systemName: direction == .up ? "chevron.up" : "chevron.down")
@@ -610,24 +613,31 @@ struct PanelDisclosureButton: View {
     let expandedTitle: String
     @Binding var isExpanded: Bool
     var compact = true
+    var fillsWidth = false
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Button {
+        let usesCompactLayout = compact && !fillsWidth
+        let font = fillsWidth ? Font.caption.weight(.semibold) : (compact ? .caption.weight(.medium) : PanelTypography.label)
+        return Button {
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { isExpanded.toggle() }
         } label: {
             HStack(spacing: 5) {
                 Text(isExpanded ? expandedTitle : title)
+                if fillsWidth {
+                    Spacer(minLength: 8)
+                }
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: compact ? 8 : 10, weight: .semibold))
+                    .font(.system(size: usesCompactLayout ? 8 : 10, weight: .semibold))
                     .accessibilityHidden(true)
             }
-            .font(compact ? .caption.weight(.medium) : PanelTypography.label)
-            .foregroundStyle(theme.textSecondary)
-            .frame(minHeight: compact ? nil : 22)
+            .font(font)
+            .foregroundStyle(fillsWidth ? theme.textInk(theme.accent, on: theme.insetSurface) : theme.textSecondary)
+            .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: usesCompactLayout ? nil : 22, alignment: .leading)
         }
         .buttonStyle(.hoverablePlain)
+        .background(fillsWidth ? theme.insetSurface : .clear, in: RoundedRectangle(cornerRadius: 6))
         .accessibilityValue(isExpanded ? "已展开" : "已折叠")
     }
 }

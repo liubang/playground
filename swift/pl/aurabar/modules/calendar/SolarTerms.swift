@@ -5,8 +5,8 @@ import Foundation
 /// Solar term (节气) lookup keyed by yyyymmdd, covering 2023-2031.
 /// Dates outside the range simply render the plain lunar day.
 enum SolarTerms {
-    static func term(for date: Date) -> String? {
-        table[CalendarModel.dayKey(for: date)]
+    static func term(for date: Date, calendar: Calendar = CalendarModel.calendar) -> String? {
+        table[CalendarModel.dayKey(for: date, calendar: calendar)]
     }
 
     private static let table: [Int: String] = [

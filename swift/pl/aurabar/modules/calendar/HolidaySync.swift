@@ -1,14 +1,8 @@
 import Foundation
 
-/// Refreshes the statutory-holiday table from the community-maintained
-/// holiday-cn dataset (NateScarlet/holiday-cn — updated within days of
-/// each year's State Council announcement), so the calendar never goes
-/// stale when the embedded table's year range runs out.
-///
-/// Strategy: fetch current + next year's JSON at most once per day,
-/// cache the raw entries in UserDefaults, install them as an override
-/// layer on top of the embedded table. Network failures are surfaced in
-/// Settings while the cached and embedded tables remain as fallbacks.
+/// Refreshes this year's and next year's mainland holiday schedules from
+/// holiday-cn. Successful years are cached independently so a failed fetch
+/// never removes an earlier schedule or marks the failed year as fresh.
 @MainActor
 final class HolidaySync: ObservableObject {
     enum SyncStatus: Equatable {
@@ -21,25 +15,25 @@ final class HolidaySync: ObservableObject {
 
     static let sourceURL = URL(string: "https://github.com/NateScarlet/holiday-cn")!
 
-    /// Bumped after a new table is installed; the popover rebuilds its
-    /// grid so badges/rest coloring pick up the fresh data.
-    @Published private(set) var revision = 0
+    @Published private(set) var snapshot = Holidays.embedded
     @Published private(set) var status: SyncStatus = .idle
     @Published private(set) var lastSyncAt: Date?
-    /// Years present in the remote cache, not years covered by the
-    /// embedded fallback table.
-    @Published private(set) var remoteYears: [Int] = []
 
-    private static let lastFetchKey = "AuraBar.calendar.holidaySyncAt"
+    /// Years with cached entries; legacy entries may still await confirmation.
+    var remoteYears: [Int] {
+        cache.keys.sorted()
+    }
+
     private static let cacheKey = "AuraBar.calendar.holidayCache"
+    private static let legacyLastFetchKey = "AuraBar.calendar.holidaySyncAt"
     private static let minimumInterval: TimeInterval = 24 * 3600
+    private static let retryInterval: TimeInterval = 15 * 60
 
     private let session: URLSession
     private let defaults: UserDefaults
     private let now: () -> Date
-    /// Last installed remote payload, retained so a failed year can keep
-    /// its previous cache when the other year refreshes successfully.
-    private var remoteDays: [RemoteDay] = []
+    private var cache: [Int: CachedYear] = [:]
+    private var lastAttempts: [Int: Date] = [:]
 
     init(
         session: URLSession? = nil,
@@ -56,8 +50,7 @@ final class HolidaySync: ObservableObject {
         }
         self.defaults = defaults
         self.now = now
-        lastSyncAt = defaults.object(forKey: Self.lastFetchKey) as? Date
-        applyCache()
+        restoreCache()
         if automaticallyRefresh {
             Task { await refreshIfStale() }
         }
@@ -67,136 +60,182 @@ final class HolidaySync: ObservableObject {
         URL(string: "https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/\(year).json")!
     }
 
-    // MARK: - Cache
-
-    private func applyCache() {
-        guard let data = defaults.data(forKey: Self.cacheKey),
-              let days = try? JSONDecoder().decode([RemoteDay].self, from: data),
-              !days.isEmpty else { return }
-        Holidays.installRemote(Self.makeTable(days))
-        remoteDays = days
-        remoteYears = Set(days.compactMap { Self.year(of: $0) }).sorted()
-        revision += 1
+    static func requestedYears(containing date: Date, calendar: Calendar) -> ClosedRange<Int> {
+        let year = calendar.component(.year, from: date)
+        return year ... year + 1
     }
 
-    // MARK: - Fetch
+    func hasData(for year: Int) -> Bool {
+        Holidays.embeddedYears.contains(year) || cache[year]?.fetchedAt != nil
+    }
 
-    /// User-triggered refresh; unlike the launch refresh this ignores the
-    /// 24-hour throttle. Concurrent automatic and manual refreshes share
-    /// the same guard so they cannot overwrite each other's results.
     func refreshNow() async {
         await refresh(force: true)
     }
 
-    private func refreshIfStale() async {
+    func refreshIfStale() async {
         await refresh(force: false)
     }
 
     private func refresh(force: Bool) async {
-        if case .syncing = status {
-            return
+        guard status != .syncing else { return }
+        let startedAt = now()
+        let years = Self.requestedYears(containing: startedAt, calendar: CalendarModel.calendar).filter { year in
+            force || (
+                !Self.isRecent(cache[year]?.fetchedAt, at: startedAt, within: Self.minimumInterval)
+                    && !Self.isRecent(lastAttempts[year], at: startedAt, within: Self.retryInterval)
+            )
         }
-        let last = defaults.object(forKey: Self.lastFetchKey) as? Date ?? .distantPast
-        guard force || now().timeIntervalSince(last) >= Self.minimumInterval else { return }
+        guard !years.isEmpty else { return }
 
         status = .syncing
-        let year = CalendarModel.calendar.component(.year, from: now())
-        var days: [RemoteDay] = []
-        var fetchedYears: [Int] = []
+        var updated = cache
         var failures: [String] = []
-        for y in [year, year + 1] {
+        for year in years {
+            lastAttempts[year] = now()
             do {
-                let payload = try await fetchYear(y)
-                days.append(contentsOf: payload.days)
-                fetchedYears.append(y)
+                let entries = try await fetchYear(year)
+                updated[year] = CachedYear(entries: entries, fetchedAt: now())
             } catch {
-                failures.append("\(y) 年：\(error.localizedDescription)")
+                failures.append("\(year) 年：\(error.localizedDescription)")
             }
         }
-        guard !days.isEmpty else {
-            status = .failure(failures.isEmpty ? "数据源没有返回节假日数据" : failures.joined(separator: "；"))
+
+        let error = failures.joined(separator: "；")
+        guard failures.count < years.count else {
+            status = .failure(error)
             return
         }
-
-        // A partial result is still useful: refresh the years that
-        // succeeded and retain cached entries only for requested years
-        // that failed. Older, out-of-scope cache entries are discarded.
-        let fetchedYearSet = Set(fetchedYears)
-        let requestedYearSet: Set<Int> = [year, year + 1]
-        let retainedDays = remoteDays.filter { day in
-            guard let dayYear = Self.year(of: day) else { return false }
-            return requestedYearSet.contains(dayYear) && !fetchedYearSet.contains(dayYear)
-        }
-        let mergedDays = days + retainedDays
-        Holidays.installRemote(Self.makeTable(mergedDays))
-        if let data = try? JSONEncoder().encode(mergedDays) {
+        install(updated)
+        if let data = try? JSONEncoder().encode(updated) {
             defaults.set(data, forKey: Self.cacheKey)
         }
-        let syncedAt = now()
-        defaults.set(syncedAt, forKey: Self.lastFetchKey)
-        lastSyncAt = syncedAt
-        remoteDays = mergedDays
-        remoteYears = Set(mergedDays.compactMap { Self.year(of: $0) }).sorted()
-        status = failures.isEmpty ? .success : .partialSuccess(failures.joined(separator: "；"))
-        revision += 1
+        lastSyncAt = updated.values.compactMap(\.fetchedAt).max()
+        status = failures.isEmpty ? .success : .partialSuccess(error)
     }
 
-    private func fetchYear(_ year: Int) async throws -> Payload {
+    private static func isRecent(_ timestamp: Date?, at date: Date, within interval: TimeInterval) -> Bool {
+        guard let timestamp else { return false }
+        return (0 ..< interval).contains(date.timeIntervalSince(timestamp))
+    }
+
+    private func fetchYear(_ year: Int) async throws -> [Int: Holidays.Entry] {
         let (data, response) = try await session.data(from: Self.dataURL(for: year))
         if let http = response as? HTTPURLResponse, !(200 ... 299).contains(http.statusCode) {
             throw SyncError.httpStatus(http.statusCode)
         }
         let payload = try JSONDecoder().decode(Payload.self, from: data)
+        guard payload.year == year else { throw SyncError.wrongYear(payload.year) }
         guard !payload.days.isEmpty else { throw SyncError.emptyData }
-        return payload
-    }
 
-    // MARK: - Decoding
-
-    private static func makeTable(_ days: [RemoteDay]) -> [Int: Holidays.Entry] {
-        var table: [Int: Holidays.Entry] = [:]
-        for day in days {
-            guard let key = parseDayKey(day.date) else { continue }
-            table[key] = Holidays.Entry(name: day.name, kind: day.isOffDay ? .rest : .work)
+        var entries: [Int: Holidays.Entry] = [:]
+        for day in payload.days {
+            guard let key = day.key, entries[key] == nil else { throw SyncError.invalidDate(day.date) }
+            entries[key] = day.entry
         }
-        return table
+        guard Self.isSchedule(entries, for: year) else { throw SyncError.incompleteYear }
+        return entries
     }
 
-    private static func year(of day: RemoteDay) -> Int? {
-        parseDayKey(day.date).map { $0 / 10000 }
-    }
+    // MARK: - Cache
 
-    /// "2026-01-01" → 20260101 (timezone-free yyyymmdd day key).
-    private static func parseDayKey(_ ymd: String) -> Int? {
-        let parts = ymd.split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3 else { return nil }
-        return parts[0] * 10000 + parts[1] * 100 + parts[2]
-    }
-
-    private enum SyncError: LocalizedError {
-        case httpStatus(Int)
-        case emptyData
-
-        var errorDescription: String? {
-            switch self {
-            case let .httpStatus(code): "HTTP 状态码 \(code)"
-            case .emptyData: "返回空数据"
+    private func restoreCache() {
+        guard let data = defaults.data(forKey: Self.cacheKey) else { return }
+        let decoder = JSONDecoder()
+        if let stored = try? decoder.decode([Int: CachedYear].self, from: data) {
+            let valid = stored.filter { year, dataset in
+                let entries = dataset.entries
+                guard entries.keys.allSatisfy(CalendarModel.isValidDayKey) else { return false }
+                if dataset.fetchedAt == nil {
+                    return !entries.isEmpty && entries.keys.allSatisfy { $0 / 10000 == year }
+                }
+                return Self.isSchedule(entries, for: year)
+            }
+            install(valid)
+            lastSyncAt = valid.values.compactMap(\.fetchedAt).max()
+        } else if let legacy = try? decoder.decode([RemoteDay].self, from: data) {
+            // The old flat format did not record which requests succeeded.
+            // Keep usable entries, but let the next refresh confirm each year.
+            var byYear: [Int: [Int: Holidays.Entry]] = [:]
+            for day in legacy {
+                let entry = day.entry
+                guard let key = day.key, !entry.name.isEmpty else { continue }
+                byYear[key / 10000, default: [:]][key] = entry
+            }
+            install(byYear.mapValues { CachedYear(entries: $0, fetchedAt: nil) })
+            if !cache.isEmpty {
+                lastSyncAt = defaults.object(forKey: Self.legacyLastFetchKey) as? Date
             }
         }
     }
 
-    /// One entry in the holiday-cn dataset; also the UserDefaults cache
-    /// payload (concatenated years).
-    private struct RemoteDay: Codable {
-        let name: String
-        /// yyyy-MM-dd.
-        let date: String
-        /// true = day off (休), false = shifted workday (班).
-        let isOffDay: Bool
+    private func install(_ years: [Int: CachedYear]) {
+        cache = years
+        var overrides: [Int: Holidays.Entry] = [:]
+        // Prefer the entry from its own year's file over a neighboring year's copy.
+        for (year, dataset) in years.sorted(by: { $0.key < $1.key }) {
+            for (key, entry) in dataset.entries where key / 10000 == year || overrides[key] == nil {
+                overrides[key] = entry
+            }
+        }
+        let updated = Holidays.Snapshot(overrides: overrides)
+        if snapshot != updated {
+            snapshot = updated
+        }
     }
 
-    /// holiday-cn per-year file format.
+    /// Allow entries for a break spanning New Year, but require a rest day in the requested year.
+    private static func isSchedule(_ entries: [Int: Holidays.Entry], for year: Int) -> Bool {
+        guard (1 ... 9999).contains(year) else { return false }
+        return entries.contains { $0.key / 10000 == year && $0.value.kind == .rest }
+            && entries.allSatisfy { abs($0.key / 10000 - year) <= 1 && !$0.value.name.isEmpty }
+    }
+
+    private struct CachedYear: Codable {
+        let entries: [Int: Holidays.Entry]
+        let fetchedAt: Date?
+    }
+
     private struct Payload: Decodable {
+        let year: Int
         let days: [RemoteDay]
+    }
+
+    private struct RemoteDay: Decodable {
+        let name: String
+        let date: String
+        let isOffDay: Bool
+
+        var key: Int? {
+            let parts = date.split(separator: "-", omittingEmptySubsequences: false)
+            guard parts.count == 3, parts[0].utf8.count == 4, parts[1].utf8.count == 2, parts[2].utf8.count == 2,
+                  parts.allSatisfy({ $0.utf8.allSatisfy { (48 ... 57).contains($0) } }),
+                  let year = Int(parts[0]), year > 0, let month = Int(parts[1]), let day = Int(parts[2])
+            else { return nil }
+            let key = year * 10000 + month * 100 + day
+            return CalendarModel.isValidDayKey(key) ? key : nil
+        }
+
+        var entry: Holidays.Entry {
+            Holidays.Entry(name: name.trimmingCharacters(in: .whitespacesAndNewlines), kind: isOffDay ? .rest : .work)
+        }
+    }
+
+    private enum SyncError: LocalizedError {
+        case httpStatus(Int)
+        case wrongYear(Int)
+        case emptyData
+        case invalidDate(String)
+        case incompleteYear
+
+        var errorDescription: String? {
+            switch self {
+            case let .httpStatus(code): "HTTP 状态码 \(code)"
+            case let .wrongYear(year): "返回了 \(year) 年的数据"
+            case .emptyData: "返回空数据"
+            case let .invalidDate(date): "日期无效或重复：\(date)"
+            case .incompleteYear: "返回的数据不符合该年度假期安排"
+            }
+        }
     }
 }

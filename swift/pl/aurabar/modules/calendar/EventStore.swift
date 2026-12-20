@@ -1,6 +1,7 @@
 import CoreGraphics
 import EventKit
 import Foundation
+import os
 
 /// Value snapshot of an EventKit occurrence. No EventKit objects leave the query queue.
 struct CalendarEvent: Identifiable, Sendable {
@@ -35,25 +36,36 @@ struct CalendarEvent: Identifiable, Sendable {
         }
         guard let day = calendar.dateInterval(of: .day, for: date) else { return .range(start, end) }
         if start >= day.start {
-            return end < day.end ? .range(start, end) : .starts(start)
+            return end <= day.end ? .range(start, end) : .starts(start)
         }
-        return end < day.end ? .ends(end) : .continues
+        return end <= day.end ? .ends(end) : .continues
     }
 }
 
 /// Presentation order for a single day, derived without re-querying EventKit.
 enum CalendarAgenda {
-    enum Highlight: Equatable {
+    enum State: Equatable {
+        case scheduled
         case inProgress
         case next
+        case ended
     }
 
     struct Row: Identifiable {
         let event: CalendarEvent
-        let highlight: Highlight?
+        let state: State
+
+        init(event: CalendarEvent, state: State = .scheduled) {
+            self.event = event
+            self.state = state
+        }
 
         var id: CalendarEvent.ID {
             event.id
+        }
+
+        var hasEnded: Bool {
+            state == .ended
         }
     }
 
@@ -65,32 +77,39 @@ enum CalendarAgenda {
         calendar: Calendar = CalendarModel.calendar,
     ) -> [Row] {
         guard let now, calendar.isDate(day, inSameDayAs: now) else {
-            return events.map { Row(event: $0, highlight: nil) }
+            return events.map { Row(event: $0) }
         }
 
         var inProgress: [Row] = []
-        var next: Row?
-        var remaining: [Row] = []
+        var upcoming: [Row] = []
+        var allDay: [Row] = []
+        var ended: [Row] = []
         for event in events {
-            if !event.isAllDay, event.start <= now, now < event.end {
-                inProgress.append(Row(event: event, highlight: .inProgress))
-            } else if !event.isAllDay, next == nil, now < event.start {
-                next = Row(event: event, highlight: .next)
+            if event.isAllDay {
+                allDay.append(Row(event: event))
+            } else if event.end <= now {
+                ended.append(Row(event: event, state: .ended))
+            } else if event.start <= now {
+                inProgress.append(Row(event: event, state: .inProgress))
             } else {
-                remaining.append(Row(event: event, highlight: nil))
+                upcoming.append(Row(event: event, state: upcoming.isEmpty ? .next : .scheduled))
             }
         }
 
         // Reserve one of the first two rows for the next appointment, even when several overlap now.
-        if let next {
+        if let next = upcoming.first {
             inProgress.insert(next, at: min(inProgress.count, 1))
         }
-        return inProgress + remaining
+        return inProgress + upcoming.dropFirst() + allDay + ended
+    }
+
+    static func preview(_ rows: [Row]) -> ArraySlice<Row> {
+        rows.prefix(3).prefix(while: { !$0.hasEnded })
     }
 }
 
-/// EventKit access is serialized on a background queue. One month query
-/// supplies both the grid's markers and the selected day's agenda.
+/// EventKit access is serialized on a background queue. One query for the
+/// visible date range supplies both grid markers and the selected day's agenda.
 final class EventStore: ObservableObject, @unchecked Sendable {
     enum Status: Equatable {
         case notDetermined
@@ -123,6 +142,7 @@ final class EventStore: ObservableObject, @unchecked Sendable {
 
     @MainActor
     func popoverVisibilityChanged(_ open: Bool) {
+        guard isPopoverOpen != open else { return }
         if open {
             refreshAuthorization()
         }
@@ -171,29 +191,36 @@ final class EventStore: ObservableObject, @unchecked Sendable {
     }
 
     @MainActor
-    func agenda(for month: YearMonth, calendar: Calendar) async -> [Date: [CalendarEvent]] {
-        guard status == .fullAccess, !Task.isCancelled,
-              let first = month.firstDay(in: calendar),
-              let interval = calendar.dateInterval(of: .month, for: first)
-        else { return [:] }
+    func agenda(in interval: DateInterval, calendar: Calendar) async -> [Date: [CalendarEvent]] {
+        guard status == .fullAccess, !Task.isCancelled else { return [:] }
 
-        return await withCheckedContinuation { continuation in
-            queue.async { [self] in
-                let predicate = store.predicateForEvents(withStart: interval.start, end: interval.end, calendars: nil)
-                let events = store.events(matching: predicate).compactMap { event -> CalendarEvent? in
-                    guard let start = event.startDate, let end = event.endDate else { return nil }
-                    return CalendarEvent(
-                        identifier: event.eventIdentifier ?? event.calendarItemIdentifier,
-                        title: event.title ?? "",
-                        calendarTitle: event.calendar?.title,
-                        color: event.calendar?.cgColor,
-                        start: start,
-                        end: end,
-                        isAllDay: event.isAllDay,
-                    )
+        // A cancelled month must not keep queuing work ahead of the visible one.
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async { [self] in
+                    guard !cancelled.withLock({ $0 }) else {
+                        continuation.resume(returning: [:])
+                        return
+                    }
+                    let predicate = store.predicateForEvents(withStart: interval.start, end: interval.end, calendars: nil)
+                    let events = store.events(matching: predicate).compactMap { event -> CalendarEvent? in
+                        guard let start = event.startDate, let end = event.endDate else { return nil }
+                        return CalendarEvent(
+                            identifier: event.eventIdentifier ?? event.calendarItemIdentifier,
+                            title: event.title ?? "",
+                            calendarTitle: event.calendar?.title,
+                            color: event.calendar?.cgColor,
+                            start: start,
+                            end: end,
+                            isAllDay: event.isAllDay,
+                        )
+                    }
+                    continuation.resume(returning: Self.grouped(events, in: interval, calendar: calendar))
                 }
-                continuation.resume(returning: Self.grouped(events, in: interval, calendar: calendar))
             }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
     }
 

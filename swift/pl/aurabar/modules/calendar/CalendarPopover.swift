@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// Month grid and the selected date's agenda. Only the visible agenda
-/// for today needs minute updates; the grid follows local-day rollovers.
+/// A month and its selected day's card share the main page. The year
+/// picker and upcoming holidays have their own pages, reachable from the
+/// header title and the fixed footer.
 struct CalendarPopover: View {
     let clock: MenuBarClock
     @ObservedObject var eventStore: EventStore
@@ -11,44 +12,54 @@ struct CalendarPopover: View {
     @AppStorage("AuraBar.calendar.weekStart") private var weekStartRaw = WeekStart.monday.rawValue
     @AppStorage("AuraBar.calendar.showLunar") private var showLunar = true
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var gridFocused: Bool
 
     @State private var selection = CalendarSelection(date: .now)
     @State private var today = CalendarModel.calendar.startOfDay(for: .now)
-    @State private var timeZone = TimeZone.current
-    @State private var pickerYear: Int?
+    @State private var calendar = CalendarModel.calendar(in: .current)
+    @State private var page = Page.month
     @State private var showsAllEvents = false
     @State private var annotations: (input: AnnotationInput, cells: [DayCellData])?
-    @State private var agenda: (input: AgendaInput, days: [Date: [CalendarEvent]])?
+    @State private var agenda: AgendaSnapshot?
+
+    private enum Page: Equatable {
+        case month
+        case months(Int)
+        case holidays
+    }
 
     private struct AnnotationInput: Equatable, Sendable {
         let month: YearMonth
         let today: Date
+        let calendar: Calendar
         let weekStart: WeekStart
-        let showLunar: Bool
-        let holidayRevision: Int
+        let holidays: Holidays.Snapshot
+
+        func cells(showLunar: Bool) -> [DayCellData] {
+            let grid = CalendarModel.monthGrid(month, weekStart: weekStart, relativeTo: today, calendar: calendar)
+            return DayCellData.month(grid, showLunar: showLunar, calendar: calendar, holidays: holidays)
+        }
     }
 
-    private enum ScrollAnchor { case month }
-
     private struct AgendaInput: Equatable {
-        let month: YearMonth
-        let timeZone: TimeZone
+        let interval: DateInterval
+        let calendar: Calendar
         let revision: Int
     }
 
-    private static let weekdayHeight: CGFloat = 17
-    private static let weekdaySpacing: CGFloat = 6
-    private static let monthHeight = 6 * DayCell.height + weekdayHeight + weekdaySpacing
-    private static let dayColumns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 7)
-    private static let monthColumns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
+    private struct AgendaSnapshot {
+        let input: AgendaInput
+        let days: [Date: [CalendarEvent]]
 
-    private var calendar: Calendar {
-        CalendarModel.calendar
+        func events(on date: Date) -> [CalendarEvent]? {
+            guard input.interval.start <= date, date < input.interval.end else { return nil }
+            return days[date] ?? []
+        }
     }
 
     private var displayed: YearMonth {
-        YearMonth.containing(selection.date)
+        YearMonth.containing(selection.date, calendar: calendar)
     }
 
     private var weekStart: WeekStart {
@@ -57,544 +68,469 @@ struct CalendarPopover: View {
 
     var body: some View {
         let palette = CalendarPalette(theme: theme)
+        let holidays = holidaySync.snapshot
+        let monthIsOpen = eventStore.isPopoverOpen && page == .month
         let annotationInput = AnnotationInput(
-            month: displayed,
-            today: today,
-            weekStart: weekStart,
-            showLunar: showLunar,
-            holidayRevision: holidaySync.revision,
+            month: displayed, today: today, calendar: calendar, weekStart: weekStart, holidays: holidays,
         )
-        let agendaInput = AgendaInput(month: displayed, timeZone: timeZone, revision: eventStore.revision)
-        let days: [Date: [CalendarEvent]]? = if eventStore.status == .fullAccess, let agenda, agenda.input == agendaInput {
-            agenda.days
+        let lunarInput = monthIsOpen && showLunar ? annotationInput : nil
+        let agendaInput = monthIsOpen && eventStore.status == .fullAccess
+            ? CalendarModel.monthGridInterval(displayed, weekStart: weekStart, calendar: calendar).map {
+                AgendaInput(interval: $0, calendar: calendar, revision: eventStore.revision)
+            }
+            : nil
+        // On a month change, keep overlapping days available during the next query.
+        let currentAgenda: AgendaSnapshot? = if let agendaInput, let agenda,
+                                                agenda.input.calendar == agendaInput.calendar,
+                                                agenda.input.revision == agendaInput.revision
+        {
+            agenda
         } else {
             nil
         }
-        let cells = if let annotations,
-                       annotations.input.month == annotationInput.month,
-                       annotations.input.today == annotationInput.today,
-                       annotations.input.weekStart == annotationInput.weekStart,
-                       annotations.input.showLunar == annotationInput.showLunar
-        {
-            annotations.cells
-        } else {
-            CalendarModel.monthGrid(displayed, weekStart: weekStart, relativeTo: today)
-                .map { DayCellData(day: $0) }
-        }
 
         ScrollViewReader { scroll in
-            PopoverPanel {
-                header(palette) { scroll.scrollTo(ScrollAnchor.month, anchor: .top) }
+            let revealTop = { scroll.scrollTo(PanelScrollTarget.content, anchor: .top) }
+            let goToToday = {
+                resetToToday()
+                revealTop()
+            }
+            PopoverPanel(overflow: .native) {
+                header(palette: palette, onToday: goToToday)
             } content: {
-                PanelCard {
-                    Group {
-                        if let pickerYear {
-                            monthPicker(year: pickerYear, palette: palette)
-                        } else {
-                            monthGrid(cells: cells, events: days ?? [:], palette: palette)
-                        }
+                switch page {
+                case .month:
+                    monthPage(
+                        cells: gridCells(for: annotationInput),
+                        holiday: holidays.entry(for: selection.date, calendar: calendar),
+                        agenda: currentAgenda,
+                        palette: palette,
+                        onToday: goToToday,
+                    )
+                case let .months(year):
+                    CalendarMonthPicker(
+                        year: year,
+                        displayed: displayed,
+                        current: YearMonth.containing(today, calendar: calendar),
+                        palette: palette,
+                    ) { target in
+                        selection.show(target, calendar: calendar)
+                        page = .month
                     }
-                    .frame(height: Self.monthHeight)
+                case .holidays:
+                    CalendarHolidayPage(
+                        today: today,
+                        calendar: calendar,
+                        displayedYear: displayed.year,
+                        holidays: holidays,
+                        holidaySync: holidaySync,
+                        palette: palette,
+                        onSelect: select,
+                    )
                 }
-                .id(ScrollAnchor.month)
-                PanelCard {
-                    selectedDay(palette)
-                    PanelRule()
-                    agendaSection(events: days.map { $0[selection.date] ?? [] }, palette: palette)
-                }
-                holidayCard(palette)
             } footer: {
-                PanelFooter {
-                    PanelFooterLink(title: "打开系统日历", action: openCalendarApp)
+                footer(holidays: holidays, palette: palette)
+            }
+            .onChange(of: page) { _, page in
+                if page == .month {
+                    gridFocused = eventStore.isPopoverOpen
+                    scroll.scrollTo(selection.date)
+                } else {
+                    showsAllEvents = false
+                    gridFocused = false
+                    revealTop()
                 }
             }
-            .onChange(of: eventStore.isPopoverOpen) { _, open in
-                if open {
-                    scroll.scrollTo(ScrollAnchor.month, anchor: .top)
+            .onChange(of: selection.date) { _, date in
+                showsAllEvents = false
+                if page == .month {
+                    // Keep the cell visible without scrolling when it already fits.
+                    scroll.scrollTo(date)
                 }
+            }
+            .onChange(of: eventStore.isPopoverOpen, initial: true) { _, open in
+                if open {
+                    goToToday()
+                    Task { await holidaySync.refreshIfStale() }
+                } else {
+                    showsAllEvents = false
+                    gridFocused = false
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange).receive(on: RunLoop.main)) { _ in
+                refreshToday(at: .now, revealTop: revealTop)
+            }
+            .onReceive(clock.dayChanged) { now in
+                refreshToday(at: now, revealTop: revealTop)
             }
         }
         .foregroundStyle(palette.primary)
-        .onChange(of: selection.date) { showsAllEvents = false }
-        .task(id: eventStore.isPopoverOpen ? annotationInput : nil) {
-            guard eventStore.isPopoverOpen else { return }
-            let build = Task.detached(priority: .userInitiated) {
-                let grid = CalendarModel.monthGrid(annotationInput.month, weekStart: annotationInput.weekStart, relativeTo: annotationInput.today)
-                return DayCellData.month(grid, showLunar: annotationInput.showLunar)
-            }
-            let cells = await withTaskCancellationHandler {
-                await build.value
-            } onCancel: {
-                build.cancel()
-            }
+        .task(id: lunarInput) {
+            guard let lunarInput, annotations?.input != lunarInput, !Task.isCancelled else { return }
+            let cells = await Task.detached(priority: .userInitiated) {
+                lunarInput.cells(showLunar: true)
+            }.value
             guard !Task.isCancelled else { return }
-            annotations = (annotationInput, cells)
+            annotations = (lunarInput, cells)
         }
-        .task(id: eventStore.isPopoverOpen && eventStore.status == .fullAccess ? agendaInput : nil) {
-            guard eventStore.isPopoverOpen, eventStore.status == .fullAccess, agenda?.input != agendaInput else { return }
-            var calendar = calendar
-            calendar.timeZone = agendaInput.timeZone
-            let days = await eventStore.agenda(for: agendaInput.month, calendar: calendar)
+        .task(id: agendaInput) {
+            guard let agendaInput, agenda?.input != agendaInput else { return }
+            let days = await eventStore.agenda(in: agendaInput.interval, calendar: agendaInput.calendar)
             guard !Task.isCancelled else { return }
-            agenda = (agendaInput, days)
+            agenda = AgendaSnapshot(input: agendaInput, days: days)
         }
         .onChange(of: eventStore.status) { _, status in
             if status != .fullAccess {
                 agenda = nil
+                showsAllEvents = false
             }
-        }
-        .onChange(of: eventStore.isPopoverOpen, initial: true) { _, open in
-            if open {
-                resetToToday()
-            } else {
-                gridFocused = false
-            }
-        }
-        .onAppear {
-            if eventStore.isPopoverOpen {
-                gridFocused = true
-            }
-        }
-        .onReceive(clock.dayChanged) { newToday in
-            let followsToday = selection.date == today && pickerYear == nil
-            today = newToday
-            if followsToday {
-                selection.select(newToday)
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
-            resetToToday()
         }
     }
 
-    private func resetToToday() {
-        timeZone = .current
-        today = calendar.startOfDay(for: .now)
-        select(today)
-        showsAllEvents = false
-        if eventStore.isPopoverOpen {
-            gridFocused = true
+    private func gridCells(for input: AnnotationInput) -> [DayCellData] {
+        if showLunar, let annotations, annotations.input == input {
+            return annotations.cells
         }
+        // Keep holiday badges and festival labels visible while lunar text loads.
+        return input.cells(showLunar: false)
+    }
+
+    private func refreshToday(at now: Date, revealTop: () -> Void) {
+        if calendar.timeZone != .current {
+            resetToToday(at: now)
+            revealTop()
+        } else {
+            let newToday = calendar.startOfDay(for: now)
+            guard newToday != today else { return }
+            let followsToday = page == .month && selection.date == today
+            today = newToday
+            if followsToday {
+                select(newToday)
+            }
+        }
+        if eventStore.isPopoverOpen {
+            Task { await holidaySync.refreshIfStale() }
+        }
+    }
+
+    private func resetToToday(at now: Date = .now) {
+        let current = CalendarModel.calendar(in: .current)
+        calendar = current
+        today = current.startOfDay(for: now)
+        selection.select(now, calendar: current)
+        page = .month
+        showsAllEvents = false
+        gridFocused = eventStore.isPopoverOpen
     }
 
     private func select(_ date: Date) {
-        selection.select(date)
-        pickerYear = nil
+        selection.select(date, calendar: calendar)
+        page = .month
     }
 
-    private func showMonth(_ month: YearMonth) {
-        selection.show(month)
-        pickerYear = nil
-    }
+    // MARK: - Month and year navigation
 
-    // MARK: - Month navigation
-
-    private func header(_ palette: CalendarPalette, revealMonth: @escaping () -> Void) -> some View {
-        let title = pickerYear.map { "\($0)年" } ?? displayed.title
-        let canReturn = selection.date != today || pickerYear != nil || showsAllEvents
-        return HStack(spacing: 5) {
-            PanelSymbolBadge(symbol: MenuBarModule.calendar.symbol, color: palette.accent, size: 32)
-            Button {
-                if pickerYear == nil {
-                    pickerYear = displayed.year
-                } else {
-                    pickerYear = nil
-                    gridFocused = true
-                }
-                revealMonth()
-            } label: {
-                HStack(spacing: 5) {
-                    Text(title)
-                        .font(PanelTypography.title.monospacedDigit())
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                    Image(systemName: pickerYear == nil ? "chevron.down" : "chevron.up")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(palette.secondary)
-                        .accessibilityHidden(true)
-                }
-                .frame(minHeight: 24)
-            }
-            .buttonStyle(.hoverablePlain)
-            .help(pickerYear == nil ? "选择年月" : "返回月历")
-            .accessibilityLabel(pickerYear == nil ? "选择年月" : "返回月历")
-            .accessibilityValue(title)
-            .accessibilityAddTraits(.isHeader)
-            .layoutPriority(1)
-
-            Spacer(minLength: 2)
-            Button {
-                resetToToday()
-                revealMonth()
-            } label: {
-                Text("今天")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(canReturn ? palette.accent : palette.secondary)
-                    .frame(minWidth: 32, minHeight: 24)
-                    .background(canReturn ? palette.monthSelection : .clear, in: RoundedRectangle(cornerRadius: 6))
-            }
-            .buttonStyle(.hoverablePlain)
-            .disabled(!canReturn)
-            .allowsHitTesting(canReturn)
-            .help("回到今天")
-            .accessibilityLabel("回到今天")
-
-            HStack(spacing: 2) {
-                navButton("chevron.left", label: pickerYear == nil ? "上个月" : "上一年", delta: -1, revealMonth: revealMonth)
-                navButton("chevron.right", label: pickerYear == nil ? "下个月" : "下一年", delta: 1, revealMonth: revealMonth)
-            }
-            .foregroundStyle(palette.secondary)
+    @ViewBuilder
+    private func header(palette: CalendarPalette, onToday: @escaping () -> Void) -> some View {
+        switch page {
+        case .month:
+            monthHeader(palette: palette, onToday: onToday)
+        case let .months(year):
+            yearHeader(year: year, palette: palette, onToday: onToday)
+        case .holidays:
+            holidayHeader(palette)
         }
     }
 
-    private func navButton(_ symbol: String, label: String, delta: Int, revealMonth: @escaping () -> Void) -> some View {
-        Button {
-            if let year = pickerYear {
-                pickerYear = year + delta
-            } else {
-                showMonth(displayed.shifted(by: delta))
+    /// Month first, year second: the month is what changes most often, and
+    /// the title doubles as the year picker.
+    private func monthHeader(palette: CalendarPalette, onToday: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                page = .months(displayed.year)
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    // verbatim: a localized interpolation would group the year as "2,026".
+                    Text(verbatim: "\(displayed.month)月")
+                        .font(PanelTypography.number(22, weight: .semibold))
+                    Text(verbatim: "\(displayed.year)年")
+                        .font(PanelTypography.number(14, weight: .medium))
+                        .foregroundStyle(palette.secondary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 26)
             }
-            revealMonth()
-        } label: {
-            Image(systemName: symbol)
+            .buttonStyle(.hoverablePlain)
+            .help("选择年月")
+            .accessibilityLabel("选择年月")
+            .accessibilityValue("\(displayed.year)年\(displayed.month)月")
+            .accessibilityAddTraits(.isHeader)
+            .layoutPriority(1)
+
+            Spacer(minLength: 0)
+
+            todayButton(palette: palette, action: onToday)
+            navigationGroup(palette: palette) { moveMonth(by: -1) } forward: { moveMonth(by: 1) }
+        }
+    }
+
+    private func todayButton(palette: CalendarPalette, action: @escaping () -> Void) -> some View {
+        let showsToday = page == .month && selection.date == today
+        return Button(action: action) {
+            Text("今天")
                 .font(.caption.weight(.semibold))
-                .frame(width: 18, height: 24)
+                .foregroundStyle(showsToday ? palette.secondary : palette.accent)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 20)
+                .background(showsToday ? Color.clear : palette.selectionSurface, in: Capsule())
+        }
+        .buttonStyle(.hoverablePlain)
+        .help("回到今天")
+        .accessibilityLabel("回到今天")
+    }
+
+    private func yearHeader(year: Int, palette: CalendarPalette, onToday: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                page = .month
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .accessibilityHidden(true)
+                    Text(verbatim: "\(year)年")
+                        .font(PanelTypography.number(22, weight: .semibold))
+                }
+                .frame(minHeight: 26)
+            }
+            .buttonStyle(.hoverablePlain)
+            .help("返回月历")
+            .accessibilityLabel("返回月历")
+            .accessibilityAddTraits(.isHeader)
+            .layoutPriority(1)
+
+            Spacer(minLength: 0)
+
+            todayButton(palette: palette, action: onToday)
+            navigationGroup(palette: palette) { page = .months(year - 1) } forward: { page = .months(year + 1) }
+        }
+    }
+
+    private func navigationGroup(
+        palette: CalendarPalette,
+        back: @escaping () -> Void,
+        forward: @escaping () -> Void,
+    ) -> some View {
+        HStack(spacing: 0) {
+            navigationButton("chevron.left", label: page == .month ? "上个月" : "上一年", action: back)
+            navigationButton("chevron.right", label: page == .month ? "下个月" : "下一年", action: forward)
+        }
+        .padding(2)
+        .background(theme.insetSurface, in: RoundedRectangle(cornerRadius: 8))
+        .foregroundStyle(palette.secondary)
+    }
+
+    private func navigationButton(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .semibold))
+                .frame(width: 22, height: 22)
         }
         .buttonStyle(.hoverablePlain)
         .help(label)
         .accessibilityLabel(label)
     }
 
-    private func monthPicker(year: Int, palette: CalendarPalette) -> some View {
-        let current = YearMonth.containing(today)
-        return LazyVGrid(columns: Self.monthColumns, spacing: 8) {
-            ForEach(1 ... 12, id: \.self) { month in
-                let target = YearMonth(year: year, month: month)
-                let selected = target == displayed
-                Button {
-                    showMonth(target)
+    private func moveMonth(by delta: Int) {
+        selection.show(displayed.shifted(by: delta), calendar: calendar)
+    }
+
+    private func monthPage(
+        cells: [DayCellData],
+        holiday: Holidays.Entry?,
+        agenda: AgendaSnapshot?,
+        palette: CalendarPalette,
+        onToday: @escaping () -> Void,
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // The focusable shell outlives month changes so keyboard control
+            // survives the grid being rebuilt for the new month.
+            ZStack {
+                CalendarMonthGrid(
+                    cells: cells,
+                    weekStart: weekStart,
+                    selection: selection.date,
+                    calendar: calendar,
+                    events: agenda?.days ?? [:],
+                    palette: palette,
+                ) { date in
+                    select(date)
                     gridFocused = true
-                } label: {
-                    Text("\(month)月")
-                        .font(PanelTypography.number(13, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(selected || target == current ? palette.accent : palette.primary)
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(selected ? palette.monthSelection : .clear, in: RoundedRectangle(cornerRadius: 7))
                 }
-                .buttonStyle(.hoverablePlain)
-                .accessibilityLabel(target == current ? "\(target.title)，本月" : target.title)
-                .accessibilityAddTraits(selected ? .isSelected : [])
+                .id(displayed)
+                .transition(.opacity)
             }
+            .focusable()
+            .focused($gridFocused)
+            .focusEffectDisabled()
+            .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
+                guard gridFocused else { return .ignored }
+                let days = switch press.key {
+                case .leftArrow: -1
+                case .rightArrow: 1
+                case .upArrow: -7
+                case .downArrow: 7
+                default: 0
+                }
+                guard let next = calendar.date(byAdding: .day, value: days, to: selection.date) else { return .ignored }
+                select(next)
+                return .handled
+            }
+            .onKeyPress(keys: [.pageUp, .pageDown, .home]) { press in
+                guard gridFocused else { return .ignored }
+                switch press.key {
+                case .pageUp: moveMonth(by: -1)
+                case .pageDown: moveMonth(by: 1)
+                case .home: onToday()
+                default: return .ignored
+                }
+                return .handled
+            }
+            .simultaneousGesture(monthSwipe)
+
+            if !holidaySync.hasData(for: displayed.year) {
+                missingMonthData(palette)
+            }
+
+            CalendarDayCard(
+                date: selection.date,
+                today: today,
+                calendar: calendar,
+                showLunar: showLunar,
+                holiday: holiday,
+                events: agenda?.events(on: selection.date),
+                status: eventStore.status,
+                isRequestingAccess: eventStore.isRequestingAccess,
+                isPopoverOpen: eventStore.isPopoverOpen,
+                palette: palette,
+                showsAllEvents: $showsAllEvents,
+                onRequestAccess: eventStore.requestAccess,
+                onOpenSettings: openCalendarPrivacySettings,
+            )
         }
-        .accessibilityLabel("选择月份")
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: displayed)
     }
 
-    private func monthGrid(cells: [DayCellData], events: [Date: [CalendarEvent]], palette: CalendarPalette) -> some View {
-        VStack(spacing: Self.weekdaySpacing) {
-            LazyVGrid(columns: Self.dayColumns) {
-                ForEach(CalendarModel.weekdaySymbols(weekStart: weekStart), id: \.self) { symbol in
-                    Text(symbol)
-                        .font(PanelTypography.caption.weight(.medium))
-                        .foregroundStyle(palette.secondary)
-                        .frame(maxWidth: .infinity, minHeight: Self.weekdayHeight)
-                }
+    /// A horizontal drag pages the month; vertical drags stay with the scroller.
+    private var monthSwipe: some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onEnded { value in
+                let horizontal = abs(value.translation.width)
+                guard horizontal > 60, horizontal > abs(value.translation.height) * 1.5 else { return }
+                moveMonth(by: value.translation.width < 0 ? 1 : -1)
             }
-            .accessibilityHidden(true)
-
-            LazyVGrid(columns: Self.dayColumns, spacing: 0) {
-                ForEach(cells) { data in
-                    DayCell(data: data, isSelected: selection.date == data.id, hasEvent: events[data.id] != nil, palette: palette) {
-                        select(data.id)
-                        gridFocused = true
-                    }
-                    .equatable()
-                }
-            }
-        }
-        .focusable()
-        .focused($gridFocused)
-        .focusEffectDisabled()
-        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
-            guard gridFocused else { return .ignored }
-            let days = switch press.key {
-            case .leftArrow: -1
-            case .rightArrow: 1
-            case .upArrow: -7
-            case .downArrow: 7
-            default: 0
-            }
-            guard let next = calendar.date(byAdding: .day, value: days, to: selection.date) else { return .ignored }
-            select(next)
-            return .handled
-        }
     }
 
-    // MARK: - Selected date
+    // MARK: - Holidays and shifted workdays
 
-    private func selectedDay(_ palette: CalendarPalette) -> some View {
-        let date = selection.date
-        let fields = calendar.dateComponents([.month, .day], from: date)
-        let lunar = showLunar ? "农历 \(Lunar.longText(for: date))" : nil
-        let holiday = Holidays.entry(for: date)
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    Text("\(fields.month ?? 0)月\(fields.day ?? 0)日 · \(CalendarModel.weekdayName(date))")
-                        .font(PanelTypography.section.monospacedDigit())
-                    if date == today {
-                        Text("今天")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(palette.accent)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(palette.monthSelection, in: Capsule())
-                    }
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
-            }
-
-            if lunar != nil || holiday != nil {
-                let context = Text(lunar ?? "").foregroundStyle(palette.secondary)
-                let separator = lunar != nil && holiday != nil ? " · " : ""
-                let note = holiday.map { "\($0.name) \($0.kind == .rest ? "休假" : "补班")" } ?? ""
-                let status = Text(note).foregroundStyle(holiday?.kind == .work ? palette.work : palette.rest)
-                Text("\(context)\(separator)\(status)")
-                    .font(.caption)
-                    .foregroundStyle(palette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    // MARK: - Agenda
-
-    @ViewBuilder
-    private func agendaSection(events: [CalendarEvent]?, palette: CalendarPalette) -> some View {
-        switch eventStore.status {
-        case .notDetermined:
-            let requesting = eventStore.isRequestingAccess
-            agendaMessage(requesting ? "等待系统授权…" : "授权后显示日程", palette: palette) {
-                if !requesting {
-                    Button("允许访问", action: eventStore.requestAccess)
-                }
-            }
-        case .denied:
-            agendaMessage("未开启日历访问权限", palette: palette) {
-                Button("去设置", action: openCalendarPrivacySettings)
-            }
-        case .fullAccess:
-            if let events, !events.isEmpty {
-                let date = selection.date
-                if date == today, eventStore.isPopoverOpen, events.contains(where: { !$0.isAllDay }) {
-                    TimelineView(.everyMinute) { _ in
-                        // Read wall time on open as well as on each scheduled refresh.
-                        eventList(CalendarAgenda.rows(for: events, on: date, relativeTo: .now), day: date, palette: palette)
-                    }
-                } else {
-                    eventList(CalendarAgenda.rows(for: events, on: date), day: date, palette: palette)
-                }
-            } else {
-                Text(events == nil ? "正在读取日程…" : "当天没有日程")
-                    .font(.caption)
-                    .foregroundStyle(palette.secondary)
-                    .frame(minHeight: CalendarEventRow.height)
-            }
-        }
-    }
-
-    private func agendaMessage(_ text: String, palette: CalendarPalette, @ViewBuilder action: () -> some View) -> some View {
-        HStack(spacing: 6) {
-            Text(text).foregroundStyle(palette.secondary)
-            Spacer(minLength: 0)
-            action()
-                .buttonStyle(.hoverablePlain)
+    private func holidayHeader(_ palette: CalendarPalette) -> some View {
+        HStack(spacing: 8) {
+            navigationButton("chevron.left", label: "返回月历") { page = .month }
                 .foregroundStyle(palette.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("假期与调休")
+                    .font(PanelTypography.title)
+                    .accessibilityAddTraits(.isHeader)
+                Text("中国大陆 · 近期安排")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondary)
+            }
         }
-        .font(.caption)
-        .frame(minHeight: CalendarEventRow.height)
     }
 
-    private func eventList(_ rows: [CalendarAgenda.Row], day: Date, palette: CalendarPalette) -> some View {
-        let previewCount = 3
-        return VStack(alignment: .leading, spacing: 3) {
-            if rows.count > previewCount {
-                PanelDisclosureButton(
-                    title: "查看全部 \(rows.count) 项日程",
-                    expandedTitle: "收起其他日程",
-                    isExpanded: $showsAllEvents,
-                )
+    private func missingMonthData(_ palette: CalendarPalette) -> some View {
+        let year = displayed.year
+        let current = calendar.component(.year, from: today)
+        let isSyncing = holidaySync.status == .syncing && (current ... current + 1).contains(year)
+        let text = isSyncing ? "正在同步 \(year) 年假期数据…" : "\(year) 年假期数据暂缺"
+        return Button {
+            page = .holidays
+        } label: {
+            HStack(spacing: 6) {
+                Label(text, systemImage: "info.circle")
+                Spacer(minLength: 0)
+                chevron(palette)
             }
-            LazyVStack(spacing: 0) {
-                ForEach(rows.prefix(showsAllEvents ? rows.count : previewCount)) { row in
-                    CalendarEventRow(event: row.event, day: day, highlight: row.highlight, palette: palette)
-                }
-            }
+            .font(.caption)
+            .foregroundStyle(palette.secondary)
+            .frame(minHeight: 19)
         }
+        .buttonStyle(.hoverablePlain)
+        .accessibilityHint("查看节假日数据状态")
+    }
+
+    // MARK: - Shared actions
+
+    private func footer(holidays: Holidays.Snapshot, palette: CalendarPalette) -> some View {
+        PanelFooter {
+            if page == .holidays {
+                PanelFooterLink(title: "数据来源") { openExternally(HolidaySync.sourceURL) }
+                    .help("NateScarlet/holiday-cn")
+            } else {
+                let next = holidays.upcomingBlocks(from: today, limit: 1, calendar: calendar).first
+                let title = next.map { holiday in
+                    let delta = holiday.daysUntil(from: today, calendar: calendar)
+                    return delta > 0 ? "距\(holiday.name)还有 \(delta) 天" : "\(holiday.name) · 假期中"
+                } ?? "假期与调休"
+                Button {
+                    page = .holidays
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(title).lineLimit(1)
+                        chevron(palette)
+                    }
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(palette.secondary)
+                    .padding(.horizontal, 7)
+                    .frame(minHeight: 21)
+                    .background(palette.selectionSurface, in: Capsule())
+                }
+                .buttonStyle(.hoverablePlain)
+                .help("假期与调休")
+                .accessibilityHint("查看放假、补班和节假日数据状态")
+            }
+        } actions: {
+            PanelFooterLink(title: "系统日历", action: openCalendarApp)
+                .fixedSize()
+                .accessibilityLabel("打开系统日历")
+        }
+    }
+
+    private func chevron(_ palette: CalendarPalette) -> some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 8, weight: .semibold))
+            .foregroundStyle(palette.secondary)
+            .accessibilityHidden(true)
     }
 
     private func openCalendarApp() {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal"),
-              NSWorkspace.shared.open(url)
-        else { return }
-        NotificationCenter.default.post(name: .statusItemPopoverCloseRequest, object: nil)
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal") {
+            openExternally(url)
+        }
     }
 
     private func openCalendarPrivacySettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"),
-              NSWorkspace.shared.open(url)
-        else { return }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+            openExternally(url)
+        }
+    }
+
+    private func openExternally(_ url: URL) {
+        guard NSWorkspace.shared.open(url) else { return }
         NotificationCenter.default.post(name: .statusItemPopoverCloseRequest, object: nil)
-    }
-
-    // MARK: - Upcoming holiday and footer
-
-    private func holidaySummary(_ holiday: Holidays.HolidayBlock, palette: CalendarPalette) -> some View {
-        let delta = calendar.dateComponents([.day], from: today, to: holiday.start).day ?? 0
-        let context = delta > 0 ? "下个假期" : "假期中"
-        let dates = holiday.start == holiday.end
-            ? shortDate(holiday.start) : "\(shortDate(holiday.start))–\(shortDate(holiday.end))"
-        let timing = delta > 0 ? "还有 \(delta) 天" : "第 \(1 - delta) 天"
-        return HStack(alignment: .firstTextBaseline, spacing: 7) {
-            summaryIcon("calendar", color: palette.accent)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(holiday.name)
-                        .font(.callout.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Text(timing)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.accent)
-                        .fixedSize()
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(palette.monthSelection, in: Capsule())
-                }
-                Text("\(context) · \(dates) · 共 \(holiday.days) 天")
-                    .font(.caption)
-                    .foregroundStyle(palette.secondary)
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(context)，\(holiday.name)，\(timing)，\(dates)，共 \(holiday.days) 天")
-    }
-
-    private func workdaySummary(_ workdays: [Holidays.ShiftedWorkday], holiday: Holidays.HolidayBlock?, palette: CalendarPalette) -> some View {
-        let dates = workdays.map { workday in
-            let weekday = calendar.shortWeekdaySymbols[calendar.component(.weekday, from: workday.date) - 1]
-            let showsName = !workday.holidayName.isEmpty && !(holiday.map { workday.belongs(to: $0) } ?? false)
-            let suffix = showsName ? "，\(workday.holidayName)" : ""
-            return "\(shortDate(workday.date))（\(weekday)\(suffix)）"
-        }.joined(separator: "、")
-        let label = Text("补班").fontWeight(.medium).foregroundStyle(palette.work)
-        return HStack(alignment: .firstTextBaseline, spacing: 7) {
-            summaryIcon("briefcase", color: palette.work)
-            Text("\(label) · \(dates)")
-                .font(.caption)
-                .foregroundStyle(palette.secondary)
-                .lineLimit(2)
-                .help("补班：\(dates)")
-                .accessibilityLabel("补班：\(dates)")
-        }
-    }
-
-    private func summaryIcon(_ symbol: String, color: Color) -> some View {
-        Image(systemName: symbol)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(color)
-            .frame(width: 14)
-            .accessibilityHidden(true)
-    }
-
-    private func shortDate(_ date: Date) -> String {
-        let fields = calendar.dateComponents([.month, .day], from: date)
-        return "\(fields.month ?? 0).\(fields.day ?? 0)"
-    }
-
-    private func holidayCard(_ palette: CalendarPalette) -> some View {
-        let holiday = Holidays.nextHoliday(from: today)
-        let workdays = Holidays.upcomingWorkdays(from: today, for: holiday)
-        return PanelCard {
-            if let holiday {
-                holidaySummary(holiday, palette: palette)
-            } else if workdays.isEmpty {
-                Label("暂无已知的假期安排", systemImage: "calendar")
-                    .font(.caption)
-                    .foregroundStyle(palette.secondary)
-            }
-            if !workdays.isEmpty {
-                workdaySummary(workdays, holiday: holiday, palette: palette)
-            }
-        }
-        .monospacedDigit()
-    }
-}
-
-private struct CalendarEventRow: View {
-    static let height: CGFloat = 27
-
-    let event: CalendarEvent
-    let day: Date
-    let highlight: CalendarAgenda.Highlight?
-    let palette: CalendarPalette
-
-    private var highlightLabel: String? {
-        switch highlight {
-        case .inProgress: "进行中"
-        case .next: "下一项"
-        case nil: nil
-        }
-    }
-
-    private var title: String {
-        event.title.isEmpty ? "未命名日程" : event.title
-    }
-
-    private var timeLabel: String {
-        switch event.timing(on: day) {
-        case .allDay: "全天"
-        case let .range(start, end): start == end ? time(start) : "\(time(start))–\(time(end))"
-        case let .starts(start): "\(time(start)) 起"
-        case let .ends(end): "至 \(time(end))"
-        case .continues: "跨日进行"
-        }
-    }
-
-    private func time(_ date: Date) -> String {
-        let fields = CalendarModel.calendar.dateComponents([.hour, .minute], from: date)
-        return String(format: "%02d:%02d", fields.hour ?? 0, fields.minute ?? 0)
-    }
-
-    var body: some View {
-        let detail = [highlightLabel, timeLabel, event.calendarTitle].compactMap(\.self).joined(separator: " · ")
-        return HStack(spacing: 7) {
-            Capsule()
-                .fill(event.color.map { Color(cgColor: $0) } ?? palette.accent)
-                .frame(width: 3, height: 12)
-            Text(timeLabel)
-                .monospacedDigit()
-                .foregroundStyle(palette.secondary)
-                .lineLimit(1)
-                .frame(width: 82, alignment: .leading)
-            Text(title)
-                .fontWeight(.medium)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if let highlightLabel {
-                Text(highlightLabel)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.accent)
-                    .fixedSize()
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(palette.monthSelection, in: Capsule())
-            }
-        }
-        .font(.caption)
-        .frame(height: Self.height)
-        .help("\(title)\n\(detail)")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel([highlightLabel, timeLabel, title, event.calendarTitle].compactMap(\.self).joined(separator: "，"))
     }
 }
