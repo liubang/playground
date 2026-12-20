@@ -2453,6 +2453,71 @@ final class SessionLifecycleTests: XCTestCase {
         }
     }
 
+    func testChatTurnIndexJumpsToAnUnrenderedPromptAndResumesFollowingAtTheTail() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"running","session_id":"s","run_id":"r","model_name":"test","turn_count":3,"event_seq":1,
+        "messages":[{"id":"first","role":"user","parts":[{"kind":"text","text":"First prompt"}]},
+          \#(approvalScrollHistory(rowCount: 160)),
+          {"id":"middle","role":"user","parts":[{"kind":"text","text":"Middle prompt"}]},
+          {"id":"last","role":"user","parts":[{"kind":"text","text":"Latest prompt"}]}]}
+        """#.utf8))
+        let window = hostChat(store)
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        store.start()
+        try await waitFor { store.transcript.turnIndex.count == 3 && frames.attachments == [1] }
+        let transcript = try XCTUnwrap(transcriptScrollView(in: window))
+        func selectTurn(offset: CGFloat) throws {
+            let y = transcript.bounds.midY + (transcript.isFlipped ? offset : -offset)
+            try click(transcript.convert(NSPoint(x: 10, y: y), to: nil), in: window)
+        }
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            guard transcript.documentView != nil else { return false }
+            if self.transcriptBottomGap(transcript) > 2 {
+                self.scrollTranscript(transcript, toBottomGap: 0)
+                return false
+            }
+            return store.processState.followingBottom
+        }
+        let initialHeight = try XCTUnwrap(transcript.documentView).bounds.height
+
+        // Three marks, centered vertically. The newest-first render window
+        // does not yet contain the first prompt.
+        try selectTurn(offset: -13)
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return !store.processState.followingBottom && self.transcriptBottomGap(transcript) > initialHeight
+        }
+        try await Task.sleep(for: .milliseconds(400))
+        let document = try XCTUnwrap(transcript.documentView)
+        func topGap() -> CGFloat {
+            let visible = transcript.documentVisibleRect
+            return document.isFlipped ? visible.minY - document.bounds.minY : document.bounds.maxY - visible.maxY
+        }
+        let readingOffset = topGap()
+        XCTAssertLessThan(readingOffset, 56)
+
+        let historyHeight = document.bounds.height
+        frames.yield(event(2, "model.request_started", #"{"request_id":"live"}"#, runId: "r"))
+        let reply = String(repeating: "Streaming answer ", count: 64)
+        frames.yield(event(3, "model.text_delta", #"{"request_id":"live","delta":"\#(reply)"}"#, runId: "r"))
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return document.bounds.height > historyHeight
+        }
+        XCTAssertEqual(topGap(), readingOffset, accuracy: 2)
+        XCTAssertFalse(store.processState.followingBottom)
+
+        try selectTurn(offset: 13)
+        try await waitFor { store.processState.followingBottom && self.transcriptBottomGap(transcript) < 20 }
+    }
+
     func testChatClickTurnChangeRevealsDiffWithoutScrollingPastItsStart() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }

@@ -39,12 +39,14 @@ import { ToolBlock, toolGroupSummary } from './blocks/ToolBlock'
 import {
   lowerBound,
   projectRenderItems,
+  projectTurnIndex,
   readingAnchorTop,
   readProcessPreferences,
   writeProcessPreference,
   shouldHoldProcessOpen,
   revealedProcessRuns,
   type RenderItem,
+  type TurnIndexEntry,
 } from '../lib/toolGroups'
 import { fmtDuration } from '../lib/format'
 import { QuestionCard } from './blocks/cards'
@@ -53,6 +55,10 @@ import { useRafScroll } from '../lib/rafScroll'
 import type { AnswerMarkdownPart } from '../lib/markdown'
 
 const FOLLOW_THRESHOLD_PX = 80
+const TURN_JUMP_INSET = 28 // Clear the transcript's top scroll fade.
+const TURN_READING_EDGE = TURN_JUMP_INSET + 20
+
+type ScrollAnchor = { id: string; kind: 'detail' | 'turn' }
 
 // Inter-block spacing (kept in sync with .block-wrap { margin-bottom }).
 const BLOCK_GAP_PX = 20
@@ -392,6 +398,108 @@ function MeasuredBlock({
   )
 }
 
+const TranscriptTurnRail = memo(function TranscriptTurnRail({
+  turns,
+  activeId,
+  onSelect,
+}: {
+  turns: readonly TurnIndexEntry[]
+  activeId?: string
+  onSelect: (id: string) => void
+}) {
+  const railRef = useRef<HTMLElement>(null)
+  const previewRef = useRef<HTMLDivElement>(null)
+  const [hoveredId, setHoveredId] = useState<string | null>(null)
+  const [focusedId, setFocusedId] = useState<string | null>(null)
+  const entryIndex = turns.findIndex(({ id }) => id === (hoveredId ?? focusedId))
+  const entry = turns[entryIndex]
+  const previewId = entry?.id
+
+  const positionPreview = useCallback(() => {
+    const rail = railRef.current
+    const preview = previewRef.current
+    const viewport = rail?.parentElement
+    if (!rail || !preview || !viewport || !previewId) return
+    const mark = rail.querySelector(`[data-turn-id="${CSS.escape(previewId)}"]`)
+    if (!mark) return
+    const button = mark.getBoundingClientRect()
+    const railBounds = rail.getBoundingClientRect()
+    const bounds = viewport.getBoundingClientRect()
+    const center = (button.top + button.bottom) / 2
+    preview.style.visibility =
+      center >= railBounds.top && center <= railBounds.bottom ? 'visible' : 'hidden'
+    const height = preview.offsetHeight
+    const maxTop = bounds.height - height - 6
+    preview.style.top = `${Math.max(6, Math.min(center - bounds.top - height / 2, maxTop))}px`
+  }, [previewId])
+
+  useLayoutEffect(() => {
+    const rail = railRef.current
+    const viewport = rail?.parentElement
+    const preview = previewRef.current
+    if (!rail || !viewport || !preview) return
+    positionPreview()
+    const observer = new ResizeObserver(positionPreview)
+    observer.observe(rail)
+    observer.observe(viewport)
+    observer.observe(preview)
+    return () => observer.disconnect()
+  }, [positionPreview])
+
+  useLayoutEffect(() => {
+    const rail = railRef.current
+    if (!rail || previewId || !activeId) return
+    const mark = rail.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(activeId)}"]`)
+    if (!mark) return
+    // Scroll only the rail. Bringing a marker into view must not move the chat.
+    const top = mark.offsetTop
+    const bottom = top + mark.offsetHeight
+    if (top < rail.scrollTop) rail.scrollTop = top
+    else if (bottom > rail.scrollTop + rail.clientHeight)
+      rail.scrollTop = bottom - rail.clientHeight
+  }, [activeId, previewId, turns.length])
+
+  return (
+    <>
+      <nav
+        ref={railRef}
+        className="transcript-turn-rail"
+        aria-label="Conversation turns"
+        onPointerLeave={() => setHoveredId(null)}
+        onScroll={positionPreview}
+      >
+        {turns.map(({ id, prompt, reply }, index) => (
+          <button
+            key={id}
+            type="button"
+            className="transcript-turn-mark"
+            data-turn-id={id}
+            data-hovered={id === hoveredId ? '' : undefined}
+            aria-label={`Turn ${index + 1}: ${prompt}`}
+            aria-description={reply}
+            aria-current={id === activeId ? 'step' : undefined}
+            onPointerEnter={(event) => {
+              if (event.pointerType !== 'touch') setHoveredId(id)
+            }}
+            onFocus={(event) => {
+              if (event.currentTarget.matches(':focus-visible')) setFocusedId(id)
+            }}
+            onBlur={() => setFocusedId(null)}
+            onClick={() => onSelect(id)}
+          />
+        ))}
+      </nav>
+      {entry && (
+        <div ref={previewRef} className="transcript-turn-preview" aria-hidden="true">
+          <div className="turn-preview-number">Turn {entryIndex + 1}</div>
+          <div className="turn-preview-prompt">{entry.prompt}</div>
+          {entry.reply && <div className="turn-preview-reply">{entry.reply}</div>}
+        </div>
+      )}
+    </>
+  )
+})
+
 export interface EmptyState {
   hidden: boolean
   hint: string
@@ -428,15 +536,18 @@ export function TranscriptView({
   const search = useStore(controller.store, (s) => s.search)
   const [expandedGroups, setExpandedGroups] = useState<ReadonlyMap<string, boolean>>(new Map())
   const [revealedIds, setRevealedIds] = useState<ReadonlySet<string>>(new Set())
-  const [anchorTarget, setAnchorTarget] = useState<string | null>(null)
-  const pendingAnchor = useRef<string | null>(null)
+  const [anchorTarget, setAnchorTarget] = useState<ScrollAnchor | null>(null)
+  const [clampedTurnId, setClampedTurnId] = useState<string | null>(null)
+  const pendingAnchor = useRef<ScrollAnchor | null>(null)
   const anchorScrollTop = useRef<number | null>(null)
-  const requestAnchor = (id: string) => {
-    if (pendingAnchor.current === id) return
-    pendingAnchor.current = id
+  const requestAnchor = useCallback((id: string, kind: ScrollAnchor['kind'] = 'detail') => {
+    if (pendingAnchor.current?.id === id && pendingAnchor.current.kind === kind) return
+    const target = { id, kind }
+    pendingAnchor.current = target
     anchorScrollTop.current = null
-    setAnchorTarget(id)
-  }
+    setClampedTurnId(null)
+    setAnchorTarget(target)
+  }, [])
   const cancelAnchor = () => {
     if (!pendingAnchor.current) return
     pendingAnchor.current = null
@@ -445,6 +556,7 @@ export function TranscriptView({
   }
   useLayoutEffect(() => {
     cancelAnchor()
+    setClampedTurnId(null)
   }, [controller, sessionId])
   const closures = useStore(controller.store, (s) => s.closures)
   const activeRunIds = useStore(controller.store, (s) => s.activeRunIds)
@@ -452,6 +564,19 @@ export function TranscriptView({
   const deferredClosureRunIds = useStore(controller.store, (s) => s.deferredClosureRunIds)
   const readingClosureRunIds = useStore(controller.store, (s) => s.readingClosureRunIds)
   const following = useStore(controller.store, (s) => s.following)
+  const turnInFlight = active || unknownActivity || activeRunIds.length > 0
+  const turns = useMemo(
+    () => projectTurnIndex(blocks, closures, turnInFlight),
+    [blocks, closures, turnInFlight],
+  )
+  const latestTurnId = turns.at(-1)?.id
+  const jumpToTurn = useCallback(
+    (id: string) => {
+      controller.pinReadingPosition()
+      requestAnchor(id, 'turn')
+    },
+    [controller, requestAnchor],
+  )
   const [processTick, setProcessTick] = useState(0)
   // Hold-open decisions survive resync and session switching, but are not
   // persisted: only explicit disclosure preferences go to localStorage.
@@ -650,15 +775,29 @@ export function TranscriptView({
   const geometry = useMemo(() => {
     const offsets: number[] = []
     const heights: number[] = []
+    const userOffsets = new Map<string, number>()
     let total = 0
     for (const item of items) {
+      if (item.kind === 'block' && item.block.kind === 'user') userOffsets.set(item.id, total)
       offsets.push(total)
       const height = heightOf(item)
       heights.push(height)
       total += height + BLOCK_GAP_PX
     }
-    return { items, offsets, heights, total }
+    return { items, offsets, heights, total, userOffsets }
   }, [items, measureTick, heightOf])
+  const turnPositions = useMemo(() => {
+    const ids: string[] = []
+    const offsets: number[] = []
+    for (const { id } of turns) {
+      const offset = geometry.userOffsets.get(id)
+      if (offset != null) {
+        ids.push(id)
+        offsets.push(offset)
+      }
+    }
+    return { ids, offsets }
+  }, [turns, geometry.userOffsets])
   // A seek samples current virtual geometry without restarting its retry budget
   // on every ResizeObserver measurement or projection update.
   const seekGeometry = useRef(geometry)
@@ -761,7 +900,8 @@ export function TranscriptView({
       return new Map([...prev].filter(([id]) => callIds.has(id)))
     })
     const blockIds = new Set(blocks.map((b) => b.id))
-    if (anchorTarget && !blockIds.has(anchorTarget)) cancelAnchor()
+    if (anchorTarget && !blockIds.has(anchorTarget.id)) cancelAnchor()
+    if (clampedTurnId && !blockIds.has(clampedTurnId)) setClampedTurnId(null)
     setRevealedIds((prev) => {
       if ([...prev].every((id) => blockIds.has(id))) return prev
       return new Set([...prev].filter((id) => blockIds.has(id)))
@@ -774,7 +914,7 @@ export function TranscriptView({
     for (const id of [...ests.keys()]) if (!blockIds.has(id)) ests.delete(id)
     const seenIds = new Set([...blockIds, ...layoutIds])
     for (const id of [...seen]) if (!seenIds.has(id)) seen.delete(id)
-  }, [blocks, items, layoutKey, anchorTarget])
+  }, [blocks, items, layoutKey, anchorTarget, clampedTurnId])
 
   const measure = useCallback(
     (id: string, h: number) => {
@@ -849,43 +989,44 @@ export function TranscriptView({
     }
     el.addEventListener('loom-reveal-anchor', reveal)
     return () => el.removeEventListener('loom-reveal-anchor', reveal)
-  }, [blocks, controller, currentProcessState])
+  }, [blocks, controller, currentProcessState, requestAnchor])
 
   useLayoutEffect(() => {
     if (!anchorTarget) return
-    const id = anchorTarget
+    const { id, kind } = anchorTarget
+    const inset = kind === 'turn' ? TURN_JUMP_INSET : 80
     let tries = 0
     let corrections = 0
     let settled = 0
     let timer = 0
     const finish = () => {
-      if (pendingAnchor.current !== id) return
+      if (pendingAnchor.current !== anchorTarget) return
       pendingAnchor.current = null
       anchorScrollTop.current = null
       setAnchorTarget(null)
     }
     const seek = () => {
-      if (pendingAnchor.current !== id) return
+      if (pendingAnchor.current !== anchorTarget) return
       const el = scrollerRef.current
       if (el && el.clientHeight > 0) {
         const target = el.querySelector<HTMLElement>(`[data-block-id="${CSS.escape(id)}"]`)
         let desired: number | undefined
         if (target && target.offsetParent !== null) {
-          // Correct estimates only after the original process row is mounted.
+          // Correct estimates only after the requested row is mounted.
           // Actual rects include current padding and all measured predecessors.
           desired =
             el.scrollTop +
             target.getBoundingClientRect().top -
             el.getBoundingClientRect().top -
             el.clientTop -
-            80
+            inset
         } else {
           const current = seekGeometry.current
           const index = current.items.findIndex((item) => item.kind === 'block' && item.id === id)
           if (index >= 0) {
             const inner = el.querySelector('.transcript-inner')
-            const inset = inner ? parseFloat(getComputedStyle(inner).paddingTop) || 0 : 24
-            desired = current.offsets[index] + inset - 80
+            const padding = inner ? parseFloat(getComputedStyle(inner).paddingTop) || 0 : 24
+            desired = current.offsets[index] + padding - inset
           }
         }
         if (desired != null) {
@@ -898,9 +1039,21 @@ export function TranscriptView({
             setViewport({ top: el.scrollTop, height: el.clientHeight })
             settled = 0
             if (target) corrections++
-          } else if (target) settled++
+          } else if (target) {
+            anchorScrollTop.current = el.scrollTop
+            settled++
+          }
           if (target && (settled >= 2 || corrections >= 3)) {
-            target.focus({ preventScroll: true })
+            if (kind === 'turn') {
+              const gap = el.scrollHeight - el.clientHeight - el.scrollTop
+              if (id === latestTurnId && gap <= 1) controller.setFollowing(true)
+              else {
+                // Older turns may clamp to the end when several fit on screen.
+                // That is still an explicit history jump, not a request to follow.
+                if (desired > top + 1) setClampedTurnId(id)
+                restoredTopRef.current = el.scrollTop
+              }
+            } else target.focus({ preventScroll: true })
             finish()
             return
           }
@@ -913,7 +1066,7 @@ export function TranscriptView({
     }
     seek()
     return () => window.clearTimeout(timer)
-  }, [anchorTarget, controller, sessionId])
+  }, [anchorTarget, controller, latestTurnId, sessionId])
 
   // A projection/disclosure change can shrink earlier rows without resizing the
   // last singleton. Keep a following reader pinned even in that case; never
@@ -960,6 +1113,8 @@ export function TranscriptView({
       return
     }
     if (searchNavSeq === 0 || searchNavSeq === lastNavSeqRef.current) return
+    cancelAnchor()
+    setClampedTurnId(null)
     lastNavSeqRef.current = searchNavSeq
     const targetId = search.matches[search.index]
     if (!targetId) return
@@ -1041,15 +1196,25 @@ export function TranscriptView({
     // programmatic restore is not permission to resume streaming follow.
     if (pendingAnchor.current || (restoredTop != null && Math.abs(el.scrollTop - restoredTop) < 1))
       return
+    setClampedTurnId(null)
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight
     controller.setFollowing(gap < FOLLOW_THRESHOLD_PX)
   })
+
+  const readingEdge = viewport.top + TURN_READING_EDGE - (previousLayoutRef.current?.inset ?? 24)
+  const readingIndex = Math.max(0, lowerBound(turnPositions.offsets, readingEdge) - 1)
+  const activeTurnId =
+    anchorTarget?.kind === 'turn'
+      ? anchorTarget.id
+      : following
+        ? latestTurnId
+        : (clampedTurnId ?? turnPositions.ids[readingIndex])
 
   const cls =
     'transcript' +
     (className ? ' ' + className : '') +
     (loading && blocks.length > 0 ? ' is-loading' : '')
-  return (
+  const scroller = (
     <div
       id="transcript"
       className={cls}
@@ -1156,10 +1321,26 @@ export function TranscriptView({
         id="follow-btn"
         className="follow-btn"
         hidden={following}
-        onClick={() => controller.followNow()}
+        onClick={() => {
+          setClampedTurnId(null)
+          controller.followNow()
+        }}
       >
         <Icon name="arrow-down" /> Back to bottom
       </button>
+    </div>
+  )
+  return (
+    <div className="transcript-viewport">
+      {scroller}
+      {!loading && turns.length > 1 && (
+        <TranscriptTurnRail
+          key={sessionId}
+          turns={turns}
+          activeId={activeTurnId}
+          onSelect={jumpToTurn}
+        />
+      )}
     </div>
   )
 }

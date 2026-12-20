@@ -48,6 +48,54 @@ final class TranscriptModelTests: XCTestCase {
         ))
     }
 
+    // MARK: Turn index
+
+    func testTurnIndexUsesOpeningPromptsAndSkipsProcessMessages() {
+        var steer = user("steer", "also check")
+        steer.metadata = ["kind": "steer", "run_id": "r"]
+        var continuation = user("resume", "internal instructions")
+        continuation.metadata = ["kind": "plan_reconcile", "run_id": "r"]
+        let messages = [
+            assistant("intro", [.text("Introduction")]),
+            user("first", "  Compare\n  DuckDB and SQLite "),
+            steer, continuation,
+            runMessage("final", [.text("First paragraph.\n\nSecond paragraph.")]),
+            runMessage("work", [.text("Hidden progress"), call("read"), result("read")]),
+            user("next", "Where are files stored?"),
+            runMessage("live", [.text("Still working")], run: "next-run"),
+        ]
+        let model = TranscriptModel.build(
+            messages: messages, midTurn: true, turnClosures: [successClosure], activeRunId: "next-run",
+        )
+
+        XCTAssertEqual(model.turnIndex, [
+            .init(id: "first", number: 1, prompt: "Compare DuckDB and SQLite", reply: "First paragraph. Second paragraph."),
+            .init(id: "next", number: 2, prompt: "Where are files stored?", reply: nil),
+        ])
+        for expanded in [Set<String>(), ["r"]] {
+            let rows = model.projectedRows(expandedRuns: expanded, showsLiveProcess: false)
+            XCTAssertEqual(rows.map(\.id).filter { ["first", "next"].contains($0) }, ["first", "next"])
+        }
+        let settled = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
+        XCTAssertEqual(settled.turnIndex.last?.reply, "Still working")
+    }
+
+    func testTurnIndexBoundsPreviewsAndKeepsImageOnlyPrompts() {
+        let image = ContentPart.ImageContent(mediaType: "image/png", data: "image")
+        let prompt = Message(id: "image", role: .user, status: .final, parts: [.image(image)], createdAt: nil)
+        let longText = String(repeating: "字", count: 300)
+        let model = TranscriptModel.build(messages: [
+            prompt, assistant("answer", [.text(longText)]), user("long", longText), user("blank", " \n "),
+        ], midTurn: false)
+
+        XCTAssertEqual(model.turnIndex, [
+            .init(id: "image", number: 1, prompt: "图片消息", reply: String(longText.prefix(260)) + "…"),
+            .init(id: "long", number: 2, prompt: String(longText.prefix(120)) + "…", reply: nil),
+            .init(id: "blank", number: 3, prompt: "无文本消息", reply: nil),
+        ])
+        XCTAssertTrue(TranscriptModel.empty.turnIndex.isEmpty)
+    }
+
     // MARK: Explicit turn closure projection
 
     private func runMessage(_ id: String, _ parts: [ContentPart], run: String = "r", status: MessageStatus = .final) -> Message {

@@ -292,6 +292,8 @@ export class TranscriptController {
   private steers: { id: string; text: string }[] = [] // legacy steer notices (FIFO)
   private followups: { id: string; text: string }[] = [] // legacy followup notices (FIFO)
   private forceFollow = false
+  // An explicit jump into history must survive new blocks, not just deltas.
+  private pinnedReadingPosition = false
   private pendingStreamTs = '' // first text_delta event time, stamped into the action row at finalize
   private turnAssistantId: string | null = null // latest assistant block of this turn (action row attaches at turn end)
   private turnAssistantTs = ''
@@ -314,10 +316,17 @@ export class TranscriptController {
   // No emit when the value is unchanged (scroll events are high-frequency;
   // avoid useless broadcasts).
   setFollowing(following: boolean) {
+    if (following) this.pinnedReadingPosition = false
     if (this.store.get().following === following) return
     this.store.update((s) => {
       s.following = following
     })
+  }
+
+  pinReadingPosition() {
+    this.pinnedReadingPosition = true
+    this.forceFollow = false
+    this.setFollowing(false)
   }
 
   // Request a snap-to-bottom after render. force=true (new block / approval
@@ -340,6 +349,7 @@ export class TranscriptController {
 
   // Follow-button click: pin to bottom immediately.
   followNow() {
+    this.pinnedReadingPosition = false
     this.store.update((s) => {
       s.following = true
       s.followSeq++
@@ -364,6 +374,7 @@ export class TranscriptController {
   // --- block operations ---
 
   private append(block: DistributiveOmit<BlockModel, 'id' | 'v'>, forceFollow = true): string {
+    const follow = forceFollow && !this.pinnedReadingPosition
     const appendOrder = nextBlockId++
     const id = 'b' + appendOrder
     block = { ...this.sourceContext, ...block, appendOrder }
@@ -376,9 +387,9 @@ export class TranscriptController {
     } else {
       this.store.update((s) => {
         s.blocks = [...s.blocks, { ...block, id, v: 0 } as BlockModel]
-        if (forceFollow) s.following = true
+        if (follow) s.following = true
       })
-      this.requestFollow(forceFollow)
+      this.requestFollow(follow)
     }
     return id
   }
@@ -422,6 +433,7 @@ export class TranscriptController {
     this.steers = []
     this.followups = []
     this.forceFollow = false
+    this.pinnedReadingPosition = false
     this.pendingStreamTs = ''
     this.turnAssistantId = null
     this.turnAssistantTs = ''
@@ -520,6 +532,7 @@ export class TranscriptController {
   applySnapshot(snap: Snapshot, { preserveScroll = false } = {}): { preserved: boolean } {
     const previous = { ...this.store.get() }
     const wasFollowing = previous.following
+    const wasPinned = this.pinnedReadingPosition
     const previousHolds = preserveScroll ? previous.readingClosureRunIds : []
     const previouslyDeferred = preserveScroll ? previous.deferredClosureRunIds : []
     const previousApprovals = preserveScroll ? new Map(this.approvals) : undefined
@@ -567,6 +580,7 @@ export class TranscriptController {
       // queued snap-to-bottom rAFs; those callbacks fire only after this
       // synchronous method returns, so resetting here suppresses them. The
       // caller (view layer) restores the viewport to its pre-rebuild position.
+      this.pinnedReadingPosition = wasPinned
       this.store.update((s) => {
         s.following = false
       })
@@ -1027,6 +1041,7 @@ export class TranscriptController {
     }
     switch (evt.kind) {
       case 'turn.started': {
+        this.pinnedReadingPosition = false
         this.hideThinking()
         this.responseBlocks.clear()
         // New turn: if the previous turn's reasoning leaked its live state due
@@ -1242,6 +1257,7 @@ export class TranscriptController {
             text,
             createdAt: evt.time || '',
             sourceMessageId: message_id,
+            sourcePromptKind: 'steer',
           })
         this.showThinking()
         break
@@ -1493,10 +1509,8 @@ export class TranscriptController {
     const blocks = this.blocksNow()
     const idx = blocks.findIndex((b) => b.id === streamId)
     this.setBlocks(idx < 0 ? [...blocks, nb] : [...blocks.slice(0, idx), nb, ...blocks.slice(idx)])
-    if (!this.batchedBlocks) {
-      this.store.update((s) => {
-        s.following = true
-      })
+    if (!this.batchedBlocks && !this.pinnedReadingPosition) {
+      this.setFollowing(true)
       this.requestFollow(true)
     }
     return id

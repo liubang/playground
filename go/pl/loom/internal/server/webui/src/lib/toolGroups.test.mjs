@@ -35,6 +35,7 @@ const sourceImports = registerHooks({
 })
 const {
   projectRenderItems,
+  projectTurnIndex,
   combinedToolTime,
   readingAnchorTop,
   readProcessPreferences,
@@ -970,6 +971,114 @@ const canonicalSnapshot = (parts = [{ kind: 'text', text: 'Canonical final' }]) 
   messages: [{ id: 'M', role: 'assistant', status: 'final', metadata: { run_id: 'r' }, parts }],
   turn_closures: [closure('r', 'succeeded', ['M'])],
 })
+
+controllerTest(
+  'turn index uses real openers and keeps only a completed answer preview',
+  (controller) => {
+    const text = (id, role, text, kind, run_id = 'r') => ({
+      id,
+      role,
+      status: 'final',
+      metadata: { run_id, kind },
+      parts: [{ kind: 'text', text }],
+    })
+    const ideograph = '\u{2000B}'
+    controller.applySnapshot({
+      state: 'running',
+      run_id: 'live',
+      messages: [
+        text('u1', 'user', `  First\n  ${ideograph.repeat(130)}`),
+        text('steer', 'user', 'Steering prompt', 'steer'),
+        text('budget', 'user', 'Synthetic wrap-up', 'budget_wrapup'),
+        text('goal', 'user', 'Synthetic continuation', 'goal_continue'),
+        text('plan', 'user', 'Synthetic reconciliation', 'plan_reconcile'),
+        text('answer', 'assistant', `Final\n ${'a'.repeat(270)}`),
+        text('progress', 'assistant', 'Progress is not the answer'),
+        {
+          id: 'u2',
+          role: 'user',
+          parts: [{ kind: 'image', image: { media_type: 'image/png', data: 'image' } }],
+        },
+        text('draft', 'assistant', 'Still working', undefined, 'live'),
+      ],
+      turn_closures: [closure('r', 'succeeded', ['answer'])],
+    })
+    const { blocks, closures } = controller.store.get()
+    const opener = (id) => blocks.find((b) => b.sourceMessageId === id).id
+    assert.deepEqual(projectTurnIndex(freezeDeep(blocks), closures, true), [
+      {
+        id: opener('u1'),
+        prompt: `First ${ideograph.repeat(112)}…`,
+        reply: `Final ${'a'.repeat(253)}…`,
+      },
+      { id: opener('u2'), prompt: 'Image message' },
+    ])
+  },
+)
+
+controllerTest('live steers do not add a turn, but the next started prompt does', (controller) => {
+  const index = () => {
+    const { blocks, closures, unknownActivity, activeRunIds } = controller.store.get()
+    return projectTurnIndex(blocks, closures, unknownActivity || activeRunIds.length > 0)
+  }
+  controller.handleEvent({ kind: 'turn.started', payload: { prompt: 'First prompt' } })
+  controller.handleEvent({
+    kind: 'steer.injected',
+    run_id: 'r',
+    payload: { message_id: 'steer', text: 'Additional guidance' },
+  })
+  assert.deepEqual(
+    index().map((turn) => turn.prompt),
+    ['First prompt'],
+  )
+  controller.handleEvent(completedEvent())
+  controller.handleEvent({
+    kind: 'turn.finished',
+    run_id: 'r',
+    payload: { closure: closure('r', 'succeeded', ['M']) },
+  })
+  controller.handleEvent({
+    kind: 'turn.started',
+    run_id: 'r',
+    payload: { prompt: 'Second prompt' },
+  })
+  assert.deepEqual(
+    index().map(({ prompt, reply }) => [prompt, reply]),
+    [
+      ['First prompt', 'Canonical final'],
+      ['Second prompt', undefined],
+    ],
+  )
+})
+
+controllerTest(
+  'a jump into history holds reading through new response blocks until following resumes',
+  (controller) => {
+    controller.applySnapshot(canonicalSnapshot())
+    controller.pinReadingPosition()
+    controller.applySnapshot(canonicalSnapshot(), { preserveScroll: true })
+    controller.handleEvent({
+      kind: 'model.text_delta',
+      run_id: 'live',
+      payload: { delta: 'Draft' },
+    })
+    assert.equal(controller.store.get().following, false)
+    controller.handleEvent({
+      kind: 'model.reasoning_delta',
+      run_id: 'live',
+      payload: { delta: 'Interleaved reasoning' },
+    })
+    assert.equal(controller.store.get().following, false)
+    controller.handleEvent({
+      kind: 'model.response_completed',
+      run_id: 'live',
+      payload: { message_id: 'live-final', text: 'New answer' },
+    })
+    assert.equal(controller.store.get().following, false)
+    controller.followNow()
+    assert.equal(controller.store.get().following, true)
+  },
+)
 
 controllerTest(
   'canonical snapshot followed by completed replay preserves rows, final and closures',

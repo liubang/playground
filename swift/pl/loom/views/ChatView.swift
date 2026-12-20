@@ -655,6 +655,9 @@ private struct TranscriptView: View {
     /// background sizing semantics that differ across macOS
     /// releases. Global frames have no such ambiguity.
     @State private var awayFromBottom = false
+    /// A short turn near the end may not be able to scroll all the way to the top.
+    @State private var selectedTurnID: String?
+    @State private var isJumpingToTurn = false
     /// An inline approval may move a following reader away from the bottom.
     /// Keep following the pending approvals (then the tail) until they scroll.
     @State private var approvalScroll: TranscriptScrollRequest?
@@ -686,7 +689,7 @@ private struct TranscriptView: View {
             approvalScroll = nil
         }
         if isReading {
-            store.setTranscriptFollowingBottom(!awayFromBottom || approvalScroll != nil)
+            store.setTranscriptFollowingBottom(approvalScroll != nil || (!awayFromBottom && !isJumpingToTurn))
         }
     }
 
@@ -721,6 +724,7 @@ private struct TranscriptView: View {
     }
 
     var body: some View {
+        let turns = store.transcript.turnIndex
         let preservesReadingPosition = isReading && awayFromBottom && approvalScroll == nil && locateTask == nil
         ScrollViewReader { proxy in
             ScrollView {
@@ -819,7 +823,7 @@ private struct TranscriptView: View {
                                 tailWindow: tailWindow,
                                 hasInlineApproval: !store.transcript.pendingApprovalRows.isEmpty,
                             ),
-                            onScroll: { stopFollowingApproval() },
+                            onScroll: cancelFollowingForManualScroll,
                             onSelection: { store.setTranscriptSelectingText($0) },
                         )
                     }
@@ -827,11 +831,12 @@ private struct TranscriptView: View {
             }
             // Follow the tail while streaming, but start short conversations
             // at the top. Explicit approval jumps still use their own marker.
-            .defaultScrollAnchor(awayFromBottom ? nil : .bottom)
+            .defaultScrollAnchor(awayFromBottom || isJumpingToTurn ? nil : .bottom)
             .modifier(TranscriptUnderflowAlignment())
             .onChange(of: isReading) { _, reading in
                 if !reading {
                     approvalScroll = nil
+                    clearTurnSelection()
                     store.setTranscriptSelectingText(false)
                 } else {
                     updateAwayFromBottom()
@@ -878,11 +883,11 @@ private struct TranscriptView: View {
                     // edge) poll slowly: resume latency doesn't
                     // matter, and a long read shouldn't keep a 24ms
                     // timer hot for the view's whole lifetime.
-                    let gated = awayFromBottom && !nearRenderedTop
+                    let gated = isJumpingToTurn || (awayFromBottom && !nearRenderedTop)
                     try? await Task.sleep(for: .milliseconds(gated ? 200 : 24))
                     // Scrolling and snapshot updates can occur during the sleep.
                     guard !Task.isCancelled else { return }
-                    if tailWindow < store.projectedRows.count, !awayFromBottom || nearRenderedTop {
+                    if !isJumpingToTurn, tailWindow < store.projectedRows.count, !awayFromBottom || nearRenderedTop {
                         tailWindow += Self.backfillBatch
                     }
                 }
@@ -893,6 +898,20 @@ private struct TranscriptView: View {
             .overlay(alignment: .top) { scrollFade(fromTop: true) }
             .overlay(alignment: .bottom) { scrollFade(fromTop: false) }
             .overlay { transcriptPlaceholder }
+            .overlayPreferenceValue(TranscriptTurnBounds.self) { anchors in
+                if isReading, turns.count > 1 {
+                    GeometryReader { viewport in
+                        let activeID = if awayFromBottom, !isJumpingToTurn {
+                            readingTurnID(in: turns, anchors: anchors, viewport: viewport)
+                        } else {
+                            selectedTurnID ?? turns.last?.id
+                        }
+                        TranscriptTurnRail(turns: turns, activeID: activeID, gutter: gutter) { id in
+                            jumpToTurn(id, proxy: proxy)
+                        }
+                    }
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if awayFromBottom {
                     Button {
@@ -930,7 +949,15 @@ private struct TranscriptView: View {
                 locateRequest = nil
                 locate(request, proxy: proxy)
             }
+            .onChange(of: turns.last?.id) { _, _ in
+                if let selectedTurnID,
+                   (!awayFromBottom && !isJumpingToTurn) || !turns.contains(where: { $0.id == selectedTurnID })
+                {
+                    clearTurnSelection()
+                }
+            }
             .onChange(of: store.sessionId) { _, _ in
+                clearTurnSelection()
                 stopFollowingApproval()
                 locateTask?.cancel()
                 locateTask = nil
@@ -943,6 +970,7 @@ private struct TranscriptView: View {
             .onDisappear {
                 observesProcessInput = false
                 approvalScroll = nil
+                clearTurnSelection()
                 store.setTranscriptSelectingText(false)
                 locateTask?.cancel()
                 locateTask = nil
@@ -1005,8 +1033,16 @@ private struct TranscriptView: View {
         .equatable()
         .id("chat-row-\(id)")
         .background(alignment: .top) {
-            if model.message.role == .user {
-                Color.clear.frame(height: 0).id("chat-turn-\(id)")
+            if model.message.opensTurn {
+                Color.clear
+                    .frame(height: 0)
+                    .id("chat-turn-\(id)")
+                    .alignmentGuide(.top) { _ in transcriptEdgeFadeHeight }
+            }
+        }
+        .transformAnchorPreference(key: TranscriptTurnBounds.self, value: .top) { anchors, point in
+            if isReading, model.message.opensTurn {
+                anchors[id] = point
             }
         }
     }
@@ -1081,6 +1117,7 @@ private struct TranscriptView: View {
     }
 
     private func revealLatest(proxy: ScrollViewProxy) {
+        clearTurnSelection()
         if let approval = pendingApprovalAnchor {
             locateTask?.cancel()
             locateTask = nil
@@ -1112,6 +1149,21 @@ private struct TranscriptView: View {
         guard approvalScroll != nil else { return }
         approvalScroll = nil
         updateAwayFromBottom()
+    }
+
+    private func clearTurnSelection() {
+        selectedTurnID = nil
+        if isJumpingToTurn {
+            locateTask?.cancel()
+            locateTask = nil
+            isJumpingToTurn = false
+            updateAwayFromBottom()
+        }
+    }
+
+    private func cancelFollowingForManualScroll() {
+        clearTurnSelection()
+        stopFollowingApproval()
     }
 
     /// The jump-to-bottom button: a plain arrow at rest, but a tinted
@@ -1147,16 +1199,32 @@ private struct TranscriptView: View {
         }
     }
 
-    private var turnAnchors: [Int: String] {
-        var result: [Int: String] = [:]
-        var turn = 0
-        for row in store.transcript.rows {
-            if case let .message(model) = row, model.message.opensTurn {
-                turn += 1
-                result[turn] = row.id
+    /// The most recent opener above the reading edge still owns the visible
+    /// text even when its reply fills the viewport. If the rendered suffix
+    /// begins mid-turn, use the opener just before its first mounted anchor.
+    private func readingTurnID(
+        in turns: [TranscriptModel.TurnIndexEntry], anchors: [String: Anchor<CGPoint>], viewport: GeometryProxy,
+    ) -> String? {
+        var fallback = turns.last?.id
+        for index in turns.indices.reversed() {
+            guard let point = anchors[turns[index].id] else { continue }
+            if viewport[point].y <= transcriptEdgeFadeHeight + 20 {
+                return turns[index].id
             }
+            fallback = turns[max(0, index - 1)].id
         }
-        return result
+        return fallback
+    }
+
+    private func jumpToTurn(_ id: String, proxy: ScrollViewProxy) {
+        guard let index = store.projectedRows.firstIndex(where: { $0.id == id }) else { return }
+        stopFollowingApproval()
+        selectedTurnID = id
+        store.setTranscriptFollowingBottom(false)
+        if backfilling {
+            tailWindow = max(tailWindow, store.projectedRows.count - index)
+        }
+        scrollTo("chat-turn-\(id)", first: "chat-row-\(id)", anchor: .top, proxy: proxy, turnJump: true)
     }
 
     /// Trace "Locate in conversation": scroll the tool call's row into
@@ -1176,6 +1244,7 @@ private struct TranscriptView: View {
     ///    no longer at the bottom. (The WebUI's jump.ts polls for up
     ///    to 4s for the same class of race.)
     private func locate(_ request: LocateRequest, proxy: ScrollViewProxy) {
+        clearTurnSelection()
         stopFollowingApproval()
         let callId: String?
         let runId: String?
@@ -1212,8 +1281,8 @@ private struct TranscriptView: View {
                 store.setLiveProcessVisible(true)
             }
             scrollToRow(id, proxy: proxy)
-        } else if let fallbackTurn, let messageId = turnAnchors[fallbackTurn] {
-            scrollToRow(messageId, targetId: "chat-turn-\(messageId)", anchor: .top, proxy: proxy)
+        } else if let fallbackTurn, fallbackTurn > 0, fallbackTurn <= store.transcript.turnIndex.count {
+            jumpToTurn(store.transcript.turnIndex[fallbackTurn - 1].id, proxy: proxy)
         } else if case .live = request {
             scrollTo(Self.bottomId, anchor: .bottom, proxy: proxy)
         }
@@ -1243,8 +1312,13 @@ private struct TranscriptView: View {
 
     private func scrollTo(
         _ targetId: String, first: String? = nil, anchor: UnitPoint = .center, proxy: ScrollViewProxy,
+        turnJump: Bool = false,
     ) {
+        if !turnJump {
+            clearTurnSelection()
+        }
         locateTask?.cancel()
+        isJumpingToTurn = turnJump
         locateTask = Task { @MainActor in
             await Task.yield()
             guard !Task.isCancelled else { return }
@@ -1257,6 +1331,10 @@ private struct TranscriptView: View {
                 proxy.scrollTo(targetId, anchor: anchor)
             }
             locateTask = nil
+            if turnJump {
+                isJumpingToTurn = false
+                updateAwayFromBottom()
+            }
         }
     }
 
@@ -1268,6 +1346,184 @@ private struct TranscriptView: View {
         )
         .frame(height: transcriptEdgeFadeHeight)
         .allowsHitTesting(false)
+    }
+}
+
+private struct TranscriptTurnBounds: PreferenceKey {
+    static let defaultValue: [String: Anchor<CGPoint>] = [:]
+
+    static func reduce(value: inout [String: Anchor<CGPoint>], nextValue: () -> [String: Anchor<CGPoint>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, newer in newer })
+    }
+}
+
+private struct TurnIndexHoverAnchor: PreferenceKey {
+    struct Mark {
+        let entry: TranscriptModel.TurnIndexEntry
+        let center: Anchor<CGPoint>
+    }
+
+    static let defaultValue: Mark? = nil
+
+    static func reduce(value: inout Mark?, nextValue: () -> Mark?) {
+        if let next = nextValue() {
+            value = next
+        }
+    }
+}
+
+/// A separate scrollable rail for long sessions, overlaid in the existing gutter
+/// so the transcript and composer keep the same width and alignment.
+private struct TranscriptTurnRail: View {
+    let turns: [TranscriptModel.TurnIndexEntry]
+    let activeID: String?
+    let gutter: CGFloat
+    let select: (String) -> Void
+    @State private var hoveredID: String?
+    @FocusState private var focusedID: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let markHeight: CGFloat = 13
+    private static let restingLength: CGFloat = 8
+
+    private var railWidth: CGFloat {
+        min(gutter, 26)
+    }
+
+    private var hoverAnimation: Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.16)
+    }
+
+    var body: some View {
+        GeometryReader { viewport in
+            let height = min(320, max(0, viewport.size.height - 2 * transcriptEdgeFadeHeight))
+            if height >= Self.markHeight {
+                let totalHeight = Self.markHeight * CGFloat(turns.count)
+                rail(scrolls: totalHeight > height)
+                    .frame(width: railWidth, height: min(totalHeight, height))
+                    .onHover { inside in
+                        if !inside {
+                            hoveredID = nil
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("会话轮次索引")
+                    // Give the flyout the transcript viewport, not the narrow rail.
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .overlayPreferenceValue(TurnIndexHoverAnchor.self) { mark in
+                        GeometryReader { geometry in
+                            if let mark {
+                                let centerY = geometry[mark.center].y
+                                if abs(centerY - geometry.size.height / 2) <= height / 2 {
+                                    preview(mark.entry, centerY: centerY, viewport: geometry.size)
+                                        .transition(.opacity)
+                                }
+                            }
+                        }
+                        .animation(hoverAnimation, value: mark?.entry.id)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder private func rail(scrolls: Bool) -> some View {
+        if scrolls {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) { marks }
+                }
+                .scrollIndicators(.hidden)
+                .onChange(of: activeID, initial: true) { _, id in
+                    if hoveredID == nil, focusedID == nil, let id {
+                        proxy.scrollTo(id)
+                    }
+                }
+            }
+        } else {
+            VStack(spacing: 0) { marks }
+        }
+    }
+
+    private var marks: some View {
+        let hoveredTurn = hoveredID.flatMap { id in turns.first { $0.id == id }?.number }
+        let extraLength = max(0, railWidth - 6 - Self.restingLength)
+        return ForEach(turns) { entry in
+            let active = entry.id == activeID
+            let hovered = entry.id == hoveredID
+            let focused = entry.id == focusedID
+            let tint = if hovered || focused {
+                Theme.heading
+            } else {
+                active ? Theme.primaryText : Theme.muted.opacity(0.65)
+            }
+            // Taper the extension across the two nearest marks on either side.
+            // Only the stroke animates; the hit areas stay fixed as the mouse moves.
+            let proximity = hoveredTurn.map { max(0, 1 - CGFloat(abs(entry.number - $0)) / 3) } ?? 0
+            Button {
+                select(entry.id)
+            } label: {
+                Capsule()
+                    .fill(tint)
+                    .frame(width: Self.restingLength + proximity * extraLength, height: 1.5)
+                    .animation(hoverAnimation, value: proximity)
+                    .padding(.leading, 4)
+                    .frame(width: railWidth, height: Self.markHeight, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focused($focusedID, equals: entry.id)
+            .onHover { inside in
+                if inside {
+                    hoveredID = entry.id
+                } else if hoveredID == entry.id {
+                    hoveredID = nil
+                }
+            }
+            .transformAnchorPreference(key: TurnIndexHoverAnchor.self, value: .center) { mark, center in
+                if hovered {
+                    mark = TurnIndexHoverAnchor.Mark(entry: entry, center: center)
+                }
+            }
+            .accessibilityIdentifier("transcript-turn-\(entry.id)")
+            .accessibilityLabel("第 \(entry.number) 轮：\(entry.prompt)")
+            .accessibilityValue(entry.reply ?? "")
+            .accessibilityAddTraits(active ? .isSelected : [])
+            .accessibilityHint("跳到本轮开头")
+        }
+    }
+
+    private func preview(_ entry: TranscriptModel.TurnIndexEntry, centerY: CGFloat, viewport: CGSize) -> some View {
+        Color.clear.overlay(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("第 \(entry.number) 轮")
+                    .font(.system(size: Theme.textXs, weight: .semibold))
+                    .foregroundStyle(Theme.primaryText)
+                    .monospacedDigit()
+                Text(entry.prompt)
+                    .font(.system(size: Theme.textMd, weight: .semibold))
+                    .foregroundStyle(Theme.heading)
+                    .lineLimit(2)
+                if let reply = entry.reply {
+                    Text(reply)
+                        .font(.system(size: Theme.textSm))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(3)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(width: max(0, min(288, viewport.width - railWidth - 16)), alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+            .overlay(RoundedRectangle(cornerRadius: Theme.radiusLg).strokeBorder(Theme.fg.opacity(0.15)))
+            .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
+            .padding(.leading, railWidth + 6)
+            .alignmentGuide(.top) { dimensions in
+                -max(6, min(centerY - dimensions.height / 2, viewport.height - dimensions.height - 6))
+            }
+        }
     }
 }
 

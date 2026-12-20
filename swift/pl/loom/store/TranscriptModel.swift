@@ -254,9 +254,18 @@ struct TranscriptModel: Equatable {
         case artifact(ContentPart.Artifact)
     }
 
+    struct TurnIndexEntry: Identifiable, Equatable {
+        let id: String // The opening user message's row ID.
+        let number: Int
+        let prompt: String
+        let reply: String?
+    }
+
     static let empty = TranscriptModel(rows: [])
 
     let rows: [Row]
+    /// Independent of process folding and the view's history window.
+    private(set) var turnIndex: [TurnIndexEntry] = []
     /// For each foldable run, the message IDs whose answer content stays visible.
     var processes: [String: Set<String>] = [:]
     var processSummaries: [String: ProcessSummary] = [:]
@@ -525,6 +534,25 @@ struct TranscriptModel: Equatable {
         // and at the transcript tail only when no turn is in flight.
         var actionIds: Set<String> = []
         var candidate: String?
+        var turnIndex: [TurnIndexEntry] = []
+        var prompt: Message?
+        var reply: String?
+
+        func indexTurn(includeReply: Bool) {
+            guard let prompt else { return }
+            let hasImage = prompt.parts.contains { part in
+                if case .image = part {
+                    return true
+                }
+                return false
+            }
+            turnIndex.append(TurnIndexEntry(
+                id: prompt.id, number: turnIndex.count + 1,
+                prompt: turnExcerpt(prompt.copyText, limit: 120) ?? (hasImage ? "图片消息" : "无文本消息"),
+                reply: includeReply ? reply.flatMap { turnExcerpt($0, limit: 260) } : nil,
+            ))
+        }
+
         for message in messages {
             switch message.role {
             case .user:
@@ -532,10 +560,19 @@ struct TranscriptModel: Equatable {
                 if let candidate {
                     actionIds.insert(candidate)
                 }
+                indexTurn(includeReply: true)
+                prompt = message
                 candidate = nil
+                reply = nil
             case .assistant:
-                if !message.copyText.isEmpty {
+                let text = message.copyText
+                if !text.isEmpty {
                     candidate = message.id
+                    // Use visible answer text, not a hidden progress message from a folded run.
+                    let finals = message.metadata?["run_id"].flatMap { processes[$0] }
+                    if prompt != nil, finals?.contains(message.id) ?? true, !text.allSatisfy(\.isWhitespace) {
+                        reply = text
+                    }
                 }
             default:
                 break
@@ -544,6 +581,7 @@ struct TranscriptModel: Equatable {
         if !midTurn, let candidate {
             actionIds.insert(candidate)
         }
+        indexTurn(includeReply: !midTurn)
 
         // Per-turn file-change projection (WebUI transcript.ts): keyed
         // by run_id — the same run_id stamped into assistant message
@@ -671,10 +709,17 @@ struct TranscriptModel: Equatable {
             processSummaries[run] = ProcessSummary(tools: processTools[run] ?? [], durationMs: processDurations[run])
         }
         return TranscriptModel(
-            rows: rows, processes: processes, processSummaries: processSummaries,
+            rows: rows, turnIndex: turnIndex, processes: processes, processSummaries: processSummaries,
             pendingApprovalRows: pendingApprovalRows, pendingApprovalRuns: pendingApprovalRuns,
             approvalToolOwners: approvalToolOwners, runsWithAnswerImages: Set(answerImagesByRun.keys),
         )
+    }
+
+    private static func turnExcerpt(_ text: String, limit: Int) -> String? {
+        let slice = text.drop(while: \.isWhitespace).prefix(limit + 1)
+        guard !slice.isEmpty else { return nil }
+        let excerpt = slice.prefix(limit).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return slice.count > limit ? excerpt + "…" : excerpt
     }
 
     private struct AnswerImageProjection {

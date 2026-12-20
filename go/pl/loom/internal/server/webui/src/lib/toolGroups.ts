@@ -40,6 +40,74 @@ export type RenderItem =
     }
   | { kind: 'delivery-tool'; id: string; runId: string; tool: ToolModel; review: boolean }
 
+export interface TurnIndexEntry {
+  id: string
+  prompt: string
+  reply?: string
+}
+
+function turnExcerpt(text: string, limit: number): string {
+  const source = text.trimStart()
+  let end = 0
+  for (const char of source) {
+    if (limit-- === 0) break
+    end += char.length
+  }
+  const excerpt = source.slice(0, end).replace(/\s+/g, ' ').trimEnd()
+  return end < source.length ? `${excerpt}…` : excerpt
+}
+
+// Index the underlying transcript, not the folded or virtualized viewport.
+export function projectTurnIndex(
+  blocks: readonly BlockModel[],
+  closures: readonly TurnClosure[],
+  active: boolean,
+): TurnIndexEntry[] {
+  const finalsByRun = new Map<string, Set<string> | null>()
+  for (const closure of closures) {
+    const ids = closure.final_answer_message_ids
+    finalsByRun.set(
+      closure.run_id,
+      !finalsByRun.has(closure.run_id) && closure.outcome === 'succeeded' && ids?.length
+        ? new Set(ids)
+        : null,
+    )
+  }
+  const turns: TurnIndexEntry[] = []
+  const seen = new Set<string>()
+  let reply = ''
+  const finishTurn = () => {
+    const turn = turns.at(-1)
+    if (turn && reply) turn.reply = turnExcerpt(reply, 260)
+    reply = ''
+  }
+  for (const block of blocks) {
+    if (block.kind === 'user') {
+      const messageId = block.sourceMessageId
+      if (
+        ['steer', 'plan_reconcile', 'goal_continue', 'budget_wrapup'].includes(
+          block.sourcePromptKind ?? '',
+        ) ||
+        (messageId && seen.has(messageId))
+      )
+        continue
+      if (messageId) seen.add(messageId)
+      finishTurn()
+      turns.push({
+        id: block.id,
+        prompt:
+          turnExcerpt(block.text, 120) || (block.images?.length ? 'Image message' : 'No text'),
+      })
+    } else if (turns.length && (block.kind === 'assistant' || block.kind === 'stream')) {
+      const finals = block.runId ? finalsByRun.get(block.runId) : undefined
+      if ((!finals || finals.has(block.sourceMessageId ?? '')) && block.text.trim())
+        reply = block.text
+    }
+  }
+  if (!active) finishTurn()
+  return turns
+}
+
 export function shouldHoldProcessOpen(
   following: boolean,
   selected: boolean,
