@@ -127,7 +127,8 @@ final class TranscriptModelTests: XCTestCase {
         }
         let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
         XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["process-r", "final"])
-        XCTAssertTrue(TranscriptModel.build(messages: messages, midTurn: true, turnClosures: [successClosure]).processes.isEmpty)
+        let live = TranscriptModel.build(messages: messages, midTurn: true, turnClosures: [successClosure], activeRunId: "r")
+        XCTAssertTrue(live.processes.isEmpty)
         XCTAssertTrue(TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure, successClosure]).processes.isEmpty)
     }
 
@@ -969,7 +970,7 @@ final class TranscriptModelTests: XCTestCase {
                                             richResult("c", [.artifact(artifact)])]),
                         runMessage("final", [.text("answer")])]
         for model in [
-            TranscriptModel.build(messages: messages, midTurn: true, turnClosures: [successClosure]),
+            TranscriptModel.build(messages: messages, midTurn: true, turnClosures: [successClosure], activeRunId: "r"),
             TranscriptModel.build(messages: messages, midTurn: false),
             TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure, successClosure]),
         ] {

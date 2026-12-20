@@ -479,14 +479,13 @@ struct TranscriptModel: Equatable {
         var processes: [String: Set<String>] = [:]
         let byId = Dictionary(grouping: messages, by: \.id)
         let continuationRuns = Set(messages.filter(\.isInternalContinuation).compactMap { $0.metadata?["run_id"] })
-        let conservativeActiveRun = activeRunId ?? messages.last(where: {
-            $0.role == .assistant && $0.metadata?["run_id"] != nil
-        })?.metadata?["run_id"]
         var processDurations: [String: Int64] = [:]
         for closure in turnClosures {
+            // A new turn may not have a run ID or any saved messages yet.
+            // Only the identified active run can invalidate terminal evidence.
             guard let run = closure.runId, !run.isEmpty,
                   closure.outcome == "succeeded",
-                  !(midTurn && (conservativeActiveRun == nil || conservativeActiveRun == run)),
+                  !(midTurn && activeRunId == run),
                   let ids = closure.finalAnswerMessageIds, !ids.isEmpty,
                   Set(ids).count == ids.count,
                   ids.allSatisfy({ id in
@@ -623,8 +622,17 @@ struct TranscriptModel: Equatable {
         }
 
         // Persisted final segments in the active turn remain individually visible,
-        // just like DraftView. Without a user boundary treat all history as active.
+        // just like DraftView. A busy snapshot may not include the new prompt yet;
+        // the fallback boundary must not classify confirmed history as live.
         let activeTurnStart = midTurn ? (messages.lastIndex(where: \.opensTurn) ?? 0) : messages.count
+        func belongsToLiveTurn(at index: Int, runId: String?) -> Bool {
+            guard midTurn else { return false }
+            if let activeRunId, let runId {
+                return activeRunId == runId
+            }
+            return index >= activeTurnStart && runId.flatMap { processes[$0] } == nil
+        }
+
         for (index, message) in messages.enumerated() {
             switch message.role {
             case .user:
@@ -640,8 +648,7 @@ struct TranscriptModel: Equatable {
                 if message.isInternalContinuation, let run, processes[run] != nil {
                     renderableProcessRuns.insert(run)
                 }
-                let liveContinuation = message.isInternalContinuation && midTurn
-                    && (activeRunId == nil || run == nil ? index >= activeTurnStart : run == activeRunId)
+                let liveContinuation = message.isInternalContinuation && belongsToLiveTurn(at: index, runId: run)
                 rows.append(.message(MessageRowModel(
                     message: message, items: [], showActions: false, isLiveProcess: liveContinuation,
                 )))
@@ -655,8 +662,7 @@ struct TranscriptModel: Equatable {
                     }
                 }
                 let run = message.metadata?["run_id"]
-                let live = midTurn && (run == nil || activeRunId == nil
-                    ? index >= activeTurnStart : run == activeRunId)
+                let live = belongsToLiveTurn(at: index, runId: run)
                 let images = run.flatMap { answerImagesByRun[$0] }
                 let items = assistantItems(
                     of: message,

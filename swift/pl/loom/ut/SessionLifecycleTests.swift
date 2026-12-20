@@ -1018,11 +1018,13 @@ final class SessionLifecycleTests: XCTestCase {
         LifecycleURLProtocol.respond(body: processSnapshot(state: "running", sequence: 2, closure: true))
         await store.refresh()
         XCTAssertNil(store.activeRunId)
+        XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "final"])
         let cold = SessionStore(sessionId: "cold", api: api)
         defer { cold.stop() }
         await cold.refresh()
         XCTAssertNil(cold.activeRunId)
         XCTAssertFalse(cold.processState.observedRuns.contains("r"))
+        XCTAssertEqual(cold.projectedRows.map(\.id), ["process-r", "final"])
 
         // Missing run_id can still recover an unclosed assistant run.
         LifecycleURLProtocol.respond(body: processSnapshot(state: "running", sequence: 3, closure: false))
@@ -1053,6 +1055,29 @@ final class SessionLifecycleTests: XCTestCase {
         defer { reopened.stop() }
         await reopened.refresh()
         XCTAssertEqual(reopened.projectedRows.map(\.id), ["process-r", "final"])
+    }
+
+    func testStartingNextTurnKeepsPreviousProcessCollapsedBeforeRunIsKnown() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: processSnapshot(state: "idle", sequence: 1, closure: true))
+        store.start()
+        try await waitFor { frames.attachments.count == 1 }
+        XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "final"])
+
+        // turn.started names the previous run; the new run is not known yet.
+        frames.yield(event(2, "turn.started", #"{"prompt":"next","turn_index":2}"#, runId: "r"))
+        try await waitFor { store.isBusy }
+        XCTAssertNil(store.activeRunId)
+        let expected = ["process-r", "final", "local-2"]
+        XCTAssertEqual(store.projectedRows.map(\.id), expected)
+
+        frames.yield(event(3, "model.request_started", #"{"request_id":"new"}"#, runId: "r2"))
+        try await waitFor { store.activeRunId == "r2" }
+        XCTAssertEqual(store.projectedRows.map(\.id), expected)
     }
 
     func testSwitchWhileBusyDoesNotPinCompletedProcessOpen() async throws {
@@ -2645,6 +2670,101 @@ final class SessionLifecycleTests: XCTestCase {
             ))
             window.sendEvent(event)
         }
+    }
+
+    private func chatReadingHistory(_ store: SessionStore, in window: NSWindow, frames: LifecycleFrames) async throws -> NSScrollView {
+        try await waitFor {
+            guard frames.attachments == [1], let scroll = self.transcriptScrollView(in: window),
+                  let document = scroll.documentView else { return false }
+            return document.bounds.height > scroll.documentVisibleRect.height + 420
+        }
+        let scroll = try XCTUnwrap(transcriptScrollView(in: window))
+        scrollTranscript(scroll, toBottomGap: 400)
+        try await waitFor { !store.processState.followingBottom && abs(self.transcriptBottomGap(scroll) - 400) < 2 }
+        return scroll
+    }
+
+    func testChatSendingFollowUpResumesFollowingBeforeTheTurnStarts() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"idle","session_id":"s","model_name":"test","turn_count":1,"event_seq":1,
+        "messages":[\#(approvalScrollHistory(rowCount: 28))]}
+        """#.utf8))
+        let promptPath = "/v1/sessions/s/prompts"
+        LifecycleURLProtocol.holdPost(to: promptPath)
+        let window = hostChat(store)
+        defer { window.close() }
+        store.start()
+        let scroll = try await chatReadingHistory(store, in: window, frames: frames)
+
+        store.composerDraft = "Follow-up"
+        let submission = try XCTUnwrap(store.sendComposerDraft())
+        try await waitFor {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return LifecycleURLProtocol.commands.contains("POST \(promptPath)")
+                && store.processState.followingBottom && self.transcriptBottomGap(scroll) < 8
+        }
+        XCTAssertTrue(store.sendingPrompt, "following should not wait for the POST or the SSE event")
+
+        LifecycleURLProtocol.replyToPost(to: promptPath, status: 202, json: #"{"turn":2}"#)
+        await submission.value
+        frames.yield(event(2, "turn.started", #"{"prompt":"Follow-up","turn_index":2}"#))
+        try await waitFor {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return store.projectedRows.last?.id == "local-2" && store.processState.followingBottom
+                && self.transcriptBottomGap(scroll) < 8
+        }
+        let document = try XCTUnwrap(scroll.documentView)
+        let previousHeight = document.bounds.height
+        frames.yield(event(3, "model.request_started", #"{"request_id":"req"}"#, runId: "next"))
+        let reply = String(repeating: #"\n\nA new paragraph of the answer."#, count: 24)
+        frames.yield(event(4, "model.text_delta", #"{"request_id":"req","delta":"\#(reply)"}"#, runId: "next"))
+        try await waitFor {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return document.bounds.height > previousHeight + 300
+                && store.processState.followingBottom && self.transcriptBottomGap(scroll) < 8
+        }
+    }
+
+    func testChatQueuingFollowUpResumesFollowingButDeliveryRespectsLaterManualScroll() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: chatSnapshotForApprovalScroll(rowCount: 28))
+        LifecycleURLProtocol.respond(to: "/v1/sessions/s/prompts", status: 202, json: #"{"steered":true,"queue_len":1}"#)
+        let window = hostChat(store)
+        defer { window.close() }
+        store.start()
+        let scroll = try await chatReadingHistory(store, in: window, frames: frames)
+
+        store.composerDraft = "Queued follow-up"
+        let submission = try XCTUnwrap(store.sendComposerDraft())
+        await submission.value
+        frames.yield(event(2, "steer.queued", #"{"text":"Queued follow-up","queue_len":1}"#, runId: "r"))
+        try await waitFor {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return store.pendingPrompts.count == 1 && store.processState.followingBottom && self.transcriptBottomGap(scroll) < 8
+        }
+
+        scrollTranscript(scroll, toBottomGap: 400)
+        NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scroll)
+        try await waitFor { !store.processState.followingBottom && abs(self.transcriptBottomGap(scroll) - 400) < 2 }
+        let document = try XCTUnwrap(scroll.documentView)
+        let previousHeight = document.bounds.height
+        frames.yield(event(3, "steer.injected", #"{"text":"Queued follow-up","message_id":"follow-up"}"#, runId: "r"))
+        try await waitFor {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return store.projectedRows.last?.id == "follow-up" && document.bounds.height > previousHeight
+        }
+        XCTAssertTrue(store.pendingPrompts.isEmpty)
+        XCTAssertGreaterThan(transcriptBottomGap(scroll), 200)
+        XCTAssertFalse(store.processState.followingBottom)
     }
 
     func testChatTurnIndexJumpsToAnUnrenderedPromptAndResumesFollowingAtTheTail() async throws {

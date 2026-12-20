@@ -605,22 +605,15 @@ private struct TranscriptView: View {
         )
     }
 
-    /// Tracks the bottom sentinel's visibility: scrolling up reveals
-    /// the jump-to-bottom button; returning hides it. Measured
-    /// GEOMETRICALLY via onGeometryChange in GLOBAL (window)
-    /// coordinates: the transcript is an eager VStack — see the
-    /// ScrollView comment — and eager children get no
-    /// viewport-tracked onAppear/onDisappear, while the
-    /// named-space/PreferenceKey variant depends on ScrollView
-    /// background sizing semantics that differ across macOS
-    /// releases. Global frames have no such ambiguity.
+    /// Tracks the bottom sentinel in window coordinates. SwiftUI's eager
+    /// transcript rows do not get viewport-based appearance callbacks.
     @State private var awayFromBottom = false
     /// A short turn near the end may not be able to scroll all the way to the top.
     @State private var selectedTurnID: String?
     @State private var isJumpingToTurn = false
-    /// An inline approval may move a following reader away from the bottom.
-    /// Keep following the pending approvals (then the tail) until they scroll.
-    @State private var approvalScroll: TranscriptScrollRequest?
+    /// Explicit scrolls can transiently move away from the bottom.
+    /// Keep following an inline approval (then the tail) until the user scrolls.
+    @State private var requestScroll: TranscriptScrollRequest?
     @State private var observesProcessInput = false
     @State private var toolRevealRequest: ToolRevealRequest?
     @State private var draftRevealRequest: ToolRevealRequest?
@@ -634,23 +627,23 @@ private struct TranscriptView: View {
     @State private var topSentinelMinY: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private static let bottomId = "transcript-bottom"
+    private func updateFollowingBottom() {
+        if isReading {
+            store.setTranscriptFollowingBottom(requestScroll != nil || (!awayFromBottom && !isJumpingToTurn))
+        }
+    }
 
-    /// At rest the sentinel's top sits just inside the viewport's
-    /// bottom edge; requiring it to pass 8pt BEYOND means only a
-    /// deliberate scroll-up reveals the button (fractional pinning
-    /// and rubber-banding never flash it).
     private func updateAwayFromBottom() {
         guard scrollFrame.height > 0, sentinelMinY != 0 else { return }
+        // The 8pt tolerance absorbs fractional pinning and rubber-banding.
         awayFromBottom = sentinelMinY > scrollFrame.maxY + 8
-        // A programmatic jump to an approval (and back) is still following
-        // the turn, even though it briefly moves away from the physical tail.
-        if !awayFromBottom, approvalScroll?.target == .bottom {
-            approvalScroll = nil
-        }
-        if isReading {
-            store.setTranscriptFollowingBottom(approvalScroll != nil || (!awayFromBottom && !isJumpingToTurn))
-        }
+        updateFollowingBottom()
+    }
+
+    private func didRevealTail(_ revision: UUID) {
+        guard requestScroll?.revision == revision else { return }
+        requestScroll = nil
+        updateFollowingBottom()
     }
 
     /// The user is within ~240pt of the rendered content's top edge —
@@ -685,7 +678,9 @@ private struct TranscriptView: View {
 
     var body: some View {
         let turns = store.transcript.turnIndex
-        let preservesReadingPosition = isReading && awayFromBottom && approvalScroll == nil && locateTask == nil
+        let tailRequest = requestScroll.flatMap { $0.target == .bottom ? $0.revision : nil }
+        let canFollowTail = locateTask == nil && (requestScroll == nil || tailRequest != nil)
+        let preservesReadingPosition = isReading && awayFromBottom && requestScroll == nil && locateTask == nil
         ScrollViewReader { proxy in
             ScrollView {
                 // NOT LazyVStack: a lazy container estimates unmaterialized
@@ -756,24 +751,19 @@ private struct TranscriptView: View {
                         )
                     }
 
-                    // Include the bottom inset in the scroll target; otherwise
-                    // jumping here leaves the viewport short of the actual tail.
-                    // Its global frame also drives the jump button's visibility.
                     Color.clear
                         .frame(height: 1)
                         .padding(.bottom, 12)
-                        .id(Self.bottomId)
-                        .modifier(TranscriptScrollTarget(target: .bottom))
-                        .onGeometryChange(for: CGRect.self) { proxy in
-                            proxy.frame(in: .global)
-                        } action: { frame in
-                            sentinelMinY = frame.minY
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.frame(in: .global).minY
+                        } action: { minY in
+                            sentinelMinY = minY
                             updateAwayFromBottom()
                         }
                 }
                 .padding(.top, Theme.gridStep)
                 .conversationColumn(gutter: gutter)
-                .environment(\.transcriptScrollRequest, approvalScroll)
+                .environment(\.transcriptScrollRequest, requestScroll)
                 .backgroundPreferenceValue(TranscriptRowBounds.self) { anchors in
                     GeometryReader { geometry in
                         TranscriptInputObserver(
@@ -783,19 +773,22 @@ private struct TranscriptView: View {
                                 tailWindow: tailWindow,
                                 hasInlineApproval: !store.transcript.pendingApprovalRows.isEmpty,
                             ),
+                            tailRequest: tailRequest,
+                            allowsTailFollowing: canFollowTail,
+                            onTailRevealed: didRevealTail,
                             onScroll: cancelFollowingForManualScroll,
                             onSelection: { store.setTranscriptSelectingText($0) },
                         )
                     }
                 }
             }
-            // Follow the tail while streaming, but start short conversations
-            // at the top. Explicit approval jumps still use their own marker.
-            .defaultScrollAnchor(awayFromBottom || isJumpingToTurn ? nil : .bottom)
+            // SwiftUI follows changes in transcript height; the native
+            // observer also handles the viewport resizing around it.
+            .defaultScrollAnchor(!awayFromBottom && canFollowTail ? .bottom : nil)
             .modifier(TranscriptUnderflowAlignment())
             .onChange(of: isReading) { _, reading in
                 if !reading {
-                    approvalScroll = nil
+                    requestScroll = nil
                     clearTurnSelection()
                     store.setTranscriptSelectingText(false)
                 } else {
@@ -891,17 +884,21 @@ private struct TranscriptView: View {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: awayFromBottom)
             .onChange(of: pendingApprovalAnchor, initial: true) { _, approval in
                 guard isReading, canInteract else {
-                    stopFollowingApproval()
+                    stopFollowingRequest()
                     return
                 }
                 // The bottom anchor follows content size, not a card that
                 // appeared higher in the transcript or moved into a saved row.
-                if approvalScroll != nil || (approval != nil && !awayFromBottom) {
+                if requestScroll != nil || (approval != nil && !awayFromBottom) {
                     revealLatest(proxy: proxy)
                 }
             }
             .onChange(of: reviewRequest) { _, _ in
                 guard isReading, pendingCount > 0 else { return }
+                revealLatest(proxy: proxy)
+            }
+            .onChange(of: store.promptSubmissionRevision) { _, _ in
+                guard isReading, canInteract else { return }
                 revealLatest(proxy: proxy)
             }
             .onChange(of: locateRequest) { _, request in
@@ -918,7 +915,7 @@ private struct TranscriptView: View {
             }
             .onChange(of: store.sessionId) { _, _ in
                 clearTurnSelection()
-                stopFollowingApproval()
+                stopFollowingRequest()
                 locateTask?.cancel()
                 locateTask = nil
                 toolRevealRequest = nil
@@ -929,7 +926,7 @@ private struct TranscriptView: View {
             }
             .onDisappear {
                 observesProcessInput = false
-                approvalScroll = nil
+                requestScroll = nil
                 clearTurnSelection()
                 store.setTranscriptSelectingText(false)
                 locateTask?.cancel()
@@ -968,7 +965,7 @@ private struct TranscriptView: View {
                     if let callId {
                         locate(.tool(runId: run, callId: callId), proxy: proxy)
                     } else {
-                        stopFollowingApproval()
+                        stopFollowingRequest()
                         store.setProcessExpanded(runId: run, expanded: true)
                         scrollToRow(model.source.message.id, proxy: proxy)
                     }
@@ -1084,31 +1081,28 @@ private struct TranscriptView: View {
             if case let .message(rowId) = approval.placement {
                 materializeRow(rowId)
             }
-            approvalScroll = TranscriptScrollRequest(target: .approval(approval.id))
+            requestScroll = TranscriptScrollRequest(target: .approval(approval.id))
             store.setTranscriptFollowingBottom(true)
         } else if canInteract, let question = store.pendingQuestions.first {
-            stopFollowingApproval()
+            stopFollowingRequest()
             scrollTo("question-\(question.id)", anchor: .top, proxy: proxy)
-        } else if approvalScroll?.target != nil {
-            if !awayFromBottom {
-                approvalScroll = nil
-            } else if approvalScroll?.target != .bottom {
-                approvalScroll = TranscriptScrollRequest(target: .bottom)
-            }
         } else {
-            stopFollowingApproval()
-            locateTask?.cancel()
-            locateTask = nil
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                proxy.scrollTo(Self.bottomId, anchor: .bottom)
-            }
+            revealTail()
         }
     }
 
-    private func stopFollowingApproval() {
-        guard approvalScroll != nil else { return }
-        approvalScroll = nil
-        updateAwayFromBottom()
+    private func revealTail() {
+        locateTask?.cancel()
+        locateTask = nil
+        // Sending changes the composer and the viewport. Reveal the
+        // laid-out tail rather than scrolling to the previous bounds.
+        requestScroll = TranscriptScrollRequest(target: .bottom)
+    }
+
+    private func stopFollowingRequest() {
+        guard requestScroll != nil else { return }
+        requestScroll = nil
+        updateFollowingBottom()
     }
 
     private func clearTurnSelection() {
@@ -1117,13 +1111,13 @@ private struct TranscriptView: View {
             locateTask?.cancel()
             locateTask = nil
             isJumpingToTurn = false
-            updateAwayFromBottom()
+            updateFollowingBottom()
         }
     }
 
     private func cancelFollowingForManualScroll() {
         clearTurnSelection()
-        stopFollowingApproval()
+        stopFollowingRequest()
     }
 
     /// The jump-to-bottom button: a plain arrow at rest, but a tinted
@@ -1177,7 +1171,7 @@ private struct TranscriptView: View {
 
     private func jumpToTurn(_ id: String, proxy: ScrollViewProxy) {
         guard let index = store.projectedRows.firstIndex(where: { $0.id == id }) else { return }
-        stopFollowingApproval()
+        stopFollowingRequest()
         selectedTurnID = id
         store.setTranscriptFollowingBottom(false)
         if backfilling {
@@ -1204,7 +1198,7 @@ private struct TranscriptView: View {
     ///    to 4s for the same class of race.)
     private func locate(_ request: LocateRequest, proxy: ScrollViewProxy) {
         clearTurnSelection()
-        stopFollowingApproval()
+        stopFollowingRequest()
         let callId: String?
         let runId: String?
         let fallbackTurn: Int?
@@ -1243,7 +1237,7 @@ private struct TranscriptView: View {
         } else if let fallbackTurn, fallbackTurn > 0, fallbackTurn <= store.transcript.turnIndex.count {
             jumpToTurn(store.transcript.turnIndex[fallbackTurn - 1].id, proxy: proxy)
         } else if case .live = request {
-            scrollTo(Self.bottomId, anchor: .bottom, proxy: proxy)
+            revealTail()
         }
     }
 
@@ -1292,7 +1286,7 @@ private struct TranscriptView: View {
             locateTask = nil
             if turnJump {
                 isJumpingToTurn = false
-                updateAwayFromBottom()
+                updateFollowingBottom()
             }
         }
     }
@@ -1801,6 +1795,9 @@ private struct TranscriptReadingLayout: Equatable {
 private struct TranscriptInputObserver: NSViewRepresentable {
     let enabled: Bool
     let readingLayout: TranscriptReadingLayout
+    let tailRequest: UUID?
+    let allowsTailFollowing: Bool
+    let onTailRevealed: @MainActor (UUID) -> Void
     let onScroll: @MainActor () -> Void
     let onSelection: @MainActor (Bool) -> Void
 
@@ -1809,21 +1806,37 @@ private struct TranscriptInputObserver: NSViewRepresentable {
     }
 
     func updateNSView(_ view: TranscriptInputEventView, context _: Context) {
-        view.update(enabled: enabled, onScroll: onScroll, onSelection: onSelection)
+        view.update(
+            enabled: enabled, tailRequest: tailRequest, allowsTailFollowing: allowsTailFollowing,
+            onTailRevealed: onTailRevealed, onScroll: onScroll, onSelection: onSelection,
+        )
         view.updateReadingLayout(readingLayout)
     }
 
     static func dismantleNSView(_ view: TranscriptInputEventView, coordinator _: ()) {
-        view.update(enabled: false, onScroll: nil, onSelection: nil)
+        view.update(
+            enabled: false, tailRequest: nil, allowsTailFollowing: false,
+            onTailRevealed: nil, onScroll: nil, onSelection: nil,
+        )
     }
 }
 
 @MainActor
 private final class TranscriptInputEventView: NSView {
+    private static let followThreshold: CGFloat = 21 // 13pt bottom inset + 8pt tolerance.
+
     private var monitor: Any?
     private weak var observedScroll: NSScrollView?
+    private weak var observedDocument: NSView?
     private weak var selectedTextView: NSTextView?
     private var enabled = false
+    private var tailRequest: UUID?
+    private var handledTailRequest: UUID?
+    private var allowsTailFollowing = true
+    private var followingTail = true
+    private var viewportTask: Task<Void, Never>?
+    private var lastViewportHeight: CGFloat?
+    private var onTailRevealed: (@MainActor (UUID) -> Void)?
     private var onScroll: (@MainActor () -> Void)?
     private var onSelection: (@MainActor (Bool) -> Void)?
     private var mouseTracking = false
@@ -1847,11 +1860,24 @@ private final class TranscriptInputEventView: NSView {
     }
 
     func update(
-        enabled: Bool, onScroll: (@MainActor () -> Void)?, onSelection: (@MainActor (Bool) -> Void)?,
+        enabled: Bool, tailRequest: UUID?, allowsTailFollowing: Bool,
+        onTailRevealed: (@MainActor (UUID) -> Void)?, onScroll: (@MainActor () -> Void)?,
+        onSelection: (@MainActor (Bool) -> Void)?,
     ) {
         self.enabled = enabled
+        self.tailRequest = tailRequest
+        self.allowsTailFollowing = allowsTailFollowing
+        self.onTailRevealed = onTailRevealed
         self.onScroll = onScroll
         self.onSelection = onSelection
+        updateMonitor()
+        if tailRequest != nil, tailRequest != handledTailRequest {
+            scheduleViewportUpdate()
+        }
+    }
+
+    override func layout() {
+        super.layout()
         updateMonitor()
     }
 
@@ -1861,18 +1887,27 @@ private final class TranscriptInputEventView: NSView {
     }
 
     private func updateMonitor() {
-        guard enabled, window != nil, let scroll = enclosingScrollView else {
+        guard enabled, window != nil, let scroll = enclosingScrollView, let document = scroll.documentView else {
             stopObserving()
             return
         }
-        if observedScroll !== scroll {
+        if observedScroll !== scroll || observedDocument !== document {
             stopObserving()
             observedScroll = scroll
+            observedDocument = document
             let center = NotificationCenter.default
+            let clip = scroll.contentView
+            clip.postsBoundsChangedNotifications = true
+            clip.postsFrameChangedNotifications = true
+            document.postsFrameChangedNotifications = true
+            center.addObserver(self, selector: #selector(viewportChanged), name: NSView.boundsDidChangeNotification, object: clip)
+            center.addObserver(self, selector: #selector(viewportChanged), name: NSView.frameDidChangeNotification, object: clip)
+            center.addObserver(self, selector: #selector(viewportChanged), name: NSView.frameDidChangeNotification, object: document)
             center.addObserver(self, selector: #selector(willStartLiveScroll), name: NSScrollView.willStartLiveScrollNotification, object: scroll)
             center.addObserver(self, selector: #selector(didScroll), name: NSScrollView.didLiveScrollNotification, object: scroll)
             center.addObserver(self, selector: #selector(didEndLiveScroll), name: NSScrollView.didEndLiveScrollNotification, object: scroll)
             center.addObserver(self, selector: #selector(selectionChanged), name: NSTextView.didChangeSelectionNotification, object: nil)
+            scheduleViewportUpdate()
         }
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
@@ -1884,6 +1919,10 @@ private final class TranscriptInputEventView: NSView {
     private func stopObserving() {
         NotificationCenter.default.removeObserver(self)
         observedScroll = nil
+        observedDocument = nil
+        viewportTask?.cancel()
+        viewportTask = nil
+        lastViewportHeight = nil
         liveScrolling = false
         readingLayout = TranscriptReadingLayout()
         resetReadingAnchor()
@@ -1896,6 +1935,45 @@ private final class TranscriptInputEventView: NSView {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
         }
+    }
+
+    @objc private func viewportChanged(_: Notification) {
+        scheduleViewportUpdate()
+    }
+
+    private func scheduleViewportUpdate() {
+        guard viewportTask == nil, observedScroll != nil else { return }
+        // Coalesce document and clip notifications. SwiftUI can resize both in
+        // one layout (e.g. a new prompt plus the activity dock). A gap produced
+        // by that layout is not a scroll into history.
+        viewportTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer { viewportTask = nil }
+            guard let scroll = observedScroll, let document = observedDocument, scroll.contentView.bounds.height > 0 else { return }
+            let clip = scroll.contentView
+            let viewportResized = lastViewportHeight.map { $0 != clip.bounds.height } ?? false
+            lastViewportHeight = clip.bounds.height
+            let request = tailRequest == handledTailRequest ? nil : tailRequest
+            if allowsTailFollowing, !liveScrolling, request != nil || (followingTail && viewportResized) {
+                let gap = bottomGap(in: scroll, document: document)
+                if gap > 0.5 {
+                    var bounds = clip.bounds
+                    bounds.origin.y += document.isFlipped ? gap : -gap
+                    clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+                    scroll.reflectScrolledClipView(clip)
+                }
+                if let request {
+                    handledTailRequest = request
+                    onTailRevealed?(request)
+                }
+            }
+            followingTail = bottomGap(in: scroll, document: document) <= Self.followThreshold
+        }
+    }
+
+    private func bottomGap(in scroll: NSScrollView, document: NSView) -> CGFloat {
+        let visible = scroll.documentVisibleRect
+        return document.isFlipped ? document.bounds.maxY - visible.maxY : visible.minY - document.bounds.minY
     }
 
     func updateReadingLayout(_ layout: TranscriptReadingLayout) {
@@ -1957,12 +2035,17 @@ private final class TranscriptInputEventView: NSView {
 
     @objc private func didScroll(_: Notification) {
         guard enabled, !isHiddenOrHasHiddenAncestor else { return }
+        handledTailRequest = tailRequest
         resetReadingAnchor()
         onScroll?()
+        if let scroll = observedScroll, let document = observedDocument {
+            followingTail = bottomGap(in: scroll, document: document) <= Self.followThreshold
+        }
     }
 
     @objc private func didEndLiveScroll(_: Notification) {
         liveScrolling = false
+        scheduleViewportUpdate()
     }
 
     @objc private func selectionChanged(_ note: Notification) {

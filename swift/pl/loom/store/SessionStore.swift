@@ -616,6 +616,8 @@ final class SessionStore {
     private(set) var publicLinkRevision = 0
     private var pendingShareRequests = 0
     private(set) var sendingPrompt = false
+    /// One local send intent, independent of HTTP acknowledgement or stream replay.
+    private(set) var promptSubmissionRevision = 0
     private(set) var requestingStop = false
     /// Retain the key only when the outcome is unknown and the exact request is retried.
     private var uncertainPrompt: (text: String, images: [PromptImage], key: String)?
@@ -1137,6 +1139,7 @@ final class SessionStore {
         let attachments = composerImages
         let images = attachments.map(\.image)
         sendingPrompt = true
+        promptSubmissionRevision &+= 1
         lastError = nil
         composerDraft = ""
         composerImages = []
