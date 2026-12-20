@@ -1,7 +1,6 @@
 // useMazeData.ts — shared maze fetch for the maze tab and the trace
-// view's rhythm strip. Fetches /maze once on session switch; activity
-// signals (usage deltas, turn progress, state transitions) trigger a
-// debounced refetch so the picture grows live with the run.
+// view's rhythm strip. Fetches /maze on session switch; tool activity and
+// turn transitions trigger a debounced refetch while the run is live.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AppController } from '../../app/controller'
@@ -15,10 +14,12 @@ export function useMazeData(controller: AppController) {
   const sessionState = useStore(controller.store, (s) => s.sessionState)
   const turnCount = useStore(controller.store, (s) => s.turnCount)
   const usage = useStore(controller.store, (s) => s.usage)
+  const mazeActivity = useStore(controller.store, (s) => s.mazeActivity)
   const [data, setData] = useState<MazeData | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const seqRef = useRef(0)
+  const previousActivity = useRef<{ sessionId: string | null; fields: unknown[] } | null>(null)
 
   const refresh = useCallback(
     async (sid: string, showLoading: boolean) => {
@@ -55,16 +56,23 @@ export function useMazeData(controller: AppController) {
     void refresh(sessionId, true)
   }, [sessionId, refresh])
 
-  // Activity signals, debounced: budget.updated (after every model
-  // response) / turn progress / state transitions.
+  // Activity during the initial request must schedule a follow-up as well.
+  // Track the last dispatched activity (not the last render), so cancelling
+  // the debounce for another transition does not lose the refresh intent.
   useEffect(() => {
-    if (!sessionId || data === null) return
-    const t = setTimeout(() => void refresh(sessionId, false), REFRESH_DEBOUNCE_MS)
+    const fields = [mazeActivity, usage, turnCount, sessionState]
+    const observed = previousActivity.current
+    if (observed?.sessionId !== sessionId) {
+      previousActivity.current = { sessionId, fields }
+      return
+    }
+    if (!sessionId || fields.every((value, i) => value === observed.fields[i])) return
+    const t = setTimeout(() => {
+      previousActivity.current = { sessionId, fields }
+      void refresh(sessionId, false)
+    }, REFRESH_DEBOUNCE_MS)
     return () => clearTimeout(t)
-    // data is deliberately not a dependency: refetch only on activity
-    // signals, never on our own fetch, avoiding a feedback loop.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [usage, turnCount, sessionState, sessionId, refresh])
+  }, [mazeActivity, usage, turnCount, sessionState, sessionId, refresh])
 
   return { sessionId, data, error, loading }
 }

@@ -36,6 +36,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -114,21 +115,33 @@ type MazeNode struct {
 	Live    bool `json:"live,omitempty"`
 }
 
-// MazeTool is one tool call inside a step.
+type mazeToolPhase string
+
+const (
+	mazeToolPending          mazeToolPhase = "pending"
+	mazeToolAwaitingApproval mazeToolPhase = "awaiting_approval"
+	mazeToolQueued           mazeToolPhase = "queued"
+	mazeToolRunning          mazeToolPhase = "running"
+	mazeToolAwaitingResult   mazeToolPhase = "awaiting_result"
+)
+
+// MazeTool is one tool call inside a step. Phase is transient; Status and
+// the verdict still come from the durable result.
 type MazeTool struct {
-	Name     string   `json:"name"`
-	Args     string   `json:"args"`                // bar label (≤120 chars)
-	ArgsFull string   `json:"args_full,omitempty"` // detail panel (≤4000 chars)
-	S        float64  `json:"s"`
-	E        *float64 `json:"e"` // null = still executing
-	Dur      float64  `json:"dur"`
-	Res      string   `json:"res"`                // hover excerpt (≤380 chars)
-	ResFull  string   `json:"res_full,omitempty"` // detail panel (≤5000 chars)
-	V        string   `json:"v"`                  // ok | error | deadend | retry | pending
-	Why      string   `json:"why,omitempty"`      // user-facing UI copy
-	CallID   string   `json:"call_id"`
-	Status   string   `json:"status,omitempty"`
-	ChildID  string   `json:"child_id,omitempty"` // sub-session spawned by delegate_task
+	Name     string        `json:"name"`
+	Args     string        `json:"args"`                // bar label (≤120 chars)
+	ArgsFull string        `json:"args_full,omitempty"` // detail panel (≤4000 chars)
+	S        float64       `json:"s"`
+	E        *float64      `json:"e"` // null until an end is known; not proof of execution
+	Dur      float64       `json:"dur"`
+	Phase    mazeToolPhase `json:"phase,omitempty"`
+	Res      string        `json:"res"`                // hover excerpt (≤380 chars)
+	ResFull  string        `json:"res_full,omitempty"` // detail panel (≤5000 chars)
+	V        string        `json:"v"`                  // ok | error | deadend | retry | pending
+	Why      string        `json:"why,omitempty"`      // user-facing UI copy
+	CallID   string        `json:"call_id"`
+	Status   string        `json:"status,omitempty"`
+	ChildID  string        `json:"child_id,omitempty"` // sub-session spawned by delegate_task
 }
 
 // --- verdict rules ---
@@ -186,7 +199,7 @@ type mazeRequestFailedDTO struct {
 	Message   string         `json:"message,omitempty"`
 }
 
-type mazeExecStartedDTO struct {
+type mazeCallDTO struct {
 	CallID domain.ToolCallID `json:"call_id"`
 }
 
@@ -204,6 +217,7 @@ type mazeExecCompletedDTO struct {
 // mazeStep accumulates one model request's maze state during the scan.
 type mazeStep struct {
 	node      MazeNode
+	runID     string
 	tools     map[domain.ToolCallID]*MazeTool
 	toolOrder []domain.ToolCallID
 	failed    bool
@@ -225,9 +239,37 @@ type mazeChild struct {
 // then do in-flight steps/tools extend to now — a crashed or finished
 // session's unsettled work must not smear across the axis.
 type mazeClock struct {
-	anchor time.Time
-	now    time.Time
-	live   bool
+	anchor       time.Time
+	now          time.Time
+	live         bool
+	runID        string
+	toolActivity map[domain.ToolCallID]mazeToolActivity
+}
+
+// mazeToolActivity comes from the Execute bracket, not the durable intent.
+// It contains timing only: no result, verdict, or recovery state.
+type mazeToolActivity struct {
+	startedAt  time.Time
+	finishedAt time.Time
+}
+
+func (c mazeClock) applyToolPhase(t *MazeTool, live bool, activity mazeToolActivity) {
+	if !live || t.E != nil {
+		t.Phase = "" // a committed result wins over a racing activity snapshot
+		return
+	}
+	if activity.startedAt.IsZero() {
+		if t.Phase == "" {
+			t.Phase = mazeToolPending
+		}
+		return
+	}
+	t.S = c.rel(activity.startedAt)
+	t.Phase = mazeToolRunning
+	if !activity.finishedAt.IsZero() {
+		t.E = new(c.rel(activity.finishedAt))
+		t.Phase = mazeToolAwaitingResult
+	}
 }
 
 func (c mazeClock) rel(t time.Time) float64 {
@@ -279,18 +321,22 @@ func argSummary(raw json.RawMessage) string {
 	return toolkit.Ellipsize(string(compact), mazeArgsLabelChars)
 }
 
-// scanSteps folds one session's events into verdict-settled steps on the
-// given clock. Pending (in-flight) tools keep E=nil and do not vote.
+// scanSteps folds one session's events into steps and overlays actual worker
+// activity where there is no durable result yet.
 func scanSteps(events []domain.Event, clk mazeClock) []*mazeStep {
 	var steps []*mazeStep
 	byRequest := make(map[domain.EventID]*mazeStep)
 	byCall := make(map[domain.ToolCallID]*MazeTool)
 	turnCount := 0
+	var lastRequest *mazeStep
 
 	for _, evt := range events {
 		switch evt.Type {
 		case domain.EventUserMessageAdded:
 			turnCount++
+			lastRequest = nil
+		case domain.EventRunCompleted, domain.EventRunFailed, domain.EventRunCancelled, domain.EventRunInterrupted:
+			lastRequest = nil
 		case domain.EventModelRequestStarted:
 			var p mazeRequestStartedDTO
 			if err := json.Unmarshal(evt.Payload, &p); err != nil {
@@ -313,6 +359,7 @@ func scanSteps(events []domain.Event, clk mazeClock) []*mazeStep {
 				tools: make(map[domain.ToolCallID]*MazeTool),
 			}
 			steps = append(steps, st)
+			lastRequest = st
 			if !p.RequestID.IsZero() {
 				byRequest[p.RequestID] = st
 			}
@@ -330,6 +377,7 @@ func scanSteps(events []domain.Event, clk mazeClock) []*mazeStep {
 				continue
 			}
 			st.answered = true
+			st.runID = p.Message.Metadata["run_id"]
 			st.node.E = clk.rel(evt.Timestamp)
 			st.node.MsgSeq = p.Message.Sequence
 			var rzTxt string
@@ -388,13 +436,21 @@ func scanSteps(events []domain.Event, clk mazeClock) []*mazeStep {
 			if st := byRequest[p.RequestID]; st != nil {
 				st.node.Retries++
 			}
-		case domain.EventToolExecutionStarted:
-			var p mazeExecStartedDTO
+		case domain.EventPermissionRequested, domain.EventPermissionResolved, domain.EventToolExecutionStarted:
+			var p mazeCallDTO
 			if err := json.Unmarshal(evt.Payload, &p); err != nil {
 				continue
 			}
 			if t := byCall[p.CallID]; t != nil {
-				t.S = clk.rel(evt.Timestamp)
+				switch evt.Type {
+				case domain.EventPermissionRequested:
+					t.Phase = mazeToolAwaitingApproval
+				case domain.EventPermissionResolved:
+					t.Phase = ""
+				case domain.EventToolExecutionStarted:
+					t.Phase = mazeToolQueued
+					t.S = clk.rel(evt.Timestamp) // fallback for older results without a precise start
+				}
 			}
 		case domain.EventToolExecutionCompleted:
 			var p mazeExecCompletedDTO
@@ -460,40 +516,32 @@ func scanSteps(events []domain.Event, clk mazeClock) []*mazeStep {
 	}
 
 	for _, st := range steps {
+		live := clk.live && st == lastRequest && (st.runID == "" || clk.runID == "" || st.runID == clk.runID)
+		// Only an instrumented run can distinguish a queued call from one
+		// executing without timestamps (e.g. a child running its own loop).
+		liveTools := live && clk.runID != "" && st.runID == clk.runID
+		hasPending := false
+		st.node.Tools = make([]MazeTool, 0, len(st.toolOrder))
 		for _, id := range st.toolOrder {
-			st.node.Tools = append(st.node.Tools, *st.tools[id])
-		}
-		if st.node.Tools == nil {
-			st.node.Tools = []MazeTool{} // wire shape: [], not null
-		}
-		for i := range st.node.Tools {
-			t := &st.node.Tools[i]
+			t := *st.tools[id]
+			hasPending = hasPending || t.E == nil
+			clk.applyToolPhase(&t, liveTools, clk.toolActivity[id])
 			if t.E != nil {
 				t.Dur = float64(int((*t.E-t.S)*10+0.5)) / 10
-				if *t.E > st.node.E {
-					st.node.E = *t.E
-				}
+				st.node.E = max(st.node.E, *t.E)
 			}
+			st.node.Tools = append(st.node.Tools, t)
 		}
 		if st.failed {
 			st.node.V = "error"
 			continue
 		}
-		hasPending := false
-		for i := range st.node.Tools {
-			if st.node.Tools[i].E == nil {
-				hasPending = true
-				break
-			}
-		}
-		// In-flight step: the request is out (no response yet) or tools are
-		// still executing. While the session is live, the axis extends to
-		// now and the step renders as a growing capsule; it does not vote.
-		// In a dead session the step keeps its last known end instead.
-		if clk.live && (!st.answered || hasPending) {
+		// Only the latest unfinished step can grow. This includes approval
+		// and result-commit waits, which are not tool execution time.
+		if live && (!st.answered || hasPending) {
 			st.node.Live = true
 			st.node.V = "ok"
-			st.node.E = clk.rel(clk.now)
+			st.node.E = max(st.node.E, clk.rel(clk.now))
 		}
 	}
 	return steps
@@ -508,8 +556,8 @@ func settleVerdicts(steps []*mazeStep) {
 	for _, st := range steps {
 		for i := range st.node.Tools {
 			t := &st.node.Tools[i]
-			if t.E == nil {
-				continue // in-flight calls do not vote
+			if t.E == nil || t.Phase == mazeToolAwaitingResult {
+				continue // only committed outcomes vote
 			}
 			t.V, t.Why = toolVerdict(t)
 			settled = append(settled, t)
@@ -845,20 +893,24 @@ func childDetourNode(child mazeChild, index int, clk mazeClock) *MazeNode {
 // Wire contract: Main/Detours/Tools always serialize as JSON arrays, never
 // null — the frontend iterates them without nil guards.
 func BuildMaze(sessionID domain.SessionID, title string, events []domain.Event, children []mazeChild, now time.Time, running bool) *MazeData {
+	return buildMaze(sessionID, title, events, children, mazeClock{now: now, live: running})
+}
+
+func buildMaze(sessionID domain.SessionID, title string, events []domain.Event, children []mazeChild, clk mazeClock) *MazeData {
 	if len(events) == 0 {
 		return &MazeData{Tmax: 60, Lanes: []MazeLane{{
 			Key: "l1", SessionID: sessionID.String(), Title: title,
 			Main: []MazeNode{}, Detours: []MazeNode{}, Stats: MazeStats{},
 		}}}
 	}
-	anchor := events[0].Timestamp
+	clk.anchor = events[0].Timestamp
 	for _, evt := range events {
 		if evt.Type == domain.EventUserMessageAdded {
-			anchor = evt.Timestamp
+			clk.anchor = evt.Timestamp
 			break
 		}
 	}
-	lane := buildLane("l1", sessionID, title, events, children, mazeClock{anchor: anchor, now: now, live: running})
+	lane := buildLane("l1", sessionID, title, events, children, clk)
 	tmax := lane.Stats.T
 	if tmax < 60 {
 		tmax = 60
@@ -942,10 +994,53 @@ func mazeChildRunning(events []domain.Event) bool {
 	return false
 }
 
-// mazeForSession inspects the session and builds its maze, sub-agent
-// children folded in. running gates in-flight extension: it is true only
-// while the session's in-process controller is actively executing.
-func (s *SessionService) mazeForSession(ctx context.Context, sqlite *session.SQLiteStore, id domain.SessionID) (*MazeData, error) {
+// recordMazeToolActivity is called on workers and must not publish or persist
+// under the controller lock. The broker can drop ephemeral frames; Maze
+// snapshots read this in-process state directly instead of relying on delivery.
+func (c *Controller) recordMazeToolActivity(sessionID domain.SessionID, runID domain.RunID, callID domain.ToolCallID, running bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionID != sessionID || c.runID != runID {
+		return
+	}
+	if running {
+		if c.mazeToolActivity == nil {
+			c.mazeToolActivity = make(map[domain.ToolCallID]mazeToolActivity)
+		}
+		c.mazeToolActivity[callID] = mazeToolActivity{startedAt: c.clock.Now()}
+	} else if activity, ok := c.mazeToolActivity[callID]; ok {
+		activity.finishedAt = c.clock.Now()
+		c.mazeToolActivity[callID] = activity
+	}
+}
+
+func (c *Controller) clearCommittedMazeTool(sessionID domain.SessionID, runID domain.RunID, callID domain.ToolCallID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionID == sessionID && c.runID == runID {
+		delete(c.mazeToolActivity, callID)
+	}
+}
+
+func (c *Controller) mazeLiveClock(sessionID domain.SessionID) mazeClock {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionID == sessionID {
+		switch c.state {
+		case ControllerStateRunning, ControllerStateAwaitingApproval, ControllerStateCancelling:
+			if !c.runID.IsZero() {
+				return mazeClock{live: true, runID: c.runID.String(), toolActivity: maps.Clone(c.mazeToolActivity)}
+			}
+			return mazeClock{live: true}
+		}
+	}
+	return mazeClock{}
+}
+
+// mazeForSession folds the durable log and adds a snapshot of the current
+// controller's worker timings. Sample the latter first: a committed result
+// may evict the live entry, but then it must appear in the later log read.
+func (s *SessionService) mazeForSession(ctx context.Context, sqlite *session.SQLiteStore, id domain.SessionID, clk mazeClock) (*MazeData, error) {
 	inspection, err := sqlite.InspectSession(ctx, id)
 	if err != nil {
 		return nil, err
@@ -958,15 +1053,9 @@ func (s *SessionService) mazeForSession(ctx context.Context, sqlite *session.SQL
 			title = summarizeSessionTitle(titles[id])
 		}
 	}
-	running := false
-	if h, ok := s.Get(id); ok {
-		switch h.Controller.State() {
-		case ControllerStateRunning, ControllerStateCancelling, ControllerStateBooting:
-			running = true
-		}
-	}
 	children := s.mazeChildrenFor(ctx, sqlite, inspection.Events)
-	return BuildMaze(id, title, inspection.Events, children, time.Now().UTC(), running), nil
+	clk.now = time.Now().UTC()
+	return buildMaze(id, title, inspection.Events, children, clk), nil
 }
 
 func (s *SessionService) mazeStore() (*session.SQLiteStore, error) {
@@ -983,12 +1072,15 @@ func (s *SessionService) Maze(ctx context.Context, id domain.SessionID) (*MazeDa
 	if err != nil {
 		return nil, err
 	}
-	return s.mazeForSession(ctx, sqlite, id)
+	var clk mazeClock
+	if h, ok := s.Get(id); ok {
+		clk = h.Controller.mazeLiveClock(id)
+	}
+	return s.mazeForSession(ctx, sqlite, id, clk)
 }
 
-// SharedMaze builds the trace-maze payload through a public share token.
-// The data is a timing/verdict projection of the same transcript the share
-// view already exposes — no privilege is widened.
+// SharedMaze projects only the durable transcript, not live worker state
+// or pending approval information, through a public share token.
 func (s *SessionService) SharedMaze(ctx context.Context, token string) (*MazeData, error) {
 	store, err := s.shareStore()
 	if err != nil {
@@ -1002,5 +1094,5 @@ func (s *SessionService) SharedMaze(ctx context.Context, token string) (*MazeDat
 	if err != nil {
 		return nil, err
 	}
-	return s.mazeForSession(ctx, sqlite, sessionID)
+	return s.mazeForSession(ctx, sqlite, sessionID, mazeClock{})
 }

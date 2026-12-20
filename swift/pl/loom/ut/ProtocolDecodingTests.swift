@@ -1843,6 +1843,32 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertEqual(branch.tools.first?.childId, "child-1")
     }
 
+    func testMazeUsesWorkerSpansNotSchedulingIntent() throws {
+        func tool(_ phase: String?, end: Double? = nil) throws -> MazeTool {
+            let phaseField = phase.map { ",\"phase\":\"\($0)\"" } ?? ""
+            let endValue = end.map { String($0) } ?? "null"
+            return try decode(MazeTool.self, """
+            {"name":"read_file","args":"file.go","s":2,"e":\(endValue),"dur":0,
+            "res":"","v":"pending","call_id":"c"\(phaseField)}
+            """)
+        }
+
+        let queued = try tool("queued")
+        XCTAssertEqual(queued.phase, .queued)
+        XCTAssertNil(queued.executionSpan(asOf: 10))
+        let approval = try tool("awaiting_approval")
+        XCTAssertEqual(approval.phase, .awaitingApproval)
+        XCTAssertNil(approval.executionSpan(asOf: 10))
+        let running = try tool("running")
+        XCTAssertEqual(running.executionSpan(asOf: 10), 2 ... 10)
+        let awaitingResult = try tool("awaiting_result", end: 4)
+        XCTAssertEqual(awaitingResult.phase, .awaitingResult)
+        XCTAssertEqual(awaitingResult.executionSpan(asOf: 10), 2 ... 4)
+        XCTAssertEqual(try tool(nil, end: 5).executionSpan(asOf: 10), 2 ... 5)
+        XCTAssertNil(try tool(nil).executionSpan(asOf: 10))
+        XCTAssertNil(try tool("unknown").executionSpan(asOf: 10))
+    }
+
     func testRFC3339WithAndWithoutFraction() {
         XCTAssertNotNil(LoomJSON.parseRFC3339("2026-09-19T10:20:30Z"))
         XCTAssertNotNil(LoomJSON.parseRFC3339("2026-09-19T10:20:30.123456789Z"))

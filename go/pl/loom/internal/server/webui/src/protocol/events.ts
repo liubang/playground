@@ -244,6 +244,7 @@ export type RuntimeEvent =
   | Envelope<'model.request_retrying', RequestRetryingPayload>
   | Envelope<'tool.prepared', ToolPreparedPayload>
   | Envelope<'tool.started', Record<string, unknown>>
+  | Envelope<'tool.activity', { call_id: string; tool_name: string; running: boolean }>
   | Envelope<'tool.completed', ToolCompletedPayload>
   | Envelope<'approval.requested', ApprovalRequestedPayload>
   | Envelope<'approval.resolved', ApprovalResolvedPayload>

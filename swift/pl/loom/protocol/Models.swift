@@ -471,6 +471,12 @@ struct MazeNode: Decodable, Sendable, Identifiable {
     }
 }
 
+enum MazeToolPhase: String, Sendable {
+    case pending, queued, running
+    case awaitingApproval = "awaiting_approval"
+    case awaitingResult = "awaiting_result"
+}
+
 struct MazeTool: Decodable, Sendable, Identifiable {
     let name: String
     let args: String
@@ -485,13 +491,26 @@ struct MazeTool: Decodable, Sendable, Identifiable {
     let callId: String
     let status: String?
     let childId: String?
+    private let rawPhase: String?
 
     var id: String {
         callId
     }
 
+    var phase: MazeToolPhase? {
+        rawPhase.flatMap(MazeToolPhase.init(rawValue:))
+    }
+
+    /// An open execution bar requires proof that a worker actually started.
+    /// A durable start alone may be the intent for a queued call.
+    func executionSpan(asOf stepEnd: Double) -> ClosedRange<Double>? {
+        guard let end = e ?? (phase == .running ? stepEnd : nil) else { return nil }
+        return s ... max(s, end)
+    }
+
     enum CodingKeys: String, CodingKey {
         case name, args, s, e, dur, res, v, why, status
+        case rawPhase = "phase"
         case argsFull = "args_full"
         case resFull = "res_full"
         case callId = "call_id"

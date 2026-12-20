@@ -182,6 +182,7 @@ export interface AppState {
   rightPanelOpen: boolean
   rightPanelTab: 'changes' | 'files'
   gitStamp: number
+  mazeActivity: number
   // Panel geometry (persisted; null = follow the CSS default so the mid-range
   // breakpoint still applies) and the cross-view "reveal this file" request:
   // transcript path clicks bump seq, the Files tab consumes it.
@@ -245,6 +246,7 @@ function initialState(): AppState {
     rightPanelOpen: false,
     rightPanelTab: 'changes',
     gitStamp: 0,
+    mazeActivity: 0,
     rightPanelWidth: null,
     panelRequest: null,
     sessionApprovalMode: null,
@@ -1862,7 +1864,12 @@ export class AppController {
   }
 
   private applyRuntimeEvent(evt: RuntimeEvent) {
-    const { turnId, sessionState } = this.store.get()
+    const { turnId, sessionState, busy, mazeActivity } = this.store.get()
+    // Worker activity is an invalidation signal, not a transcript/lifecycle fact.
+    if (evt.kind === 'tool.activity') {
+      if (busy) this.store.set({ mazeActivity: mazeActivity + 1 })
+      return
+    }
     // Reject an old turn before it can finalize the transcript or change the composer.
     if (this.transcript.handleEvent(evt, turnId) === false) return
     switch (evt.kind) {
@@ -1920,6 +1927,11 @@ export class AppController {
         // workspace files: bump gitStamp to invalidate and refetch the right
         // panel's changes list.
         this.bumpGitStamp()
+        this.store.set({ mazeActivity: mazeActivity + 1 })
+        break
+      case 'model.response_completed':
+      case 'tool.started':
+        this.store.set({ mazeActivity: mazeActivity + 1 })
         break
       case 'reasoning.changed':
         if (evt.payload?.effective && (!evt.sequence || evt.sequence > this.modelSettingsSeq)) {

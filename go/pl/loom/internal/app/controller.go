@@ -229,7 +229,9 @@ type Controller struct {
 	turnSummaries   []TurnSummary
 	turnClosures    []runtimeevent.TurnClosure
 	approvalResults []ApprovalResult
-	questioner      *ChannelQuestioner
+	// Timings of workers whose results are not committed yet, guarded by mu.
+	mazeToolActivity map[domain.ToolCallID]mazeToolActivity
+	questioner       *ChannelQuestioner
 	// runtime holds the per-session mutable state (cells, questioner,
 	// registry overlay). It is the controller's ONLY source of session
 	// state (docs/SERVE_DESIGN.md §4.2, single-construction-path rule).
@@ -1208,6 +1210,7 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	// The new run is not known yet. An early cancellation or failure must
 	// never close the preceding run or attach its closure to this turn.
 	c.runID = domain.RunID{}
+	c.mazeToolActivity = nil
 	c.turnChanges = nil
 	// A completed plan is archived at the turn boundary: the runtime
 	// already treats it as inert (complete plans are not re-injected into
@@ -1605,6 +1608,7 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 		CostCacheReadUSDPerMTok:  c.bootstrap.Resolved().Tracing.CostCacheReadPerMTok,
 		CostCacheWriteUSDPerMTok: c.bootstrap.Resolved().Tracing.CostCacheWritePerMTok,
 		OnToolActivity: func(id domain.ToolCallID, name string, running bool) {
+			c.recordMazeToolActivity(sessionID, run.ID, id, running)
 			c.publishEphemeral(sessionID, run.ID, turnCounter, runtimeevent.KindToolActivity, runtimeevent.ToolActivityPayload{
 				CallID: id, ToolName: name, Running: running,
 			})
@@ -1760,6 +1764,7 @@ func (c *Controller) onTurnFinished(turnID domain.TurnID, turn int, err error) {
 	c.enqueueMemoryJob(sessionID, delegated)
 	c.mu.Lock()
 	c.state = ControllerStateIdle
+	c.mazeToolActivity = nil
 	c.publishDurable(sessionID, runID, turn, runtimeevent.KindTurnFinished, payload)
 	c.noteProjectionLocked()
 	c.mu.Unlock()
@@ -2843,6 +2848,7 @@ func (s *publishingStore) publishForEvent(sessionID domain.SessionID, ev domain.
 	case domain.EventToolExecutionCompleted:
 		var payload toolExecutionCompletedDTO
 		if err := json.Unmarshal(ev.Payload, &payload); err == nil {
+			s.controller.clearCommittedMazeTool(sessionID, s.runID, payload.CallID)
 			durationMs := payload.FinishedAt.Sub(payload.StartedAt).Milliseconds()
 			display := s.toolDisplays[payload.CallID]
 			delete(s.toolDisplays, payload.CallID)

@@ -15,11 +15,15 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
+	"github.com/liubang/playground/go/pl/loom/internal/fakes"
+	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
 )
 
 var mazeBase = time.Date(2026, 8, 21, 10, 0, 0, 0, time.UTC)
@@ -247,6 +251,248 @@ func TestMazeLiveStep(t *testing.T) {
 	}
 	if lane.Main[0].E != 90 {
 		t.Fatalf("live step e = %v, want 90 (now)", lane.Main[0].E)
+	}
+}
+
+type gatedMazeTool struct {
+	*fakes.FakeTool
+	entered chan domain.ToolCallID
+	gates   map[domain.ToolCallID]chan struct{}
+}
+
+func (*gatedMazeTool) ConcurrentSafe() bool { return true }
+
+func (t *gatedMazeTool) Execute(ctx context.Context, p domain.PreparedCall) domain.ToolResult {
+	started := time.Now()
+	t.entered <- p.Call.ID
+	select {
+	case <-ctx.Done():
+	case <-t.gates[p.Call.ID]:
+	}
+	res := t.FakeTool.Execute(ctx, p)
+	res.StartedAt = started
+	res.FinishedAt = time.Now()
+	return res
+}
+
+func TestSessionMazeParallelActivityBeforeCommit(t *testing.T) {
+	const slots = 4
+	var calls []domain.ToolCall
+	tool := &gatedMazeTool{
+		FakeTool: fakes.ReadFileTool(),
+		entered:  make(chan domain.ToolCallID, slots+1),
+		gates:    make(map[domain.ToolCallID]chan struct{}),
+	}
+	for i := range slots + 1 {
+		call := mazeToolCall(t, "read_file", `{"path":"file`+strconv.Itoa(i)+`.go"}`)
+		calls = append(calls, call)
+		tool.gates[call.ID] = make(chan struct{})
+	}
+	svc, _ := newTestService(t, fakes.NewFakeModel(
+		fakes.ScriptEntry{ToolCalls: calls, StopReason: domain.StopToolUse},
+		fakes.ScriptEntry{Text: "done", StopReason: domain.StopEndTurn},
+	))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	h, err := svc.CreateSession(ctx, domain.WorkspaceID{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Runtime.Registry.Register(tool); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.SubmitPrompt(ctx, h.ID, "Read those files", nil, "", false); err != nil {
+		t.Fatal(err)
+	}
+	entered := func() domain.ToolCallID {
+		t.Helper()
+		select {
+		case id := <-tool.entered:
+			return id
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for a worker to execute")
+			return domain.ToolCallID{}
+		}
+	}
+	initial := make(map[domain.ToolCallID]bool)
+	var first domain.ToolCallID
+	for range slots {
+		id := entered()
+		if first.IsZero() {
+			first = id
+		}
+		initial[id] = true
+	}
+	readTools := func() map[string]MazeTool {
+		t.Helper()
+		data, err := svc.Maze(ctx, h.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		main := data.Lanes[0].Main
+		if len(main) == 0 || len(main[0].Tools) != len(calls) {
+			t.Fatalf("maze did not show the full batch: %+v", main)
+		}
+		byID := make(map[string]MazeTool)
+		for _, item := range main[0].Tools {
+			byID[item.CallID] = item
+		}
+		return byID
+	}
+	before := readTools()
+	for _, call := range calls {
+		want := mazeToolQueued
+		if initial[call.ID] {
+			want = mazeToolRunning
+		}
+		if item := before[call.ID.String()]; item.Phase != want || item.E != nil {
+			t.Errorf("before slot release: phase = %q, want %q with no end: %+v", item.Phase, want, item)
+		}
+	}
+	close(tool.gates[first])
+	last := entered() // the last worker acquires the slot released by first
+	if initial[last] {
+		t.Fatalf("worker %s entered twice", last)
+	}
+	after := readTools()
+	if item := after[first.String()]; item.Phase != mazeToolAwaitingResult || item.E == nil || item.Status != "" || item.V != "pending" {
+		t.Errorf("exited worker should have a finite span but no committed verdict: %+v", item)
+	}
+	if item := after[last.String()]; item.Phase != mazeToolRunning || item.E != nil {
+		t.Errorf("worker that left the queue should be running: %+v", item)
+	}
+	for id, gate := range tool.gates {
+		if id != first {
+			close(gate)
+		}
+	}
+	waitForIdle(t, h.Controller)
+	for _, item := range readTools() {
+		if item.Phase != "" || item.E == nil || item.Status != string(domain.ToolStatusSuccess) || item.V != "ok" {
+			t.Errorf("committed result should have a final span and verdict: %+v", item)
+		}
+	}
+}
+
+func TestSessionMazeSeparatesApprovalWaitFromExecution(t *testing.T) {
+	read := mazeToolCall(t, "read_file", `{"path":"a.go"}`)
+	write := mazeToolCall(t, "write_file", `{"path":"b.go"}`)
+	svc, _ := newTestService(t, fakes.NewFakeModel(
+		fakes.ScriptEntry{ToolCalls: []domain.ToolCall{read, write}, StopReason: domain.StopToolUse},
+		fakes.ScriptEntry{Text: "done", StopReason: domain.StopEndTurn},
+	))
+	svc.disableApprovalNotify = true
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	h, err := svc.CreateSession(ctx, domain.WorkspaceID{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readTool := fakes.ReadFileTool()
+	def := readTool.Definition()
+	def.Name = write.Name
+	def.Capabilities = []domain.Capability{domain.CapFSWrite}
+	writeTool := fakes.NewFakeTool(def, domain.ToolResult{Status: domain.ToolStatusSuccess})
+	for _, tool := range []*fakes.FakeTool{readTool, writeTool} {
+		if err := h.Runtime.Registry.Register(tool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := svc.SubscribeLatest(ctx, h.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.SubmitPrompt(ctx, h.ID, "Read then write", nil, "", false); err != nil {
+		t.Fatal(err)
+	}
+	var card runtimeevent.ApprovalRequestedPayload
+	for card.ApprovalID.IsZero() {
+		evt := nextEvent(t, events)
+		if evt.Kind == runtimeevent.KindApprovalRequested {
+			if err := json.Unmarshal(evt.Payload, &card); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if card.CallID != write.ID {
+		t.Fatalf("unexpected approval: %+v", card)
+	}
+	data, err := svc.Maze(ctx, h.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	main := data.Lanes[0].Main
+	if len(main) != 1 || len(main[0].Tools) != 2 || !main[0].Live {
+		t.Fatalf("expected one unfinished batch: %+v", main)
+	}
+	for i, phase := range []mazeToolPhase{mazeToolPending, mazeToolAwaitingApproval} {
+		if item := main[0].Tools[i]; item.Phase != phase || item.E != nil {
+			t.Errorf("expected %s without an execution span: %+v", phase, item)
+		}
+	}
+	if len(readTool.ExecutedCalls()) != 0 || len(writeTool.ExecutedCalls()) != 0 {
+		t.Fatal("the batch ran before the approval barrier resolved")
+	}
+	token, err := svc.ShareSession(ctx, h.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := svc.SharedMaze(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedStep := shared.Lanes[0].Main[0]
+	if sharedStep.Live || sharedStep.Tools[1].Phase != "" {
+		t.Fatalf("shared maze exposed the live approval phase: %+v", sharedStep)
+	}
+
+	binding := ApprovalBinding{ApprovalID: card.ApprovalID, CallID: card.CallID, ArgsHash: card.ArgsHash}
+	if err := svc.ResolveApproval(ctx, h.ID, binding, domain.DecisionDeny, "test"); err != nil {
+		t.Fatal(err)
+	}
+	waitForIdle(t, h.Controller)
+	if len(readTool.ExecutedCalls()) != 1 || len(writeTool.ExecutedCalls()) != 0 {
+		t.Fatal("the read should execute once after approval resolves; the denied write must not execute")
+	}
+}
+
+func TestMazeWorkerSnapshotDoesNotOverrideDurableResult(t *testing.T) {
+	call := mazeToolCall(t, "read_file", `{"path":"a.go"}`)
+	reqID, runID := domain.NewEventID(), domain.NewRunID()
+	response := mazeAssistantMsg(t, 2, reqID, "", call)
+	response.Message.Metadata["run_id"] = runID.String()
+	ts := mazeBase
+	at := func(seconds int) time.Time { return ts.Add(time.Duration(seconds) * time.Second) }
+	events := []domain.Event{
+		mazeEvent(t, 1, domain.EventUserMessageAdded, mazeUserMsg("hi"), ts),
+		mazeEvent(t, 2, domain.EventModelRequestStarted, mazeRequestStartedDTO{RequestID: reqID}, at(1)),
+		mazeEvent(t, 3, domain.EventModelResponseCompleted, response, at(2)),
+		mazeEvent(t, 4, domain.EventToolExecutionStarted, mazeCallDTO{CallID: call.ID}, at(3)),
+	}
+	clk := mazeClock{anchor: ts, now: at(12), live: true, runID: runID.String(), toolActivity: map[domain.ToolCallID]mazeToolActivity{
+		call.ID: {startedAt: at(5), finishedAt: at(7)},
+	}}
+	steps := scanSteps(events, clk)
+	settleVerdicts(steps)
+	if step, tool := steps[0].node, steps[0].node.Tools[0]; !step.Live || tool.Phase != mazeToolAwaitingResult || tool.V != "pending" || tool.S != 5 || tool.E == nil || *tool.E != 7 || tool.Dur != 2 {
+		t.Fatalf("worker span must exclude the queue and the commit wait: %+v", step)
+	}
+	for _, boundary := range []domain.EventType{domain.EventUserMessageAdded, domain.EventRunCancelled} {
+		step := scanSteps(append(events, mazeEvent(t, 5, boundary, nil, at(9))), clk)[0].node
+		if step.Live || step.Tools[0].Phase != "" || step.Tools[0].E != nil {
+			t.Errorf("%s must end the live projection: %+v", boundary, step)
+		}
+	}
+	events = append(events,
+		mazeEvent(t, 5, domain.EventToolExecutionCompleted, mazeExecCompletedDTO{
+			CallID: call.ID, Status: domain.ToolStatusSuccess, StartedAt: at(6), FinishedAt: at(8),
+		}, at(10)),
+		mazeEvent(t, 6, domain.EventToolResultAdded, mazeToolResultMsg(call.ID, domain.ToolStatusSuccess, "package main"), at(10)),
+	)
+	steps = scanSteps(events, clk)
+	settleVerdicts(steps)
+	if step, tool := steps[0].node, steps[0].node.Tools[0]; step.Live || tool.Phase != "" || tool.V != "ok" || tool.S != 6 || tool.E == nil || *tool.E != 8 {
+		t.Fatalf("committed timings and outcome must override the in-memory sample: %+v", step)
 	}
 }
 

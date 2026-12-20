@@ -2380,7 +2380,7 @@ final class SessionStore {
         }
         switch event.kind {
         case .turnStarted, .modelRequestStarted, .modelResponseCompleted,
-             .toolPrepared, .toolStarted, .toolCompleted,
+             .toolPrepared, .toolStarted, .toolActivity, .toolCompleted,
              .approvalRequested, .approvalResolved, .questionAsked, .questionAnswered,
              .contextCompacted, .modelRequestFailed, .modelRequestRetrying, .runCancelRequested, .turnFinished,
              .subagentStarted, .subagentFinished, .budgetUpdated:

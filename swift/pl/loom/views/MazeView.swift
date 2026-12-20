@@ -72,7 +72,7 @@ extension MazeVerdict {
         case .error: "错误"
         case .deadend: "无结果"
         case .retry: "无效重试"
-        case .pending: LoomCopy.running
+        case .pending: "待定"
         }
     }
 
@@ -135,7 +135,9 @@ private struct MazeScene {
                 ranges.append((node.s, e))
                 tmax = max(tmax, e)
                 for tool in node.tools {
-                    ranges.append((tool.s, tool.e ?? e))
+                    if let span = tool.executionSpan(asOf: e) {
+                        ranges.append((span.lowerBound, span.upperBound))
+                    }
                 }
             }
         }
@@ -817,11 +819,12 @@ struct SessionMazeView: View {
                 anchor: .center,
             )
         }
-        // Parallel tool sub-bars: with ≥2 calls, each sits at its real span.
+        // Reserve a row per call, but draw its bar only once it has run.
         if node.tools.count > 1 {
             for (i, tool) in node.tools.enumerated() {
-                let tx1 = scene.toX(scene.axis.map(tool.s))
-                let tx2 = scene.toX(scene.axis.map(tool.e ?? scene.effectiveEnd(node)))
+                guard let span = tool.executionSpan(asOf: scene.effectiveEnd(node)) else { continue }
+                let tx1 = scene.toX(scene.axis.map(span.lowerBound))
+                let tx2 = scene.toX(scene.axis.map(span.upperBound))
                 let bar = CGRect(
                     x: tx1, y: y + 12 + CGFloat(i) * MazeMetrics.parBarH,
                     width: max(tx2 - tx1, 3), height: 5,
@@ -901,8 +904,9 @@ struct SessionMazeView: View {
         // Sub-agent node sub-bars: all of the child's judged tool calls.
         if isSub {
             for (i, tool) in node.tools.prefix(24).enumerated() {
-                let tx1 = scene.toX(scene.axis.map(tool.s))
-                let tx2 = scene.toX(scene.axis.map(tool.e ?? scene.effectiveEnd(node)))
+                guard let span = tool.executionSpan(asOf: scene.effectiveEnd(node)) else { continue }
+                let tx1 = scene.toX(scene.axis.map(span.lowerBound))
+                let tx2 = scene.toX(scene.axis.map(span.upperBound))
                 let bar = CGRect(
                     x: tx1, y: y + 10 + CGFloat(i % 3) * 6,
                     width: max(tx2 - tx1, 3), height: 4,
@@ -1403,9 +1407,10 @@ private final class WheelCaptureNSView: NSView {
 private struct MazeVerdictBadge: View {
     let verdict: MazeVerdict
     var small = false
+    var title: String? = nil
 
     var body: some View {
-        Text(verdict.title)
+        Text(title ?? verdict.title)
             .font(.system(size: Theme.textXs))
             .foregroundStyle(verdict.badgeForeground)
             .padding(.horizontal, small ? 6 : 8)
@@ -1436,6 +1441,17 @@ private struct MazeToolCard: View {
     let tool: MazeTool
     var locateInTrace: (() -> Void)?
 
+    private var statusTitle: String {
+        switch tool.phase {
+        case .pending: "待执行"
+        case .awaitingApproval: LoomCopy.awaitingApproval
+        case .queued: "排队中"
+        case .running: LoomCopy.running
+        case .awaitingResult: "待回写"
+        case nil: tool.v.title
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -1443,10 +1459,12 @@ private struct MazeToolCard: View {
                     .font(Theme.monoSm)
                     .foregroundStyle(Theme.fg)
                 Spacer(minLength: 4)
-                Text(tool.e == nil ? LoomCopy.running : formatElapsedTime(tool.dur))
-                    .font(.system(size: Theme.textXs))
-                    .foregroundStyle(Theme.muted)
-                MazeVerdictBadge(verdict: tool.v, small: true)
+                if tool.e != nil {
+                    Text(formatElapsedTime(tool.dur))
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.muted)
+                }
+                MazeVerdictBadge(verdict: tool.v, small: true, title: statusTitle)
                 if let locateInTrace {
                     GhostButton(size: 12, minWidth: 24, minHeight: 24, action: locateInTrace) {
                         Image(systemName: "scope")

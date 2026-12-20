@@ -20,7 +20,14 @@
 //     two-finger pinch zooms and pans.
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { MazeData, MazeLane, MazeNode, MazeTool, MazeVerdict } from '../../protocol/types'
+import type {
+  MazeData,
+  MazeLane,
+  MazeNode,
+  MazeTool,
+  MazeToolPhase,
+  MazeVerdict,
+} from '../../protocol/types'
 import { axisTicks, buildFoldedAxis, formatDur, type FoldedAxis } from './axis'
 import { Icon } from '../../lib/icons'
 import { copyText, fmtDuration } from '../../lib/format'
@@ -51,7 +58,20 @@ const VERDICT_META: Record<MazeVerdict, { cls: string; label: string }> = {
   error: { cls: 'v-error', label: 'Error' },
   deadend: { cls: 'v-deadend', label: 'Dead end' },
   retry: { cls: 'v-retry', label: 'No-op retry' },
-  pending: { cls: 'v-pending', label: 'Running' },
+  pending: { cls: 'v-pending', label: 'Pending' },
+}
+
+const TOOL_PHASE_LABEL: Record<MazeToolPhase, string> = {
+  pending: 'Pending',
+  awaiting_approval: 'Awaiting approval',
+  queued: 'Queued',
+  running: 'Running',
+  awaiting_result: 'Awaiting result commit',
+}
+
+function toolEnd(t: MazeTool, stepEnd: number) {
+  const end = t.e ?? (t.phase === 'running' ? stepEnd : null)
+  return end === null ? null : Math.max(t.s, end)
 }
 
 interface HoverCard {
@@ -63,7 +83,7 @@ interface HoverCard {
 
 interface SelectedNode {
   laneKey: string
-  node: MazeNode
+  step: number
 }
 
 /** Parallel tool sub-bar rows a step occupies (waterfall convention: each
@@ -197,6 +217,14 @@ export const MazeView = memo(function MazeView({
   const tipRef = useRef<HTMLDivElement>(null)
   const [tipSize, setTipSize] = useState<{ w: number; h: number } | null>(null)
   const [selected, setSelected] = useState<SelectedNode | null>(null)
+  const selectedNode = useMemo(() => {
+    if (!selected) return null
+    const lane = data.lanes.find((l) => l.key === selected.laneKey)
+    return (
+      lane?.main.find((n) => n.step === selected.step) ??
+      lane?.detours.find((n) => n.step === selected.step)
+    )
+  }, [data, selected])
   const [failOnly, setFailOnly] = useState(false)
   const [query, setQuery] = useState('')
   const [showAudit, setShowAudit] = useState(false)
@@ -227,7 +255,7 @@ export const MazeView = memo(function MazeView({
   // the keypress never reaches outer overlays (the compare view closes
   // itself on Esc only when no panel is open).
   useEffect(() => {
-    if (!selected) return
+    if (!selectedNode) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
       e.stopPropagation()
@@ -235,7 +263,7 @@ export const MazeView = memo(function MazeView({
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [selected])
+  }, [selectedNode])
   // Canvas pixel width, tracked with a ResizeObserver: x coordinates are
   // absolute pixels (no viewBox), so a container resize must re-render.
   const [canvasW, setCanvasW] = useState(800)
@@ -272,7 +300,10 @@ export const MazeView = memo(function MazeView({
     for (const lane of data.lanes) {
       for (const n of [...lane.main, ...lane.detours]) {
         ranges.push([n.s, n.e])
-        for (const t of n.tools) ranges.push([t.s, t.e ?? n.e])
+        for (const t of n.tools) {
+          const end = toolEnd(t, n.e)
+          if (end !== null) ranges.push([t.s, end])
+        }
       }
     }
     return buildFoldedAxis(ranges, data.tmax)
@@ -784,7 +815,7 @@ export const MazeView = memo(function MazeView({
                         toX={toX}
                         svgW={svgW}
                         dim={isDim(lane.key, n.step)}
-                        selected={selected?.laneKey === lane.key && selected.node.step === n.step}
+                        selected={selected?.laneKey === lane.key && selected.step === n.step}
                         onHover={setHover}
                         onSelect={setSelected}
                       />
@@ -812,7 +843,7 @@ export const MazeView = memo(function MazeView({
                         toX={toX}
                         svgW={svgW}
                         dim={isDim(lane.key, d.step)}
-                        selected={selected?.laneKey === lane.key && selected.node.step === d.step}
+                        selected={selected?.laneKey === lane.key && selected.step === d.step}
                         onHover={setHover}
                         onSelect={setSelected}
                       />
@@ -883,9 +914,9 @@ export const MazeView = memo(function MazeView({
             })()}
         </div>
 
-        {selected && (
+        {selectedNode && (
           <DetailPanel
-            node={selected.node}
+            node={selectedNode}
             onClose={() => setSelected(null)}
             onLocateStep={onLocateStep}
           />
@@ -974,7 +1005,7 @@ const MainNode = memo(function MainNode({
         })
       }}
       onMouseLeave={() => onHover(null)}
-      onClick={() => onSelect({ laneKey, node: n })}
+      onClick={() => onSelect({ laneKey, step: n.step })}
     >
       <rect x={x} y={y - 9} width={w} height={18} rx={9} />
       {label && (
@@ -986,8 +1017,10 @@ const MainNode = memo(function MainNode({
           span below the capsule */}
       {n.tools.length > 1 &&
         n.tools.map((t, i) => {
+          const end = toolEnd(t, n.e)
+          if (end === null) return null
           const tx1 = toX(axis.map(t.s), svgW)
-          const tx2 = toX(axis.map(t.e ?? n.e), svgW)
+          const tx2 = toX(axis.map(end), svgW)
           const tm = VERDICT_META[t.v] ?? VERDICT_META.ok
           return (
             <rect
@@ -1075,7 +1108,7 @@ const DetourNode = memo(function DetourNode({
         })
       }}
       onMouseLeave={() => onHover(null)}
-      onClick={() => onSelect({ laneKey, node: n })}
+      onClick={() => onSelect({ laneKey, step: n.step })}
     >
       <path d={path} className="maze-arc" />
       {!n.live && n.v !== 'ok' && <path d={returnPath} className="maze-arc return" />}
@@ -1095,8 +1128,10 @@ const DetourNode = memo(function DetourNode({
       {/* sub-agent node sub-bars: all of the child's judged tool calls */}
       {n.sub &&
         n.tools.slice(0, 24).map((t, i) => {
+          const end = toolEnd(t, n.e)
+          if (end === null) return null
           const tx1 = toX(axis.map(t.s), svgW)
-          const tx2 = toX(axis.map(t.e ?? n.e), svgW)
+          const tx2 = toX(axis.map(end), svgW)
           const tm = VERDICT_META[t.v] ?? VERDICT_META.ok
           return (
             <rect
@@ -1223,8 +1258,10 @@ const ToolCard = memo(function ToolCard({ t }: { t: MazeTool }) {
     <div className={`maze-tool ${meta.cls}`}>
       <div className="maze-tool-head">
         <span className="maze-tool-name mono">{t.name}</span>
-        <span className="maze-tool-dur">{t.e === null ? 'Running…' : formatDur(t.dur)}</span>
-        <span className={`maze-badge sm ${meta.cls}`}>{meta.label}</span>
+        {t.e != null && <span className="maze-tool-dur">{formatDur(t.dur)}</span>}
+        <span className={`maze-badge sm ${meta.cls}`}>
+          {(t.phase && TOOL_PHASE_LABEL[t.phase]) || meta.label}
+        </span>
       </div>
       {t.args_full && (
         <div className="maze-tool-block">

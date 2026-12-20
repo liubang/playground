@@ -432,14 +432,17 @@ export interface SetReasoningResult {
 // internal/app/maze.go) ---
 
 export type MazeVerdict = 'ok' | 'answer' | 'error' | 'deadend' | 'retry' | 'pending'
+export type MazeToolPhase =
+  'pending' | 'awaiting_approval' | 'queued' | 'running' | 'awaiting_result'
 
 export interface MazeTool {
   name: string
   args: string // bar label
   args_full?: string // detail panel
   s: number // start (seconds since the lane's first user message)
-  e: number | null // null = still executing
+  e: number | null // null until an end is known; not proof of execution
   dur: number
+  phase?: MazeToolPhase // transient; omitted once a result is committed
   res: string // hover excerpt
   res_full?: string // detail panel
   v: MazeVerdict
