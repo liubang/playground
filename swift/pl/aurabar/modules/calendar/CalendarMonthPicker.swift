@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Twelve months of one year as a grid, for jumping away from today
-/// without paging month by month.
+/// A year index arranged in four quarters, without twelve separate cards.
 struct CalendarMonthPicker: View {
     let year: Int
     let displayed: YearMonth
@@ -9,43 +8,52 @@ struct CalendarMonthPicker: View {
     let palette: CalendarPalette
     let onSelect: (YearMonth) -> Void
 
-    @Environment(\.theme) private var theme
-
-    private static let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
-
     var body: some View {
-        LazyVGrid(columns: Self.columns, spacing: 8) {
-            ForEach(1 ... 12, id: \.self) { month in
-                let target = YearMonth(year: year, month: month)
-                let selected = target == displayed
-                Button {
-                    onSelect(target)
-                } label: {
-                    VStack(spacing: 3) {
-                        Text("\(month)月")
-                            .font(PanelTypography.number(16))
-                        if target == current {
-                            Text("本月")
-                                .font(.caption2)
-                                .foregroundStyle(palette.accent)
-                        }
+        VStack(spacing: 2) {
+            ForEach(0 ..< 4, id: \.self) { quarter in
+                HStack(spacing: 4) {
+                    Text("Q\(quarter + 1)")
+                        .font(CalendarTypography.metadata)
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 29)
+                        .accessibilityHidden(true)
+                    ForEach(1 ... 3, id: \.self) { offset in
+                        monthButton(YearMonth(year: year, month: quarter * 3 + offset))
                     }
-                    .foregroundStyle(selected ? palette.accent : palette.primary)
-                    .frame(maxWidth: .infinity, minHeight: 48)
                 }
-                .buttonStyle(.hoverablePlain)
-                .background(selected ? palette.selectionSurface : .clear, in: RoundedRectangle(cornerRadius: 8))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(selected ? palette.accentMark : theme.rule, lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-                .accessibilityLabel(target == current ? "\(target.title)，本月" : target.title)
-                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(.bottom, 4)
+        .padding(CalendarMetrics.plateInset)
+        .background(palette.plate, in: RoundedRectangle(cornerRadius: CalendarMetrics.plateRadius))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("选择月份")
+    }
+
+    private func monthButton(_ target: YearMonth) -> some View {
+        let selected = target == displayed
+        let isCurrent = target == current
+        let secondary = selected ? palette.invertedSecondary : palette.secondary
+        return Button {
+            onSelect(target)
+        } label: {
+            VStack(spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(target.month.formatted(.number.precision(.integerLength(2))))
+                        .font(CalendarTypography.month)
+                    Text("月")
+                        .font(CalendarTypography.metadata)
+                        .foregroundStyle(secondary)
+                }
+                Text(isCurrent ? "本月" : "")
+                    .font(CalendarTypography.annotation)
+                    .foregroundStyle(selected ? palette.invertedSecondary : palette.accent)
+                    .frame(height: 12)
+            }
+            .foregroundStyle(selected ? palette.invertedInk : palette.primary)
+            .frame(maxWidth: .infinity, minHeight: CalendarMetrics.monthHeight)
+        }
+        .buttonStyle(CalendarControlStyle(palette: palette, inverted: selected))
+        .accessibilityLabel(isCurrent ? "\(target.title)，本月" : target.title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

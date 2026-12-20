@@ -212,6 +212,60 @@ final class CalendarLogicTests: XCTestCase {
         }
     }
 
+    func testSixWeekMonthAndBusyAgendaFitThePopoverInBothAppearances() async throws {
+        let calendar = CalendarModel.calendar(in: .gmt)
+        let today = try XCTUnwrap(CalendarModel.date(forDayKey: 20_240_913, calendar: calendar))
+        let selected = try XCTUnwrap(CalendarModel.date(forDayKey: 20_240_914, calendar: calendar))
+        let month = YearMonth.containing(selected, calendar: calendar)
+        let holidays = Holidays.embedded
+        let grid = CalendarModel.monthGrid(month, weekStart: .monday, relativeTo: today, calendar: calendar)
+        XCTAssertEqual(grid.count, 42)
+        let cells = DayCellData.month(grid, showLunar: true, calendar: calendar, holidays: holidays)
+        let events = [
+            CalendarEvent(identifier: "roster", title: "中秋假期值班表", calendarTitle: "团队", color: nil,
+                          start: selected, end: selected.addingTimeInterval(24 * 3600), isAllDay: true),
+            CalendarEvent(identifier: "review", title: "日历交互评审", calendarTitle: "工作", color: nil,
+                          start: selected.addingTimeInterval(10 * 3600), end: selected.addingTimeInterval(11 * 3600), isAllDay: false),
+            CalendarEvent(identifier: "pickup", title: "取月饼", calendarTitle: "个人", color: nil,
+                          start: selected.addingTimeInterval(16 * 3600), end: selected.addingTimeInterval(16.5 * 3600), isAllDay: false),
+        ]
+        try await MainActor.run {
+            for (appearance, theme) in [("light", Theme.light), ("dark", Theme.dark)] {
+                let palette = CalendarPalette(theme: theme)
+                let panel = PopoverPanel(flatBackdrop: true) {
+                    Text(verbatim: month.title).font(CalendarTypography.heading)
+                } content: {
+                    CalendarMonthGrid(cells: cells, weekStart: .monday, selection: selected, calendar: calendar,
+                                      events: [selected: events], palette: palette) { _ in }
+                    CalendarDayCard(date: selected, today: today, calendar: calendar, showLunar: true,
+                                    holiday: holidays.entry(for: selected, calendar: calendar), events: events, status: .fullAccess,
+                                    isRequestingAccess: false, isPopoverOpen: false, palette: palette, showsAllEvents: .constant(false),
+                                    onRequestAccess: {}, onOpenSettings: {})
+                } footer: {
+                    Text("中秋节 · 2 天后").font(CalendarTypography.metadata).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .foregroundStyle(palette.primary)
+                .environment(\.theme, theme)
+                .environment(\.colorScheme, theme.isDark ? .dark : .light)
+                .environment(\.panelSurface, .solid)
+                .environment(\.panelHeightBudget, nil)
+                let renderer = ImageRenderer(content: panel)
+                renderer.scale = 2
+                let image = try XCTUnwrap(renderer.cgImage)
+                XCTAssertEqual(image.width, Int(PanelMetrics.width * renderer.scale))
+                XCTAssertLessThan(image.height, Int(PanelMetrics.maximumHeight * renderer.scale))
+                XCTAssertGreaterThan(image.height, Int((6 * CalendarMetrics.dayHeight + 3 * CalendarMetrics.controlHeight) * renderer.scale))
+
+                // Keep the rendered view available for visual review without starting AuraBar.
+                if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
+                    let file = URL(fileURLWithPath: output).appending(path: "calendar-\(appearance).png")
+                    let data = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+                    try data.write(to: file)
+                }
+            }
+        }
+    }
+
     // MARK: - Day keys
 
     func testDayKeyRoundTrip() {
@@ -595,15 +649,23 @@ final class CalendarLogicTests: XCTestCase {
                 var theme = base
                 theme.accent = accent
                 let palette = CalendarPalette(theme: theme)
-                let inks = [palette.primary, palette.secondary, palette.annotation, palette.adjacent, palette.accent, palette.rest, palette.work]
-                let fill = luminance(palette.accentMark.resolve(in: environment))
-                XCTAssertGreaterThanOrEqual(contrast(luminance(palette.selectedInk.resolve(in: environment)), fill), 4.5)
-                for surface in theme.inkSurfaces + [palette.selectionSurface, palette.hoverSurface] {
+                let inks = [palette.primary, palette.secondary, palette.adjacent, palette.accent, palette.weekend, palette.rest, palette.work]
+                let invertedSurfaces = [palette.inverted, palette.invertedHover].map { luminance($0.resolve(in: environment)) }
+                for surface in invertedSurfaces {
+                    for ink in [palette.invertedInk, palette.invertedSecondary] {
+                        XCTAssertGreaterThanOrEqual(contrast(luminance(ink.resolve(in: environment)), surface), 4.5)
+                    }
+                }
+                let mark = luminance(palette.accentMark.resolve(in: environment))
+                for surface in theme.inkSurfaces + [palette.plate, palette.hoverSurface] {
                     let background = luminance(surface.resolve(in: environment))
                     for ink in inks {
                         XCTAssertGreaterThanOrEqual(contrast(luminance(ink.resolve(in: environment)), background), 4.5)
                     }
-                    XCTAssertGreaterThanOrEqual(contrast(fill, background), 3)
+                    XCTAssertGreaterThanOrEqual(contrast(mark, background), 3)
+                    for inverted in invertedSurfaces {
+                        XCTAssertGreaterThanOrEqual(contrast(inverted, background), 3)
+                    }
                 }
             }
         }
@@ -680,8 +742,8 @@ final class CalendarLogicTests: XCTestCase {
 
     func testLivePanelTintLeavesTheNativeBackdropUncoveredInMaterialMode() async throws {
         try await MainActor.run {
-            @MainActor func panelAlpha(theme: Theme, surface: PanelSurface) throws -> CGFloat {
-                let panel = PopoverPanel {
+            @MainActor func panelAlpha(theme: Theme, surface: PanelSurface, flat: Bool) throws -> CGFloat {
+                let panel = PopoverPanel(flatBackdrop: flat) {
                     Color.clear.frame(height: 12)
                 } content: {
                     Color.clear.frame(height: 40)
@@ -700,10 +762,12 @@ final class CalendarLogicTests: XCTestCase {
             }
 
             for theme in [Theme.dark, .light, .auraDark, .auraLight] {
-                let material = try panelAlpha(theme: theme, surface: .material)
-                XCTAssertGreaterThan(material, 0.15)
-                XCTAssertLessThan(material, 0.5)
-                XCTAssertEqual(try panelAlpha(theme: theme, surface: .solid), 1, accuracy: 0.01)
+                for flat in [false, true] {
+                    let material = try panelAlpha(theme: theme, surface: .material, flat: flat)
+                    XCTAssertGreaterThan(material, 0.15)
+                    XCTAssertLessThan(material, 0.5)
+                    XCTAssertEqual(try panelAlpha(theme: theme, surface: .solid, flat: flat), 1, accuracy: 0.01)
+                }
             }
         }
     }

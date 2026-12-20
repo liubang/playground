@@ -33,20 +33,21 @@ struct CalendarMonthGrid: View {
                 }
             }
         }
+        .padding(CalendarMetrics.plateInset)
+        .background(palette.plate, in: RoundedRectangle(cornerRadius: CalendarMetrics.plateRadius))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("月历")
         .accessibilityHint("使用方向键切换日期，Page Up 或 Page Down 切换月份")
     }
 
-    /// Weekend columns carry the same rest ink as their day numbers.
     private var header: some View {
         LazyVGrid(columns: Self.columns, spacing: 0) {
             let symbols = CalendarModel.weekdaySymbols(weekStart: weekStart)
             ForEach(symbols.indices, id: \.self) { index in
                 Text(symbols[index])
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(isWeekendColumn(index) ? palette.rest : palette.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 16)
+                    .font(CalendarTypography.metadata)
+                    .foregroundStyle(isWeekendColumn(index) ? palette.weekend : palette.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 18)
             }
         }
         .accessibilityHidden(true)

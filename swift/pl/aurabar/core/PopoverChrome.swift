@@ -272,6 +272,7 @@ enum PanelScrollTarget: Hashable {
 /// content hugs its natural height without replacing the ScrollView on overflow.
 struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
     let overflow: PanelOverflow
+    let flatBackdrop: Bool
     let header: Header
     let content: Content
     let footer: Footer
@@ -284,11 +285,13 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
 
     init(
         overflow: PanelOverflow = .paging,
+        flatBackdrop: Bool = false,
         @ViewBuilder header: () -> Header,
         @ViewBuilder content: () -> Content,
         @ViewBuilder footer: () -> Footer,
     ) {
         self.overflow = overflow
+        self.flatBackdrop = flatBackdrop
         self.header = header()
         self.content = content()
         self.footer = footer()
@@ -323,7 +326,7 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
             .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { footerHeight = $0 }
         }
         .frame(width: width)
-        .background { PanelBackdrop() }
+        .background { PanelBackdrop(flat: flatBackdrop) }
         .environment(\.cardSurface, surface)
     }
 
@@ -424,6 +427,7 @@ private struct PanelScrollBody<Content: View>: View {
 }
 
 private struct PanelBackdrop: View {
+    let flat: Bool
     @Environment(\.isPanelPreview) private var isPreview
     @Environment(\.theme) private var theme
     @Environment(\.panelSurface) private var surface
@@ -435,8 +439,14 @@ private struct PanelBackdrop: View {
             if isPreview, surface == .material {
                 Rectangle().fill(.thinMaterial)
             }
-            LinearGradient(colors: [theme.panelHighlight, theme.background], startPoint: .topLeading, endPoint: .bottomTrailing)
-                .opacity(surface.tintOpacity(isDark: theme.isDark))
+            Group {
+                if flat {
+                    theme.background
+                } else {
+                    LinearGradient(colors: [theme.panelHighlight, theme.background], startPoint: .topLeading, endPoint: .bottomTrailing)
+                }
+            }
+            .opacity(surface.tintOpacity(isDark: theme.isDark))
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -613,31 +623,24 @@ struct PanelDisclosureButton: View {
     let expandedTitle: String
     @Binding var isExpanded: Bool
     var compact = true
-    var fillsWidth = false
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let usesCompactLayout = compact && !fillsWidth
-        let font = fillsWidth ? Font.caption.weight(.semibold) : (compact ? .caption.weight(.medium) : PanelTypography.label)
-        return Button {
+        Button {
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { isExpanded.toggle() }
         } label: {
             HStack(spacing: 5) {
                 Text(isExpanded ? expandedTitle : title)
-                if fillsWidth {
-                    Spacer(minLength: 8)
-                }
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: usesCompactLayout ? 8 : 10, weight: .semibold))
+                    .font(.system(size: compact ? 8 : 10, weight: .semibold))
                     .accessibilityHidden(true)
             }
-            .font(font)
-            .foregroundStyle(fillsWidth ? theme.textInk(theme.accent, on: theme.insetSurface) : theme.textSecondary)
-            .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: usesCompactLayout ? nil : 22, alignment: .leading)
+            .font(compact ? .caption.weight(.medium) : PanelTypography.label)
+            .foregroundStyle(theme.textSecondary)
+            .frame(minHeight: compact ? nil : 22)
         }
         .buttonStyle(.hoverablePlain)
-        .background(fillsWidth ? theme.insetSurface : .clear, in: RoundedRectangle(cornerRadius: 6))
         .accessibilityValue(isExpanded ? "已展开" : "已折叠")
     }
 }
