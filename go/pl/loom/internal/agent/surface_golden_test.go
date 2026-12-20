@@ -174,9 +174,8 @@ func TestLoopMaskCompactionSurfaceMatchesEventReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReplayFull: %v", err)
 	}
-	if estTokens(full.Messages) <= estTokens(transcript.Messages) {
-		t.Fatalf("ReplayFull should exceed the masked surface: full=%d surface=%d",
-			estTokens(full.Messages), estTokens(transcript.Messages))
+	if fullTokens, surfaceTokens := loop.estimateTokens(full.Messages), loop.estimateTokens(transcript.Messages); fullTokens <= surfaceTokens {
+		t.Fatalf("ReplayFull should exceed the masked surface: full=%d surface=%d", fullTokens, surfaceTokens)
 	}
 	foundOriginal := false
 	for _, msg := range full.Messages {

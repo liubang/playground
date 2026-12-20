@@ -74,6 +74,10 @@ type ArtifactRef struct {
 	// Optional: older records lack it; consumers should fall back to
 	// server-side content sniffing.
 	MediaType string `json:"media_type,omitempty"`
+	// ImageWidth and ImageHeight are optional source pixel dimensions. The
+	// model's visual context estimate uses them, not the encoded blob size.
+	ImageWidth  int `json:"image_width,omitzero"`
+	ImageHeight int `json:"image_height,omitzero"`
 }
 
 // Validate ensures the artifact reference is well-formed.
@@ -206,10 +210,9 @@ func (p ContentPart) Validate() error {
 
 // MetadataCompactedArtifacts is the Message.Metadata key under which a
 // compaction replacement message records the JSON-encoded []ArtifactRef
-// list its payload depends on. Replacement messages (e.g. the archive
-// marker) can only carry text parts, so the references they point at would
-// otherwise be invisible to session persistence and garbage collection
-// could reclaim them, leaving dead pointers in the transcript.
+// list it refers to indirectly. For example, an archive marker is a text
+// part, so its references would otherwise be invisible to session
+// persistence and could be reclaimed by garbage collection.
 const MetadataCompactedArtifacts = "compacted_artifacts"
 
 // QueuedPrompt is a text-only user message awaiting delivery. Steers go into

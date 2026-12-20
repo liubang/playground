@@ -4851,7 +4851,7 @@ func TestShouldCompactDoesNotRetriggerWithoutGrowth(t *testing.T) {
 	}
 
 	// Simulate a no-progress pass: the condenser left the transcript unchanged.
-	loop.Compaction.lastEst = estTokens(run.Messages)
+	loop.Compaction.lastEst = loop.estimateTokens(run.Messages)
 	if loop.shouldCompact(context.Background()) {
 		t.Fatal("compaction must not retrigger while the transcript has not grown")
 	}
@@ -6106,12 +6106,8 @@ func TestLoopAccountUsagePricesCacheSplit(t *testing.T) {
 	}
 }
 
-// Regression: a reverse proxy in front of the provider (an internal
-// openresty gateway) rejects oversized request bodies with HTTP 413 long
-// before token occupancy trips the model's context window. The loop must
-// read that as a fit failure (forced compaction + retry), not a hard
-// error — otherwise every subsequent turn fails identically because the
-// failed request stays in the transcript.
+// A gateway can reject the HTTP body well before the token budget is
+// reached. Its typed and string-only errors must both enter fit recovery.
 func TestIsContextOverflowErrorClassifiesGateway413(t *testing.T) {
 	t.Parallel()
 
@@ -6130,8 +6126,12 @@ func TestIsContextOverflowErrorClassifiesGateway413(t *testing.T) {
 	// String-degraded path: mid-stream errors lose the error chain, so
 	// the nginx/openresty phrasing must match by needle.
 	degraded := errors.New("anthropic provider: HTTP 413 413 Payload Too Large: <html><head><title>413 Request Entity Too Large</title></head></html>")
-	if !isContextOverflowError(degraded) {
-		t.Fatal("string-degraded 413 (payload too large) must classify as a fit failure")
+	if !isRequestTooLargeError(degraded) || !isContextOverflowError(degraded) {
+		t.Fatal("string-degraded 413 (payload too large) must classify as a body fit failure")
+	}
+	local := httpc.ToDomainError("openai", &httpc.RequestBodyLimitError{Bytes: 200, Limit: 100})
+	if !isRequestTooLargeError(local) || !isContextOverflowError(local) {
+		t.Fatal("a configured local body cap must classify as a body fit failure")
 	}
 }
 
@@ -6178,7 +6178,7 @@ func TestHandleContextOverflow413ForcesCompactionThenTerminates(t *testing.T) {
 	cause := fmt.Errorf("anthropic provider: %w",
 		&httpc.StatusError{Code: http.StatusRequestEntityTooLarge, Status: "413 Request Entity Too Large"})
 
-	if err := loop.handleContextOverflow(context.Background(), cause); err != nil {
+	if err := loop.handleContextOverflow(t.Context(), domain.NewEventID(), "start", cause); err != nil {
 		t.Fatalf("first 413 = %v, want forced compaction instead of an error", err)
 	}
 	if !loop.Compaction.Force {
@@ -6190,9 +6190,10 @@ func TestHandleContextOverflow413ForcesCompactionThenTerminates(t *testing.T) {
 	if _, err := run.TransitionTo(domain.PhaseCallingModel); err != nil {
 		t.Fatalf("TransitionTo: %v", err)
 	}
-	err := loop.handleContextOverflow(context.Background(), cause)
-	if err == nil || !strings.Contains(err.Error(), "HTTP 413") {
-		t.Fatalf("second 413 = %v, want a 413-specific terminal message", err)
+	err := loop.handleContextOverflow(t.Context(), domain.NewEventID(), "start", cause)
+	if limit, ok := errors.AsType[*domain.AgentError](err); !ok || limit.Code != domain.ErrBudget ||
+		!strings.Contains(limit.Message, "HTTP 413") || !strings.Contains(limit.Message, "reduce attachment size") {
+		t.Fatalf("second 413 = %v, want a 413-specific budget error with guidance", err)
 	}
 	if run.State.Outcome != domain.OutcomeBudgetExhausted {
 		t.Fatalf("outcome = %s, want budget_exhausted", run.State.Outcome)
@@ -6204,13 +6205,13 @@ func TestHandleContextOverflow413ForcesCompactionThenTerminates(t *testing.T) {
 		t.Fatalf("TransitionTo: %v", err)
 	}
 	loop2 := &Loop{Run: run2}
-	if err := loop2.handleContextOverflow(context.Background(), errors.New("prompt is too long")); err != nil {
+	if err := loop2.handleContextOverflow(t.Context(), domain.NewEventID(), "start", errors.New("prompt is too long")); err != nil {
 		t.Fatalf("first overflow = %v, want forced compaction", err)
 	}
 	if _, err := run2.TransitionTo(domain.PhaseCallingModel); err != nil {
 		t.Fatalf("TransitionTo: %v", err)
 	}
-	err = loop2.handleContextOverflow(context.Background(), errors.New("prompt is too long"))
+	err = loop2.handleContextOverflow(t.Context(), domain.NewEventID(), "start", errors.New("prompt is too long"))
 	if err == nil || !strings.Contains(err.Error(), "context size twice") {
 		t.Fatalf("second overflow = %v, want the context-window terminal message", err)
 	}

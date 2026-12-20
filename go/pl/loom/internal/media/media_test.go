@@ -166,6 +166,49 @@ func TestDeriveRejectsPixelBomb(t *testing.T) {
 	}
 }
 
+func TestEstimateImageTokensUsesDerivedDimensions(t *testing.T) {
+	ref := domain.ArtifactRef{ImageWidth: 4096, ImageHeight: 2048}
+	part := domain.ContentPart{Kind: domain.PartArtifact, Artifact: &ref}
+	if got := EstimateImageTokens(part); got != (maxDimension*(maxDimension/2)+pixelsPerImageToken-1)/pixelsPerImageToken {
+		t.Fatalf("estimate = %d, want a 2:1 image limited to %d pixels on the long edge", got, maxDimension)
+	}
+}
+
+func TestShrinkImagesRetainsEveryImageOnWire(t *testing.T) {
+	large, err := Derive(pngBytes(t, 1024, 768, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	small, err := Derive(pngBytes(t, 128, 96, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	largePart := domain.ContentPart{Kind: domain.PartImage, Image: &large}
+	smallPart := domain.ContentPart{Kind: domain.PartImage, Image: &small}
+	messages := []domain.Message{
+		{Role: domain.RoleUser, Parts: []domain.ContentPart{largePart, smallPart}},
+		{Role: domain.RoleAssistant, Parts: []domain.ContentPart{{
+			Kind: domain.PartToolResult, ToolResult: &domain.ToolResult{Content: []domain.ContentPart{largePart}},
+		}}},
+	}
+	shrunk, ok := ShrinkImages(messages)
+	if !ok {
+		t.Fatal("expected a smaller wire copy")
+	}
+	for _, part := range []domain.ContentPart{shrunk[0].Parts[0], shrunk[1].Parts[0].ToolResult.Content[0]} {
+		if part.Kind != domain.PartImage || part.Image == nil || part.Image.MediaType != "image/png" || len(part.Image.Data) >= len(large.Data) {
+			t.Fatal("the resized part must remain an alpha-capable image with fewer bytes")
+		}
+		assertDimensions(t, *part.Image, 512, 384)
+	}
+	if shrunk[0].Parts[1] != smallPart || messages[0].Parts[0] != largePart || messages[1].Parts[0].ToolResult.Content[0] != largePart {
+		t.Fatal("resizing must keep small images and must not mutate the input")
+	}
+	if _, ok := ShrinkImages(shrunk); ok {
+		t.Fatal("images already at or below the floor should not shrink further")
+	}
+}
+
 func assertDimensions(t *testing.T, img domain.ImageContent, wantW, wantH int) {
 	t.Helper()
 	raw, err := base64.StdEncoding.DecodeString(img.Data)
@@ -189,8 +232,8 @@ func TestStoreImage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StoreImage: %v", err)
 	}
-	if ref.MediaType != "image/png" {
-		t.Fatalf("ref.MediaType = %q, want image/png (sniffed)", ref.MediaType)
+	if ref.MediaType != "image/png" || ref.ImageWidth != 8 || ref.ImageHeight != 8 {
+		t.Fatalf("reference = %+v, want sniffed 8×8 PNG", ref)
 	}
 	if _, err := store.Read(context.Background(), ref); err != nil {
 		t.Fatalf("stored artifact unreadable: %v", err)

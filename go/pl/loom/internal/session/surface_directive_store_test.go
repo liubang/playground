@@ -59,7 +59,7 @@ func maskedDirectiveEvent(t *testing.T, sessionID domain.SessionID, seq int64, m
 // references pinned by directive events that SURVIVE the rewind must
 // survive, references from truncated events must go.
 func TestRewindKeepsSurvivingDirectiveArtifactRefs(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := openTestSQLiteStore(t, filepath.Join(t.TempDir(), "sessions.db"))
 	sessionID := domain.NewSessionID()
 	if err := store.CreateSession(ctx, sessionID, domain.WorkspaceID{}); err != nil {
@@ -67,34 +67,47 @@ func TestRewindKeepsSurvivingDirectiveArtifactRefs(t *testing.T) {
 	}
 	keptRef := testArtifactRef(t, 'd', 11)
 	droppedRef := testArtifactRef(t, 'e', 22)
-
-	ckpt1 := testCheckpoint(sessionID, 1, time.Now().UTC())
-	events1 := []domain.Event{
-		maskedDirectiveEvent(t, sessionID, 1, domain.NewMessageID(), keptRef),
+	imageRef := testArtifactRef(t, 'a', 33)
+	imageRef.MediaType = "image/png"
+	now := time.Now().UTC()
+	summary, err := domain.MarshalPayload(domain.ContextSummarizedPayload{Replacement: []domain.Message{{
+		ID: domain.NewMessageID(), Sequence: 1, Role: domain.RoleUser, Status: domain.MessageStatusFinal,
+		Revision: 1, CreatedAt: now,
+		Parts: []domain.ContentPart{{Kind: domain.PartArtifact, Artifact: &imageRef}},
+	}}})
+	if err != nil {
+		t.Fatalf("marshal summary directive: %v", err)
 	}
-	if err := store.AppendEventsAndCheckpoint(ctx, sessionID, 0, events1, ckpt1); err != nil {
+	// The checkpoints intentionally hold no references; only the events
+	// keep these blobs live, both immediately after append and after rewind.
+	events := []domain.Event{
+		maskedDirectiveEvent(t, sessionID, 1, domain.NewMessageID(), keptRef),
+		newEvent(sessionID, 2, domain.EventContextSummarized, summary),
+	}
+	if err := store.AppendEventsAndCheckpoint(ctx, sessionID, 0, events, testCheckpoint(sessionID, 2, now)); err != nil {
 		t.Fatalf("first append: %v", err)
 	}
-	ckpt2 := testCheckpoint(sessionID, 2, time.Now().UTC().Add(time.Second))
-	events2 := []domain.Event{
-		maskedDirectiveEvent(t, sessionID, 2, domain.NewMessageID(), droppedRef),
+	refs, err := store.ListArtifactRefs(ctx)
+	if err != nil || refs[imageRef.ID] != imageRef.Size || refs[keptRef.ID] != keptRef.Size {
+		t.Fatalf("artifact index after append = %v, err=%v; want both directive refs", refs, err)
 	}
-	if err := store.AppendEventsAndCheckpoint(ctx, sessionID, 1, events2, ckpt2); err != nil {
+	events = []domain.Event{maskedDirectiveEvent(t, sessionID, 3, domain.NewMessageID(), droppedRef)}
+	if err := store.AppendEventsAndCheckpoint(ctx, sessionID, 2, events, testCheckpoint(sessionID, 3, now.Add(time.Second))); err != nil {
 		t.Fatalf("second append: %v", err)
 	}
 
-	if _, err := store.RewindSession(ctx, sessionID, 1); err != nil {
+	if _, err := store.RewindSession(ctx, sessionID, 2); err != nil {
 		t.Fatalf("RewindSession: %v", err)
 	}
-	refs, err := store.ListArtifactRefs(ctx)
+	refs, err = store.ListArtifactRefs(ctx)
 	if err != nil {
 		t.Fatalf("ListArtifactRefs: %v", err)
 	}
 	if _, ok := refs[droppedRef.ID]; ok {
 		t.Fatalf("truncated directive's artifact still referenced: %+v", refs)
 	}
-	if got := refs[keptRef.ID]; got != 11 {
-		t.Fatalf("surviving directive's artifact ref = %d, want 11 (refs %+v)", got, refs)
+	if refs[keptRef.ID] != keptRef.Size || refs[imageRef.ID] != imageRef.Size {
+		t.Fatalf("artifact index after rewind = %v, want both surviving directive refs", refs)
 	}
 }
 

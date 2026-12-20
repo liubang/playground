@@ -75,6 +75,47 @@ func TestPostSuccess(t *testing.T) {
 	}
 }
 
+func TestRequestBodyLimit(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.ContentLength != 4 {
+			t.Errorf("wire Content-Length = %d, want 4", r.ContentLength)
+		}
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}))
+	t.Cleanup(server.Close)
+
+	if _, err := New(Config{MaxRequestBytes: -1}); err == nil {
+		t.Fatal("negative max_request_bytes was accepted")
+	}
+	c, err := New(Config{MaxRequestBytes: 4, MaxRetries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The local guard runs before the transport and includes the exact size.
+	_, err = c.Post(t.Context(), server.URL, []byte("12345"), nil)
+	if limit, ok := errors.AsType[*RequestBodyLimitError](err); !ok || limit.Bytes != 5 || limit.Limit != 4 || requests.Load() != 0 {
+		t.Fatalf("oversized Post error = %v, HTTP requests = %d; want a local 5 > 4 rejection", err, requests.Load())
+	}
+	if budget, ok := errors.AsType[*domain.AgentError](ToDomainError("test", err)); !ok || budget.Code != domain.ErrBudget || budget.Retryable {
+		t.Fatalf("local cap error mapped to %v, want non-retryable budget error", budget)
+	}
+
+	// The exact boundary goes through; upstream 413 is also non-retryable
+	// and keeps its typed HTTP cause for the agent's resize recovery.
+	_, err = c.Post(t.Context(), server.URL, []byte("1234"), nil)
+	mapped := ToDomainError("test", err)
+	status, ok := AsStatusError(mapped)
+	if !ok || status.Code != http.StatusRequestEntityTooLarge || requests.Load() != 1 {
+		t.Fatalf("boundary Post error = %v, HTTP requests = %d; want exactly one upstream 413", mapped, requests.Load())
+	}
+	if budget, ok := errors.AsType[*domain.AgentError](mapped); !ok || budget.Code != domain.ErrBudget || budget.Retryable {
+		t.Fatalf("HTTP 413 mapped to %v, want non-retryable budget error", budget)
+	}
+}
+
 func TestPostRetriesRetryableStatus(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

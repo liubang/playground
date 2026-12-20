@@ -67,11 +67,12 @@ type Config struct {
 	AuthType AuthType
 	// Version is the anthropic-version header; empty selects the pinned
 	// default the provider was written against.
-	Version        string
-	HTTPClient     *http.Client
-	MaxRetries     int
-	InitialBackoff time.Duration
-	MaxBackoff     time.Duration
+	Version         string
+	HTTPClient      *http.Client
+	MaxRetries      int
+	MaxRequestBytes int // Zero leaves the serialized body limit to the gateway.
+	InitialBackoff  time.Duration
+	MaxBackoff      time.Duration
 	// StreamIdleTimeout bounds mid-stream silence: any received byte
 	// resets the timer, so long-but-progressing generations are safe
 	// while a wedged connection fails (retryably) instead of hanging
@@ -125,10 +126,11 @@ func New(cfg Config) (*Provider, error) {
 	}
 
 	client, err := wireutil.NewHTTPClient("anthropic", httpc.Config{
-		HTTPClient:     cfg.HTTPClient,
-		MaxRetries:     cfg.MaxRetries,
-		InitialBackoff: cfg.InitialBackoff,
-		MaxBackoff:     cfg.MaxBackoff,
+		HTTPClient:      cfg.HTTPClient,
+		MaxRetries:      cfg.MaxRetries,
+		MaxRequestBytes: cfg.MaxRequestBytes,
+		InitialBackoff:  cfg.InitialBackoff,
+		MaxBackoff:      cfg.MaxBackoff,
 	})
 	if err != nil {
 		return nil, err

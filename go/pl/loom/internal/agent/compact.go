@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -81,11 +82,13 @@ type CompactionControl struct {
 	// the loop would otherwise spin forever, spamming compaction
 	// events/checkpoints.
 	lastEst int
-	// fitFailures counts consecutive failures to fit the next request into
-	// the context window (provider context-overflow, or a compaction that
-	// left occupancy above the window); two in a row is fatal — the
-	// window genuinely cannot hold the work.
+	// fitFailures counts consecutive failures to fit the request into a
+	// provider context window or transport body limit. Two in a row stop
+	// recovery; a successful model call resets the streak.
 	fitFailures int
+	// fitCause distinguishes recovery from a provider rejection from a
+	// manual pass or a context-window estimate crossing its threshold.
+	fitCause error
 }
 
 // demand arms a forced pass labelled with the given trigger hint.
@@ -115,6 +118,7 @@ func (c *CompactionControl) complete(est int) {
 	c.Force = false
 	c.TriggerHint = ""
 	c.lastEst = est
+	c.fitCause = nil
 }
 
 // noteFit records whether the last request fit the window and returns the
@@ -187,6 +191,9 @@ type Condenser struct {
 	PruneMinBytes  int
 	PruneHeadBytes int
 	PruneTailBytes int
+
+	textOnly    bool
+	activeRunID domain.RunID
 }
 
 func (c Condenser) withDefaults() Condenser {
@@ -226,8 +233,8 @@ type maskedOutput struct {
 }
 
 // contextCompactedPayload is the domain.EventContextCompacted payload.
-// Est token counts are byte-derived estimates; occupancy counts use the
-// calibrated (provider-metered) scale when available.
+// Est token counts describe the transcript; occupancy counts include the
+// full request and use provider-metered context when available.
 type contextCompactedPayload struct {
 	Trigger               string         `json:"trigger"`
 	Phase                 string         `json:"phase"`
@@ -246,21 +253,66 @@ type contextCompactedPayload struct {
 	Outputs               []maskedOutput `json:"outputs,omitempty"`
 }
 
-// buildSummaryReplacement rebuilds the transcript after a model-written
-// compaction summary: every real user message survives verbatim
-// (newest-preferred within a byte budget, the oldest included one is
-// truncated), followed by the summary bridge. Masked/archived system
-// markers and prior summary bridges are dropped. The result contains only
-// user-role messages, so no tool-call pairing invariant can be violated.
-// It returns the replacement plus the number of real user messages that
-// did not fit the budget and were dropped.
-func buildSummaryReplacement(messages []domain.Message, summary string, now time.Time, budgetBytes int) ([]domain.Message, int) {
-	var collected []string
+// isActiveImagePrompt identifies an attached image submitted in this run.
+// It stays live for the entire turn, even when steers, budget notices, or
+// tool continuations follow it. Previous turns' attachments are history.
+func isActiveImagePrompt(msg domain.Message, runID domain.RunID) bool {
+	return !runID.IsZero() && msg.Role == domain.RoleUser && msg.Metadata["run_id"] == runID.String() &&
+		slices.ContainsFunc(msg.Parts, media.IsModelImage)
+}
+
+// archiveCutoff is the first index that must stay on the live surface.
+func archiveCutoff(messages []domain.Message, runID domain.RunID, limit int) int {
+	for i := range limit {
+		if isActiveImagePrompt(messages[i], runID) {
+			return i
+		}
+	}
+	return limit
+}
+
+// onlyActiveImagePrompt reports whether the surface holds just this run's
+// image prompt(s) and bookkeeping. Neither needs a handoff summary.
+func onlyActiveImagePrompt(messages []domain.Message, runID domain.RunID) bool {
+	found := false
+	for _, msg := range messages {
+		switch {
+		case isActiveImagePrompt(msg, runID):
+			found = true
+		case msg.Role == domain.RoleUser && msg.Metadata["kind"] == "steer" && msg.Metadata["run_id"] == runID.String():
+			// A steer is part of the current request, not old history.
+		case msg.Role == domain.RoleSystem && (msg.Metadata["kind"] == "system_note" || msg.Metadata["compacted"] == "archived"):
+		default:
+			return false
+		}
+	}
+	return found
+}
+
+// buildSummaryReplacement rebuilds the surface around a model-written
+// handoff. Keep an active image prompt intact (including image-only input)
+// and apply the verbatim text budget to the other user messages only.
+// The result contains only user-role messages, so it cannot split tool pairs.
+// The second result counts user text messages dropped by the budget.
+func buildSummaryReplacement(messages []domain.Message, summary string, now time.Time, budgetBytes int, runID domain.RunID) ([]domain.Message, int) {
+	var out []domain.Message
 	dropped := 0
 	remaining := budgetBytes
+	next := func(text string, meta map[string]string) domain.Message {
+		return domain.Message{
+			ID: domain.NewMessageID(), Role: domain.RoleUser, Status: domain.MessageStatusFinal,
+			Revision:  1,
+			Parts:     []domain.ContentPart{{Kind: domain.PartText, Text: text}},
+			CreatedAt: now, Metadata: meta,
+		}
+	}
 	for i := len(messages) - 1; i >= 0; i-- {
 		msg := messages[i]
 		if msg.Role != domain.RoleUser || msg.Metadata["compacted"] != "" {
+			continue
+		}
+		if isActiveImagePrompt(msg, runID) {
+			out = append(out, msg)
 			continue
 		}
 		text := strings.Join(msg.TextParts(), "\n")
@@ -272,32 +324,25 @@ func buildSummaryReplacement(messages []domain.Message, summary string, now time
 			continue
 		}
 		if len(text) > remaining {
-			// Byte-level cutting can split a multi-byte rune (invalid UTF-8
-			// would be persisted and later sent to the provider).
 			text = cutAtRuneBoundary(text, remaining) + "\n[...earlier part of this message truncated...]"
 		}
-		collected = append(collected, text)
+		out = append(out, next(text, nil))
 		remaining -= len(text)
 	}
-
-	out := make([]domain.Message, 0, len(collected)+1)
-	seq := int64(0)
-	next := func(text string, meta map[string]string) domain.Message {
-		seq++
-		return domain.Message{
-			ID: domain.NewMessageID(), Role: domain.RoleUser, Status: domain.MessageStatusFinal,
-			Revision: 1, Sequence: seq,
-			Parts:     []domain.ContentPart{{Kind: domain.PartText, Text: text}},
-			CreatedAt: now, Metadata: meta,
-		}
-	}
-	for i := len(collected) - 1; i >= 0; i-- {
-		out = append(out, next(collected[i], nil))
-	}
+	slices.Reverse(out)
 	if strings.TrimSpace(summary) == "" {
 		summary = "(no summary available)"
 	}
-	out = append(out, next(CompactionSummaryPrefix+"\n"+summary, map[string]string{"compacted": compactedSummaryMeta}))
+	bridge := next(CompactionSummaryPrefix+"\n"+summary, map[string]string{"compacted": compactedSummaryMeta})
+	if i := slices.IndexFunc(out, func(msg domain.Message) bool { return isActiveImagePrompt(msg, runID) }); i >= 0 {
+		// Let the current prompt, not the summary, drive the next answer.
+		out = slices.Insert(out, i, bridge)
+	} else {
+		out = append(out, bridge)
+	}
+	for i := range out {
+		out[i].Sequence = int64(i + 1)
+	}
 	return out, dropped
 }
 
@@ -357,13 +402,13 @@ func (c Condenser) Plan(ctx context.Context, messages []domain.Message, artifact
 			ops.Masks.Masks = append(ops.Masks.Masks, masks...)
 		}
 	}
-	if estTokens(view) > target && cutoff > 0 {
+	if c.estimateTokens(view) > target && cutoff > 0 {
 		if archive, applied, ok := c.planArchiveOldestSpan(ctx, view, artifacts, now); ok {
 			ops.Archive = &archive
 			view = applied
 		}
 	}
-	if est := estTokens(view); est > target && len(view) > 1 {
+	if c.estimateTokens(view) > target && len(view) > 1 {
 		// The trailing window alone is too heavy: extend masking into it,
 		// protecting only the final message, until the target is met.
 		masks, _ := c.planMaskRange(ctx, view, artifacts, 0, len(view)-1, target)
@@ -462,7 +507,7 @@ func (c Condenser) planMaskRange(ctx context.Context, view []domain.Message, art
 		if err := ctx.Err(); err != nil {
 			break
 		}
-		if stopAtTokens > 0 && estTokens(view) <= stopAtTokens {
+		if stopAtTokens > 0 && c.estimateTokens(view) <= stopAtTokens {
 			break
 		}
 		masks := c.planMaskMessageOutputs(ctx, &view[i], artifacts)
@@ -510,7 +555,7 @@ func (c Condenser) planMaskMessageOutputs(ctx context.Context, msg *domain.Messa
 			original := len(content.Text)
 			// Register the reference in its FINAL appended form (MediaType
 			// overridden): replay applies it verbatim and consumers such as
-			// estTokens / media classification read MediaType.
+			// media classification read MediaType.
 			artifactRef := ref
 			artifactRef.MediaType = "text/plain" // masked tool output is text
 			masks = append(masks, domain.MaskedPart{
@@ -582,7 +627,7 @@ func archiveSpan(ctx context.Context, span []domain.Message, artifacts domain.Ar
 // lands on a tool-pairing-safe boundary; it never eats into the keep-recent
 // window.
 func (c Condenser) planArchiveOldestSpan(ctx context.Context, view []domain.Message, artifacts domain.ArtifactStore, now time.Time) (domain.ContextArchivedPayload, []domain.Message, bool) {
-	cutoff := len(view) - c.KeepRecentMessages
+	cutoff := archiveCutoff(view, c.activeRunID, len(view)-c.KeepRecentMessages)
 	if cutoff <= 0 {
 		return domain.ContextArchivedPayload{}, view, false
 	}
@@ -591,7 +636,7 @@ func (c Condenser) planArchiveOldestSpan(ctx context.Context, view []domain.Mess
 	// exceeds it, in which case archival cannot help (Level 2b takes over).
 	drop := 0
 	for cut := 1; cut <= cutoff; cut++ {
-		if estTokens(view[cut:]) <= c.target() {
+		if c.estimateTokens(view[cut:]) <= c.target() {
 			drop = cut
 			break
 		}
@@ -713,108 +758,60 @@ func maskPlaceholder(originalBytes int, ref domain.ArtifactRef, artifacts domain
 		compactedPlaceholderMark, human, locator)
 }
 
-// imageTokenFootprint is the floor byte footprint of one image in
-// estTokens' pre-division total (1500 tokens x 4 bytes/token).
-const imageTokenFootprint = 1500 * 4
-
-// imageWireFootprint returns the conservative pre-division byte footprint
-// of one model-bound image: the flat floor, or the base64 wire size when
-// the actual blob size is known. Some gateways meter raw prompt length
-// including inline base64 (observed: aigc rejected a nominally ~57k-token
-// request carrying ~680KB of images with "Prompt exceeds max length"), so
-// the flat floor alone can undercount a wire form by an order of magnitude.
-func imageWireFootprint(sizeBytes int64) int {
-	wire := sizeBytes * 4 / 3 // base64 inflation
-	if wire < imageTokenFootprint {
-		return imageTokenFootprint
+// EstimateTokens estimates context occupancy of a canonical transcript.
+// Text uses a byte heuristic, model-bound images use a visual allowance,
+// and display-only images are not sent. For text-only models the estimate
+// excludes pixels, which are replaced with short text notes on the wire.
+// HTTP body limits use the serialized request size, not this estimate.
+func EstimateTokens(messages []domain.Message, supportsImages bool) int {
+	textBytes, imageTokens := 0, 0
+	addImage := func(part domain.ContentPart) {
+		if supportsImages && media.IsModelImage(part) {
+			imageTokens += media.EstimateImageTokens(part)
+		}
 	}
-	return int(wire)
-}
-
-// inlineImageFootprint is imageWireFootprint for parts whose Data is
-// already base64-encoded: no inflation needed, just the payload length.
-func inlineImageFootprint(dataLen int) int {
-	if dataLen < imageTokenFootprint {
-		return imageTokenFootprint
-	}
-	return dataLen
-}
-
-// EstimateTokens exposes estTokens for read-only projections outside the
-// agent package (e.g. the session snapshot's occupancy field).
-func EstimateTokens(messages []domain.Message) int { return estTokens(messages) }
-
-// schemaTokenEstimate approximates the per-request overhead of the tool
-// schemas (name, description and input schema JSON) every model call
-// carries, in the same byte/4 estimate scale as estTokens.
-func schemaTokenEstimate(tools []domain.ToolDefinition) int {
-	total := 0
-	for _, tool := range tools {
-		total += len(tool.Name) + len(tool.Description) + len(tool.InputSchema)
-	}
-	return total / bytesPerTokenEstimate
-}
-
-// estTokens approximates the token size of the transcript for before/after
-// reporting. It is not used for budget accounting.
-func estTokens(messages []domain.Message) int {
-	total := 0
 	for _, msg := range messages {
 		for _, part := range msg.Parts {
 			switch part.Kind {
 			case domain.PartText:
-				total += len(part.Text)
+				textBytes += len(part.Text)
 			case domain.PartToolCall:
 				if part.ToolCall != nil {
-					total += len(part.ToolCall.Arguments)
+					textBytes += len(part.ToolCall.Arguments)
 				}
 			case domain.PartToolResult:
 				if part.ToolResult != nil {
 					for _, content := range part.ToolResult.Content {
-						switch content.Kind {
-						case domain.PartText:
-							total += len(content.Text)
-						case domain.PartImage:
-							if content.Image != nil {
-								total += inlineImageFootprint(len(content.Image.Data))
-							} else {
-								total += imageTokenFootprint
-							}
-						case domain.PartArtifact:
-							// Image references bound for the model are materialized
-							// into inline images on the wire (media.Materialize);
-							// count their derived footprint. Present-only artifacts
-							// are excluded — the model never sees them.
-							if media.IsModelImage(content) {
-								total += imageWireFootprint(content.Artifact.Size)
-							}
+						if content.Kind == domain.PartText {
+							textBytes += len(content.Text)
+						} else {
+							addImage(content)
 						}
 					}
 				}
-			case domain.PartImage:
-				// A mid-size photo costs roughly 1.1-1.6k tokens with mainstream
-				// vision pricings; the wire-form footprint keeps the estimate
-				// conservative for gateways metering raw prompt length.
-				if part.Image != nil {
-					total += inlineImageFootprint(len(part.Image.Data))
-				} else {
-					total += imageTokenFootprint
-				}
-			case domain.PartArtifact:
-				// Image attachments bound for the model are persisted as
-				// artifact references and materialized at the egress; they cost
-				// the same footprint. Present-only artifacts are excluded.
-				if media.IsModelImage(part) {
-					total += imageWireFootprint(part.Artifact.Size)
-				}
+			case domain.PartImage, domain.PartArtifact:
+				addImage(part)
 			case domain.PartReasoning:
-				// Reasoning replayed upstream consumes input budget; count it
-				// conservatively so occupancy never underestimates.
 				if part.Reasoning != nil {
-					total += len(part.Reasoning.Text)
+					textBytes += len(part.Reasoning.Text)
 				}
 			}
 		}
+	}
+	return textBytes/bytesPerTokenEstimate + imageTokens
+}
+
+func (c Condenser) estimateTokens(messages []domain.Message) int {
+	return EstimateTokens(messages, !c.textOnly)
+}
+
+// schemaTokenEstimate approximates the per-request overhead of the tool
+// schemas (name, description and input schema JSON) every model call
+// carries, using the same byte/4 heuristic as transcript text.
+func schemaTokenEstimate(tools []domain.ToolDefinition) int {
+	total := 0
+	for _, tool := range tools {
+		total += len(tool.Name) + len(tool.Description) + len(tool.InputSchema)
 	}
 	return total / bytesPerTokenEstimate
 }

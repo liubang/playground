@@ -505,8 +505,8 @@ func recomputeArtifactRefs(ctx context.Context, tx *sql.Tx, sessionID domain.Ses
 	// graph must stay complete even if the checkpoints that carried the
 	// same references were truncated (docs/SURFACE_DESIGN.md §4.6).
 	directiveRows, err := tx.QueryContext(ctx,
-		`SELECT type, payload FROM events WHERE session_id = ? AND type IN ('context.masked', 'context.archived')`,
-		sessionID.String())
+		`SELECT type, payload FROM events WHERE session_id = ? AND type IN (?, ?, ?)`,
+		sessionID.String(), domain.EventContextMasked, domain.EventContextArchived, domain.EventContextSummarized)
 	if err != nil {
 		return storeError("load surviving directive events for artifact references", err)
 	}

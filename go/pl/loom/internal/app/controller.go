@@ -1545,7 +1545,8 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 	window := windowModelFor(resolved, modelMeta)
 	// Capture the per-request overhead estimate for snapshot occupancy
 	// projections; refreshed per turn as the plan and tool set evolve.
-	overheadTokens := int64(agent.EstimateOverheadTokens(ctx, c.bootstrap.CurrentPrompt(), current.Model, clock, run.Plan, c.runtime.Registry.List()))
+	supportsImages := modelMeta.SupportsImages()
+	overheadTokens := int64(agent.EstimateOverheadTokens(ctx, c.bootstrap.CurrentPrompt(), current.Model, clock, run.Plan, c.runtime.Registry.List(), supportsImages))
 	// Label the first compaction of this turn: a manual /compact request,
 	// or a switch to a smaller-window model (ModelDownshift).
 	c.mu.Lock()
@@ -1594,7 +1595,7 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 		Window:         window,
 		Runaway:        c.bootstrap.Resolved().Runaway,
 		Reasoning:      reasoning,
-		SupportsImages: modelMeta.SupportsImages(),
+		SupportsImages: supportsImages,
 		Compaction:     agent.CompactionControl{Force: forceCompact, TriggerHint: triggerHint},
 		GoalCell:       c.runtime.GoalCell,
 		PlanCell:       c.runtime.PlanCell,
@@ -2277,7 +2278,7 @@ func (c *Controller) handleRequestSnapshot(cmd controllerCommand) {
 			windowInfo = windowInfoFor(resolved, meta)
 			reasoningOptions = new(modelReasoningOptions(meta))
 			if windowInfo != nil {
-				occupancy = int64(agent.EstimateTokens(c.messages)) + c.requestOverheadTokens
+				occupancy = int64(agent.EstimateTokens(c.messages, meta.SupportsImages())) + c.requestOverheadTokens
 			}
 		}
 	}

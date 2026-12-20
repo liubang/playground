@@ -20,6 +20,7 @@ package media
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 )
@@ -40,38 +41,59 @@ func Materialize(ctx context.Context, store domain.ArtifactStore, messages []dom
 	if store == nil {
 		return messages
 	}
-	return rewriteImages(messages, func(ref domain.ArtifactRef) domain.ContentPart {
-		return resolve(ctx, store, ref)
+	return rewriteImages(messages, isModelImageRef, func(part domain.ContentPart) domain.ContentPart {
+		return resolve(ctx, store, *part.Artifact)
 	}, true)
 }
 
-// StripImages returns a copy of messages with every model-bound image
-// reference replaced by a text note. It is the non-vision-model counterpart
-// of Materialize: providers reject image parts (and user-role artifact
-// parts) outright, so a model without image input must receive an explicit
-// gap it can reason about (codex's "you do not support image inputs").
+// StripImages is the non-vision counterpart of Materialize: replace every
+// model-bound image with an explicit gap rather than send unsupported parts.
 func StripImages(messages []domain.Message) []domain.Message {
-	return rewriteImages(messages, func(ref domain.ArtifactRef) domain.ContentPart {
-		return domain.ContentPart{
-			Kind: domain.PartText,
-			Text: fmt.Sprintf("[image %s omitted: the active model does not support image input]", ref.ID.String()),
+	return OmitImages(messages, "the active model does not support image input")
+}
+
+// ShrinkImages returns a smaller copy of a materialized request when at
+// least one image can be reduced. Every image remains present; only the
+// wire copy changes, never the canonical transcript or the originals.
+func ShrinkImages(messages []domain.Message) ([]domain.Message, bool) {
+	changed := false
+	out := rewriteImages(messages, isInlineImage, func(part domain.ContentPart) domain.ContentPart {
+		if smaller, ok := smallerImage(*part.Image); ok {
+			part.Image = new(smaller)
+			changed = true
 		}
+		return part
+	}, false)
+	if !changed {
+		return messages, false
+	}
+	return out, true
+}
+
+// OmitImages replaces model-bound images with text notes in a request-only
+// copy. The canonical transcript and any display-only artifacts are untouched.
+func OmitImages(messages []domain.Message, reason string) []domain.Message {
+	return rewriteImages(messages, IsModelImage, func(part domain.ContentPart) domain.ContentPart {
+		label := "image"
+		if part.Artifact != nil {
+			label += " " + part.Artifact.ID.String()
+		}
+		return domain.ContentPart{Kind: domain.PartText, Text: fmt.Sprintf("[%s omitted: %s]", label, reason)}
 	}, false)
 }
 
-// rewriteImages applies rewrite to every model-bound image artifact part —
-// top-level message parts (user attachments) and tool-result content parts
-// alike — returning the input slice untouched when nothing matches.
+// rewriteImages applies rewrite to matching top-level and tool-result
+// image parts, returning the input untouched when nothing matches.
 // noteAttachments prefixes each TOP-LEVEL image with a text marker anchoring
 // it as already-visible (see attachmentNote); tool-result images already
 // carry an explanatory header, so they stay a plain 1:1 replacement.
-func rewriteImages(messages []domain.Message, rewrite func(domain.ArtifactRef) domain.ContentPart, noteAttachments bool) []domain.Message {
+func rewriteImages(messages []domain.Message, matches func(domain.ContentPart) bool, rewrite func(domain.ContentPart) domain.ContentPart, noteAttachments bool) []domain.Message {
 	// out stays nil until the first change so the no-image fast path
 	// returns the input untouched; once allocated it shadows the canonical
 	// history, which is never mutated.
 	var out []domain.Message
 	for i, msg := range messages {
-		derived, changed := rewriteMessageImages(msg, rewrite, noteAttachments)
+		derived, changed := rewriteMessageImages(msg, matches, rewrite, noteAttachments)
 		if !changed {
 			if out != nil {
 				out[i] = msg
@@ -92,14 +114,14 @@ func rewriteImages(messages []domain.Message, rewrite func(domain.ArtifactRef) d
 
 // rewriteMessageImages rewrites the model-bound image parts of one message,
 // returning the original message unchanged when nothing matches.
-func rewriteMessageImages(msg domain.Message, rewrite func(domain.ArtifactRef) domain.ContentPart, noteAttachments bool) (domain.Message, bool) {
+func rewriteMessageImages(msg domain.Message, matches func(domain.ContentPart) bool, rewrite func(domain.ContentPart) domain.ContentPart, noteAttachments bool) (domain.Message, bool) {
 	changed := false
 	// out stays nil until the first change; the note insertion means the
 	// result can be longer than the input, so parts are appended lazily.
 	var out []domain.ContentPart
 	for i, part := range msg.Parts {
 		switch {
-		case IsModelImage(part):
+		case matches(part):
 			if out == nil {
 				out = make([]domain.ContentPart, 0, len(msg.Parts)+1)
 				out = append(out, msg.Parts[:i]...)
@@ -107,9 +129,9 @@ func rewriteMessageImages(msg domain.Message, rewrite func(domain.ArtifactRef) d
 			if noteAttachments {
 				out = append(out, attachmentNote())
 			}
-			out = append(out, rewrite(*part.Artifact))
+			out = append(out, rewrite(part))
 			changed = true
-		case part.ToolResult != nil && hasImageArtifact(part.ToolResult.Content):
+		case part.ToolResult != nil && slices.ContainsFunc(part.ToolResult.Content, matches):
 			if out == nil {
 				out = make([]domain.ContentPart, 0, len(msg.Parts))
 				out = append(out, msg.Parts[:i]...)
@@ -117,8 +139,8 @@ func rewriteMessageImages(msg domain.Message, rewrite func(domain.ArtifactRef) d
 			content := make([]domain.ContentPart, len(part.ToolResult.Content))
 			copy(content, part.ToolResult.Content)
 			for j, c := range content {
-				if IsModelImage(c) {
-					content[j] = rewrite(*c.Artifact)
+				if matches(c) {
+					content[j] = rewrite(c)
 				}
 			}
 			result := *part.ToolResult
@@ -154,24 +176,19 @@ func attachmentNote() domain.ContentPart {
 	}
 }
 
-// IsModelImage reports whether the part is an image artifact reference
-// bound for the model: Materialize resolves these into inline images at
-// the egress, and token accounting counts their derived footprint.
-// Present-only (display-only) artifacts are excluded by design — the
-// model never sees them. ModelOnly is the orthogonal display-side flag
-// and does not affect model binding: those images are resolved here.
+// IsModelImage reports whether a part is an inline image or an artifact
+// bound for the model. Display-only artifacts are never model input.
 func IsModelImage(part domain.ContentPart) bool {
-	return part.Kind == domain.PartArtifact && !part.PresentOnly &&
-		part.Artifact != nil && IsImageMediaType(part.Artifact.MediaType)
+	return isInlineImage(part) || isModelImageRef(part)
 }
 
-func hasImageArtifact(parts []domain.ContentPart) bool {
-	for _, p := range parts {
-		if IsModelImage(p) {
-			return true
-		}
-	}
-	return false
+func isInlineImage(part domain.ContentPart) bool {
+	return part.Kind == domain.PartImage && part.Image != nil
+}
+
+func isModelImageRef(part domain.ContentPart) bool {
+	return part.Kind == domain.PartArtifact && !part.PresentOnly &&
+		part.Artifact != nil && IsImageMediaType(part.Artifact.MediaType)
 }
 
 // resolve turns one image artifact reference into a derived inline image

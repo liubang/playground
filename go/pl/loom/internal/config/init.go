@@ -145,6 +145,7 @@ providers:
 # provider 级可选键（写在 provider 条目内）：
 #   wire_api: chat                 # openai: chat（默认）| responses；anthropic 固定 messages
 #   max_retries: 2                 # 默认 2
+#   max_request_bytes: 0           # 模型请求体字节上限（0 = 由网关决定）
 #   response_header_timeout: 60s   # 等响应头上限（默认 60s，"0" 关闭）
 #   stream_idle_timeout: 120s      # 流中沉默上限，任何字节重置（默认 120s，"0" 关闭）
 #   attempt_timeout: 0             # 单次尝试总时长上限（默认关闭）

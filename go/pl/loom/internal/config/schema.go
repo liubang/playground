@@ -109,6 +109,9 @@ type Provider struct {
 	// models may override it. Empty means "chat".
 	WireAPI    string `yaml:"wire_api,omitempty"`
 	MaxRetries *int   `yaml:"max_retries,omitempty"`
+	// MaxRequestBytes caps serialized model request bodies independently of
+	// context_window. Zero leaves the limit to the provider or proxy.
+	MaxRequestBytes int `yaml:"max_request_bytes,omitempty"`
 	// Liveness bounds for streaming calls, in Go duration syntax
 	// ("60s", "2m"); empty keeps the built-in default, "0" disables.
 	// ResponseHeaderTimeout bounds the wait for the first response byte

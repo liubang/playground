@@ -18,14 +18,17 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
 
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 )
 
 // StoreImage persists raw image bytes in the artifact store and returns the
-// reference with its sniffed media type filled in. It is the shared ingress
+// reference with its sniffed media type and, when available, its pixel
+// dimensions filled in. It is the shared ingress
 // helper for every image source (view_image, generate_image, browser
 // screenshots, user attachments): the media type is always SNIFFED from the
 // bytes, and a truncated (oversized) write is an error — a partial image is
@@ -57,5 +60,8 @@ func StoreImage(ctx context.Context, store domain.ArtifactStore, raw []byte) (do
 		return domain.ArtifactRef{}, err
 	}
 	ref.MediaType = mediaType
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil && validDimensions(cfg.Width, cfg.Height) {
+		ref.ImageWidth, ref.ImageHeight = cfg.Width, cfg.Height
+	}
 	return ref, nil
 }

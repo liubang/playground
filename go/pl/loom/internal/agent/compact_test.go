@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -481,11 +482,11 @@ func TestLoopCompactMasksAndRecordsEvent(t *testing.T) {
 	// compact() is only ever invoked from the compacting phase.
 	run.State.Phase = domain.PhaseCompacting
 
-	before := estTokens(run.Messages)
+	before := EstimateTokens(run.Messages, loop.SupportsImages)
 	if err := loop.compact(context.Background()); err != nil {
 		t.Fatalf("compact() error = %v", err)
 	}
-	after := estTokens(run.Messages)
+	after := EstimateTokens(run.Messages, loop.SupportsImages)
 
 	if after >= before {
 		t.Fatalf("compact did not shrink the transcript: before=%d after=%d", before, after)
@@ -534,7 +535,7 @@ func TestBuildSummaryReplacementTruncatesAtRuneBoundary(t *testing.T) {
 	messages := []domain.Message{
 		textMessage(domain.RoleUser, cjk),
 	}
-	out, _ := buildSummaryReplacement(messages, "summary", time.Now(), 80*1024)
+	out, _ := buildSummaryReplacement(messages, "summary", time.Now(), 80*1024, domain.RunID{})
 	if len(out) != 2 {
 		t.Fatalf("replacement messages = %d, want 2 (user + summary bridge)", len(out))
 	}
@@ -579,7 +580,7 @@ func TestCondenseArchivesOldestSpan(t *testing.T) {
 	if !strings.Contains(text, store.Root()) {
 		t.Fatalf("marker should carry the artifact path: %q", text)
 	}
-	if est := estTokens(messages); est > 250+len(text)/4 {
+	if est := EstimateTokens(messages, true); est > 250+len(text)/4 {
 		t.Fatalf("estimate after archival = %d, want ~target", est)
 	}
 
@@ -707,7 +708,7 @@ func TestCondenseMasksIntoWindowWhenTailHeavy(t *testing.T) {
 	if messages[5].Parts[0].Text != "working on it" {
 		t.Fatal("final message must remain untouched")
 	}
-	if est := estTokens(messages); est > 200 {
+	if est := EstimateTokens(messages, true); est > 200 {
 		t.Fatalf("estimate after window masking = %d, want ≤ 200", est)
 	}
 }
@@ -840,55 +841,47 @@ func TestStreamAggregatorContextTokens(t *testing.T) {
 	}
 }
 
-func TestEstTokens(t *testing.T) {
+func TestEstimateTokens(t *testing.T) {
 	messages := []domain.Message{
 		textMessage(domain.RoleUser, strings.Repeat("a", 400)),
 		toolResultMessage(strings.Repeat("b", 400)),
 	}
-	if got := estTokens(messages); got != 200 {
-		t.Fatalf("estTokens = %d, want 200", got)
+	if got := EstimateTokens(messages, true); got != 200 {
+		t.Fatalf("EstimateTokens = %d, want 200", got)
 	}
 }
 
-func TestEstTokensImageWireFootprint(t *testing.T) {
-	// A 343KB screenshot must count its base64 wire size (457KB → ~114k
-	// tokens), not the flat 1500-token floor — gateways metering raw prompt
-	// length see the wire form.
-	big := domain.ArtifactRef{ID: domain.NewArtifactID(), Size: 343323, MediaType: "image/jpeg"}
-	small := domain.ArtifactRef{ID: domain.NewArtifactID(), Size: 100, MediaType: "image/png"}
-	presentOnly := domain.ArtifactRef{ID: domain.NewArtifactID(), Size: 1 << 20, MediaType: "image/png"}
-	messages := []domain.Message{
-		{
-			ID: domain.NewMessageID(), Role: domain.RoleUser,
-			Parts: []domain.ContentPart{
-				{Kind: domain.PartArtifact, Artifact: &big},
-				{Kind: domain.PartArtifact, Artifact: &small},
-				{Kind: domain.PartArtifact, Artifact: &presentOnly, PresentOnly: true},
-			},
-			CreatedAt: time.Now(),
-		},
+func TestEstimateTokensUsesVisualResolution(t *testing.T) {
+	// The incident's 909×1394 screenshot used to consume ~280k estimated
+	// tokens based on its PNG encoding, well above a 200k context window.
+	ref := domain.ArtifactRef{Size: 838_708, MediaType: "image/png", ImageWidth: 909, ImageHeight: 1394}
+	msg := textMessage(domain.RoleUser, "look")
+	msg.Parts = append(msg.Parts, domain.ContentPart{Kind: domain.PartArtifact, Artifact: &ref})
+	messages := []domain.Message{msg}
+	const want = 1 + (909*1394+749)/750
+	if got := EstimateTokens(messages, true); got != want {
+		t.Fatalf("vision estimate = %d, want %d", got, want)
 	}
-	got := estTokens(messages)
-	wantBig := 343323 * 4 / 3 / 4 // base64 chars / 4
-	want := wantBig + 1500        // big wire + small floor; present-only excluded
-	if got != want {
-		t.Fatalf("estTokens = %d, want %d (wire %d + floor 1500, present-only excluded)", got, want, wantBig)
+	ref.Size = 32 << 20
+	if got := EstimateTokens(messages, true); got != want {
+		t.Fatalf("changing only encoded size changed the estimate to %d, want %d", got, want)
+	}
+	if got := EstimateTokens(messages, false); got != 1 {
+		t.Fatalf("text-only estimate = %d, want only the text tokens", got)
+	}
+	messages[0].Parts[1].PresentOnly = true
+	if got := EstimateTokens(messages, true); got != 1 {
+		t.Fatalf("display-only estimate = %d, want only the text tokens", got)
 	}
 
-	// Inline image parts count their base64 payload length directly.
-	inline := []domain.Message{{
-		ID: domain.NewMessageID(), Role: domain.RoleUser,
-		Parts: []domain.ContentPart{{
-			Kind: domain.PartImage,
-			Image: &domain.ImageContent{
-				MediaType: "image/png",
-				Data:      strings.Repeat("a", 8000),
-			},
-		}},
-		CreatedAt: time.Now(),
-	}}
-	if got := estTokens(inline); got != 2000 {
-		t.Fatalf("estTokens(inline 8000 base64 chars) = %d, want 2000", got)
+	// Tool output goes through the same visual budget, even when it was an
+	// inline image in a legacy session and has no source dimensions.
+	tool := toolResultMessage("look")
+	tool.Parts[0].ToolResult.Content = append(tool.Parts[0].ToolResult.Content, domain.ContentPart{
+		Kind: domain.PartImage, Image: &domain.ImageContent{MediaType: "image/png", Data: strings.Repeat("A", 240_000)},
+	})
+	if got := EstimateTokens([]domain.Message{tool}, true); got != 1+(2048*2048+749)/750 {
+		t.Fatalf("legacy inline estimate = %d, want the bounded visual allowance and text", got)
 	}
 }
 
@@ -924,7 +917,7 @@ func TestBuildSummaryReplacement(t *testing.T) {
 		},
 	}
 
-	replacement, _ := buildSummaryReplacement(messages, "HANDOFF", now, 80*1024)
+	replacement, _ := buildSummaryReplacement(messages, "HANDOFF", now, 80*1024, domain.RunID{})
 
 	// Only user-role messages remain: the two real user messages (chronological)
 	// plus the summary bridge; assistant/tool/system messages and the old
@@ -950,6 +943,64 @@ func TestBuildSummaryReplacement(t *testing.T) {
 	text := bridge.TextParts()[0]
 	if !strings.HasPrefix(text, CompactionSummaryPrefix) || !strings.Contains(text, "HANDOFF") {
 		t.Fatalf("bridge text missing prefix/summary: %q", text[:120])
+	}
+}
+
+func TestImagePromptSurvivesSummaryAndArchival(t *testing.T) {
+	run := newTestRun(domain.DefaultLimits())
+	store := openArtifactStore(t)
+	ctx := t.Context()
+	oldRef, err := store.PutBytes(ctx, []byte("older image"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRef.MediaType = "image/png"
+	activeRef, err := store.PutBytes(ctx, []byte("active image"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeRef.MediaType = "image/png"
+	activeRef.ImageWidth, activeRef.ImageHeight = 64, 64
+	old := textMessage(domain.RoleUser, "previous request")
+	old.Parts = append(old.Parts, domain.ContentPart{Kind: domain.PartArtifact, Artifact: &oldRef})
+	old.Metadata = map[string]string{"run_id": domain.NewRunID().String()}
+	old.Sequence = 1
+	run.Messages = append(run.Messages, old)
+	run.AddAssistantMessage(textMessage(domain.RoleAssistant, strings.Repeat("x", 8_000)))
+	// An image-only prompt must survive even with no verbatim user text
+	// budget and when it falls outside the normal keep-recent window.
+	activeID := domain.NewMessageID()
+	run.AddUserMessage(domain.Message{
+		ID: activeID, Role: domain.RoleUser, CreatedAt: run.Clock.Now(),
+		Parts: []domain.ContentPart{{Kind: domain.PartArtifact, Artifact: &activeRef}},
+	})
+	run.AddAssistantMessage(textMessage(domain.RoleAssistant, "checking"))
+	run.AddSystemNote("pending work")
+	// This target fits the active image and its short continuation, but
+	// not the old turn. A lower target could only be met by archiving
+	// the active image too, so the protected condenser must decline it.
+	cond := Condenser{activeRunID: run.ID, KeepRecentMessages: 1, Window: windowWithTarget(100)}
+	if ops := cond.Plan(ctx, run.Messages, store, run.Clock.Now()); ops.Archive != nil {
+		t.Fatalf("archive at lower target = %+v, want no cut through active image", ops.Archive)
+	}
+	cond.Window = windowWithTarget(400)
+	ops := cond.Plan(ctx, run.Messages, store, run.Clock.Now())
+	if ops.Archive == nil || ops.Archive.ToSequence != 2 {
+		t.Fatalf("archive = %+v, want only the two previous messages archived", ops.Archive)
+	}
+	surface, err := domain.ApplySurfaceOps(run.Messages, ops)
+	if err != nil {
+		t.Fatalf("apply archive: %v", err)
+	}
+	loop := &Loop{Run: run, Artifacts: store, SupportsImages: true}
+	if retry, ok := loop.archiveOldestForSummaryRetry(ctx, surface); ok {
+		t.Fatalf("summary retry must stop at the protected image, got %+v", retry)
+	}
+	out, _ := buildSummaryReplacement(surface, "handoff", run.Clock.Now(), 0, run.ID)
+	if len(out) != 2 || out[0].Metadata["compacted"] != compactedSummaryMeta ||
+		out[1].ID != activeID || !isActiveImagePrompt(out[1], run.ID) ||
+		!slices.Equal(out[1].ArtifactRefs(), []domain.ArtifactRef{activeRef}) {
+		t.Fatalf("replacement = %+v, want summary followed by the unchanged active prompt", out)
 	}
 }
 

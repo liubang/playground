@@ -18,25 +18,34 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/liubang/playground/go/pl/loom/e2e/harness"
 	"github.com/liubang/playground/go/pl/loom/internal/agent"
 	"github.com/liubang/playground/go/pl/loom/internal/artifact"
+	"github.com/liubang/playground/go/pl/loom/internal/client"
+	"github.com/liubang/playground/go/pl/loom/internal/config"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 	"github.com/liubang/playground/go/pl/loom/internal/fakes"
 	"github.com/liubang/playground/go/pl/loom/internal/model/openai"
+	"github.com/liubang/playground/go/pl/loom/internal/session"
 	"github.com/liubang/playground/go/pl/loom/internal/tool/builtin"
 	workspacepkg "github.com/liubang/playground/go/pl/loom/internal/workspace"
 )
@@ -87,17 +96,23 @@ type mockEntry struct {
 // mockOpenAI replays entries as chat-completions SSE streams and records
 // every request body for assertions.
 type mockOpenAI struct {
-	t        *testing.T
-	server   *httptest.Server
-	mu       sync.Mutex
-	entries  []mockEntry
-	consumed []bool
-	requests [][]byte
+	t            *testing.T
+	server       *httptest.Server
+	maxBodyBytes int
+	mu           sync.Mutex
+	entries      []mockEntry
+	consumed     []bool
+	requests     [][]byte
 }
 
 func newMockOpenAI(t *testing.T, entries []mockEntry) *mockOpenAI {
 	t.Helper()
-	m := &mockOpenAI{t: t, entries: entries, consumed: make([]bool, len(entries))}
+	return newMockOpenAIWithBodyLimit(t, entries, 0)
+}
+
+func newMockOpenAIWithBodyLimit(t *testing.T, entries []mockEntry, limit int) *mockOpenAI {
+	t.Helper()
+	m := &mockOpenAI{t: t, entries: entries, consumed: make([]bool, len(entries)), maxBodyBytes: limit}
 	m.server = httptest.NewServer(http.HandlerFunc(m.handleChatCompletions))
 	t.Cleanup(m.server.Close)
 	return m
@@ -111,6 +126,11 @@ func (m *mockOpenAI) handleChatCompletions(w http.ResponseWriter, r *http.Reques
 	}
 	m.mu.Lock()
 	m.requests = append(m.requests, body)
+	if m.maxBodyBytes > 0 && len(body) > m.maxBodyBytes {
+		m.mu.Unlock()
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
 	idx := -1
 	for i := range m.entries {
 		if m.consumed[i] {
@@ -700,6 +720,251 @@ func TestE2EQuotaExhaustionFailsFast(t *testing.T) {
 	if len(failed) != 1 || !strings.Contains(string(failed[0]), `"code":"quota_exhausted"`) {
 		t.Fatalf("expected one quota_exhausted request_failed, got %s", failed)
 	}
+}
+
+// TestE2EImageRequestBudget runs the real HTTP prompt, provider and SQLite
+// paths. Only the upstream model is mocked, so the assertions can inspect
+// exactly what would reach a gateway without using a live account.
+func TestE2EImageRequestBudget(t *testing.T) {
+	const limit = 160 << 10
+	const prompt = "Look at the image."
+	const answer = "I see the image."
+	const olderAnswer = "Previous turn completed."
+	const handoff = "Carry over the previous result."
+	full, reduced := image.Pt(909, 1394), image.Pt(333, 512)
+	original := largeRedPNG(t, full)
+	if len(original) < 800_000 {
+		t.Fatalf("regression fixture is only %d bytes; must reproduce the old byte-based overestimate", len(original))
+	}
+	encoded := base64.StdEncoding.EncodeToString(original)
+
+	for _, tt := range []struct {
+		name               string
+		gateway, local     int
+		wantImages         []image.Point // one per HTTP request; zero means text-only
+		wantRetries        int
+		history, exhausted bool
+	}{
+		{name: "first_turn", wantImages: []image.Point{full}},
+		{name: "gateway_413", gateway: limit, wantImages: []image.Point{full, reduced}, wantRetries: 1},
+		{name: "local_body_cap", local: limit, wantImages: []image.Point{reduced}, wantRetries: 1},
+		{name: "cannot_fit", gateway: 1024, wantImages: []image.Point{full, reduced}, wantRetries: 1, exhausted: true},
+		{name: "history_compaction", wantImages: []image.Point{{}, full, reduced, {}, reduced}, wantRetries: 1, history: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			entries := []mockEntry{{Text: answer, UsageIn: 900, UsageOut: 8}}
+			if tt.history {
+				// Force compaction only after the resize retry also fails with
+				// the old conversation. The handoff request is internal.
+				tooLarge := mockEntry{Fail: true, FailStatus: http.StatusRequestEntityTooLarge, Match: olderAnswer}
+				entries[0].Match = handoff
+				entries = append([]mockEntry{
+					{Text: olderAnswer, UsageIn: 100, UsageOut: 8},
+					tooLarge, tooLarge,
+					{Text: handoff, Match: "CONTEXT CHECKPOINT COMPACTION", UsageIn: 100, UsageOut: 8},
+				}, entries...)
+			}
+			mock := newMockOpenAIWithBodyLimit(t, entries, tt.gateway)
+			env := newImageBudgetEnv(t, mock.server.URL, tt.local)
+			baseURL, token := startImageShareServer(t, env.Svc)
+			c := client.NewHTTP(baseURL, token)
+			if err := c.NewSession(ctx); err != nil {
+				t.Fatal(err)
+			}
+			watcher := watchRuntimeEvents(t, c)
+			turns := 1
+			if tt.history {
+				if _, err := c.SubmitPrompt(ctx, "Start with a text turn.", nil); err != nil {
+					t.Fatal(err)
+				}
+				watcher.waitTurn(t, turns, 10*time.Second)
+				turns++
+			}
+			text := prompt
+			if tt.exhausted {
+				text = "" // An image-only prompt still must not be retried as text.
+			}
+			if _, err := c.SubmitPrompt(ctx, text, []domain.ImageContent{{MediaType: "image/png", Data: encoded}}); err != nil {
+				t.Fatal(err)
+			}
+			watcher.waitTurn(t, turns, 10*time.Second)
+
+			mock.mu.Lock()
+			requests := slices.Clone(mock.requests)
+			mock.mu.Unlock()
+			if len(requests) != len(tt.wantImages) {
+				t.Fatalf("gateway got %d requests, want %d", len(requests), len(tt.wantImages))
+			}
+			for i, want := range tt.wantImages {
+				if got := requestImageSize(t, requests[i]); got != want {
+					t.Errorf("request %d: image dimensions %v, want %v", i+1, got, want)
+				}
+				if tt.gateway > 0 {
+					wantRejected := i == 0 || tt.exhausted
+					if (len(requests[i]) > tt.gateway) != wantRejected {
+						t.Errorf("request %d: %d bytes at gateway limit %d, want rejected=%t", i+1, len(requests[i]), tt.gateway, wantRejected)
+					}
+				}
+				t.Logf("request %d: %d bytes, image %v", i+1, len(requests[i]), want)
+			}
+			if tt.history {
+				wire := mock.requestText(t, len(requests)-1)
+				before, after, ok := strings.Cut(wire, handoff)
+				if !ok || strings.Contains(before, prompt) || !strings.Contains(after, prompt) || strings.Contains(wire, olderAnswer) {
+					t.Fatal("answer request must carry the handoff before the current prompt, without the old response")
+				}
+			}
+
+			snap, err := c.RequestSnapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantOutcome := domain.OutcomeSucceeded
+			if tt.exhausted {
+				wantOutcome = domain.OutcomeBudgetExhausted
+				if snap.LastError == nil || snap.LastError.Code != string(domain.ErrBudget) ||
+					!strings.Contains(snap.LastError.Message, "HTTP 413") || !strings.Contains(snap.LastError.Message, "reduce attachment size") {
+					t.Fatalf("last error = %+v, want actionable HTTP 413 budget failure", snap.LastError)
+				}
+			} else if snap.LastError != nil || lastAssistantText(snap.Messages) != answer {
+				t.Fatalf("last error = %+v, answer = %q, want success", snap.LastError, lastAssistantText(snap.Messages))
+			}
+			assertNoInlineImages(t, snap.Messages)
+			ref := findUserImageArtifact(t, snap.Messages)
+			if ref.ImageWidth != full.X || ref.ImageHeight != full.Y || ref.MediaType != "image/png" {
+				t.Fatalf("transcript image = %+v, want original PNG at %v", ref, full)
+			}
+			if data, err := c.ReadArtifact(ctx, ref); err != nil || !bytes.Equal(data, original) {
+				t.Fatalf("original attachment read: %d bytes, expected %d unchanged bytes, error: %v", len(data), len(original), err)
+			}
+
+			store := env.OpenStoreReadOnly(t)
+			checkpoint, err := store.LoadLatestCheckpoint(ctx, c.SessionID())
+			if err != nil || checkpoint.State.Outcome != wantOutcome {
+				t.Fatalf("checkpoint outcome = %s, want %s, error: %v", checkpoint.State.Outcome, wantOutcome, err)
+			}
+			events, err := store.LoadEvents(ctx, c.SessionID(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			counts := make(map[domain.EventType]int)
+			for _, evt := range events {
+				counts[evt.Type]++
+				if bytes.Contains(evt.Payload, []byte("data:image/")) || bytes.Contains(evt.Payload, []byte(encoded)) {
+					t.Fatalf("inline image leaked to durable event %s", evt.Type)
+				}
+			}
+			wantCompactions := 0
+			if tt.history {
+				wantCompactions = 1
+			}
+			if counts[domain.EventContextCompacted] != wantCompactions || counts[domain.EventContextSummarized] != wantCompactions ||
+				counts[domain.EventModelRequestRetrying] != tt.wantRetries {
+				t.Fatalf("durable events: compacted=%d summarized=%d resized=%d; want %d/%d/%d", counts[domain.EventContextCompacted],
+					counts[domain.EventContextSummarized], counts[domain.EventModelRequestRetrying], wantCompactions, wantCompactions, tt.wantRetries)
+			}
+			replayed, err := session.Replay(events)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertNoInlineImages(t, replayed.Messages)
+			if got := findUserImageArtifact(t, replayed.Messages); got != ref {
+				t.Fatalf("replay attachment = %+v, want original reference %+v", got, ref)
+			}
+		})
+	}
+}
+
+func newImageBudgetEnv(t *testing.T, modelURL string, bodyLimit int) *harness.Env {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	raw := fmt.Appendf(nil, `default: mock/mock-model
+providers:
+  - name: mock
+    base_url: %s/v1
+    api_key: mock
+    max_request_bytes: %d
+    models:
+      - name: mock-model
+        modalities: [text, image]
+limits:
+  max_input_tokens: 200000
+context:
+  compact_trigger_ratio: 0.90
+memory:
+  enabled: false
+browser:
+  enabled: false
+subagent:
+  enabled: false
+`, modelURL, bodyLimit)
+	home, resolved := harness.LoadIsolatedConfigAt(t, "", raw, logger)
+	t.Setenv(config.HomeEnv, home)
+	env := &harness.Env{
+		Ctx: t.Context(), Home: home, Resolved: resolved, Logger: logger,
+		Workspace: filepath.Join(home, "ws"), ArtifactDir: filepath.Join(home, "artifacts"),
+	}
+	for _, dir := range []string{env.Workspace, resolved.Storage.SessionsDir()} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env.StartStack(t)
+	return env
+}
+
+// requestImageSize verifies that an OpenAI chat request contains decodable
+// pixels, not just an image-shaped part or a reference to the original.
+func requestImageSize(t *testing.T, body []byte) image.Point {
+	t.Helper()
+	var req struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatal(err)
+	}
+	var size image.Point
+	for _, msg := range req.Messages {
+		if msg.Role != "user" || !bytes.HasPrefix(msg.Content, []byte("[")) {
+			continue
+		}
+		var parts []struct {
+			Type     string `json:"type"`
+			ImageURL struct {
+				URL string `json:"url"`
+			} `json:"image_url"`
+		}
+		if err := json.Unmarshal(msg.Content, &parts); err != nil {
+			t.Fatal(err)
+		}
+		for _, part := range parts {
+			if part.Type != "image_url" {
+				continue
+			}
+			if size != (image.Point{}) {
+				t.Fatal("gateway received multiple images, want one attachment")
+			}
+			_, data, ok := strings.Cut(part.ImageURL.URL, ";base64,")
+			if !ok {
+				t.Fatal("gateway image URL does not carry inline pixels")
+			}
+			img, _, err := image.Decode(base64.NewDecoder(base64.StdEncoding, strings.NewReader(data)))
+			if err != nil {
+				t.Fatalf("gateway image is not decodable: %v", err)
+			}
+			size = img.Bounds().Size()
+			pixel := color.RGBAModel.Convert(img.At(img.Bounds().Max.X-1, img.Bounds().Max.Y-1)).(color.RGBA)
+			if pixel.R < 200 || pixel.G > 50 || pixel.B > 50 {
+				t.Fatalf("image corner = %v, want the red fixture even after resizing", pixel)
+			}
+		}
+	}
+	return size
 }
 
 func countUnresolved(messages []domain.Message) int {

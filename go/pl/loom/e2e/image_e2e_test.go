@@ -30,6 +30,7 @@ import (
 	"image/png"
 	"io"
 	"log/slog"
+	randv2 "math/rand/v2"
 	"net/http"
 	"os"
 	"os/signal"
@@ -83,7 +84,12 @@ func TestPresentImageShareE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("put fixture %s: %v", preview.name, err)
 		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(preview.data))
+		if err != nil {
+			t.Fatalf("decode fixture %s: %v", preview.name, err)
+		}
 		ref.MediaType = "image/png"
+		ref.ImageWidth, ref.ImageHeight = cfg.Width, cfg.Height
 		call := toolCall(t, "present_image", map[string]any{"path": preview.name})
 		toolCalls = append(toolCalls, call)
 		wantRefs[call.ID] = ref
@@ -731,6 +737,26 @@ func patchConfigModalities(t *testing.T, raw []byte, ref string) []byte {
 func solidRedPNG(t *testing.T) []byte {
 	t.Helper()
 	return solidPNG(t, 128, 128, color.RGBA{R: 0xFF, A: 0xFF})
+}
+
+// largeRedPNG approximates the incident's large source PNG with a red swatch
+// and a deterministic noisy band to exercise both the token and byte limits.
+func largeRedPNG(t *testing.T, size image.Point) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rectangle{Max: size})
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.RGBA{R: 0xff, A: 0xff}), image.Point{}, draw.Src)
+	rng := randv2.New(randv2.NewPCG(1, 2))
+	for y := range size.Y * 2 / 9 {
+		for x := range size.X {
+			rgb := rng.Uint32()
+			img.SetRGBA(x, y, color.RGBA{R: uint8(rgb), G: uint8(rgb >> 8), B: uint8(rgb >> 16), A: 0xff})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 func solidPNG(t *testing.T, width, height int, fill color.Color) []byte {

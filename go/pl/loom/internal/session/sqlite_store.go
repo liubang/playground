@@ -446,8 +446,8 @@ func (s *SQLiteStore) appendEventsTx(ctx context.Context, sessionID domain.Sessi
 			fmt.Sprintf("session version mismatch: expected %d, got %d", expectedVersion, actualVersion))
 	}
 
-	for i := range events {
-		event := events[i]
+	var directiveRefs map[domain.ArtifactID]int64
+	for _, event := range events {
 		ignorable := 0
 		if event.Ignorable {
 			ignorable = 1
@@ -461,6 +461,19 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`, event.ID.String(), sessionID.String(), event.Sequ
 			}
 			return storeError("insert event", err)
 		}
+		refs, err := surfaceDirectiveArtifactRefs(event)
+		if err != nil {
+			return domain.NewError(domain.ErrInvalidInput, "invalid surface directive", domain.WithCause(err))
+		}
+		if len(refs) > 0 && directiveRefs == nil {
+			directiveRefs = make(map[domain.ArtifactID]int64)
+		}
+		for _, ref := range refs {
+			addArtifactRef(directiveRefs, ref)
+		}
+	}
+	if err := addArtifactRefs(ctx, tx, sessionID, directiveRefs); err != nil {
+		return err
 	}
 
 	newVersion := expectedVersion + int64(len(events))
@@ -1310,8 +1323,7 @@ func checkpointArtifactRefs(checkpoint domain.Checkpoint) map[domain.ArtifactID]
 		for _, ref := range message.ArtifactRefs() {
 			addArtifactRef(refs, ref)
 		}
-		// Compaction replacement messages can only carry text parts, so the
-		// artifact references their payload depends on travel in metadata.
+		// Archive markers carry the references they point to in metadata.
 		if encoded := message.Metadata[domain.MetadataCompactedArtifacts]; encoded != "" {
 			var metaRefs []domain.ArtifactRef
 			if err := json.Unmarshal([]byte(encoded), &metaRefs); err == nil {
@@ -1335,16 +1347,9 @@ func addArtifactRef(refs map[domain.ArtifactID]int64, ref domain.ArtifactRef) {
 }
 
 // surfaceDirectiveArtifactRefs extracts the artifact references carried by
-// surface directive events (docs/SURFACE_DESIGN.md §4.6): masked outputs
-// and archived spans, including the archive marker's inherited reference
-// list. Scanning them keeps directive-referenced artifacts alive even when
-// every checkpoint of the session is lost — the log alone must suffice to
-// rebuild the reference graph (checkpoint as pure cache, §2 principle 4).
-//
-// context.summarized is deliberately absent: buildSummaryReplacement
-// produces text-only messages (verbatim user text + summary bridge), so a
-// replacement currently carries no references. If that ever changes, add
-// the case here.
+// surface directive events: masked outputs, archives, and summary
+// replacements that keep active attachments. The log must suffice to
+// rebuild the reference graph even if a checkpoint is lost.
 func surfaceDirectiveArtifactRefs(evt domain.Event) ([]domain.ArtifactRef, error) {
 	switch evt.Type {
 	case domain.EventContextMasked:
@@ -1368,6 +1373,16 @@ func surfaceDirectiveArtifactRefs(evt domain.Event) ([]domain.ArtifactRef, error
 			if err := json.Unmarshal([]byte(encoded), &metaRefs); err == nil {
 				refs = append(refs, metaRefs...)
 			}
+		}
+		return refs, nil
+	case domain.EventContextSummarized:
+		var payload domain.ContextSummarizedPayload
+		if err := json.Unmarshal(evt.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("decode context.summarized payload: %w", err)
+		}
+		var refs []domain.ArtifactRef
+		for _, msg := range payload.Replacement {
+			refs = append(refs, msg.ArtifactRefs()...)
 		}
 		return refs, nil
 	default:

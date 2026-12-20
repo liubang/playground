@@ -1156,6 +1156,7 @@ func buildProvider(pType string, p Provider, apiKey string, wireAPI openai.WireA
 			Version:           p.APIVersion,
 			HTTPClient:        httpClient,
 			MaxRetries:        retries,
+			MaxRequestBytes:   p.MaxRequestBytes,
 			StreamIdleTimeout: timeouts.streamIdle,
 			StreamMaxDuration: timeouts.attempt,
 		})
@@ -1166,6 +1167,7 @@ func buildProvider(pType string, p Provider, apiKey string, wireAPI openai.WireA
 			WireAPI:           wireAPI,
 			HTTPClient:        httpClient,
 			MaxRetries:        retries,
+			MaxRequestBytes:   p.MaxRequestBytes,
 			StreamIdleTimeout: timeouts.streamIdle,
 			StreamMaxDuration: timeouts.attempt,
 		})

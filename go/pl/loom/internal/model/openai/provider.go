@@ -47,13 +47,14 @@ const (
 
 // Config controls how the OpenAI-compatible provider connects and retries.
 type Config struct {
-	BaseURL        string
-	APIKey         string
-	HTTPClient     *http.Client
-	WireAPI        WireAPI
-	MaxRetries     int
-	InitialBackoff time.Duration
-	MaxBackoff     time.Duration
+	BaseURL         string
+	APIKey          string
+	HTTPClient      *http.Client
+	WireAPI         WireAPI
+	MaxRetries      int
+	MaxRequestBytes int // Zero leaves the serialized body limit to the gateway.
+	InitialBackoff  time.Duration
+	MaxBackoff      time.Duration
 	// StreamIdleTimeout bounds mid-stream silence: any received byte
 	// resets the timer, so long-but-progressing generations are safe
 	// while a wedged connection fails (retryably) instead of hanging
@@ -92,10 +93,11 @@ func New(cfg Config) (*Provider, error) {
 	}
 
 	client, err := wireutil.NewHTTPClient("openai", httpc.Config{
-		HTTPClient:     cfg.HTTPClient,
-		MaxRetries:     cfg.MaxRetries,
-		InitialBackoff: cfg.InitialBackoff,
-		MaxBackoff:     cfg.MaxBackoff,
+		HTTPClient:      cfg.HTTPClient,
+		MaxRetries:      cfg.MaxRetries,
+		MaxRequestBytes: cfg.MaxRequestBytes,
+		InitialBackoff:  cfg.InitialBackoff,
+		MaxBackoff:      cfg.MaxBackoff,
 	})
 	if err != nil {
 		return nil, err

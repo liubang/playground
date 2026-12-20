@@ -50,13 +50,16 @@ const (
 	maxRetryAfterDateSkew = time.Hour
 )
 
-// Config controls a Client's retry behavior.
+// Config controls a Client's request limits and retry behavior.
 type Config struct {
 	// HTTPClient is the transport; nil selects http.DefaultClient.
 	HTTPClient *http.Client
 	// MaxRetries bounds retry attempts after the initial try (0 = none).
 	// Negative values are rejected.
 	MaxRetries int
+	// MaxRequestBytes caps the serialized POST body before any HTTP call.
+	// Zero leaves the limit to the upstream gateway.
+	MaxRequestBytes int
 	// InitialBackoff seeds the exponential backoff (default 200ms).
 	InitialBackoff time.Duration
 	// MaxBackoff caps the exponential backoff (default 2s).
@@ -69,17 +72,21 @@ type Config struct {
 
 // Client issues streaming POSTs with bounded establishment-phase retries.
 type Client struct {
-	httpClient     *http.Client
-	maxRetries     int
-	initialBackoff time.Duration
-	maxBackoff     time.Duration
-	maxRetryAfter  time.Duration
+	httpClient      *http.Client
+	maxRetries      int
+	maxRequestBytes int
+	initialBackoff  time.Duration
+	maxBackoff      time.Duration
+	maxRetryAfter   time.Duration
 }
 
 // New builds a Client, validating the retry configuration.
 func New(cfg Config) (*Client, error) {
 	if cfg.MaxRetries < 0 {
 		return nil, fmt.Errorf("httpc: max retries must be >= 0")
+	}
+	if cfg.MaxRequestBytes < 0 {
+		return nil, fmt.Errorf("httpc: max_request_bytes must be >= 0")
 	}
 	initial := cfg.InitialBackoff
 	if initial <= 0 {
@@ -101,12 +108,24 @@ func New(cfg Config) (*Client, error) {
 		httpClient = http.DefaultClient
 	}
 	return &Client{
-		httpClient:     httpClient,
-		maxRetries:     cfg.MaxRetries,
-		initialBackoff: initial,
-		maxBackoff:     maxBackoff,
-		maxRetryAfter:  maxRetryAfter,
+		httpClient:      httpClient,
+		maxRetries:      cfg.MaxRetries,
+		maxRequestBytes: cfg.MaxRequestBytes,
+		initialBackoff:  initial,
+		maxBackoff:      maxBackoff,
+		maxRetryAfter:   maxRetryAfter,
 	}, nil
+}
+
+// RequestBodyLimitError means a serialized request exceeded the configured
+// local limit. No HTTP request was sent.
+type RequestBodyLimitError struct {
+	Bytes int
+	Limit int
+}
+
+func (e *RequestBodyLimitError) Error() string {
+	return fmt.Sprintf("request body is %d bytes, exceeding max_request_bytes (%d)", e.Bytes, e.Limit)
 }
 
 // Post issues a POST expecting a 2xx streaming response; on success the
@@ -116,6 +135,12 @@ func New(cfg Config) (*Client, error) {
 // computed backoff for that attempt; a larger hint fails fast with the
 // StatusError.
 func (c *Client) Post(ctx context.Context, url string, body []byte, headers http.Header) (*http.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.maxRequestBytes > 0 && len(body) > c.maxRequestBytes {
+		return nil, &RequestBodyLimitError{Bytes: len(body), Limit: c.maxRequestBytes}
+	}
 	var lastErr error
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -254,11 +279,16 @@ func ToDomainError(prefix string, err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
+	if limit, ok := errors.AsType[*RequestBodyLimitError](err); ok {
+		return domain.NewError(domain.ErrBudget, prefix+": "+limit.Error(), domain.WithCause(err))
+	}
 	if se, ok := AsStatusError(err); ok {
 		msg := prefix + ": " + se.Error()
 		switch {
 		case se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden:
 			return domain.NewError(domain.ErrPermission, msg, domain.WithCause(err))
+		case se.Code == http.StatusRequestEntityTooLarge:
+			return domain.NewError(domain.ErrBudget, msg, domain.WithCause(err))
 		case isQuotaExceededMessage(se.Message):
 			// Quota exhaustion rides any status (most often 429); classify
 			// before the rate-limit branch so the loop fails fast with a

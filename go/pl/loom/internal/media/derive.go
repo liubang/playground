@@ -29,6 +29,28 @@ import (
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 )
 
+// smallerImage makes one lower-resolution variant of an already materialized
+// image. It never replaces the image with a larger payload or a text gap.
+func smallerImage(src domain.ImageContent) (domain.ImageContent, bool) {
+	if base64.StdEncoding.DecodedLen(len(src.Data)) > MaxImageBytes {
+		return domain.ImageContent{}, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(src.Data)
+	if err != nil {
+		return domain.ImageContent{}, false
+	}
+	img, err := decodeImage(raw)
+	if err != nil {
+		return domain.ImageContent{}, false
+	}
+	longest := max(img.Bounds().Dx(), img.Bounds().Dy())
+	if longest <= retryMaxDimension {
+		return domain.ImageContent{}, false
+	}
+	smaller, err := encode(downscale(img, retryMaxDimension))
+	return smaller, err == nil && len(smaller.Data) < len(src.Data)
+}
+
 // downscale proportionally shrinks img so both dimensions fit maxDim,
 // returning img unchanged when it already fits. CatmullRom is a good
 // quality/speed trade-off for photographic content (codex uses the
@@ -36,20 +58,23 @@ import (
 func downscale(img image.Image, maxDim int) image.Image {
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
-	if w <= maxDim && h <= maxDim {
+	nw, nh := fitDimensions(w, h, maxDim)
+	if nw == w && nh == h {
 		return img
-	}
-	var nw, nh int
-	if w >= h {
-		nw = maxDim
-		nh = max(1, h*maxDim/w)
-	} else {
-		nh = maxDim
-		nw = max(1, w*maxDim/h)
 	}
 	dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
 	xdraw.CatmullRom.Scale(dst, dst.Bounds(), img, bounds, xdraw.Over, nil)
 	return dst
+}
+
+func fitDimensions(w, h, maxDim int) (int, int) {
+	if w <= maxDim && h <= maxDim {
+		return w, h
+	}
+	if w >= h {
+		return maxDim, max(1, h*maxDim/w)
+	}
+	return max(1, w*maxDim/h), maxDim
 }
 
 // isOpaque reports whether img has no transparent pixels. Opaque is not on

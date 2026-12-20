@@ -60,8 +60,16 @@ const (
 	// guard: a hostile or corrupt file must not exhaust memory before the
 	// pixel bound above can apply. 32M pixels ≈ 128MB as RGBA.
 	maxPixels = 32_000_000
+	// retryMaxDimension caps the longest edge only on a body-size retry.
+	// Already-small images are not reduced further.
+	retryMaxDimension = 512
 	// jpegQuality is the re-encode quality for opaque derived images.
 	jpegQuality = 85
+	// A provider-neutral visual allowance, not a tokenizer or billing rule.
+	// One token per ~750 pixels is a reasonable starting point for vision
+	// models; the agent uses actual provider usage once it has a sample.
+	pixelsPerImageToken = 750
+	minImageTokens      = 256
 )
 
 // SniffImageType reports the image media type declared by the magic bytes
@@ -101,28 +109,49 @@ func Dimensions(raw []byte) string {
 	return fmt.Sprintf("%dx%d", cfg.Width, cfg.Height)
 }
 
+// EstimateImageTokens estimates visual context from the derived resolution,
+// independent of PNG/JPEG compression and base64. Missing dimensions (e.g.
+// old artifact references or legacy inline images) get a bounded allowance.
+func EstimateImageTokens(part domain.ContentPart) int {
+	w, h := maxDimension, maxDimension
+	if ref := part.Artifact; ref != nil && validDimensions(ref.ImageWidth, ref.ImageHeight) {
+		w, h = fitDimensions(ref.ImageWidth, ref.ImageHeight, maxDimension)
+	}
+	return max(minImageTokens, (w*h+pixelsPerImageToken-1)/pixelsPerImageToken)
+}
+
+func validDimensions(w, h int) bool {
+	return w > 0 && h > 0 && w <= maxPixels/h
+}
+
 // Derive decodes raw image bytes, downscales to the pixel bound, and
 // re-encodes as png (alpha) or jpeg (opaque), returning the base64 inline
 // form consumed by model providers. The input media type is SNIFFED, never
 // trusted from the caller.
 func Derive(raw []byte) (domain.ImageContent, error) {
+	img, err := decodeImage(raw)
+	if err != nil {
+		return domain.ImageContent{}, err
+	}
+	return encode(downscale(img, maxDimension))
+}
+
+func decodeImage(raw []byte) (image.Image, error) {
 	// DecodeConfig first: cheaply rejects non-images and oversized pixel
 	// counts without materializing the full bitmap.
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
-		return domain.ImageContent{}, domain.NewError(domain.ErrInvalidInput,
+		return nil, domain.NewError(domain.ErrInvalidInput,
 			"media: not a decodable image (want png, jpeg, gif, or webp)", domain.WithCause(err))
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxPixels {
-		return domain.ImageContent{}, domain.NewError(domain.ErrInvalidInput,
+	if !validDimensions(cfg.Width, cfg.Height) {
+		return nil, domain.NewError(domain.ErrInvalidInput,
 			fmt.Sprintf("media: image is %dx%d, exceeding the %d pixel limit", cfg.Width, cfg.Height, maxPixels))
 	}
 
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
-		return domain.ImageContent{}, domain.NewError(domain.ErrInvalidInput,
-			"media: decode image", domain.WithCause(err))
+		return nil, domain.NewError(domain.ErrInvalidInput, "media: decode image", domain.WithCause(err))
 	}
-	img = downscale(img, maxDimension)
-	return encode(img)
+	return img, nil
 }

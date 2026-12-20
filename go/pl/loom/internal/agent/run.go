@@ -482,6 +482,10 @@ func trailingRetryStreak(events []domain.Event) int {
 	for i := len(events) - 1; i >= 0; i-- {
 		switch events[i].Type {
 		case domain.EventModelRequestRetrying:
+			var payload modelRequestRetryingPayload
+			if json.Unmarshal(events[i].Payload, &payload) == nil && payload.Code == string(domain.ErrBudget) {
+				continue // An immediate image resize does not spend a backoff attempt.
+			}
 			streak++
 		case domain.EventModelRequestStarted, domain.EventModelResponseCompleted,
 			domain.EventModelRequestFailed, domain.EventRunCreated,
@@ -1352,6 +1356,10 @@ type Loop struct {
 	// results, steers).
 	lastCallContext int64
 	lastCallBase    int
+	// Use the reduced wire profile for the rest of this run after a body
+	// rejection; a tool continuation or compaction retry must not start by
+	// sending the already-rejected resolution again.
+	smallerWireImages bool
 	// notices graduates budget/runaway reminders (budget.go); runaway
 	// holds the behavior-based detection state (runaway.go). Both are
 	// owned by the loop goroutine like every other field below.
@@ -1864,6 +1872,9 @@ func (l *Loop) callModel(ctx context.Context) error {
 	// messages: hashing/recording multi-MB base64 on every call would
 	// waste CPU and leak blobs into the observability sink.
 	wireMessages := l.wireMessages(ctx, messages)
+	if l.smallerWireImages {
+		wireMessages, _ = media.ShrinkImages(wireMessages)
+	}
 	req := domain.ModelRequest{
 		ID:              domain.NewEventID(),
 		ModelName:       modelName,
@@ -1898,9 +1909,9 @@ func (l *Loop) callModel(ctx context.Context) error {
 	}
 	var stream domain.ModelStream
 	var agg *StreamAggregator
-	// A recovered run keeps counting retries where the crashed process
-	// left off; consuming the streak here scopes it to exactly this call.
-	attemptBase := l.Run.StartRetryStreak
+	// A recovered run keeps counting backoff attempts where the crashed
+	// process left off. The one-time wire profile change has its own bound.
+	attempt := l.Run.StartRetryStreak + 1
 	l.Run.StartRetryStreak = 0
 	// The attempt loop spans stream establishment, consumption AND
 	// finalization (deepseek-harness retries all three): a failure that
@@ -1918,7 +1929,7 @@ func (l *Loop) callModel(ctx context.Context) error {
 		inputTokens  int64
 		outputTokens int64
 	)
-	for attempt := 1; ; attempt++ {
+	for {
 		stage = "start"
 		stream, err = l.Model.Stream(ctx, req)
 		if err == nil {
@@ -1963,13 +1974,28 @@ func (l *Loop) callModel(ctx context.Context) error {
 			l.terminate(ctx, domain.OutcomeCancelled)
 			return fmt.Errorf("model stream: %w", err)
 		}
-		if isContextOverflowError(err) {
-			l.Run.appendEvent(domain.EventModelRequestFailed, modelRequestFailedPayload{
-				RequestID: req.ID, Stage: stage, Code: errorCodeForAudit(err), Message: err.Error(),
-			})
-			return l.handleContextOverflow(ctx, err)
+		if isRequestTooLargeError(err) && !l.smallerWireImages && l.SupportsImages {
+			if smaller, ok := media.ShrinkImages(req.Messages); ok {
+				l.smallerWireImages = true
+				req.Messages = smaller
+				l.Run.appendEvent(domain.EventModelRequestRetrying, modelRequestRetryingPayload{
+					RequestID: req.ID, Stage: stage, Code: string(domain.ErrBudget),
+					Message: "retrying with smaller images: " + err.Error(), Attempt: 1, MaxAttempts: 2,
+				})
+				if err := l.flushEvents(ctx); err != nil {
+					if cancelErr := ctx.Err(); cancelErr != nil && errors.Is(err, cancelErr) {
+						return l.cancelRun(ctx, cancelErr)
+					}
+					l.terminate(ctx, domain.OutcomeFailed)
+					return err
+				}
+				continue
+			}
 		}
-		wait, maxAttempts, retry := l.startRetryWait(err, attemptBase+attempt)
+		if isContextOverflowError(err) {
+			return l.handleContextOverflow(ctx, req.ID, stage, err)
+		}
+		wait, maxAttempts, retry := l.startRetryWait(err, attempt)
 		if !retry {
 			l.Run.appendEvent(domain.EventModelRequestFailed, modelRequestFailedPayload{
 				RequestID: req.ID, Stage: stage, Code: errorCodeForAudit(err), Message: err.Error(),
@@ -1982,7 +2008,7 @@ func (l *Loop) callModel(ctx context.Context) error {
 		// then sleep it out instead of killing the run on the first 429.
 		l.Run.appendEvent(domain.EventModelRequestRetrying, modelRequestRetryingPayload{
 			RequestID: req.ID, Stage: stage, Code: errorCodeForAudit(err), Message: err.Error(),
-			Attempt: attemptBase + attempt, MaxAttempts: maxAttempts, WaitMs: wait.Milliseconds(),
+			Attempt: attempt, MaxAttempts: maxAttempts, WaitMs: wait.Milliseconds(),
 		})
 		if err := l.flushEvents(ctx); err != nil {
 			l.terminate(ctx, domain.OutcomeFailed)
@@ -1998,6 +2024,7 @@ func (l *Loop) callModel(ctx context.Context) error {
 			l.terminate(ctx, domain.OutcomeCancelled)
 			return fmt.Errorf("model stream: %w", sleepErr)
 		}
+		attempt++
 	}
 
 	if err != nil {
@@ -2018,12 +2045,12 @@ func (l *Loop) callModel(ctx context.Context) error {
 			l.terminate(ctx, domain.OutcomeCancelled)
 			return fmt.Errorf("model stream consumption: %w", err)
 		}
+		if isContextOverflowError(err) {
+			return l.handleContextOverflow(ctx, req.ID, stage, err)
+		}
 		l.Run.appendEvent(domain.EventModelRequestFailed, modelRequestFailedPayload{
 			RequestID: req.ID, Stage: stage, Code: errorCodeForAudit(err), Message: err.Error(),
 		})
-		if isContextOverflowError(err) {
-			return l.handleContextOverflow(ctx, err)
-		}
 		l.terminate(ctx, domain.OutcomeFailed)
 		return fmt.Errorf("model stream consumption: %w", err)
 	}
@@ -2150,9 +2177,9 @@ func requestPrefix(ctx context.Context, builder PromptBuilder, modelName string,
 // schemas — so read-only projections (the session snapshot) report
 // occupancy on the same scale as the loop's request estimate. If prompt
 // rendering fails, it still counts the plan note and tool schemas.
-func EstimateOverheadTokens(ctx context.Context, builder PromptBuilder, modelName string, clock domain.Clock, plan domain.Plan, tools []domain.ToolDefinition) int {
+func EstimateOverheadTokens(ctx context.Context, builder PromptBuilder, modelName string, clock domain.Clock, plan domain.Plan, tools []domain.ToolDefinition, supportsImages bool) int {
 	prefix, _, _, _ := requestPrefix(ctx, builder, modelName, clock, plan)
-	return estTokens(prefix) + schemaTokenEstimate(tools)
+	return EstimateTokens(prefix, supportsImages) + schemaTokenEstimate(modelTools(tools, supportsImages))
 }
 
 // systemPromptParts renders the system prompt split for caching. Builders
@@ -3157,18 +3184,19 @@ func (l *Loop) recordToolOutcome(ctx context.Context, item preparedExec, result 
 // call. Compaction is unbounded in count and triggers on two pressures:
 //   - forced: a provider context-overflow (or manual request) demands a
 //     pass on a fresh window;
-//   - occupancy pressure: the calibrated next-request size reaches the
-//     window-derived trigger. The byte-estimate alone never triggers —
-//     only the provider-calibrated occupancy does
-//     (docs/CONTEXT_DESIGN.md §4.2).
+//   - occupancy pressure: the estimated context occupancy reaches the
+//     window-derived trigger (docs/CONTEXT_DESIGN.md §4.2). HTTP body
+//     size is checked separately by the provider's transport.
 func (l *Loop) shouldCompact(ctx context.Context) bool {
 	if l.Compaction.Force {
 		return true
 	}
-	if !l.Window.Usable() {
+	if !l.Window.Usable() || l.hasOnlyActiveImagePrompt() {
+		// A standalone image prompt cannot benefit from a history summary.
+		// Let the actual provider decide whether its request fits.
 		return false
 	}
-	if l.Compaction.noGrowthSince(estTokens(l.Run.Messages)) {
+	if l.Compaction.noGrowthSince(l.estimateTokens(l.Run.Messages)) {
 		// Nothing grew since the last pass; another pass cannot shrink the
 		// transcript either, so let the run proceed to the next model call.
 		return false
@@ -3179,7 +3207,7 @@ func (l *Loop) shouldCompact(ctx context.Context) bool {
 // contextOccupancy estimates the size of the next model request in
 // provider-token scale: the metered footprint of the last completed call
 // (which covered system prompt, tools and the whole transcript,
-// cache-inclusive) plus a byte/4 estimate of everything appended since
+// cache-inclusive) plus an estimate of everything appended since
 // that call's request was assembled — its own response, tool results and
 // steers. Before the first call — and right after a compaction reset —
 // it is a full request estimate (requestEstimate).
@@ -3188,18 +3216,26 @@ func (l *Loop) contextOccupancy(ctx context.Context) int64 {
 		return int64(l.requestEstimate(ctx))
 	}
 	base := min(l.lastCallBase, len(l.Run.Messages))
-	return l.lastCallContext + int64(estTokens(l.Run.Messages[base:]))
+	return l.lastCallContext + int64(l.estimateTokens(l.Run.Messages[base:]))
 }
 
 // requestEstimate approximates the full size of the next model request
 // when no metered call exists yet (first call, right after compaction):
 // the ephemeral request head (system prompt parts + plan note), the
-// transcript and the tool schemas, all in the byte/4 estimate scale. This
+// transcript (including visual tokens) and the tool schemas. This
 // read-only estimate ignores prompt build errors while retaining the plan
 // note, transcript and schema costs; callModel fails on the same errors.
 func (l *Loop) requestEstimate(ctx context.Context) int {
 	prefix, _, _, _ := requestPrefix(ctx, l.SystemPrompt, l.ModelName, l.Run.Clock, l.Run.Plan)
-	return estTokens(prefix) + estTokens(l.Run.Messages) + schemaTokenEstimate(l.wireTools())
+	return l.estimateTokens(prefix) + l.estimateTokens(l.Run.Messages) + schemaTokenEstimate(l.wireTools())
+}
+
+func (l *Loop) estimateTokens(messages []domain.Message) int {
+	return EstimateTokens(messages, l.SupportsImages)
+}
+
+func (l *Loop) hasOnlyActiveImagePrompt() bool {
+	return l.SupportsImages && onlyActiveImagePrompt(l.Run.Messages, l.Run.ID)
 }
 
 // viewImageToolName is the builtin tool that attaches an image artifact for
@@ -3216,8 +3252,11 @@ func (l *Loop) wireTools() []domain.ToolDefinition {
 	if l.Registry == nil {
 		return nil
 	}
-	defs := l.Registry.List()
-	if l.SupportsImages {
+	return modelTools(l.Registry.List(), l.SupportsImages)
+}
+
+func modelTools(defs []domain.ToolDefinition, supportsImages bool) []domain.ToolDefinition {
+	if supportsImages || len(defs) == 0 {
 		return defs
 	}
 	out := make([]domain.ToolDefinition, 0, len(defs))
@@ -3243,13 +3282,10 @@ var contextOverflowNeedles = []string{
 }
 
 // requestTooLargeNeedles fingerprints gateway/reverse-proxy body-size
-// rejections. The wire body grows with the transcript (base64 images,
-// tool schemas, history) and can trip a proxy limit long before token
-// occupancy reaches the model's context window, so an HTTP 413 is the
-// same "the request does not fit" signal as a semantic context-window
-// rejection and warrants the same remedy: compact, then retry.
+// rejections without a typed cause. Wire bytes can exceed a proxy limit
+// while the model's context window still has ample headroom.
 var requestTooLargeNeedles = []string{
-	"payload too large", "request entity too large",
+	"payload too large", "request entity too large", "request body too large",
 }
 
 // startRetryWait decides whether a start-stage failure is worth waiting
@@ -3316,13 +3352,9 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// isContextOverflowError reports whether the provider — or a gateway in
-// front of it — rejected the request because it does not fit. Both
-// flavors converge on handleContextOverflow (forced compaction + retry);
-// its two-strike guard bounds the cases compaction cannot shrink, e.g.
-// one huge inline image in the newest message or a tools schema that by
-// itself exceeds a proxy body limit: after one unhelpful compaction pass
-// the run terminates with a clear error instead of looping.
+// isContextOverflowError reports whether the request failed to fit either
+// the provider's context window or a transport body limit. Callers that
+// need to distinguish those budgets also check isRequestTooLargeError.
 func isContextOverflowError(err error) bool {
 	if err == nil {
 		return false
@@ -3339,20 +3371,24 @@ func isContextOverflowError(err error) bool {
 	return false
 }
 
-// isRequestTooLargeError reports whether err is an HTTP 413 (Request
-// Entity Too Large) rejection. The typed check survives the providers'
-// %w wrapping of httpc.StatusError; the needle fallback covers
-// string-degraded paths whose error chain was lost (stream events).
-// These error strings originate from provider/gateway responses, never
-// from user content, so the phrases cannot false-positive on
-// conversation text.
+// isRequestTooLargeError reports a configured body cap or an HTTP 413.
+// The needle fallback covers streaming errors without a typed HTTP cause.
 func isRequestTooLargeError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var statusErr *httpc.StatusError
-	if errors.As(err, &statusErr) {
-		return statusErr.Code == http.StatusRequestEntityTooLarge
+	if _, ok := errors.AsType[*httpc.RequestBodyLimitError](err); ok {
+		return true
+	}
+	if statusErr, ok := httpc.AsStatusError(err); ok {
+		switch statusErr.Code {
+		case http.StatusRequestEntityTooLarge:
+			return true
+		case http.StatusBadRequest, http.StatusUnprocessableEntity:
+			// Compatible gateways may use 400/422 for explicit body-size errors.
+		default:
+			return false
+		}
 	}
 	msg := strings.ToLower(err.Error())
 	for _, needle := range requestTooLargeNeedles {
@@ -3363,18 +3399,45 @@ func isRequestTooLargeError(err error) bool {
 	return false
 }
 
-// handleContextOverflow degrades a provider/gateway fit rejection into a
-// forced compaction plus retry instead of killing the run. Two
-// consecutive failures to fit mean the request genuinely cannot be made
-// to fit.
-func (l *Loop) handleContextOverflow(ctx context.Context, cause error) error {
-	if l.Compaction.noteFit(false) >= 2 {
-		l.terminate(ctx, domain.OutcomeBudgetExhausted)
-		if isRequestTooLargeError(cause) {
-			return fmt.Errorf("the gateway rejected the request body as too large (HTTP 413) twice in a row (last: %v); compaction cannot shrink a single oversized element (inline image, huge tool result, or the tools schema) — raise the gateway body limit or reduce the payload", cause)
-		}
-		return fmt.Errorf("model rejected the request for context size twice in a row (last: %v); start a new session or check the model's context_window configuration", cause)
+func requestTooLargeError(cause error) error {
+	const help = "reduce attachment size or count, shorten the input, or check the gateway body limit and provider max_request_bytes"
+	if limit, ok := errors.AsType[*httpc.RequestBodyLimitError](cause); ok {
+		return domain.NewError(domain.ErrBudget, limit.Error()+"; "+help, domain.WithCause(cause))
 	}
+	message := "gateway rejected the model request body as too large"
+	if status, ok := httpc.AsStatusError(cause); ok && status.Code == http.StatusRequestEntityTooLarge {
+		message += " (HTTP 413)"
+	}
+	return domain.NewError(domain.ErrBudget, message+"; "+help, domain.WithCause(cause))
+}
+
+// handleContextOverflow allows one compaction pass after a fit rejection.
+// With only the current image prompt left, there is no history to shrink;
+// report the limit without ever resubmitting the prompt without pixels.
+func (l *Loop) handleContextOverflow(ctx context.Context, requestID domain.EventID, stage string, cause error) error {
+	onlyImagePrompt := l.hasOnlyActiveImagePrompt()
+	terminal := l.Compaction.noteFit(false) >= 2 || onlyImagePrompt
+	failure := cause
+	switch {
+	case isRequestTooLargeError(cause):
+		failure = requestTooLargeError(cause)
+	case onlyImagePrompt:
+		failure = domain.NewError(domain.ErrBudget,
+			"the current prompt does not fit the model's context window; reduce attachment size or count, shorten the prompt, or select a model with a larger context window",
+			domain.WithCause(cause))
+	case terminal:
+		failure = domain.NewError(domain.ErrBudget,
+			"model rejected the request for context size twice in a row; start a new session or check the model's context_window configuration",
+			domain.WithCause(cause))
+	}
+	l.Run.appendEvent(domain.EventModelRequestFailed, modelRequestFailedPayload{
+		RequestID: requestID, Stage: stage, Code: errorCodeForAudit(failure), Message: failure.Error(),
+	})
+	if terminal {
+		l.terminate(ctx, domain.OutcomeBudgetExhausted)
+		return failure
+	}
+	l.Compaction.fitCause = cause
 	l.Compaction.demand("overflow")
 	if l.Logger != nil {
 		l.Logger.Warn("provider rejected the request as too large; forcing compaction", "error", cause)
@@ -3387,7 +3450,7 @@ func (l *Loop) handleContextOverflow(ctx context.Context, cause error) error {
 // given surface (checkpoint compaction). The call is internal: no
 // tools are offered and stream hooks are suppressed so the UI never sees
 // the bookkeeping turn.
-func (l *Loop) summarizeForCompaction(ctx context.Context, base []domain.Message) (string, error) {
+func (l *Loop) summarizeForCompaction(ctx context.Context, base []domain.Message, bodyOverflow bool) (string, error) {
 	messages := append([]domain.Message(nil), base...)
 	messages = append(messages, domain.Message{
 		ID: domain.NewMessageID(), Role: domain.RoleUser, Status: domain.MessageStatusFinal,
@@ -3400,11 +3463,19 @@ func (l *Loop) summarizeForCompaction(ctx context.Context, base []domain.Message
 		modelName = "default"
 	}
 	startedAt := l.Run.Clock.Now()
-	// Compaction summarizes the full history, so image references must be
-	// resolved here too — the summarizer cannot describe an image it
-	// cannot see.
+	// On a body rejection, summarize text without resending the same
+	// oversized images. This only affects the internal call; the main
+	// request still materializes the protected image prompt as usual.
+	summaryInput := messages
+	if bodyOverflow && l.SupportsImages {
+		summaryInput = media.OmitImages(messages, "this internal summary is limited to text after a request body rejection")
+	}
+	wireMessages := l.wireMessages(ctx, summaryInput)
+	if l.smallerWireImages && !bodyOverflow {
+		wireMessages, _ = media.ShrinkImages(wireMessages)
+	}
 	req := domain.ModelRequest{
-		ID: domain.NewEventID(), ModelName: modelName, Messages: l.wireMessages(ctx, messages),
+		ID: domain.NewEventID(), ModelName: modelName, Messages: wireMessages,
 		MaxTokens: l.Run.Limits.MaxOutputTokens,
 	}
 	stream, err := l.Model.Stream(ctx, req)
@@ -3650,6 +3721,8 @@ func lastToolCalls(messages []domain.Message) []domain.ToolCall {
 
 func (l *Loop) compact(ctx context.Context) error {
 	cond := l.Condenser.withDefaults()
+	cond.activeRunID = l.Run.ID
+	cond.textOnly = !l.SupportsImages
 	if !cond.Window.Usable() {
 		cond.Window = l.Window
 	}
@@ -3659,7 +3732,9 @@ func (l *Loop) compact(ctx context.Context) error {
 		phase = "mid_turn"
 	}
 	occupancyBefore := l.contextOccupancy(ctx)
-	tokensBefore := estTokens(l.Run.Messages)
+	tokensBefore := cond.estimateTokens(l.Run.Messages)
+	fitCause := l.Compaction.fitCause
+	bodyOverflow := isRequestTooLargeError(fitCause)
 
 	// The condenser emits pure directives (docs/SURFACE_DESIGN.md §4.2);
 	// they are applied through the shared domain application function —
@@ -3680,17 +3755,16 @@ func (l *Loop) compact(ctx context.Context) error {
 			newMessages = applied
 		}
 	}
-	tokensAfter := estTokens(newMessages)
+	tokensAfter := cond.estimateTokens(newMessages)
 
-	// Level 3: when mechanical masking cannot reach the target, ask the
-	// model for a handoff summary and rebuild the transcript around it.
-	// Failure degrades to the masked history — compaction must not kill
-	// the run.
+	// Level 3: summarize if the token target is still out of reach, or if
+	// a body rejection needs to remove history even below that target.
+	// Never spend a summary call on a standalone active image prompt.
 	summarized := false
 	summaryBytes := 0
 	var retryArchives []domain.ContextArchivedPayload
-	if tokensAfter > cond.target() {
-		summary, err := l.summarizeForCompaction(ctx, newMessages)
+	if (tokensAfter > cond.target() || bodyOverflow) && !onlyActiveImagePrompt(newMessages, l.Run.ID) {
+		summary, err := l.summarizeForCompaction(ctx, newMessages, bodyOverflow)
 		// The summarize request itself can overflow: archive the oldest
 		// pairing-safe span and retry (codex remove_first_item style).
 		for attempts := 0; err != nil && isContextOverflowError(err) && attempts < maxCompactionSummaryRetries; attempts++ {
@@ -3707,14 +3781,14 @@ func (l *Loop) compact(ctx context.Context) error {
 			}
 			newMessages = droppedView
 			retryArchives = append(retryArchives, retryOp)
-			summary, err = l.summarizeForCompaction(ctx, newMessages)
+			summary, err = l.summarizeForCompaction(ctx, newMessages, bodyOverflow)
 		}
 		if err != nil {
 			if l.Logger != nil {
 				l.Logger.Warn("summarizing compaction failed; keeping masked history", "error", err)
 			}
 		} else {
-			replacement, dropped := buildSummaryReplacement(newMessages, summary, l.Run.Clock.Now(), cond.userMessageBudget())
+			replacement, dropped := buildSummaryReplacement(newMessages, summary, l.Run.Clock.Now(), cond.userMessageBudget(), l.Run.ID)
 			final, applyErr := domain.ApplyReplacementDirective(newMessages, replacement)
 			if applyErr != nil {
 				if l.Logger != nil {
@@ -3731,7 +3805,7 @@ func (l *Loop) compact(ctx context.Context) error {
 			}
 		}
 	}
-	tokensAfter = estTokens(newMessages)
+	tokensAfter = cond.estimateTokens(newMessages)
 
 	// Fresh window: the next request's size is the full request estimate
 	// again, and occupancy notices re-arm (other dimensions never do).
@@ -3739,7 +3813,7 @@ func (l *Loop) compact(ctx context.Context) error {
 	// real transcript growth.
 	l.lastCallContext = 0
 	l.lastCallBase = 0
-	l.Compaction.complete(estTokens(newMessages))
+	l.Compaction.complete(tokensAfter)
 	l.notices.rearm(dimensionOccupancy)
 	l.Run.Messages = newMessages
 	occupancyAfter := l.contextOccupancy(ctx)
@@ -3833,9 +3907,13 @@ func (l *Loop) compact(ctx context.Context) error {
 		})
 	}
 
-	// Fit check: a compaction that leaves occupancy at or above the window
-	// counts as a fit failure; the next successful call resets it.
-	if l.Window.Usable() && occupancyAfter >= l.Window.Effective {
+	if bodyOverflow && ops.Empty() && len(retryArchives) == 0 {
+		l.terminate(ctx, domain.OutcomeBudgetExhausted)
+		return requestTooLargeError(fitCause)
+	}
+	// A body rejection is not evidence the model's token window could not
+	// hold the request. Check that budget independently on a normal pass.
+	if !bodyOverflow && l.Window.Usable() && occupancyAfter >= l.Window.Effective {
 		if l.Compaction.noteFit(false) >= 2 {
 			l.terminate(ctx, domain.OutcomeBudgetExhausted)
 			return fmt.Errorf("context still occupies ~%d tokens after repeated compactions (effective window %d); start a new session", occupancyAfter, l.Window.Effective)
@@ -3863,7 +3941,12 @@ func (l *Loop) archiveOldestForSummaryRetry(ctx context.Context, messages []doma
 	if len(messages) <= 1 {
 		return domain.ContextArchivedPayload{}, false
 	}
-	cut := pairingSafeCut(messages, 1, len(messages)-1)
+	limit := archiveCutoff(messages, l.Run.ID, len(messages)-1)
+	want := 0
+	for want < limit && messages[want].Metadata["compacted"] == "archived" {
+		want++ // Re-archiving only the marker never shrinks the summary input.
+	}
+	cut := pairingSafeCut(messages, want+1, limit)
 	if cut == 0 {
 		return domain.ContextArchivedPayload{}, false
 	}

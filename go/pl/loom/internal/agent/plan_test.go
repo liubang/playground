@@ -705,7 +705,7 @@ func TestReadOnlyEstimatesRetainPlanAndSchemasWhenPromptBuildFails(t *testing.T)
 						t.Fatal("test requires a nonzero schema estimate")
 					}
 					wantOverhead := planTokens + schemaTokens
-					if got := EstimateOverheadTokens(ctx, tc.builder, "", run.Clock, run.Plan, tools); got != wantOverhead {
+					if got := EstimateOverheadTokens(ctx, tc.builder, "", run.Clock, run.Plan, tools, loop.SupportsImages); got != wantOverhead {
 						t.Fatalf("overhead = %d, want plan + schemas = %d", got, wantOverhead)
 					}
 					wantRequest := wantOverhead + len("question")/4
