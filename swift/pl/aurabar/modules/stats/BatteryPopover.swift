@@ -7,8 +7,9 @@ struct BatteryPopover: View {
     var body: some View {
         PerformancePopover(module: .battery, subtitle: "电量与电源管理", destination: .battery) {
             statusCard
-            PanelCard { KeepAwakeRow(store: store) }
+            PanelCard { KeepAwakeRow(prevention: store.sleepPrevention) }
             if store.presence == .present {
+                powerCard
                 healthCard
             }
         }
@@ -68,6 +69,43 @@ struct BatteryPopover: View {
         }
     }
 
+    private var powerCard: some View {
+        let reading = store.power
+        let adapter = store.adapterPower
+        let watts = reading.liveValue?.watts
+        let direction = watts.map { $0 > 0 ? "充电" : ($0 < 0 ? "放电" : "充放电") } ?? "充放电"
+        let source = reading.liveValue?.currentSource == .average ? "（平均估算）" : ""
+        let adapterValue = if let watts = adapter.liveValue {
+            "\(watts) W"
+        } else if adapter.state == .collecting {
+            "读取中…"
+        } else {
+            store.charge.liveValue?.powerState == .batteryPower ? "未接入" : "未提供"
+        }
+        return PanelCard {
+            PanelSectionTitle("电源详情")
+            HStack(alignment: .top) {
+                PerformanceDetail(
+                    title: "电池\(direction)功率\(source)",
+                    value: watts.map(Self.wattsText) ?? (reading.state == .collecting ? "读取中…" : "未提供"),
+                )
+                Spacer()
+                PerformanceDetail(title: "适配器报告功率", value: adapterValue, alignment: .trailing)
+            }
+            Text("电池功率由电压与电流估算，不代表整机功耗。适配器报告值不是实时输入功率。")
+                .font(PanelTypography.caption)
+                .foregroundStyle(theme.textSecondary)
+        }
+    }
+
+    private static func wattsText(_ watts: Double) -> String {
+        let magnitude = abs(watts)
+        if magnitude > 0, magnitude < 0.1 {
+            return "<0.1 W"
+        }
+        return magnitude.formatted(.number.precision(.fractionLength(0 ... 1))) + " W"
+    }
+
     private var healthCard: some View {
         let health = store.health
         let cycles = store.charge.value?.cycleCount
@@ -105,10 +143,56 @@ struct BatteryPopover: View {
 }
 
 struct KeepAwakeRow: View {
-    @ObservedObject var store: BatteryStore
+    @ObservedObject var prevention: BatterySleepPrevention
+    @Environment(\.theme) private var theme
 
     var body: some View {
-        KeepAwakeControl(isOn: $store.preventSleep)
+        if case let .timed(session) = prevention.mode {
+            HStack(spacing: 8) {
+                PanelSymbolBadge(symbol: "timer", color: theme.warning, size: 26)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("定时防休眠").font(PanelTypography.label)
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        let remaining = session.remainingSeconds()
+                        Text("剩余 \(remaining / 60):\(String(format: "%02d", remaining % 60))")
+                            .font(PanelTypography.caption.monospacedDigit())
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    Text(session.keepDisplayAwake ? "锁屏后可熄屏" : "仅保持系统唤醒")
+                        .font(PanelTypography.caption)
+                        .foregroundStyle(theme.textSecondary)
+                }
+                Spacer(minLength: 6)
+                Button("结束") { prevention.setEnabled(false) }
+                    .controlSize(.small)
+                    .accessibilityLabel("结束定时防休眠")
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 5) {
+                KeepAwakeControl(isOn: Binding(
+                    get: { prevention.mode == .continuous }, set: prevention.setEnabled,
+                ))
+                if prevention.mode == .off {
+                    Menu {
+                        Section("仅保持系统唤醒") { durationOptions(keepDisplayAwake: false) }
+                        Section("同时保持屏幕常亮") { durationOptions(keepDisplayAwake: true) }
+                    } label: {
+                        Label("定时开启", systemImage: "timer")
+                            .font(PanelTypography.caption)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuOrder(.fixed)
+                    .help("仅防止自动休眠；不阻止手动休眠或合盖，定时不会跨重启恢复。")
+                    .padding(.leading, 34)
+                }
+            }
+        }
+    }
+
+    private func durationOptions(keepDisplayAwake: Bool) -> some View {
+        ForEach(BatterySleepPrevention.TimedDuration.allCases, id: \.self) { duration in
+            Button(duration.title) { prevention.startTimed(duration, keepDisplayAwake: keepDisplayAwake) }
+        }
     }
 }
 
@@ -125,7 +209,7 @@ struct KeepAwakeControl: View {
         HStack(spacing: 8) {
             PanelSymbolBadge(symbol: isOn ? "moon.zzz.fill" : "moon.zzz", color: isOn ? theme.warning : theme.textSecondary, size: 26)
             VStack(alignment: .leading, spacing: 2) {
-                Text("防休眠")
+                Text("持续防休眠")
                     .font(PanelTypography.label)
                 Text("阻止自动休眠，锁屏后可熄屏")
                     .font(PanelTypography.caption)
@@ -133,7 +217,7 @@ struct KeepAwakeControl: View {
             }
             .accessibilityHidden(true)
             Spacer(minLength: 6)
-            Toggle("防休眠", isOn: $isOn)
+            Toggle("持续防休眠", isOn: $isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .accessibilityHint(hint)

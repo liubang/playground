@@ -37,6 +37,9 @@ final class SystemStatsStore: ObservableObject {
     @Published private(set) var interfaces: NetworkInterfaceReading = .sampling
     @Published private(set) var publicIP: String?
     @Published private(set) var topNetwork: NetworkProcessRanking = .sampling
+    @Published private(set) var showsNetworkDiagnostics = false
+    @Published private(set) var networkDiagnostics = MetricSnapshot<SystemSampler.NetworkDiagnostics>()
+    @Published private(set) var vpnStatus = MetricSnapshot<[String]>()
 
     // MARK: - Processes
 
@@ -77,10 +80,24 @@ final class SystemStatsStore: ObservableObject {
         detail == .network
     }
 
+    private var needsNetworkDiagnostics: Bool {
+        networkPopoverOpen && showsNetworkDiagnostics && sampler.isActive
+    }
+
+    private static let networkDetailInterval: Duration = .seconds(10)
     private let networkProcessMonitor = NetworkProcessMonitor()
     private var networkProcessSession: UUID?
     private var interfaceTask: Task<Void, Never>?
     private var lastInterfaceRefresh: ContinuousClock.Instant?
+    private let networkDiagnosticsRead = BoundedDetailRead<SystemSampler.NetworkDiagnostics>(
+        label: "AuraBar.network-diagnostics", timeout: .seconds(4),
+        read: { SystemSampler.networkDiagnostics(shouldContinue: $0) },
+    )
+    private let vpnStatusRead = BoundedDetailRead<[String]>(
+        label: "AuraBar.vpn-status", timeout: .seconds(4),
+        read: { SystemSampler.connectedSystemVPNServices(shouldContinue: $0) },
+    )
+    private var lastNetworkDiagnosticsRefresh: ContinuousClock.Instant?
     private var publicIPTask: Task<Void, Never>?
     private var lastPublicIPLookup: ContinuousClock.Instant?
     private var publicIPRoute: NetworkRoute?
@@ -142,6 +159,16 @@ final class SystemStatsStore: ObservableObject {
         }
     }
 
+    func setNetworkDiagnosticsExpanded(_ expanded: Bool) {
+        guard showsNetworkDiagnostics != expanded, !expanded || (networkPopoverOpen && sampler.isActive) else { return }
+        showsNetworkDiagnostics = expanded
+        if expanded {
+            refreshNetworkDiagnosticsIfNeeded()
+        } else {
+            stopNetworkDiagnostics()
+        }
+    }
+
     func systemWillSleep() {
         sampler.systemWillSleep()
         stopProcessSampling()
@@ -173,6 +200,7 @@ final class SystemStatsStore: ObservableObject {
     }
 
     func stopNetworkMonitorForTermination() {
+        setNetworkDiagnosticsExpanded(false)
         networkProcessSession = nil
         networkProcessMonitor.shutdown()
     }
@@ -249,13 +277,16 @@ final class SystemStatsStore: ObservableObject {
         if needsMemoryPressure {
             sampleMemoryPressure()
         }
-        if networkPopoverOpen, (lastInterfaceRefresh?.duration(to: .now) ?? .seconds(10)) >= .seconds(10) {
+        let interval = Self.networkDetailInterval
+        if networkPopoverOpen, (lastInterfaceRefresh?.duration(to: .now) ?? interval) >= interval {
             refreshInterfaces()
         }
+        refreshNetworkDiagnosticsIfNeeded()
     }
 
     private func startNetworkDetails() {
         refreshInterfaces()
+        refreshNetworkDiagnosticsIfNeeded()
         let session = UUID()
         networkProcessSession = session
         networkProcessMonitor.start { [weak self] ranking in
@@ -276,10 +307,51 @@ final class SystemStatsStore: ObservableObject {
         }
         interfaceTask?.cancel()
         interfaceTask = nil
+        if !networkPopoverOpen, showsNetworkDiagnostics {
+            showsNetworkDiagnostics = false
+        }
+        stopNetworkDiagnostics()
         if let publicIPTask {
             publicIPTask.cancel()
             self.publicIPTask = nil
             lastPublicIPLookup = nil
+        }
+    }
+
+    private func refreshNetworkDiagnosticsIfNeeded() {
+        guard needsNetworkDiagnostics else { return }
+        let now = ContinuousClock.now
+        if let lastNetworkDiagnosticsRefresh,
+           lastNetworkDiagnosticsRefresh.duration(to: now) < Self.networkDetailInterval
+        {
+            return
+        }
+        lastNetworkDiagnosticsRefresh = now
+        networkDiagnosticsRead.request { [weak self] reading in
+            guard let self, needsNetworkDiagnostics else { return }
+            let next = MetricSnapshot(result: reading)
+            if networkDiagnostics != next {
+                networkDiagnostics = next
+            }
+        }
+        vpnStatusRead.request { [weak self] services in
+            guard let self, needsNetworkDiagnostics else { return }
+            let next = MetricSnapshot(result: services)
+            if vpnStatus != next {
+                vpnStatus = next
+            }
+        }
+    }
+
+    private func stopNetworkDiagnostics() {
+        networkDiagnosticsRead.cancel()
+        vpnStatusRead.cancel()
+        lastNetworkDiagnosticsRefresh = nil
+        if networkDiagnostics.state != .collecting {
+            networkDiagnostics = MetricSnapshot()
+        }
+        if vpnStatus.state != .collecting {
+            vpnStatus = MetricSnapshot()
         }
     }
 
@@ -307,6 +379,10 @@ final class SystemStatsStore: ObservableObject {
             publicIPTask = nil
             lastPublicIPLookup = nil
             publicIP = nil
+            if needsNetworkDiagnostics {
+                stopNetworkDiagnostics()
+                refreshNetworkDiagnosticsIfNeeded()
+            }
         }
         if networkPopoverOpen, route != nil {
             fetchPublicIPIfNeeded()

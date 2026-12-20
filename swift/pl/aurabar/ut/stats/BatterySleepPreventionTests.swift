@@ -1,9 +1,12 @@
 import AppKit
 @testable import AuraBar
+import Combine
 import Darwin
 import Foundation
 import IOKit.ps
 import Metal
+import os
+import SystemConfiguration
 import XCTest
 
 final class BatterySleepPreventionTests: XCTestCase {
@@ -27,6 +30,7 @@ final class BatterySleepPreventionTests: XCTestCase {
         func makePrevention(
             locked: Bool = false,
             active: Bool = true,
+            persist: @escaping (Bool) -> Void = { _ in },
         ) -> BatterySleepPrevention {
             BatterySleepPrevention(
                 sessionState: .init(screenLocked: locked, isActive: active),
@@ -43,6 +47,7 @@ final class BatterySleepPreventionTests: XCTestCase {
                     XCTAssertFalse(self.ended.contains { $0 === token }, "released twice")
                     self.ended.append(token)
                 },
+                persistContinuous: persist,
             )
         }
     }
@@ -209,6 +214,66 @@ final class BatterySleepPreventionTests: XCTestCase {
         }
     }
 
+    func testTimedSystemOnlyCountsDownAndReleasesWithoutPersisting() async {
+        await MainActor.run {
+            let activities = Activities()
+            var persisted: [Bool] = []
+            let prevention = activities.makePrevention(persist: { persisted.append($0) })
+            let now = ContinuousClock.now
+            prevention.startTimed(.halfHour, keepDisplayAwake: false, at: now)
+            guard case let .timed(session) = prevention.mode else { return XCTFail("Expected a timed session") }
+            XCTAssertEqual(session.remainingSeconds(at: now), 1800)
+            XCTAssertEqual(session.remainingSeconds(at: session.deadline - .milliseconds(100)), 1)
+            XCTAssertEqual(activities.active.map(\.options), [.userInitiated])
+            prevention.setScreenLocked(true)
+            prevention.setScreenLocked(false)
+            XCTAssertEqual(activities.started.count, 1)
+            prevention.expireIfNeeded(at: now + .seconds(1799))
+            XCTAssertEqual(prevention.mode, .timed(session))
+            prevention.expireIfNeeded(at: now + .seconds(1800))
+            XCTAssertEqual(prevention.mode, .off)
+            XCTAssertTrue(activities.active.isEmpty)
+            XCTAssertTrue(persisted.isEmpty)
+        }
+    }
+
+    func testReplacingTimedModeKeepsAssertionUntilNewDeadlineOrCancellation() async {
+        await MainActor.run {
+            let activities = Activities()
+            let prevention = activities.makePrevention()
+            let now = ContinuousClock.now
+            prevention.startTimed(.halfHour, keepDisplayAwake: false, at: now)
+            let system = activities.active.first
+            prevention.startTimed(.hour, keepDisplayAwake: true, at: now + .seconds(600))
+            prevention.expireIfNeeded(at: now + .seconds(1800))
+            XCTAssertEqual(activities.active.map(\.options), [.userInitiated, .idleDisplaySleepDisabled])
+            XCTAssertTrue(activities.active.first === system)
+            prevention.setScreenLocked(true)
+            XCTAssertEqual(activities.active.map(\.options), [.userInitiated])
+            prevention.setEnabled(false)
+            prevention.setScreenLocked(false)
+            XCTAssertTrue(activities.active.isEmpty)
+        }
+    }
+
+    func testTimedModeCannotReplacePersistedContinuousModeAndQuitPreservesIt() async {
+        await MainActor.run {
+            let activities = Activities()
+            var persisted: [Bool] = []
+            let prevention = activities.makePrevention(persist: { persisted.append($0) })
+            prevention.setEnabled(true)
+            prevention.startTimed(.halfHour, keepDisplayAwake: false)
+            XCTAssertEqual(prevention.mode, .continuous)
+            XCTAssertEqual(activities.active.count, 2)
+            prevention.setEnabled(false)
+            prevention.setEnabled(true)
+            prevention.stopForTermination()
+            XCTAssertEqual(persisted, [true, false, true])
+            XCTAssertEqual(prevention.mode, .off)
+            XCTAssertTrue(activities.active.isEmpty)
+        }
+    }
+
     func testDeinitReleasesActivitiesUnlockedAndLocked() async {
         await MainActor.run {
             for locked in [false, true] {
@@ -222,6 +287,212 @@ final class BatterySleepPreventionTests: XCTestCase {
                 XCTAssertEqual(activities.ended.count, locked ? 1 : 2)
             }
         }
+    }
+}
+
+final class DetailReadTests: XCTestCase {
+    @MainActor
+    func testSlowReadTimesOutWithoutBlockingAnotherSourceOrStartingASecondWorker() async {
+        let started = XCTestExpectation(description: "slow worker started")
+        let expired = XCTestExpectation(description: "slow read expired")
+        let independent = XCTestExpectation(description: "other source published")
+        let recovered = XCTestExpectation(description: "latest request completed")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let slow = BoundedDetailRead<Int>(label: "test.slow", timeout: .seconds(1)) { shouldContinue in
+            let invocation = count.withLock { value in
+                value += 1
+                return value
+            }
+            if invocation == 1 {
+                started.fulfill()
+                _ = release.wait(timeout: .now() + 10)
+                XCTAssertFalse(shouldContinue())
+            }
+            return invocation
+        }
+        let fast = BoundedDetailRead<Int>(label: "test.fast", timeout: .seconds(4)) { _ in 42 }
+        slow.request { value in
+            XCTAssertNil(value)
+            expired.fulfill()
+        }
+        fast.request { value in
+            XCTAssertEqual(value, 42)
+            independent.fulfill()
+        }
+        let initial = await XCTWaiter.fulfillment(of: [started, independent, expired], timeout: 5)
+        guard initial == .completed else { return XCTFail("An independent source or the slow timeout did not publish") }
+
+        var unavailable = false
+        slow.request { value in
+            if let value {
+                XCTAssertEqual(value, 2)
+                recovered.fulfill()
+            } else {
+                unavailable = true
+            }
+        }
+        XCTAssertTrue(unavailable)
+        XCTAssertEqual(count.withLock { $0 }, 1)
+        release.signal()
+        let result = await XCTWaiter.fulfillment(of: [recovered], timeout: 5)
+        XCTAssertEqual(result, .completed)
+    }
+
+    @MainActor
+    func testCancelledRequestDoesNotPublishIntoReopenedDetail() async {
+        let started = XCTestExpectation(description: "old detail entered its read")
+        let recovered = XCTestExpectation(description: "reopened detail received its own data")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let reader = BoundedDetailRead<Int>(label: "test.cancel", timeout: .seconds(5)) { shouldContinue in
+            let invocation = count.withLock { value in
+                value += 1
+                return value
+            }
+            if invocation == 1 {
+                started.fulfill()
+                _ = release.wait(timeout: .now() + 10)
+                XCTAssertFalse(shouldContinue())
+            }
+            return invocation
+        }
+        reader.request { _ in XCTFail("A cancelled detail read must not publish") }
+        let entered = await XCTWaiter.fulfillment(of: [started], timeout: 3)
+        guard entered == .completed else { return XCTFail("Detail reader did not start") }
+        reader.cancel()
+        reader.request { value in
+            guard let value else { return } // The old worker still owns the slot.
+            XCTAssertEqual(value, 2)
+            recovered.fulfill()
+        }
+        release.signal()
+        let result = await XCTWaiter.fulfillment(of: [recovered], timeout: 5)
+        XCTAssertEqual(result, .completed)
+    }
+}
+
+final class AudioOutputStoreTests: XCTestCase {
+    private actor Backend: AudioOutputBackend {
+        static let first = AudioOutputDevice(id: .init(object: 1, uid: "first"), name: "First")
+        static let second = AudioOutputDevice(id: .init(object: 2, uid: "second"), name: "Second")
+        let started = XCTestExpectation(description: "selection reached the backend")
+        private var preflight: CheckedContinuation<Void, Never>?
+        private var preflightReleased = false
+        private var demand: AudioOutputDemand?
+        private var current = first
+        private var volume = 0.5
+        private(set) var selected: AudioOutputDevice.ID?
+
+        func select(_ id: AudioOutputDevice.ID, permit: AudioOutputSelectionPermit) async -> AudioOutputIssue? {
+            if !preflightReleased {
+                await withCheckedContinuation { continuation in
+                    preflight = continuation
+                    started.fulfill()
+                }
+            }
+            if permit.tryCommit() {
+                selected = id
+            }
+            return nil
+        }
+
+        func finishPreflight() {
+            preflightReleased = true
+            preflight?.resume()
+            preflight = nil
+        }
+
+        func confirmSelection() {
+            if selected == Self.second.id {
+                current = Self.second
+                demand?.notify(topologyChanged: true, routeChanged: true)
+            }
+        }
+
+        func update(demand: AudioOutputDemand, command: AudioOutputCommand?) async -> AudioOutputUpdate {
+            self.demand = demand
+            if case .volume? = command {
+                volume = 0.55
+            }
+            let target = AudioOutputControlTarget(device: current.id, dataSource: .unsupported, activationID: demand.id, revision: demand.routeRevision)
+            return .init(snapshot: .init(
+                devices: [Self.first, Self.second], current: current, controlTarget: target, routeRevision: demand.routeRevision,
+                canSwitch: true, volume: volume, muted: false, liveUpdates: true,
+            ), writeIssue: nil)
+        }
+
+        func stop() async {
+            demand = nil
+        }
+    }
+
+    @MainActor
+    private func waitForSnapshot(_ store: AudioOutputStore, matching predicate: @escaping (AudioOutputSnapshot) -> Bool) async -> Bool {
+        let found = XCTestExpectation(description: "audio snapshot arrived")
+        let subscription = store.$phase.compactMap { phase -> AudioOutputSnapshot? in
+            guard case let .ready(snapshot) = phase, predicate(snapshot) else { return nil }
+            return snapshot
+        }.first().sink { _ in found.fulfill() }
+        defer { subscription.cancel() }
+        let result = await XCTWaiter.fulfillment(of: [found], timeout: 4)
+        return result == .completed
+    }
+
+    @MainActor
+    func testClosingKeepsTheSelectionAndReopeningWaitsForConfirmation() async {
+        let backend = Backend()
+        let store = AudioOutputStore(backend: backend, confirmationTimeout: .seconds(15))
+        store.setActive(true)
+        guard await waitForSnapshot(store, matching: { $0.current == Backend.first }) else { return XCTFail("Missing initial route") }
+        store.select(Backend.second.id)
+        let started = await XCTWaiter.fulfillment(of: [backend.started], timeout: 4)
+        store.setActive(false)
+        await backend.finishPreflight()
+        XCTAssertEqual(started, .completed)
+        XCTAssertEqual(store.switchingTo, Backend.second.id)
+        store.setActive(true)
+        guard await waitForSnapshot(store, matching: { $0.current == Backend.first }) else { return XCTFail("Missing reopened route") }
+        XCTAssertEqual(store.switchingTo, Backend.second.id)
+        let selected = await backend.selected
+        XCTAssertEqual(selected, Backend.second.id)
+        await backend.confirmSelection()
+        guard await waitForSnapshot(store, matching: { $0.current == Backend.second }) else { return XCTFail("Missing confirmed route") }
+        XCTAssertNil(store.switchingTo)
+        XCTAssertNil(store.issue)
+    }
+
+    @MainActor
+    func testSleepRevokesUncommittedSelectionEvenWhenThePanelIsHidden() async {
+        let backend = Backend()
+        let store = AudioOutputStore(backend: backend)
+        store.setActive(true)
+        guard await waitForSnapshot(store, matching: { $0.current == Backend.first }) else { return XCTFail("Missing initial route") }
+        store.select(Backend.second.id)
+        let started = await XCTWaiter.fulfillment(of: [backend.started], timeout: 4)
+        store.setActive(false)
+        store.setActive(false, finishPendingSelection: false)
+        await backend.finishPreflight()
+        XCTAssertEqual(started, .completed)
+        XCTAssertNil(store.switchingTo)
+        store.setActive(true)
+        guard await waitForSnapshot(store, matching: { $0.current == Backend.first }) else { return XCTFail("Missing reopened route") }
+        let selected = await backend.selected
+        XCTAssertNil(selected)
+    }
+
+    @MainActor
+    func testVolumeUsesTheHardwareReadbackEvenWhenTheDriverRounds() async throws {
+        let store = AudioOutputStore(backend: Backend())
+        store.setActive(true)
+        guard await waitForSnapshot(store, matching: { $0.volume == 0.5 }) else { return XCTFail("Missing initial volume") }
+        let target = try XCTUnwrap(store.snapshot?.controlTarget)
+        store.setVolume(0.53, for: target)
+        guard await waitForSnapshot(store, matching: { $0.volume == 0.55 }) else { return XCTFail("Missing volume readback") }
+        XCTAssertEqual(store.volume, 0.55)
+        XCTAssertNil(store.issue)
     }
 }
 
@@ -420,6 +691,33 @@ final class StatsSamplingTests: XCTestCase {
         XCTAssertEqual(BatterySampler.classify([[kIOPSTypeKey: kIOPSInternalBatteryType]]), .unreadable)
     }
 
+    func testShortcutAnchorRejectsHiddenMenuBarAndNotch() {
+        let screen = CGRect(x: -1200, y: 180, width: 1200, height: 900)
+        let visible = CGRect(x: -1200, y: 240, width: 1200, height: 810)
+        let button = CGRect(x: -90, y: 1050, width: 48, height: 24)
+        let auxiliary = [CGRect(x: -500, y: 1050, width: 500, height: 30)]
+        XCTAssertTrue(ShortcutPopoverAnchor.canUseButton(button, on: screen, visible: visible, topAreas: auxiliary))
+        XCTAssertFalse(ShortcutPopoverAnchor.canUseButton(button, on: screen, visible: screen, topAreas: []))
+        XCTAssertFalse(ShortcutPopoverAnchor.canUseButton(button.offsetBy(dx: -420, dy: 0), on: screen, visible: visible, topAreas: auxiliary))
+        XCTAssertFalse(ShortcutPopoverAnchor.canUseButton(button.offsetBy(dx: 100, dy: 0), on: screen, visible: visible, topAreas: []))
+        let fallback = ShortcutPopoverAnchor.frame(in: screen, safeTop: 1050)
+        XCTAssertTrue(screen.contains(fallback))
+        XCTAssertLessThan(fallback.maxY, 1050)
+        XCTAssertEqual(fallback.minX, -600)
+    }
+
+    func testShortcutRequiresAPrimaryModifierAndAvoidsSystemKeys() throws {
+        let shortcut = OverviewShortcut(keyCode: 0, flags: [.command, .option, .shift, .capsLock])
+        XCTAssertEqual(shortcut.modifiers, OverviewShortcut.command | OverviewShortcut.option | OverviewShortcut.shift)
+        XCTAssertTrue(shortcut.isValid)
+        let serialized = try JSONEncoder().encode(shortcut)
+        XCTAssertEqual(try JSONDecoder().decode(OverviewShortcut.self, from: serialized), shortcut)
+        XCTAssertFalse(OverviewShortcut(keyCode: 0, flags: .shift).isValid)
+        XCTAssertFalse(OverviewShortcut(keyCode: 53, flags: .command).isValid) // Esc
+        XCTAssertFalse(OverviewShortcut(keyCode: 49, flags: .command).isValid) // Spotlight
+        XCTAssertFalse(OverviewShortcut(keyCode: 48, flags: [.command, .shift]).isValid) // App switcher
+    }
+
     func testPopoverButtonHitIncludesRightEdgeOnSecondaryScreen() {
         let frame = CGRect(x: -670, y: 1010, width: 24, height: 25)
         XCTAssertTrue(PopoverClickGuard.hitsButton(CGPoint(x: frame.maxX, y: frame.maxY), frame: frame))
@@ -575,6 +873,96 @@ final class StatsGlyphTests: XCTestCase {
 }
 
 final class DiskProcessTests: XCTestCase {
+    func testExternalVolumeFilteringAndCapacityPreserveReadOnlyAndZeroValues() {
+        let local = UInt32(MNT_LOCAL)
+        let path = "/Volumes/Archive"
+        XCTAssertEqual(DiskSampler.externalMountDevice(flags: local | UInt32(MNT_RDONLY), source: "/dev/disk5s1", path: path, fileSystem: "exfat"), "/dev/disk5s1")
+        XCTAssertNil(DiskSampler.externalMountDevice(flags: 0, source: "/dev/disk5s1", path: path, fileSystem: "apfs"))
+        XCTAssertNil(DiskSampler.externalMountDevice(flags: local | UInt32(MNT_DONTBROWSE), source: "/dev/disk5s1", path: path, fileSystem: "apfs"))
+        XCTAssertNil(DiskSampler.externalMountDevice(flags: local, source: "/dev/diskImage", path: path, fileSystem: "apfs"))
+        XCTAssertNil(DiskSampler.externalMountDevice(flags: local, source: "/dev/disk5s1", path: "/", fileSystem: "apfs"))
+        XCTAssertEqual(DiskSampler.externalMedia(interconnect: "Virtual Interface", location: "External"), .excluded)
+        XCTAssertEqual(DiskSampler.externalMedia(interconnect: "USB", location: nil), .external)
+        XCTAssertEqual(DiskSampler.externalMedia(interconnect: "USB", location: "Internal/External"), .unknown)
+        XCTAssertEqual(DiskSampler.externalMedia(interconnect: "USB", location: "Internal"), .excluded)
+        XCTAssertEqual(DiskSampler.externalMedia(interconnect: "PCI-Express", location: nil), .unknown)
+        XCTAssertEqual(DiskSampler.externalVolumeCapacity(blockSize: 4096, totalBlocks: 10, availableBlocks: 0), .init(total: 40960, available: 0))
+        XCTAssertEqual(DiskSampler.externalVolumeCapacity(blockSize: 4096, totalBlocks: 10, availableBlocks: 11), .init(total: 40960, available: 40960))
+        XCTAssertNil(DiskSampler.externalVolumeCapacity(blockSize: 4096, totalBlocks: UInt64(Int64.max), availableBlocks: 0))
+        XCTAssertNil(DiskSampler.externalVolumeCapacity(blockSize: 4096, totalBlocks: 10, availableBlocks: .max - 1))
+    }
+
+    func testLocalUserspaceMountRequiresABlockDeviceSource() {
+        let local = UInt32(MNT_LOCAL)
+        let path = "/Volumes/Archive"
+        XCTAssertEqual(DiskSampler.externalMountDevice(flags: local, source: "msdos://disk5s1/Archive", path: path, fileSystem: "lifs"), "/dev/disk5s1")
+        for source in ["smb://host/disk5s1", "msdos://disk5s/Archive", "msdos://disk5s1@host/Archive"] {
+            XCTAssertNil(DiskSampler.externalMountDevice(flags: local, source: source, path: path, fileSystem: "lifs"))
+        }
+        XCTAssertNil(DiskSampler.externalMountDevice(flags: 0, source: "msdos://disk5s1/Archive", path: path, fileSystem: "lifs"))
+    }
+
+    func testExternalVolumeScanRejectsLateResultsAcrossDetailSessionsAndMountChanges() {
+        let now = ContinuousClock.now
+        let scan = DiskSampler.ExternalVolumeScan(volumes: [], hasUnidentifiedMounts: false)
+        var readings = DiskExternalVolumeReadings()
+        readings.requestRefresh(at: now)
+        XCTAssertTrue(readings.beginIfNeeded(at: now))
+        readings.stop()
+        XCTAssertTrue(readings.shouldCancelRead)
+        readings.requestRefresh(at: now + .seconds(1), invalidating: true)
+        XCTAssertFalse(readings.beginIfNeeded(at: now + .seconds(1)))
+        readings.ingest(.listing(scan), at: now + .seconds(2))
+        readings.finish(at: now + .seconds(2))
+        XCTAssertEqual(readings.reading, .collecting)
+        XCTAssertTrue(readings.beginIfNeeded(at: now + .seconds(2)))
+        readings.requestRefresh(at: now + .seconds(3), invalidating: true)
+        readings.ingest(.listing(scan), at: now + .seconds(4))
+        readings.finish(at: now + .seconds(4))
+        XCTAssertEqual(readings.reading, .collecting)
+        XCTAssertTrue(readings.beginIfNeeded(at: now + .seconds(4)))
+        let deadline = now + .seconds(4) + DiskExternalVolumeReadings.timeout
+        readings.expireIfNeeded(at: deadline)
+        XCTAssertEqual(readings.reading, .unavailable)
+        readings.ingest(.listing(scan), at: deadline)
+        readings.finish(at: deadline)
+        XCTAssertEqual(readings.reading, .unavailable)
+        readings.requestRefresh(at: deadline)
+        XCTAssertTrue(readings.beginIfNeeded(at: deadline))
+        readings.ingest(.listing(scan), at: deadline + .seconds(1))
+        readings.finish(at: deadline + .seconds(1))
+        XCTAssertEqual(readings.reading, .ready(scan))
+    }
+
+    func testExternalVolumeTimeoutPreservesListingAndAlreadyReadCapacities() {
+        let now = ContinuousClock.now
+        var scan = DiskSampler.ExternalVolumeScan(volumes: [
+            .init(id: "/Volumes/Archive", name: "Archive", isAPFS: true, capacity: nil),
+            .init(id: "/Volumes/Archive 1", name: "Archive", isAPFS: true, capacity: nil),
+        ], hasUnidentifiedMounts: false)
+        let first = DiskSampler.ExternalVolumeCapacity(total: 100, available: 20)
+        let late = DiskSampler.ExternalVolumeCapacity(total: 100, available: 18)
+        var readings = DiskExternalVolumeReadings()
+        readings.requestRefresh(at: now)
+        XCTAssertTrue(readings.beginIfNeeded(at: now))
+        readings.ingest(.listing(scan), at: now)
+        readings.ingest(.capacity(index: 0, first), at: now + .seconds(1))
+        scan.volumes[0].capacity = first
+        XCTAssertEqual(readings.reading, .ready(scan))
+
+        let deadline = now + DiskExternalVolumeReadings.timeout
+        readings.expireIfNeeded(at: deadline)
+        scan.refreshTimedOut = true
+        XCTAssertTrue(readings.shouldCancelRead)
+        XCTAssertEqual(readings.reading, .ready(scan))
+        readings.requestRefresh(at: deadline, invalidating: true)
+        XCTAssertFalse(readings.beginIfNeeded(at: deadline))
+        readings.ingest(.capacity(index: 1, late), at: deadline + .seconds(1))
+        readings.finish(at: deadline + .seconds(1))
+        XCTAssertEqual(readings.reading, .collecting)
+        XCTAssertTrue(readings.beginIfNeeded(at: deadline + .seconds(1)))
+    }
+
     func testMeasureDiskProcessSamplingCost() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["AURABAR_MEASURE_DISK_IO"] == "1", "Opt-in sampling benchmark")
         let iterations = 80
@@ -1118,6 +1506,37 @@ final class SystemSamplerTests: XCTestCase {
         XCTAssertNil(SystemSampler.MemoryBreakdown(stats: stats, pageSize: 0, total: 200 * pageSize))
     }
 
+    func testBatteryPowerPrefersInstantaneousCurrentAndFallsBackToAverage() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var registry: [String: Any] = [
+            "Voltage": 12500, "InstantAmperage": 1600, "Amperage": 1200, "UpdateTime": now.timeIntervalSince1970,
+            "ExternalConnected": true, "IsCharging": true,
+        ]
+        XCTAssertEqual(BatterySampler.batteryPower(from: registry, now: now), .init(watts: 20, currentSource: .instantaneous))
+        registry["InstantAmperage"] = -1600 // Disagrees with the charging flag.
+        XCTAssertEqual(BatterySampler.batteryPower(from: registry, now: now), .init(watts: 15, currentSource: .average))
+        registry.removeValue(forKey: "InstantAmperage")
+        registry["ExternalConnected"] = false
+        XCTAssertNil(BatterySampler.batteryPower(from: registry, now: now))
+        registry["IsCharging"] = false
+        registry["Amperage"] = NSNumber(value: UInt64(bitPattern: -1200))
+        XCTAssertEqual(BatterySampler.batteryPower(from: registry, now: now), .init(watts: -15, currentSource: .average))
+        XCTAssertNil(BatterySampler.batteryPower(from: registry, now: now + 91))
+        registry["Amperage"] = true
+        XCTAssertNil(BatterySampler.batteryPower(from: registry, now: now))
+        registry["ExternalConnected"] = true
+        registry["InstantAmperage"] = 0
+        XCTAssertEqual(BatterySampler.batteryPower(from: registry, now: now), .init(watts: 0, currentSource: .instantaneous))
+    }
+
+    func testAdapterWattageRequiresAReportedRating() {
+        XCTAssertEqual(BatterySampler.adapterWatts(from: [kIOPSPowerAdapterWattsKey: 67]), 67)
+        XCTAssertNil(BatterySampler.adapterWatts(from: nil))
+        for badValue: Any in [true, 0, -5, 12.5, 1001, "67"] {
+            XCTAssertNil(BatterySampler.adapterWatts(from: [kIOPSPowerAdapterWattsKey: badValue]))
+        }
+    }
+
     func testBatteryHealthUsesTheReportedPercentageNotAnUnrelatedCapacity() {
         let report = #"{"SPPowerDataType":[{}, {"sppower_battery_health_info":{"sppower_battery_health_maximum_capacity":"88%"}}]}"#
         XCTAssertEqual(BatterySampler.maximumCapacity(from: Data(report.utf8)), 88)
@@ -1208,6 +1627,48 @@ final class GPUProcessTests: XCTestCase {
         XCTAssertEqual(readings.sample(nil, at: start + .seconds(22)), .unavailable)
         XCTAssertEqual(readings.sample([:], at: start + .seconds(24)), .sampling)
         XCTAssertEqual(readings.sample([:], at: start + .seconds(26)), .ready([]))
+    }
+}
+
+final class NetworkDiagnosticsTests: XCTestCase {
+    func testUsesMainConfigurationPerProtocolAndKeepsDNSOrder() {
+        let reading = SystemSampler.primaryNetworkConfiguration(
+            ipv4: ["Router": "192.0.2.1", "PrimaryInterface": "en5"],
+            ipv6: ["Router": "fe80::1", "PrimaryInterface": "en0"],
+            dns: ["ServerAddresses": ["2001:db8::53", "", "192.0.2.53", "2001:db8::53"]],
+        )
+        XCTAssertEqual(reading.ipv4Gateway, .init(address: "192.0.2.1", interface: "en5"))
+        XCTAssertEqual(reading.ipv6Gateway, .init(address: "fe80::1", interface: "en0"))
+        XCTAssertEqual(reading.dnsServers, ["2001:db8::53", "192.0.2.53"])
+        let missing = SystemSampler.primaryNetworkConfiguration(ipv4: ["Router": ""], ipv6: nil, dns: nil)
+        XCTAssertNil(missing.ipv4Gateway)
+        XCTAssertNil(missing.ipv6Gateway)
+        XCTAssertTrue(missing.dnsServers.isEmpty)
+    }
+
+    func testProxyFlagsAreIndependentAndOnlyExplicitEnablesCount() {
+        XCTAssertEqual(SystemSampler.enabledProxyModes(in: [
+            kSCPropNetProxiesHTTPEnable as String: 1,
+            kSCPropNetProxiesHTTPSEnable as String: 0,
+            kSCPropNetProxiesSOCKSEnable as String: "1",
+            kSCPropNetProxiesProxyAutoConfigEnable as String: 1,
+            kSCPropNetProxiesProxyAutoDiscoveryEnable as String: 2,
+        ]), [.http, .pac])
+    }
+
+    func testTunnelCandidatesRequireAnActiveNamedInterfaceAndNonlocalAddress() {
+        let flags = UInt32(IFF_UP | IFF_RUNNING | IFF_POINTOPOINT)
+        func match(_ octets: [UInt8], name: String = "utun4", flags active: UInt32? = nil) -> Bool {
+            SystemSampler.isActiveTunnelCandidate(name: name, flags: active ?? flags, address: octets)
+        }
+        XCTAssertTrue(match([10, 0, 0, 1]))
+        XCTAssertFalse(match([169, 254, 0, 10]))
+        XCTAssertFalse(match([127, 0, 0, 1]))
+        XCTAssertFalse(match([10, 0, 0, 1], name: "en0"))
+        XCTAssertFalse(match([10, 0, 0, 1], flags: UInt32(IFF_UP)))
+        XCTAssertFalse(match([10, 0, 0, 1], name: "utunnel"))
+        XCTAssertFalse(match([0xFE, 0x80] + Array(repeating: 0, count: 14)))
+        XCTAssertTrue(match([0xFD, 0x12] + Array(repeating: 1, count: 14)))
     }
 }
 

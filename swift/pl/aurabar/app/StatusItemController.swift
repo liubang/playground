@@ -46,6 +46,8 @@ final class StatusItemController: NSObject {
     private let popover = NSPopover()
     private let viewport = PopoverViewport()
     private var reading: StatusItemReading?
+    private var fallbackAnchor: NSPanel?
+    var makeContextMenu: (() -> NSMenu)?
 
     /// Reset any nested navigation before presenting the popover again.
     var onPopoverWillShow: (() -> Void)?
@@ -53,8 +55,8 @@ final class StatusItemController: NSObject {
     private var clickGuard = PopoverClickGuard()
     /// Global mouse-down monitor, installed only while the popover shows.
     private var clickMonitor: Any?
-    /// Local ESC monitor, installed only while the popover shows.
-    private var keyMonitor: Any?
+    /// Local clicks in Settings and ESC, only while the popover shows.
+    private var localMonitor: Any?
 
     /// Called with `true` when the popover opens and `false` when it
     /// closes (by any path). Stores use this to pause work that only
@@ -128,6 +130,7 @@ final class StatusItemController: NSObject {
             MainActor.assumeIsolated {
                 guard let self, !self.popover.isShown else { return }
                 self.stopMonitors()
+                self.releaseFallbackAnchor()
                 self.reportVisibility(false)
             }
         }
@@ -138,6 +141,7 @@ final class StatusItemController: NSObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.popover.isShown else { return }
+                self.repositionFallbackAnchor()
                 self.updateHeightBudget()
             }
         }
@@ -162,13 +166,16 @@ final class StatusItemController: NSObject {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             item.autosaveName = autosaveName
             item.button?.target = self
-            item.button?.action = #selector(togglePopover)
+            item.button?.action = #selector(statusItemPressed)
+            _ = item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
             statusItem = item
             if let button = item.button {
                 reading?.apply(to: button)
             }
         } else if !visible, let item = statusItem {
-            closePopover()
+            if fallbackAnchor == nil {
+                closePopover()
+            }
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
             clickGuard = PopoverClickGuard()
@@ -177,34 +184,68 @@ final class StatusItemController: NSObject {
 
     // MARK: - Popover
 
-    @objc private func togglePopover() {
+    @objc private func statusItemPressed() {
         guard let button = statusItem?.button else { return }
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true) {
+            guard let menu = makeContextMenu?() else { return }
+            NotificationCenter.default.post(name: .statusItemPopoverCloseRequest, object: nil)
+            let y = button.isFlipped ? button.bounds.maxY : button.bounds.minY
+            menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: y), in: button)
+            return
+        }
+        if popover.isShown {
+            closePopover()
+            return
+        }
+        let number = event?.type == .leftMouseUp ? Self.mouseEventNumber(event) : nil
+        guard !clickGuard.consumeMouseUp(number: number, at: event?.timestamp ?? 0) else { return }
+        showPopover(from: button)
+    }
+
+    func toggleFromShortcut() {
         if popover.isShown {
             closePopover()
         } else {
-            let event = NSApp.currentEvent
-            let number = event?.type == .leftMouseUp ? Self.mouseEventNumber(event) : nil
-            guard !clickGuard.consumeMouseUp(number: number, at: event?.timestamp ?? 0) else { return }
-            NotificationCenter.default.post(name: .statusItemPopoverWillShow, object: self)
-            onPopoverWillShow?()
-            updateHeightBudget()
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            // The modern NSApp.activate() honors the user-activation
-            // policy and silently refuses here: the status-item click
-            // arrives via the system status-bar process, so the app has
-            // no recent user event of its own when the popover opens.
-            // The result was a popover shown by a non-active app whose
-            // window never becomes key — the first click on any SwiftUI
-            // Menu inside (the gear) was spent on activation and the
-            // menu only opened on the second click. The legacy API
-            // bypasses the policy and is still the reliable path on
-            // macOS 14–26; every serious menu-bar app uses it.
-            NSApp.activate(ignoringOtherApps: true)
-            popover.contentViewController?.view.window?.makeKey()
-            guard popover.isShown else { return }
-            startMonitors()
-            reportVisibility(true)
+            showOverview()
         }
+    }
+
+    func showOverview() {
+        guard !popover.isShown else { return }
+        let pointer = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else { return }
+        if statusItem?.isVisible == true, let button = statusItem?.button, let frame = buttonScreenFrame,
+           button.window?.occlusionState.contains(.visible) == true,
+           ShortcutPopoverAnchor.canUseButton(
+               frame, on: screen.frame, visible: screen.visibleFrame,
+               topAreas: [screen.auxiliaryTopLeftArea, screen.auxiliaryTopRightArea].compactMap(\.self),
+           )
+        {
+            showPopover(from: button)
+            if popover.isShown {
+                return
+            }
+        }
+        showPopover(from: makeFallbackAnchor(on: screen))
+    }
+
+    private func showPopover(from anchor: NSView) {
+        NotificationCenter.default.post(name: .statusItemPopoverWillShow, object: self)
+        onPopoverWillShow?()
+        updateHeightBudget()
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        guard popover.isShown else {
+            releaseFallbackAnchor()
+            return
+        }
+        // A status-item action arrives via the system status-bar process.
+        // Activate before making the popover key so its controls work on the first click.
+        NSApp.activate(ignoringOtherApps: true)
+        popover.contentViewController?.view.window?.makeKey()
+        guard popover.isShown else { return }
+        startMonitors()
+        reportVisibility(true)
     }
 
     private func closePopover() {
@@ -212,11 +253,44 @@ final class StatusItemController: NSObject {
             popover.performClose(nil)
         }
         stopMonitors()
+        releaseFallbackAnchor()
         reportVisibility(false)
     }
 
+    private func makeFallbackAnchor(on screen: NSScreen) -> NSView {
+        let panel = NSPanel(
+            contentRect: ShortcutPopoverAnchor.frame(in: screen.visibleFrame, safeTop: screen.frame.maxY - screen.safeAreaInsets.top),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false,
+        )
+        panel.isReleasedWhenClosed = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let anchor = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        panel.contentView = anchor
+        fallbackAnchor = panel
+        panel.orderFrontRegardless()
+        return anchor
+    }
+
+    private func releaseFallbackAnchor() {
+        let panel = fallbackAnchor
+        fallbackAnchor = nil
+        panel?.close()
+    }
+
+    private func repositionFallbackAnchor() {
+        guard let panel = fallbackAnchor, let screen = panel.screen ?? NSScreen.main else { return }
+        let frame = ShortcutPopoverAnchor.frame(in: screen.visibleFrame, safeTop: screen.frame.maxY - screen.safeAreaInsets.top)
+        panel.setFrame(frame, display: false)
+    }
+
     private func updateHeightBudget() {
-        guard let frame = buttonScreenFrame else { return }
+        guard let frame = fallbackAnchor?.frame ?? buttonScreenFrame else { return }
         let anchor = CGPoint(x: frame.midX, y: frame.midY)
         // NSScreen.frame contains the menu bar, unlike visibleFrame.
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? statusItem?.button?.window?.screen else { return }
@@ -274,15 +348,24 @@ final class StatusItemController: NSObject {
                 self.closePopover()
             }
         }
-        // ESC → close. Only swallow ESCs aimed at the popover itself:
-        // a local monitor sees every key event in this app, and eating
-        // one bound for the settings window would break its editing.
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == UInt16(kVK_Escape),
-                  event.window === self?.popover.contentViewController?.view.window
-            else { return event }
-            self?.closePopover()
-            return nil
+        localMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown],
+        ) { [weak self] event in
+            guard let self, popover.isShown else { return event }
+            if event.type == .keyDown {
+                // Only consume ESCs addressed to this popover, not Settings.
+                guard event.keyCode == UInt16(kVK_Escape),
+                      let window = popover.contentViewController?.view.window, event.window === window
+                else { return event }
+                closePopover()
+                return nil
+            }
+            // Global monitors miss clicks in this app. Do not treat popover
+            // menus or helper windows as outside clicks.
+            if SettingsWindowController.shared.owns(event.window) {
+                closePopover()
+            }
+            return event
         }
     }
 
@@ -291,9 +374,9 @@ final class StatusItemController: NSObject {
             NSEvent.removeMonitor(clickMonitor)
             self.clickMonitor = nil
         }
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
         }
     }
 }
@@ -326,6 +409,21 @@ private struct StatusPopoverRoot<Content: View>: View {
         content
             .environment(\.panelHeightBudget, viewport.heightBudget)
             .modifier(ThemedAppearance(onColorSchemeChange: onColorSchemeChange))
+    }
+}
+
+enum ShortcutPopoverAnchor {
+    static func canUseButton(_ button: CGRect, on screen: CGRect, visible: CGRect, topAreas: [CGRect]) -> Bool {
+        guard !button.isEmpty, screen.insetBy(dx: -1, dy: -1).contains(button),
+              visible.maxY < screen.maxY - 1, button.minY >= visible.maxY - 2
+        else { return false }
+        // On a notched screen the button must not overlap the cutout.
+        return topAreas.isEmpty || topAreas.contains { $0.insetBy(dx: -1, dy: -1).contains(button) }
+    }
+
+    static func frame(in visible: CGRect, safeTop: CGFloat) -> CGRect {
+        let top = min(visible.maxY, safeTop)
+        return CGRect(x: floor(visible.midX), y: max(visible.minY, floor(top) - 4), width: 1, height: 1)
     }
 }
 

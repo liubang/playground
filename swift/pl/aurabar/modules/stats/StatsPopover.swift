@@ -220,6 +220,7 @@ struct NetworkPopover: View {
             connectionCard
             processLeaderboard
         }
+        .onDisappear { store.setNetworkDiagnosticsExpanded(false) }
     }
 
     private var processLeaderboard: some View {
@@ -238,7 +239,18 @@ struct NetworkPopover: View {
 
     private var connectionCard: some View {
         PanelCard {
-            PanelSectionTitle("网络连接")
+            HStack {
+                PanelSectionTitle("网络连接")
+                Spacer()
+                PanelDisclosureButton(
+                    title: "连接诊断",
+                    expandedTitle: "收起诊断",
+                    isExpanded: Binding(
+                        get: { store.showsNetworkDiagnostics },
+                        set: { store.setNetworkDiagnosticsExpanded($0) },
+                    ),
+                )
+            }
             switch store.interfaces {
             case .sampling:
                 connectionMessage("正在读取网络接口…", symbol: "ellipsis.circle")
@@ -268,7 +280,89 @@ struct NetworkPopover: View {
                 }
             }
             .frame(minHeight: 18)
+            if store.showsNetworkDiagnostics {
+                Divider().overlay(theme.cardBorder.opacity(0.65))
+                connectionDiagnostics
+            }
         }
+    }
+
+    @ViewBuilder
+    private var connectionDiagnostics: some View {
+        if let reading = store.networkDiagnostics.liveValue {
+            VStack(alignment: .leading, spacing: 7) {
+                if let wifi = reading.wifi {
+                    let band = wifi.bandGHz.map { "\($0.formatted()) GHz" } ?? "频段未读到"
+                    let channel = wifi.channel.map { number in
+                        "信道 \(number)" + (wifi.channelWidthMHz.map { "（\($0) MHz）" } ?? "")
+                    } ?? "信道未读到"
+                    let rate = wifi.transmitMbps.map {
+                        $0.formatted(.number.precision(.fractionLength(0 ... 1))) + " Mbps"
+                    }
+                    let link = wifi.interface.map { "Wi-Fi 链路（\($0)）" } ?? "Wi-Fi 链路"
+                    diagnosticRow(link, "\(band) · \(channel)")
+                    diagnosticRow("协商发送速率", rate ?? "未读到")
+                        .help("CoreWLAN 报告的当前 Wi-Fi 发送链路速率，不是实测上传或下载吞吐。")
+                } else {
+                    diagnosticRow("Wi-Fi 链路", "未连接或系统未提供链路信息")
+                        .help("系统版本、网卡或权限设置可能限制可读取的字段。")
+                }
+
+                diagnosticRow("IPv4 网关", gatewayText(reading.primary?.ipv4Gateway, sourceAvailable: reading.primary != nil))
+                diagnosticRow("IPv6 网关", gatewayText(reading.primary?.ipv6Gateway, sourceAvailable: reading.primary != nil))
+                diagnosticRow("DNS 服务器", diagnosticList(reading.primary?.dnsServers, empty: "主配置未报告", separator: "\n"))
+                diagnosticNote("网关和 DNS 仅来自系统主配置，不代表实际路由或各域名使用的 DNS。")
+
+                vpnRow
+                diagnosticRow("活动隧道候选", diagnosticList(reading.tunnelCandidates, empty: "未发现"))
+                diagnosticNote("隧道候选仅按接口和地址推断，不代表 VPN 已连接或流量经过该接口。")
+                diagnosticRow("系统代理（主配置）", diagnosticList(reading.proxyModes?.map(\.rawValue), empty: "未见启用项"))
+                    .help("只显示系统启用项，不执行 PAC，也不判断指定应用或目标是否经代理。")
+            }
+        } else {
+            diagnosticNote(store.networkDiagnostics.state == .collecting ? "正在读取连接诊断…" : "暂时无法读取链路和主配置")
+            vpnRow
+        }
+    }
+
+    private var vpnRow: some View {
+        let reading = store.vpnStatus
+        let value = reading.state == .collecting ? "正在读取…" : diagnosticList(reading.liveValue, empty: "未发现", separator: "\n")
+        return diagnosticRow("已连接的系统 VPN", value)
+            .help("只列系统接口能确认已连接的服务；部分客户端可能不在此列。")
+    }
+
+    private func gatewayText(_ gateway: SystemSampler.PrimaryNetworkConfiguration.Gateway?, sourceAvailable: Bool) -> String {
+        guard let gateway else { return sourceAvailable ? "主配置未报告" : "暂时无法读取" }
+        return gateway.address + (gateway.interface.map { "（\($0)）" } ?? "")
+    }
+
+    private func diagnosticList(_ values: [String]?, empty: String, separator: String = "、") -> String {
+        guard let values else { return "暂时无法读取" }
+        return values.isEmpty ? empty : values.joined(separator: separator)
+    }
+
+    private func diagnosticRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 0)
+            Text(value)
+                .foregroundStyle(theme.textPrimary)
+                .monospacedDigit()
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func diagnosticNote(_ note: String) -> some View {
+        Text(note)
+            .font(.caption2)
+            .foregroundStyle(theme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func connectionMessage(_ title: String, symbol: String) -> some View {

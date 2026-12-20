@@ -10,6 +10,11 @@ final class SettingsWindowController {
 
     private var window: NSWindow?
 
+    func owns(_ candidate: NSWindow?) -> Bool {
+        guard let window else { return false }
+        return candidate === window
+    }
+
     func show() {
         let savedFrame = window?.frame
         let preferredContent = NSRect(origin: .zero, size: SettingsView.preferredSize)
@@ -44,7 +49,7 @@ final class SettingsWindowController {
         // the window never becomes key (the "click the gear twice" bug).
         DispatchQueue.main.async {
             // Same user-activation-policy workaround as the popover —
-            // see StatusItemController.togglePopover. The modern
+            // see StatusItemController.showPopover. The modern
             // activate() loses the race to the app that re-takes focus
             // when the status-item menu closes.
             NSApp.activate(ignoringOtherApps: true)

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 enum MetricState: Equatable, Sendable {
     case collecting
@@ -13,6 +14,16 @@ struct MetricSnapshot<Value: Equatable>: Equatable {
     private(set) var value: Value?
     private(set) var sampledAt: ContinuousClock.Instant?
     private(set) var state: MetricState = .collecting
+
+    init() {}
+
+    init(result: Value?, at time: ContinuousClock.Instant = .now) {
+        if let result {
+            record(result, at: time)
+        } else {
+            state = .unavailable
+        }
+    }
 
     var liveValue: Value? {
         state == .live ? value : nil
@@ -31,6 +42,84 @@ struct MetricSnapshot<Value: Equatable>: Equatable {
             self = Self()
             state = emptyState
         }
+    }
+}
+
+/// A shared one-slot worker for optional, synchronous system reads. A timeout
+/// revokes publication, not the actual call. If it is still blocked on reopen,
+/// the card can report unavailable without starting another worker.
+@MainActor
+final class BoundedDetailRead<Value: Sendable> {
+    private let queue: DispatchQueue
+    private let timeout: Duration
+    private let read: @Sendable (_ shouldContinue: @Sendable () -> Bool) -> Value?
+    private var cancellation: OSAllocatedUnfairLock<Bool>?
+    private var pending: ((Value?) -> Void)?
+    private var publication: ((Value?) -> Void)?
+    private var timeoutTask: Task<Void, Never>?
+
+    init(label: String, timeout: Duration, read: @escaping @Sendable (_ shouldContinue: @Sendable () -> Bool) -> Value?) {
+        queue = DispatchQueue(label: label, qos: .utility)
+        self.timeout = timeout
+        self.read = read
+    }
+
+    deinit {
+        cancellation?.withLock { $0 = true }
+        timeoutTask?.cancel()
+    }
+
+    func request(publish: @escaping (Value?) -> Void) {
+        pending = publish
+        if cancellation != nil, publication == nil {
+            publish(nil)
+        }
+        pump()
+    }
+
+    /// The owner invalidates obsolete context (e.g. a changed route) before requesting again.
+    func cancel() {
+        pending = nil
+        publication = nil
+        cancellation?.withLock { $0 = true }
+        timeoutTask?.cancel()
+        timeoutTask = nil
+    }
+
+    private func pump() {
+        guard cancellation == nil, let pending else { return }
+        self.pending = nil
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        cancellation = cancelled
+        publication = pending
+        let deadline = ContinuousClock.now + timeout
+        timeoutTask = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard !Task.isCancelled else { return }
+            cancelled.withLock { $0 = true }
+            self?.publishOnce(nil)
+        }
+        queue.async { [read, weak self] in
+            let shouldContinue: @Sendable () -> Bool = { ContinuousClock.now < deadline && !cancelled.withLock { $0 } }
+            let value = shouldContinue() ? read(shouldContinue) : nil
+            Task { @MainActor [weak self] in
+                self?.finish(value, deadline: deadline)
+            }
+        }
+    }
+
+    private func finish(_ value: Value?, deadline: ContinuousClock.Instant) {
+        publishOnce(ContinuousClock.now < deadline ? value : nil)
+        cancellation = nil
+        pump()
+    }
+
+    private func publishOnce(_ value: Value?) {
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        let publish = publication
+        publication = nil
+        publish?(value)
     }
 }
 

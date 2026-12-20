@@ -6,10 +6,12 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let registry = AppRegistry.shared
     private let route = OverviewRoute()
+    private let shortcut = OverviewShortcutController.shared
     private lazy var stats = SystemStatsStore()
     private lazy var gpu = GPUStore()
     private lazy var disk = DiskStore()
     private lazy var battery = BatteryStore()
+    private lazy var audio = AudioOutputStore()
     private lazy var clock = MenuBarClock()
     private lazy var eventStore = EventStore()
     private lazy var weather = WeatherStore()
@@ -18,9 +20,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var values: [MenuBarModule: MenuBarValue] = [:]
     private var layout: ResolvedMenuBarLayout?
     private var openItem: MenuBarModule?
+    private var isSleeping = false
     private var closeDemandTask: Task<Void, Never>?
     private var renderGroupTask: Task<Void, Never>?
     private var subscriptions: Set<AnyCancellable> = []
+    private var sleepObservers: [NSObjectProtocol] = []
+
+    deinit {
+        for observer in sleepObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
 
     func applicationDidFinishLaunching(_: Notification) {
         _ = AppNapDisabler.shared
@@ -38,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         add(.network, content: NetworkPopover(store: stats))
         add(.disk, content: DiskPopover(store: disk))
         add(.battery, content: BatteryPopover(store: battery))
-        add(.overview, content: SystemOverviewPopover(route: route, stats: stats, gpu: gpu, disk: disk, battery: battery))
+        add(.overview, content: SystemOverviewPopover(route: route, stats: stats, gpu: gpu, disk: disk, battery: battery, audio: audio))
         controllers[.overview]?.onPopoverWillShow = { [route] in route.showSummary() }
         route.onChange = { [weak self] in
             guard let self, openItem == .overview else { return }
@@ -57,16 +67,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] in self?.applyLayout($0) }
             .store(in: &subscriptions)
         observeSystemSleep()
+        shortcut.start { [weak self] in self?.controllers[.overview]?.toggleFromShortcut() }
+    }
+
+    func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
+        audio.setActive(false, finishPendingSelection: false)
+        return .terminateNow
     }
 
     func applicationWillTerminate(_: Notification) {
+        audio.setActive(false, finishPendingSelection: false)
+        shortcut.stop()
+        battery.sleepPrevention.stopForTermination()
         stats.stopNetworkMonitorForTermination()
     }
 
     private func add(_ module: MenuBarModule, content: some View) {
         let item = StatusItemController(autosaveName: module.autosaveName, content: content)
         item.onPopoverVisibilityChange = { [weak self] in self?.popoverChanged($0, module: module) }
+        item.makeContextMenu = { [weak self] in self?.makeContextMenu() ?? NSMenu() }
         controllers[module] = item
+    }
+
+    private func makeContextMenu() -> NSMenu {
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector) {
+            menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+        add("显示系统概览", #selector(showOverviewFromMenu))
+        add("AuraBar 设置…", #selector(showSettingsFromMenu))
+        add("活动监视器", #selector(openActivityMonitorFromMenu))
+        menu.addItem(.separator())
+        let prevention = battery.sleepPrevention
+        prevention.expireIfNeeded()
+        switch prevention.mode {
+        case .timed: add("结束定时防休眠", #selector(stopTimedKeepAwake))
+        case .continuous: menu.addItem(withTitle: "持续防休眠已开启", action: nil, keyEquivalent: "")
+        case .off: add("防休眠 30 分钟", #selector(startTimedKeepAwake))
+        }
+        menu.addItem(.separator())
+        add("退出 AuraBar", #selector(quitFromMenu))
+        return menu
+    }
+
+    @objc private func showOverviewFromMenu() {
+        // Let AppKit finish dismissing the menu before activating the popover.
+        DispatchQueue.main.async { [weak self] in self?.controllers[.overview]?.showOverview() }
+    }
+
+    @objc private func showSettingsFromMenu() {
+        SettingsWindowController.shared.show()
+    }
+
+    @objc private func openActivityMonitorFromMenu() {
+        PerformanceDestination.activityMonitor.open()
+    }
+
+    @objc private func startTimedKeepAwake() {
+        battery.sleepPrevention.startTimed(.halfHour, keepDisplayAwake: false)
+    }
+
+    @objc private func stopTimedKeepAwake() {
+        if case .timed = battery.sleepPrevention.mode {
+            battery.sleepPrevention.setEnabled(false)
+        }
+    }
+
+    @objc private func quitFromMenu() {
+        quitApp()
     }
 
     private func popoverChanged(_ open: Bool, module: MenuBarModule) {
@@ -77,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateDemand()
         } else if openItem == module {
             openItem = nil
+            updateAudioDemand()
             updateUtilityDemand()
             guard module == .overview || module.canGroup else { return }
             // A different status item can first close this popover on mouse-down
@@ -96,7 +165,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applyLayout(_ next: ResolvedMenuBarLayout) {
         layout = next
-        if let openItem, !next.entries.contains(openItem) {
+        // The overview can be open on a shortcut anchor without a status item.
+        if let openItem, openItem != .overview, !next.entries.contains(openItem) {
             self.openItem = nil
         }
         updateDemand()
@@ -119,6 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateMonitoringDemand() {
         guard let layout else { return }
+        updateAudioDemand()
         let detail = openItem == .overview ? route.detail : openItem
         stats.setDemand(
             menuBar: Set(MenuBarModule.monitors.filter(layout.samplesInMenuBar).compactMap(\.systemMetric)),
@@ -130,6 +201,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateMonitor(.gpu, item: gpu.statusItemVisibilityChanged, panel: gpu.panelDemandChanged)
         updateMonitor(.disk, item: disk.statusItemVisibilityChanged, panel: disk.panelDemandChanged)
         updateMonitor(.battery, item: battery.statusItemVisibilityChanged, panel: battery.panelDemandChanged)
+    }
+
+    private func updateAudioDemand() {
+        audio.setActive(!isSleeping && openItem == .overview && route.detail == nil, finishPendingSelection: !isSleeping)
     }
 
     private func updateUtilityDemand() {
@@ -220,25 +295,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func observeSystemSleep() {
         let center = NSWorkspace.shared.notificationCenter
         // Display-only sleep does not invalidate hardware sampling intervals.
-        center.publisher(for: NSWorkspace.willSleepNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.stats.systemWillSleep()
-                    self?.disk.systemWillSleep()
-                    self?.gpu.systemWillSleep()
-                }
+        // Revoke queued audio writes when willSleep is delivered, before any cleanup.
+        let willSleep = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isSleeping = true
+                self.updateAudioDemand()
+                self.stats.systemWillSleep()
+                self.disk.systemWillSleep()
+                self.gpu.systemWillSleep()
+                self.battery.systemWillSleep()
             }
-            .store(in: &subscriptions)
-        center.publisher(for: NSWorkspace.didWakeNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.stats.systemDidWake()
-                    self?.disk.systemDidWake()
-                    self?.gpu.systemDidWake()
-                }
+        }
+        let didWake = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isSleeping = false
+                self.shortcut.systemDidWake()
+                self.updateAudioDemand()
+                self.stats.systemDidWake()
+                self.disk.systemDidWake()
+                self.gpu.systemDidWake()
+                self.battery.systemDidWake()
             }
-            .store(in: &subscriptions)
+        }
+        sleepObservers = [willSleep, didWake]
     }
 }

@@ -322,13 +322,18 @@ enum SystemSampler {
         return result.filter(\.isPrimary) + result.filter { !$0.isPrimary }
     }
 
+    private static let primaryIPv4Key = "State:/Network/Global/IPv4"
+    private static let primaryIPv6Key = "State:/Network/Global/IPv6"
+    private static let primaryDNSKey = "State:/Network/Global/DNS"
+    private static let primaryProxiesKey = "State:/Network/Global/Proxies"
+
     /// The BSD name (e.g. "en5") of the interface carrying the default
     /// IPv4 route, from the SystemConfiguration dynamic store. nil when
     /// offline.
     private static func primaryInterfaceName() -> String? {
         let store = SCDynamicStoreCreate(nil, "AuraBar" as CFString, nil, nil)
         guard let store,
-              let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString)
+              let global = SCDynamicStoreCopyValue(store, primaryIPv4Key as CFString)
               as? [String: Any]
         else { return nil }
         return global[kSCDynamicStorePropNetPrimaryInterface as String] as? String
@@ -378,6 +383,230 @@ enum SystemSampler {
             result[name] = String(cString: host)
         }
         return result
+    }
+
+    // MARK: - Connection diagnostics
+
+    struct WiFiLink: Equatable, Sendable {
+        let interface: String?
+        let bandGHz: Double?
+        let channel: Int?
+        let channelWidthMHz: Int?
+        let transmitMbps: Double?
+    }
+
+    struct PrimaryNetworkConfiguration: Equatable, Sendable {
+        struct Gateway: Equatable, Sendable {
+            let address: String
+            let interface: String?
+        }
+
+        let ipv4Gateway: Gateway?
+        let ipv6Gateway: Gateway?
+        let dnsServers: [String]
+    }
+
+    enum ProxyMode: String, Sendable {
+        case http = "HTTP"
+        case https = "HTTPS"
+        case socks = "SOCKS"
+        case pac = "自动配置（PAC）"
+        case discovery = "自动发现（WPAD）"
+        case ftp = "FTP"
+        case rtsp = "RTSP"
+        case gopher = "Gopher"
+    }
+
+    struct NetworkDiagnostics: Equatable, Sendable {
+        let wifi: WiFiLink?
+        let primary: PrimaryNetworkConfiguration?
+        // nil is an unavailable source; [] is a read with no matching entries.
+        let tunnelCandidates: [String]?
+        let proxyModes: [ProxyMode]?
+    }
+
+    /// Local, synchronous snapshots only. VPN status may block in a separate
+    /// system service and is read independently of these link/config values.
+    static func networkDiagnostics(shouldContinue: () -> Bool) -> NetworkDiagnostics? {
+        let wifi = wifiLink()
+        guard shouldContinue() else { return nil }
+        let keys = [primaryIPv4Key, primaryIPv6Key, primaryDNSKey, primaryProxiesKey]
+        let store = SCDynamicStoreCreate(nil, "AuraBar" as CFString, nil, nil)
+        guard shouldContinue() else { return nil }
+        let state = store.flatMap { SCDynamicStoreCopyMultiple($0, keys as CFArray, nil) as? [String: Any] }
+        guard shouldContinue() else { return nil }
+        return NetworkDiagnostics(
+            wifi: wifi,
+            primary: state.map {
+                primaryNetworkConfiguration(
+                    ipv4: $0[primaryIPv4Key] as? [String: Any],
+                    ipv6: $0[primaryIPv6Key] as? [String: Any],
+                    dns: $0[primaryDNSKey] as? [String: Any],
+                )
+            },
+            tunnelCandidates: activeTunnelCandidates(),
+            proxyModes: state.map { enabledProxyModes(in: $0[primaryProxiesKey] as? [String: Any] ?? [:]) },
+        )
+    }
+
+    private static func wifiLink() -> WiFiLink? {
+        // Association is independent of SSID visibility and of having an IPv4 address.
+        guard let wifi = CWWiFiClient.shared().interface() else { return nil }
+        let mode = wifi.interfaceMode()
+        guard mode == .station || mode == .IBSS else { return nil }
+        let rate = wifi.transmitRate()
+        let transmitMbps = rate.isFinite && rate > 0 ? rate : nil
+        let channel = wifi.wlanChannel()
+        let band: Double? = switch channel?.channelBand {
+        case .band2GHz?: 2.4
+        case .band5GHz?: 5
+        case .band6GHz?: 6
+        default: nil
+        }
+        let width: Int? = switch channel?.channelWidth {
+        case .width20MHz?: 20
+        case .width40MHz?: 40
+        case .width80MHz?: 80
+        case .width160MHz?: 160
+        default: nil
+        }
+        return WiFiLink(
+            interface: wifi.interfaceName,
+            bandGHz: band,
+            channel: channel.flatMap { $0.channelNumber > 0 ? $0.channelNumber : nil },
+            channelWidthMHz: width,
+            transmitMbps: transmitMbps,
+        )
+    }
+
+    static func primaryNetworkConfiguration(
+        ipv4: [String: Any]?,
+        ipv6: [String: Any]?,
+        dns: [String: Any]?,
+    ) -> PrimaryNetworkConfiguration {
+        func gateway(in state: [String: Any]?, routerKey: String) -> PrimaryNetworkConfiguration.Gateway? {
+            guard let address = state?[routerKey] as? String, !address.isEmpty else { return nil }
+            let interface = state?[kSCDynamicStorePropNetPrimaryInterface as String] as? String
+            return .init(address: address, interface: interface)
+        }
+        let servers = dns?[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
+        var seen: Set<String> = []
+        return .init(
+            ipv4Gateway: gateway(in: ipv4, routerKey: kSCPropNetIPv4Router as String),
+            ipv6Gateway: gateway(in: ipv6, routerKey: kSCPropNetIPv6Router as String),
+            dnsServers: servers.filter { !$0.isEmpty && seen.insert($0).inserted },
+        )
+    }
+
+    static func enabledProxyModes(in settings: [String: Any]) -> [ProxyMode] {
+        let flags: [(CFString, ProxyMode)] = [
+            (kSCPropNetProxiesHTTPEnable, .http),
+            (kSCPropNetProxiesHTTPSEnable, .https),
+            (kSCPropNetProxiesSOCKSEnable, .socks),
+            (kSCPropNetProxiesProxyAutoConfigEnable, .pac),
+            (kSCPropNetProxiesProxyAutoDiscoveryEnable, .discovery),
+            (kSCPropNetProxiesFTPEnable, .ftp),
+            (kSCPropNetProxiesRTSPEnable, .rtsp),
+            (kSCPropNetProxiesGopherEnable, .gopher),
+        ]
+        return flags.compactMap { key, mode in
+            (settings[key as String] as? NSNumber)?.doubleValue == 1 ? mode : nil
+        }
+    }
+
+    static func connectedSystemVPNServices(shouldContinue: () -> Bool) -> [String]? {
+        guard let preferences = SCPreferencesCreate(nil, "AuraBar" as CFString, nil), shouldContinue(),
+              let services = SCNetworkServiceCopyAll(preferences) as? [SCNetworkService]
+        else { return nil }
+        var connected: [String] = []
+        var hasUnreadableStatus = false
+        for service in services {
+            guard shouldContinue() else { return nil }
+            guard SCNetworkServiceGetEnabled(service), isVPNServiceInterface(SCNetworkServiceGetInterface(service))
+            else { continue }
+            guard let id = SCNetworkServiceGetServiceID(service),
+                  let connection = SCNetworkConnectionCreateWithServiceID(nil, id, nil, nil)
+            else {
+                hasUnreadableStatus = true
+                continue
+            }
+            guard shouldContinue() else { return nil }
+            let status = SCNetworkConnectionGetStatus(connection)
+            if status == .invalid {
+                hasUnreadableStatus = true
+            } else if status == .connected {
+                let name = (SCNetworkServiceGetName(service) as String?)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                connected.append(name.flatMap { $0.isEmpty ? nil : $0 } ?? "未命名服务")
+            }
+        }
+        return hasUnreadableStatus && connected.isEmpty ? nil : connected.sorted()
+    }
+
+    private static func isVPNServiceInterface(_ interface: SCNetworkInterface?) -> Bool {
+        var layer = interface
+        while let current = layer {
+            let type = SCNetworkInterfaceGetInterfaceType(current) as String?
+            // PPP by itself can be PPPoE; look for a VPN layer rather than counting PPP as VPN.
+            if type == "VPN" || type == kSCNetworkInterfaceTypeIPSec as String
+                || type == kSCNetworkInterfaceTypeL2TP as String
+            {
+                return true
+            }
+            layer = SCNetworkInterfaceGetInterface(current)
+        }
+        return false
+    }
+
+    /// An interface-level hint, not evidence of an active VPN or of traffic using the interface.
+    /// address contains the 4 or 16 network-order bytes of its assigned address.
+    static func isActiveTunnelCandidate(name: String, flags: UInt32, address: [UInt8]) -> Bool {
+        let required = UInt32(IFF_UP | IFF_RUNNING | IFF_POINTOPOINT)
+        guard flags & required == required, flags & UInt32(IFF_LOOPBACK) == 0,
+              ["utun", "ipsec", "tun"].contains(where: { prefix in
+                  guard name.hasPrefix(prefix) else { return false }
+                  let suffix = name.utf8.dropFirst(prefix.utf8.count)
+                  return !suffix.isEmpty && suffix.allSatisfy { (48 ... 57).contains($0) }
+              }) else { return false }
+        switch address.count {
+        case 4:
+            // Exclude unspecified, loopback, link-local, multicast and reserved space.
+            return (1 ..< 224).contains(address[0]) && address[0] != 127
+                && !(address[0] == 169 && address[1] == 254)
+        case 16:
+            // Accept only global unicast (2000::/3) or unique local (fc00::/7).
+            return address[0] & 0xE0 == 0x20 || address[0] & 0xFE == 0xFC
+        default:
+            return false
+        }
+    }
+
+    private static func activeTunnelCandidates() -> [String]? {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0 else { return nil }
+        defer { freeifaddrs(addrs) }
+        var seen: Set<String> = []
+        var ptr = addrs
+        while let iface = ptr?.pointee {
+            defer { ptr = iface.ifa_next }
+            guard let addr = iface.ifa_addr else { continue }
+            let raw = UnsafeRawPointer(addr)
+            let address: [UInt8]
+            switch Int32(addr.pointee.sa_family) {
+            case AF_INET:
+                guard Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size else { continue }
+                address = withUnsafeBytes(of: raw.loadUnaligned(as: sockaddr_in.self).sin_addr) { Array($0) }
+            case AF_INET6:
+                guard Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size else { continue }
+                address = withUnsafeBytes(of: raw.loadUnaligned(as: sockaddr_in6.self).sin6_addr) { Array($0) }
+            default:
+                continue
+            }
+            let name = String(cString: iface.ifa_name)
+            if isActiveTunnelCandidate(name: name, flags: iface.ifa_flags, address: address) {
+                seen.insert(name)
+            }
+        }
+        return seen.sorted()
     }
 
     // MARK: - Network

@@ -471,9 +471,12 @@ private struct GeneralTab: View {
                     .foregroundStyle(theme.textInk(theme.rest, on: theme.cardBackground))
                     .padding(.bottom, 6)
             }
+            PanelRule()
+            ShortcutSettingsRow(shortcut: .shared)
+                .padding(.vertical, 7)
             if let battery = AppRegistry.battery {
                 PanelRule()
-                KeepAwakeRow(store: battery)
+                KeepAwakeRow(prevention: battery.sleepPrevention)
                     .padding(.vertical, 7)
             }
         }
@@ -491,6 +494,44 @@ private struct GeneralTab: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 8)
+    }
+}
+
+private struct ShortcutSettingsRow: View {
+    @ObservedObject var shortcut: OverviewShortcutController
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                PanelSymbolBadge(symbol: "keyboard", color: theme.accent, size: 26)
+                Text("概览快捷键").font(PanelTypography.label)
+                Spacer(minLength: 0)
+                Button(shortcut.isRecording ? "取消" : (shortcut.shortcut?.label ?? "录制…")) {
+                    if shortcut.isRecording {
+                        shortcut.cancelRecording()
+                    } else {
+                        shortcut.beginRecording()
+                    }
+                }
+                .controlSize(.small)
+                .accessibilityLabel(shortcut.isRecording ? "取消录制" : "录制概览快捷键")
+                .accessibilityValue(shortcut.shortcut?.label ?? "未设置")
+                if shortcut.shortcut != nil, !shortcut.isRecording {
+                    Button(action: shortcut.clear) {
+                        Image(systemName: "xmark.circle")
+                    }
+                    .buttonStyle(.hoverablePlain)
+                    .help("移除快捷键")
+                    .accessibilityLabel("移除快捷键")
+                }
+            }
+            Text(shortcut.error ?? (shortcut.isRecording ? "按下组合键；Esc 取消，删除键清空。" : "在任意应用中打开或关闭系统概览。"))
+                .font(PanelTypography.caption)
+                .foregroundStyle(shortcut.error == nil ? theme.textSecondary : theme.textInk(theme.warning, on: theme.cardBackground))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onDisappear { shortcut.cancelRecording() }
     }
 }
 
@@ -538,6 +579,8 @@ private struct PanelAppearancePreview: View {
     private func panel(in frame: RoundedRectangle) -> some View {
         SystemOverviewSummary(readings: Self.sample, embedded: true) {
             KeepAwakeControl(isOn: $previewKeepAwake, isPreview: true)
+        } audioOutput: {
+            EmptyView()
         }
         .clipShape(frame)
         .overlay { frame.strokeBorder(theme.cardBorder, lineWidth: 1).allowsHitTesting(false) }

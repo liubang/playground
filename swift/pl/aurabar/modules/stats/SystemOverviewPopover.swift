@@ -8,13 +8,14 @@ struct SystemOverviewPopover: View {
     let gpu: GPUStore
     let disk: DiskStore
     let battery: BatteryStore
+    let audio: AudioOutputStore
 
     var body: some View {
         if let module = route.detail {
             detail(for: module)
                 .environment(\.overviewRoute, route)
         } else {
-            LiveSystemOverview(stats: stats, gpu: gpu, disk: disk, battery: battery, select: route.showDetail)
+            LiveSystemOverview(stats: stats, gpu: gpu, disk: disk, battery: battery, audio: audio, select: route.showDetail)
         }
     }
 
@@ -39,6 +40,7 @@ private struct LiveSystemOverview: View {
     @ObservedObject var gpu: GPUStore
     @ObservedObject var disk: DiskStore
     @ObservedObject var battery: BatteryStore
+    let audio: AudioOutputStore
     let select: (MenuBarModule) -> Void
 
     var body: some View {
@@ -70,7 +72,9 @@ private struct LiveSystemOverview: View {
             ),
             select: select,
         ) {
-            KeepAwakeRow(store: battery)
+            KeepAwakeRow(prevention: battery.sleepPrevention)
+        } audioOutput: {
+            AudioOutputCard(store: audio)
         }
     }
 }
@@ -92,18 +96,19 @@ struct SystemOverviewReadings {
     let battery: MetricSnapshot<BatteryInfo>?
 }
 
-struct SystemOverviewSummary<PowerControl: View>: View {
+struct SystemOverviewSummary<PowerControl: View, AudioOutput: View>: View {
     let readings: SystemOverviewReadings
     var embedded = false
     var select: ((MenuBarModule) -> Void)?
     @ViewBuilder let powerControl: PowerControl
+    @ViewBuilder let audioOutput: AudioOutput
 
     @Environment(\.theme) private var theme
     private let columns = Array(repeating: GridItem(.flexible(), spacing: PanelMetrics.gridGap, alignment: .top), count: 2)
 
     var body: some View {
         PopoverPanel(embedded: embedded) {
-            PanelHeader(title: MenuBarModule.overview.title, subtitle: "资源、传输与电源", symbol: MenuBarModule.overview.symbol)
+            PanelHeader(title: MenuBarModule.overview.title, subtitle: "资源、传输与系统控制", symbol: MenuBarModule.overview.symbol)
         } content: {
             OverviewSection(title: "资源用量") {
                 LazyVGrid(columns: columns, spacing: PanelMetrics.gridGap) {
@@ -128,6 +133,7 @@ struct SystemOverviewSummary<PowerControl: View>: View {
                     powerControl
                 }
             }
+            audioOutput
         } footer: {
             if embedded {
                 Label("示例数据 · 不启动监控采样", systemImage: "eye")
