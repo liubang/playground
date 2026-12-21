@@ -91,7 +91,8 @@ struct ComposerTextView: NSViewRepresentable {
         )
         textView.insertionPointColor = Theme.AppKit.primary
         textView.selectedTextAttributes = [
-            .backgroundColor: Theme.AppKit.fgSelection,
+            .backgroundColor: Theme.AppKit.textSelection,
+            .foregroundColor: Theme.AppKit.fg,
         ]
         // A chat composer, not Mail: substitutions must never rewrite
         // what the user typed (smart quotes break pasted code).
@@ -373,7 +374,8 @@ final class ComposerNSTextView: NSTextView {
         super.viewDidChangeEffectiveAppearance()
         insertionPointColor = Theme.AppKit.primary
         selectedTextAttributes = [
-            .backgroundColor: Theme.AppKit.fgSelection,
+            .backgroundColor: Theme.AppKit.textSelection,
+            .foregroundColor: Theme.AppKit.fg,
         ]
         needsDisplay = true
     }

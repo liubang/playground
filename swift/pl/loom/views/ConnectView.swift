@@ -117,6 +117,7 @@ struct ConnectView: View {
         .focused($focusedField, equals: field)
         .padding(.horizontal, Theme.chromeInset)
         .padding(.vertical, 8)
+        .background(Theme.fieldSurface, in: .rect(cornerRadius: Theme.radiusSm))
         .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focusedField == field, border: Theme.borderStrong)
     }
 

@@ -15,46 +15,49 @@
 import AppKit
 import SwiftUI
 
-/// Everforest Dark Hard and Graphite Query Light, adapted to Loom's macOS workspace.
-/// SwiftUI and AppKit share the text and syntax colors.
+/// Everforest Dark Hard and Loom's Everforest Light Medium, shared by SwiftUI and AppKit.
 enum Theme {
-    static let bg0 = adaptive(dark: bg0DarkHex, light: 0xF2F2F0)
-    static let bg1 = adaptive(dark: 0x272E33, light: 0xFFFFFF)
-    static let bg2 = adaptive(dark: bg2DarkHex, light: 0xECECEA)
-    static let bg3 = adaptive(dark: 0x3D484D, light: bg3LightHex)
-    static let panelSurface = adaptive(dark: 0x22282C, light: 0xEAEAE7)
-    static let draftingLine = adaptive(dark: 0x293235, light: 0xE4E4E1)
+    // Canvas → rails and cards → user messages and control surfaces. bg3 defines edges and tracks.
+    static let bg0 = Everforest.canvas.swiftUI
+    static let bg1 = Everforest.raised.swiftUI
+    static let bg2 = Everforest.control.swiftUI
+    static let bg3 = Everforest.edge.swiftUI
+    static let panelSurface = bg1
     static let cardSurface = bg1
-    static let bubbleUser = bg1
-    static let selection = adaptive(dark: 0x2E3C3C, light: 0xE1E3E2)
-    // Everforest bg3 is too bright behind small secondary text on highlighted controls.
-    static let controlHighlight = adaptive(dark: 0x323C40, light: bg3LightHex)
-    static let borderSubtle = adaptive(dark: bg2DarkHex, light: 0xDADAD7)
-    static let borderStrong = adaptive(dark: 0x4F585E, light: 0xB9B9B6)
+    static let bubbleUser = bg2
+    static let fieldSurface = bg0
+    static let codeSurface = Everforest.code.swiftUI
     static let inlineCodeBackground = bg2
+    static let diffAdded = Everforest.code.mixed(toward: Everforest.greenInk, by: 0.09).swiftUI
+    static let diffRemoved = Everforest.code.mixed(toward: Everforest.redInk, by: 0.09).swiftUI
+    static let draftingLine = Everforest.canvas.mixed(toward: Everforest.edge, by: 0.26).swiftUI
+    static let selection = Everforest.raised.mixed(toward: Everforest.accent, by: 0.12).swiftUI
+    static let controlHighlight = Everforest.control.mixed(toward: Everforest.edge, by: 0.12).swiftUI
+    static let borderSubtle = Everforest.control.mixed(toward: Everforest.edge, by: 0.35).swiftUI
+    static let borderStrong = bg3
 
     static let fg = Color(nsColor: AppKit.fg)
     static let muted = Color(nsColor: AppKit.muted)
-    static let heading = adaptive(dark: 0xE4D9C0, light: 0x141414)
-    static let hint = adaptive(dark: 0xA8AFA2, light: 0x535350)
+    static let heading = Everforest.heading.swiftUI
+    static let hint = Everforest.muted.mixed(toward: Everforest.foreground, by: 0.2).swiftUI
 
-    static let primary = adaptive(dark: primaryDarkHex, light: primaryLightHex)
-    static let primaryHover = adaptive(dark: 0x73A9A2, light: 0x4CC6D8)
+    static let primary = Everforest.accent.swiftUI
+    static let primaryHover = Everforest.accent.mixed(toward: Everforest.darkInk, by: 0.12).swiftUI
     static let primaryText = Color(nsColor: AppKit.primary)
-    static let onAccent = adaptive(dark: bg0DarkHex, light: 0x0B2A30)
+    static let onAccent = bg0
     static let focusRing = primaryText
-    static let onDanger = adaptive(dark: bg0DarkHex, light: 0xFFFFFF)
+    static let onDanger = bg0
 
     /// Opaque plot fills keep their labels readable before filtering or live fades are applied.
-    static let pendingPlotFill = adaptive(dark: 0x6A9A94, light: 0x83CAD3)
-    static let onBrightFill = adaptive(dark: bg0DarkHex, light: 0x141414)
+    static let pendingPlotFill = Everforest.canvas.mixed(toward: Everforest.accent, by: 0.76).swiftUI
+    static let onBrightFill = Everforest.darkInk.swiftUI
 
-    static let success = adaptive(dark: successDarkHex, light: 0x428E71)
-    static let info = adaptive(dark: infoDarkHex, light: 0x80B4AD)
-    static let warning = adaptive(dark: warningDarkHex, light: 0xCB9D63)
-    static let error = adaptive(dark: 0xE67E80, light: 0xD97874)
-    static let highlight = adaptive(dark: highlightDarkHex, light: 0xBD8266)
-    static let purple = adaptive(dark: purpleDarkHex, light: 0xA69ABB)
+    static let success = Everforest.green.swiftUI
+    static let info = Everforest.aqua.swiftUI
+    static let warning = Everforest.yellow.swiftUI
+    static let error = Everforest.red.swiftUI
+    static let highlight = Everforest.orange.swiftUI
+    static let purple = Everforest.pink.swiftUI
 
     static let successText = Color(nsColor: AppKit.success)
     static let infoText = Color(nsColor: AppKit.info)
@@ -192,55 +195,91 @@ enum LoomAppearance: String, CaseIterable, Identifiable {
     }
 }
 
-private let bg0DarkHex: UInt32 = 0x1E2326
-private let bg2DarkHex: UInt32 = 0x2E383C
-private let bg3LightHex: UInt32 = 0xE2E2DF
-private let primaryDarkHex: UInt32 = 0x7FBBB3
-private let primaryLightHex: UInt32 = 0x22B8CF
-private let primaryTextLightHex: UInt32 = 0x006775
-private let successDarkHex: UInt32 = 0xA7C080
-private let infoDarkHex: UInt32 = 0x83C092
-private let warningDarkHex: UInt32 = 0xDBBC7F
-private let highlightDarkHex: UInt32 = 0xE69875
-private let purpleDarkHex: UInt32 = 0xD699B6
+/// One set of sRGB seeds. The dark base matches Pandora; the light base follows Loom's WebUI.
+private enum Everforest {
+    static let canvas = PaletteColor(0x1E2326, 0xFDF6E3)
+    static let raised = PaletteColor(0x272E33, 0xF4F0D9)
+    static let control = PaletteColor(0x2E383C, 0xEFEBD4)
+    static let edge = PaletteColor(0x3D484D, 0xE2DCC4)
+    static let code = PaletteColor(0x141B1E, raised.light)
 
-/// Resolve tokens from the hosting view's effective appearance.
-private func adaptive(dark: UInt32, light: UInt32) -> Color {
-    Color(nsColor: adaptiveNS(dark: dark, light: light))
+    static let foreground = PaletteColor(0xD3C6AA, 0x4F5B63)
+    static let heading = PaletteColor(0xE4D9C0, 0x3F4E53)
+    static let grey = PaletteColor(0x859289, 0x576B59)
+    // The original grey works in the code well, but not for small text on raised or selected rows.
+    static let muted = grey.mixed(toward: foreground, by: 0.42)
+    static let darkInk = PaletteColor(canvas.dark, canvas.dark)
+
+    static let accent = PaletteColor(0x7FBBB3, 0x2273A8)
+    static let green = PaletteColor(0xA7C080, 0x8DA101)
+    static let aqua = PaletteColor(0x83C092, 0x35A77C)
+    static let yellow = PaletteColor(0xDBBC7F, 0xDFA000)
+    static let red = PaletteColor(0xE67E80, 0xF85552)
+    static let orange = PaletteColor(0xE69875, 0xF57D26)
+    static let pink = PaletteColor(0xD699B6, 0xDF69BA)
+
+    // Status pills and code use readable ink variants rather than the lighter plot fills.
+    static let accentInk = PaletteColor(accent.dark, 0x1D6594)
+    static let greenInk = PaletteColor(green.dark, 0x546900)
+    static let aquaInk = PaletteColor(aqua.dark, 0x206E4C)
+    static let yellowInk = PaletteColor(yellow.dark, 0x805800)
+    static let redInk = PaletteColor(red.mixed(toward: foreground, by: 0.26).dark, 0xB62522)
+    static let orangeInk = PaletteColor(orange.dark, 0xA0440B)
+    static let pinkInk = PaletteColor(pink.dark, 0x943374)
 }
 
-/// The NSColor twin of `adaptive(dark:light:)`, for the AppKit-side
-/// drawing SwiftUI Color can't reach (the composer editor's caret,
-/// selection, and placeholder — see ComposerTextView).
-private func adaptiveNS(dark: UInt32, light: UInt32, alpha: CGFloat = 1) -> NSColor {
-    NSColor(name: nil) { appearance in
-        let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-        return sRGB(hex, alpha: alpha)
+private struct PaletteColor {
+    let dark: UInt32
+    let light: UInt32
+
+    init(_ dark: UInt32, _ light: UInt32) {
+        self.dark = dark
+        self.light = light
     }
-}
 
-private func sRGB(_ hex: UInt32, alpha: CGFloat = 1) -> NSColor {
-    NSColor(
-        srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
-        green: CGFloat((hex >> 8) & 0xFF) / 255,
-        blue: CGFloat(hex & 0xFF) / 255,
-        alpha: alpha,
-    )
+    var swiftUI: Color {
+        Color(nsColor: appKit)
+    }
+
+    var appKit: NSColor {
+        NSColor(name: nil) { appearance in
+            let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(
+                srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+                green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255,
+                alpha: 1,
+            )
+        }
+    }
+
+    /// Blend each scheme in sRGB before resolution, so appearance switches keep the same roles.
+    func mixed(toward tint: Self, by fraction: Double) -> Self {
+        func blend(_ base: UInt32, _ target: UInt32) -> UInt32 {
+            func channel(_ shift: UInt32) -> UInt32 {
+                let from = Double((base >> shift) & 0xFF)
+                let to = Double((target >> shift) & 0xFF)
+                return UInt32((from + (to - from) * fraction).rounded()) << shift
+            }
+            return channel(16) | channel(8) | channel(0)
+        }
+        return Self(blend(dark, tint.dark), blend(light, tint.light))
+    }
 }
 
 extension Theme {
     enum AppKit {
-        static let fg = adaptiveNS(dark: 0xD3C6AA, light: 0x2B2B2B)
-        static let muted = adaptiveNS(dark: 0x9DA9A0, light: 0x626260)
-        static let fgSelection = adaptiveNS(dark: primaryDarkHex, light: primaryTextLightHex, alpha: 0.22)
-        static let primary = adaptiveNS(dark: primaryDarkHex, light: primaryTextLightHex)
-        // Foreground variants stay readable on the canvas and secondary surfaces.
-        static let success = adaptiveNS(dark: successDarkHex, light: 0x25694F)
-        static let info = adaptiveNS(dark: infoDarkHex, light: 0x326760)
-        static let warning = adaptiveNS(dark: warningDarkHex, light: 0x794E20)
-        static let error = adaptiveNS(dark: 0xEC8A8B, light: 0x9F3331)
-        static let highlight = adaptiveNS(dark: highlightDarkHex, light: 0x854E3A)
-        static let purple = adaptiveNS(dark: purpleDarkHex, light: 0x655180)
+        static let fg = Everforest.foreground.appKit
+        static let muted = Everforest.muted.appKit
+        static let textSelection = Everforest.raised.mixed(toward: Everforest.accentInk, by: 0.18).appKit
+        static let codeComment = Everforest.grey.appKit
+        static let primary = Everforest.accentInk.appKit
+        static let success = Everforest.greenInk.appKit
+        static let info = Everforest.aquaInk.appKit
+        static let warning = Everforest.yellowInk.appKit
+        static let error = Everforest.redInk.appKit
+        static let highlight = Everforest.orangeInk.appKit
+        static let purple = Everforest.pinkInk.appKit
     }
 }
 
@@ -250,7 +289,7 @@ struct LoomMark: View {
     var body: some View {
         Image(systemName: "square.stack.3d.up")
             .font(.system(size: size * 0.52, weight: .medium))
-            .foregroundStyle(Theme.heading)
+            .foregroundStyle(Theme.primaryText)
             .frame(width: size, height: size)
             .outlinedSurface(in: .rect(cornerRadius: size * 0.24), border: Theme.borderStrong)
             .accessibilityHidden(true)
@@ -673,8 +712,8 @@ enum ControlDensity {
     }
 }
 
-/// A tab in the window chrome or a panel's local toolbar. The outline and
-/// accessibility trait carry selection; the label only steps up to medium.
+/// A tab in the window chrome or a panel's local toolbar. A selected tab uses the
+/// same tint and fill as other navigation, with an outline and accessibility trait.
 struct NavigationTab<Label: View>: View {
     enum Placement { case window, pane }
 
@@ -693,10 +732,10 @@ struct NavigationTab<Label: View>: View {
         Button(action: action) {
             label
                 .font(.system(size: inWindowToolbar ? Theme.textXs : Theme.textSm, weight: selected ? .medium : .regular))
-                .foregroundStyle(selected ? Theme.heading : Theme.muted)
+                .foregroundStyle(selected ? Theme.primaryText : Theme.muted)
                 .padding(.horizontal, inWindowToolbar ? 9 : 10)
                 .frame(height: inWindowToolbar ? 24 : ControlDensity.inline.minHeight)
-                .background(hovered && isEnabled && !selected ? Theme.bg2 : .clear, in: shape)
+                .background(selected ? Theme.selection : (hovered && isEnabled ? Theme.bg2 : .clear), in: shape)
                 .controlOutline(in: shape, focused: focused, border: selected ? Theme.borderStrong : nil)
                 .frame(minHeight: ControlDensity.toolbar.minHeight)
                 .contentShape(Rectangle())
@@ -891,6 +930,7 @@ struct MiniSearchField: View {
         .padding(.leading, prominent ? 9 : 8)
         .padding(.trailing, text.isEmpty ? 8 : 2)
         .frame(maxWidth: width ?? .infinity, minHeight: prominent ? 32 : 28, alignment: .leading)
+        .background(Theme.fieldSurface, in: .rect(cornerRadius: Theme.radiusSm))
         .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: isFocused, border: Theme.borderStrong)
     }
 }

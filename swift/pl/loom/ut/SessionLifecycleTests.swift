@@ -2343,6 +2343,33 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(store.draft?.toolModels["h"]?.approvals.pending).isEmpty)
     }
 
+    func testEverforestBaseColorsKeepTheirDarkAndLightValues() {
+        let tokens: [(String, Color, UInt32, UInt32)] = [
+            ("canvas", Theme.bg0, 0x1E2326, 0xFDF6E3),
+            ("sidebar", Theme.panelSurface, 0x272E33, 0xF4F0D9),
+            ("user message", Theme.bubbleUser, 0x2E383C, 0xEFEBD4),
+            ("border", Theme.borderStrong, 0x3D484D, 0xE2DCC4),
+            ("code surface", Theme.codeSurface, 0x141B1E, 0xF4F0D9),
+            ("body text", Theme.fg, 0xD3C6AA, 0x4F5B63),
+            ("accent", Theme.primary, 0x7FBBB3, 0x2273A8),
+            ("success", Theme.success, 0xA7C080, 0x8DA101),
+            ("warning", Theme.warning, 0xDBBC7F, 0xDFA000),
+            ("error", Theme.error, 0xE67E80, 0xF85552),
+        ]
+        for scheme in [ColorScheme.dark, .light] {
+            var environment = EnvironmentValues()
+            environment.colorScheme = scheme
+            for (label, color, dark, light) in tokens {
+                let hex = scheme == .dark ? dark : light
+                let resolved = color.resolve(in: environment)
+                XCTAssertEqual(resolved.red, Float((hex >> 16) & 0xFF) / 255, accuracy: 0.001, "\(scheme): \(label)")
+                XCTAssertEqual(resolved.green, Float((hex >> 8) & 0xFF) / 255, accuracy: 0.001, "\(scheme): \(label)")
+                XCTAssertEqual(resolved.blue, Float(hex & 0xFF) / 255, accuracy: 0.001, "\(scheme): \(label)")
+                XCTAssertEqual(resolved.opacity, 1, "\(scheme): \(label)")
+            }
+        }
+    }
+
     func testStatusLabelsKeepReadableContrastInBothAppearances() {
         let kinds: [TraceRowKind] = [.user, .assistant, .reasoning, .tool, .notice, .error]
         let verdicts: [MazeVerdict] = [.ok, .answer, .error, .deadend, .retry, .pending]
@@ -2362,9 +2389,16 @@ final class SessionLifecycleTests: XCTestCase {
                 ("stop control on hover", Theme.errorText, Theme.controlHighlight),
                 ("sidebar selection", Theme.primaryText, Theme.selection),
                 ("secondary text on sidebar selection", Theme.muted, Theme.selection),
+                ("user message", Theme.fg, Theme.bubbleUser),
+                ("composer selection", Color(nsColor: Theme.AppKit.fg), Color(nsColor: Theme.AppKit.textSelection)),
+                ("field placeholder", Theme.muted, Theme.fieldSurface),
+                ("inline code", Theme.fg, Theme.inlineCodeBackground),
+                ("inserted line sign", Theme.successText, Theme.diffAdded),
+                ("deleted line sign", Theme.errorText, Theme.diffRemoved),
                 ("primary action", Theme.onAccent, Theme.primary),
                 ("primary action on hover", Theme.onAccent, Theme.primaryHover),
                 ("destructive action", Theme.onDanger, Theme.errorText),
+                ("completed step checkmark", Theme.onBrightFill, Theme.success),
             ]
 
         // Normal-size text must pass 4.5:1 on each actual surface in both appearances.

@@ -1327,7 +1327,7 @@ struct CodeBlockView: View {
         VStack(spacing: 0) {
             header
             Hairline(axis: .horizontal)
-            HScrollFade(color: Theme.cardSurface) {
+            HScrollFade(color: Theme.codeSurface) {
                 Text(highlightedCode)
                     .lineSpacing(5)
                     .textSelection(.enabled)
@@ -1336,7 +1336,7 @@ struct CodeBlockView: View {
             }
         }
         .clipShape(.rect(cornerRadius: Theme.radiusLg))
-        .outlinedSurface(radius: Theme.radiusLg)
+        .outlinedSurface(Theme.codeSurface, radius: Theme.radiusLg)
         .task(id: copyFeedbackID) {
             guard let feedbackID = copyFeedbackID else { return }
             try? await Task.sleep(for: .seconds(1.5))

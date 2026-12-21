@@ -64,6 +64,7 @@ struct QuestionCard: View {
                 .focused($customFocused)
                 .padding(.horizontal, Theme.chromeInset)
                 .padding(.vertical, 8)
+                .background(Theme.fieldSurface, in: .rect(cornerRadius: Theme.radiusSm))
                 .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: customFocused, border: Theme.borderStrong)
                 .onSubmit(submit)
                 .disabled(submitting)

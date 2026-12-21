@@ -54,6 +54,7 @@ struct SettingsView: View {
         .frame(minWidth: 760, idealWidth: 1000, maxWidth: 1240,
                minHeight: 520, idealHeight: 680, maxHeight: 880)
         .background(Theme.bg0)
+        .presentationBackground(Theme.bg0)
         // Toasts surface above the sheet (the window-level host sits
         // underneath it). Clears the header row, like the WebUI's
         // #toasts top: 56px.
@@ -292,7 +293,7 @@ private struct SettingsTabButton: View {
                     .lineLimit(1)
                 Spacer()
             }
-            .foregroundStyle(active || hovered ? Theme.fg : Theme.muted)
+            .foregroundStyle(active ? Theme.primaryText : (hovered ? Theme.fg : Theme.muted))
             .padding(.horizontal, Theme.chromeInset)
             .frame(minHeight: 32)
             .background(
@@ -423,7 +424,7 @@ struct FieldRow: View {
             Toggle(spec.label ?? spec.key, isOn: flagBinding)
                 .toggleStyle(.switch)
                 .labelsHidden()
-                .tint(Theme.primary)
+                .tint(Theme.primaryText)
         case .tristate:
             Picker(spec.label ?? spec.key, selection: textBinding) {
                 Text("开").tag("true")
@@ -560,9 +561,11 @@ struct SettingsControlShell<Content: View>: View {
     var body: some View {
         content
             .font(.system(size: Theme.textMd))
+            .foregroundStyle(Theme.fg)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.fieldSurface, in: .rect(cornerRadius: Theme.radiusSm))
             .controlOutline(
                 in: .rect(cornerRadius: Theme.radiusSm), focused: focused,
                 border: invalid ? Theme.errorText : Theme.borderStrong,

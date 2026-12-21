@@ -1023,7 +1023,7 @@ private struct ModelReasoningPopover: View {
                         .foregroundStyle(selected ? Theme.primaryText : Theme.hint)
                         .padding(.horizontal, 8)
                         .frame(minHeight: 26)
-                        .background(selected ? Theme.primary.opacity(0.15) : Theme.bg2, in: Capsule())
+                        .background(selected ? Theme.selection : Theme.bg2, in: Capsule())
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -1849,7 +1849,7 @@ private struct PlanStepNode: View {
                 Circle().fill(Theme.success)
                 Image(systemName: "checkmark")
                     .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(Theme.onAccent)
+                    .foregroundStyle(Theme.onBrightFill)
                     .transition(.scale(scale: 0.2).combined(with: .opacity))
             case "in_progress":
                 Circle().strokeBorder(Theme.primary.opacity(0.7), lineWidth: 1.5)

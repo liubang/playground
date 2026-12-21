@@ -723,7 +723,8 @@ private struct AddWorkspaceView: View {
         }
         .padding(24)
         .frame(width: 480)
-        .background(Theme.bg1)
+        .background(Theme.cardSurface)
+        .presentationBackground(Theme.cardSurface)
         .interactiveDismissDisabled(isSubmitting)
         .defaultFocus($focusedField, usesServerPath ? .path : .chooseFolder)
         .fileImporter(isPresented: $choosesFolder, allowedContentTypes: [.folder]) { result in
@@ -814,6 +815,7 @@ private struct AddWorkspaceView: View {
             .autocorrectionDisabled(field == .path)
             .padding(.horizontal, 10)
             .frame(height: 34)
+            .background(Theme.fieldSurface, in: .rect(cornerRadius: Theme.radiusSm))
             .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focusedField == field, border: Theme.borderStrong)
             .focused($focusedField, equals: field)
     }
@@ -828,7 +830,7 @@ private struct AddWorkspaceView: View {
             Button(action: submit) {
                 HStack(spacing: 6) {
                     if isSubmitting {
-                        ProgressView().controlSize(.mini).accessibilityHidden(true)
+                        ProgressView().controlSize(.mini).tint(Theme.onAccent).accessibilityHidden(true)
                     }
                     Text(isSubmitting ? "正在添加…" : "添加工作区")
                 }
@@ -1362,7 +1364,7 @@ struct SessionRow: View {
         .overlay(alignment: .leading) {
             if isActive {
                 Capsule()
-                    .fill(Theme.heading)
+                    .fill(Theme.primaryText)
                     .frame(width: 2, height: 14)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)

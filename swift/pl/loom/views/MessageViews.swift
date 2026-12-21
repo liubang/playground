@@ -1303,7 +1303,7 @@ struct DiffView: View {
                 bodyLines(parsed.lines)
             }
         }
-        .background(Theme.bg0, in: .rect(cornerRadius: Theme.radiusMd))
+        .background(Theme.codeSurface, in: .rect(cornerRadius: Theme.radiusMd))
         .clipShape(.rect(cornerRadius: Theme.radiusMd))
         .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: focused, border: Theme.borderSubtle)
         .onChange(of: revealRequest, initial: true) { _, request in
@@ -1369,13 +1369,14 @@ struct DiffLines: View {
                         .padding(.vertical, 4)
                 }
             } else {
-                HScrollFade(color: Theme.bg0) {
+                HScrollFade(color: Theme.codeSurface) {
                     VStack(alignment: .leading, spacing: 0) { rows }
                         .padding(.vertical, 4)
                 }
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
+        .background(Theme.codeSurface)
         .textSelection(.enabled)
     }
 
@@ -1458,8 +1459,8 @@ private struct DiffLineView: View {
 
     private var background: Color {
         switch line.kind {
-        case .add: Theme.successText.opacity(0.09)
-        case .del: Theme.errorText.opacity(0.09)
+        case .add: Theme.diffAdded
+        case .del: Theme.diffRemoved
         case .hunk: Theme.bg1
         default: .clear
         }
@@ -1646,7 +1647,7 @@ struct TurnSummaryView: View {
                 }
                 if summary.failed == true {
                     tag("失败", icon: "exclamationmark.triangle",
-                        tint: Theme.warning, border: Theme.warning.opacity(0.40))
+                        tint: Theme.warningText, border: Theme.warning.opacity(0.40))
                 }
                 Spacer(minLength: 0)
                 Image(systemName: open ? "chevron.down" : "chevron.right")
@@ -2030,7 +2031,7 @@ private struct TurnSummaryInlineDiff: View {
                     .padding(.vertical, 5)
             }
         }
-        .background(Theme.bg0)
+        .background(Theme.codeSurface)
         .clipShape(.rect(cornerRadius: Theme.radiusMd))
         .overlay {
             RoundedRectangle(cornerRadius: Theme.radiusMd).strokeBorder(Theme.borderSubtle).allowsHitTesting(false)

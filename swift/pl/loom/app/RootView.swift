@@ -50,13 +50,14 @@ struct RootView: View {
                     shell(list: list, version: version)
                 } else {
                     ProgressView(LoomCopy.loadingSessions)
+                        .foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             default:
                 ConnectView(appState: appState)
             }
         }
-        .background(Theme.bg0)
+        .background { Theme.bg0.ignoresSafeArea() }
         .overlay {
             if let image = lightboxImage {
                 ImageLightboxView(image: image) { lightboxImage = nil }

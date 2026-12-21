@@ -141,7 +141,7 @@ private final class HighlightBridge {
 /// hljs's output dialect is fixed: text nodes (with five escaped
 /// entities) wrapped in `<span class="…">` — no other tags, no
 /// attributes besides class. A stack walk suffices.
-private enum HLJSHTMLConverter {
+enum HLJSHTMLConverter {
     private struct Style {
         var color: NSColor?
         var italic = false
@@ -194,7 +194,7 @@ private enum HLJSHTMLConverter {
         for name in classes where matchedColor == nil {
             switch name {
             case "hljs-comment", "hljs-quote":
-                matchedColor = Theme.AppKit.muted
+                matchedColor = Theme.AppKit.codeComment
                 style.italic = true
             case "hljs-keyword", "hljs-selector-tag", "hljs-meta":
                 matchedColor = Theme.AppKit.purple

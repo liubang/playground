@@ -36,11 +36,16 @@ struct LoomApp: App {
         // mirror windows sharing this one AppState — confusing for a
         // single-connection client.
         Window("Loom", id: "main") {
-            RootView(appState: appState)
+            let content = RootView(appState: appState)
                 .onAppear { delegate.appState = appState }
                 .frame(minWidth: 780, minHeight: 560)
                 .preferredColorScheme(appearance.colorScheme)
                 .tint(Theme.primaryText)
+            if #available(macOS 15, *) {
+                content.containerBackground(Theme.bg0, for: .window)
+            } else {
+                content
+            }
         }
         // The desktop split view continues under the native traffic lights.
         .windowStyle(.hiddenTitleBar)

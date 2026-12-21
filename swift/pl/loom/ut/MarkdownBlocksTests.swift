@@ -912,6 +912,47 @@ final class MarkdownBlocksTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testCodeHighlightColorsResolveForBothAppearances() throws {
+        let spans: [(String, String, Color)] = [
+            ("hljs-keyword", "let", Theme.purpleText),
+            ("hljs-title function_", "render", Theme.primaryText),
+            ("hljs-title class_", "Palette", Theme.warningText),
+            ("hljs-string", "\"forest\"", Theme.successText),
+            ("hljs-number", "42", Theme.highlightText),
+            ("hljs-attr", "theme", Theme.infoText),
+            ("hljs-name", "tag", Theme.errorText),
+            ("hljs-comment", "// note", Color(nsColor: Theme.AppKit.codeComment)),
+        ]
+        let html = spans.map { "<span class=\"\($0.0)\">\($0.1)</span>" }.joined(separator: " | ")
+        // Reuse the same parsed runs: switching appearance must not require invalidating the highlighter cache.
+        let text = AttributedString(HLJSHTMLConverter.convert(html))
+        let plain = SyntaxHighlighter.plain("plain")
+        let plainInk = try XCTUnwrap(plain.runs.first?.appKit.foregroundColor)
+        var samples = try spans.map { _, token, expected in
+            let run = try XCTUnwrap(text.runs.first { String(text[$0.range].characters) == token })
+            let ink = try XCTUnwrap(run.appKit.foregroundColor)
+            return (token, ink, expected)
+        }
+        samples.append(("plain", plainInk, Theme.fg))
+
+        var environment = EnvironmentValues()
+        func luminance(_ rgb: Color.Resolved) -> Double {
+            0.2126 * Double(rgb.linearRed) + 0.7152 * Double(rgb.linearGreen) + 0.0722 * Double(rgb.linearBlue)
+        }
+        for scheme in [ColorScheme.dark, .light] {
+            environment.colorScheme = scheme
+            let background = luminance(Theme.codeSurface.resolve(in: environment))
+            for (token, ink, expected) in samples {
+                let color = Color(nsColor: ink).resolve(in: environment)
+                XCTAssertEqual(color, expected.resolve(in: environment), "\(scheme): \(token)")
+                let foreground = luminance(color)
+                let contrast = (max(foreground, background) + 0.05) / (min(foreground, background) + 0.05)
+                XCTAssertGreaterThanOrEqual(contrast, 4.5, "\(scheme): \(token)")
+            }
+        }
+    }
+
     func testInlineCodeInheritsTextColorButKeepsLinkStyle() throws {
         typealias Style = AttributeScopes.SwiftUIAttributes
         let source = "打开 `local.swift` 或 [`remote.swift`](https://example.com/remote.swift)。"
