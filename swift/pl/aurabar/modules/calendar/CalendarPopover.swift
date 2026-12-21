@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// The month grid and its selected day's agenda share the main page.
-/// The title opens the year index; the fixed footer opens the holiday page.
+/// The month grid, selected day's agenda card, and upcoming holiday countdown card share
+/// the main page. The header opens the year index; the holiday card opens the holiday page.
 struct CalendarPopover: View {
     let clock: MenuBarClock
     @ObservedObject var eventStore: EventStore
@@ -78,7 +78,6 @@ struct CalendarPopover: View {
                 AgendaInput(interval: $0, calendar: calendar, revision: eventStore.revision)
             }
             : nil
-        // On a month change, keep overlapping days available during the next query.
         let currentAgenda: AgendaSnapshot? = if let agendaInput, let agenda,
                                                 agenda.input.calendar == agendaInput.calendar,
                                                 agenda.input.revision == agendaInput.revision
@@ -99,7 +98,13 @@ struct CalendarPopover: View {
             } content: {
                 switch page {
                 case .month, .months:
-                    monthPage(input: annotationInput, agenda: currentAgenda, palette: palette, onToday: goToToday)
+                    monthPage(
+                        input: annotationInput,
+                        holidays: holidays,
+                        agenda: currentAgenda,
+                        palette: palette,
+                        onToday: goToToday,
+                    )
                 case .holidays:
                     CalendarHolidayPage(
                         today: today,
@@ -129,7 +134,6 @@ struct CalendarPopover: View {
             .onChange(of: selection.date) { _, date in
                 showsAllEvents = false
                 if page == .month {
-                    // Keep the cell visible without scrolling when it already fits.
                     scroll.scrollTo(date)
                 }
             }
@@ -179,7 +183,6 @@ struct CalendarPopover: View {
         if showLunar, let annotations, annotations.input == input {
             return annotations.cells
         }
-        // Keep holiday badges and festival labels visible while lunar text loads.
         return input.cells(showLunar: false)
     }
 
@@ -224,6 +227,9 @@ struct CalendarPopover: View {
         case .month:
             CalendarMonthHeader(
                 month: displayed,
+                referenceDate: selection.date,
+                showLunar: showLunar,
+                calendar: calendar,
                 selectsToday: selection.date == today,
                 palette: palette,
                 onChooseMonth: { page = .months(displayed.year) },
@@ -231,17 +237,17 @@ struct CalendarPopover: View {
                 onMove: moveMonth,
             )
         case let .months(year):
-            yearHeader(year: year, palette: palette, onToday: onToday)
+            CalendarYearPickerHeader(
+                year: year,
+                selectsToday: false,
+                palette: palette,
+                onClose: { page = .month },
+                onToday: onToday,
+                onMove: { page = .months(year + $0) },
+            )
         case .holidays:
             holidayHeader(palette)
         }
-    }
-
-    private func yearHeader(year: Int, palette: CalendarPalette, onToday: @escaping () -> Void) -> some View {
-        CalendarPagingHeader(
-            title: "\(year)年", isYearPicker: true, selectsToday: false, palette: palette,
-            onTitle: { page = .month }, onToday: onToday, onMove: { page = .months(year + $0) },
-        )
     }
 
     private func moveMonth(by delta: Int) {
@@ -250,11 +256,18 @@ struct CalendarPopover: View {
 
     private func monthPage(
         input: AnnotationInput,
+        holidays: Holidays.Snapshot,
         agenda: AgendaSnapshot?,
         palette: CalendarPalette,
         onToday: @escaping () -> Void,
     ) -> some View {
-        CalendarMonthContent {
+        let nextHoliday = holidays.upcomingBlocks(from: today, limit: 1, calendar: calendar).first
+        let hasShift = nextHoliday.map { block in
+            holidays.upcomingWorkdays(from: today, for: block, calendar: calendar)
+                .contains { $0.belongs(to: block) }
+        } ?? false
+
+        return CalendarMonthContent {
             Group {
                 if case let .months(year) = page {
                     CalendarMonthPicker(
@@ -288,7 +301,18 @@ struct CalendarPopover: View {
                 onOpenSettings: openCalendarPrivacySettings,
             )
 
-            if !holidaySync.hasData(for: displayed.year) {
+            if let nextHoliday {
+                CalendarHolidayCard(
+                    holiday: nextHoliday,
+                    hasMakeupWorkday: hasShift,
+                    today: today,
+                    calendar: calendar,
+                    palette: palette,
+                ) {
+                    page = .holidays
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            } else if !holidaySync.hasData(for: displayed.year) {
                 missingMonthData(palette)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -301,7 +325,6 @@ struct CalendarPopover: View {
         palette: CalendarPalette,
         onToday: @escaping () -> Void,
     ) -> some View {
-        // Keep keyboard focus on the shell when the grid changes months.
         ZStack {
             CalendarMonthGrid(cells: cells, weekStart: weekStart, selection: selection.date,
                               calendar: calendar, events: events, palette: palette)
@@ -342,7 +365,6 @@ struct CalendarPopover: View {
         .simultaneousGesture(monthSwipe)
     }
 
-    /// A horizontal drag pages the month; vertical drags stay with the scroller.
     private var monthSwipe: some Gesture {
         DragGesture(minimumDistance: 24)
             .onEnded { value in
@@ -356,7 +378,18 @@ struct CalendarPopover: View {
 
     private func holidayHeader(_ palette: CalendarPalette) -> some View {
         HStack(spacing: CalendarMetrics.gap) {
-            CalendarNavigationButton(symbol: "arrow.left", title: "返回月历", palette: palette) { page = .month }
+            Button {
+                page = .month
+            } label: {
+                Image(systemName: "arrow.left")
+                    .font(CalendarTypography.chevron)
+                    .foregroundStyle(palette.panel.secondary)
+                    .frame(width: CalendarMetrics.controlHeight, height: CalendarMetrics.controlHeight)
+            }
+            .buttonStyle(CalendarControlStyle(palette: palette))
+            .help("返回月历")
+            .accessibilityLabel("返回月历")
+
             Text("假期与调休")
                 .font(CalendarTypography.heading)
                 .accessibilityAddTraits(.isHeader)
@@ -382,33 +415,49 @@ struct CalendarPopover: View {
                 CalendarChevron(palette: palette)
             }
             .font(CalendarTypography.metadata)
-            .foregroundStyle(palette.panel.secondary)
+            .foregroundStyle(palette.summary.secondary)
             .padding(.horizontal, CalendarMetrics.cardInset)
-            .frame(minHeight: CalendarMetrics.controlHeight)
+            .frame(minHeight: 34)
         }
-        .buttonStyle(CalendarControlStyle(palette: palette))
+        .buttonStyle(CalendarControlStyle(palette: palette, appearance: .summary, radius: CalendarMetrics.cardRadius))
         .accessibilityHint("查看节假日数据状态")
     }
 
-    // MARK: - Shared actions
+    // MARK: - Footer
 
     private func footer(holidays: Holidays.Snapshot, palette: CalendarPalette) -> some View {
-        PanelFooter {
+        let hasUpcomingCard = page != .holidays && !holidays.upcomingBlocks(from: today, limit: 1, calendar: calendar).isEmpty
+        return PanelFooter {
             if page == .holidays {
                 PanelFooterLink(title: "数据来源") { openExternally(HolidaySync.sourceURL) }
                     .help("NateScarlet/holiday-cn")
             } else {
-                CalendarHolidayLink(
-                    next: holidays.upcomingBlocks(from: today, limit: 1, calendar: calendar).first,
-                    today: today,
-                    calendar: calendar,
-                    palette: palette,
-                ) { page = .holidays }
+                Button(action: openCalendarApp) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "calendar")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.panel.aqua)
+                            .accessibilityHidden(true)
+                        Text("系统日历")
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .opacity(0.65)
+                            .accessibilityHidden(true)
+                    }
+                    .font(PanelTypography.caption.weight(.medium))
+                    .foregroundStyle(palette.panel.secondary)
+                    .frame(minHeight: 22)
+                }
+                .buttonStyle(.hoverablePlain)
+                .accessibilityLabel("打开系统日历")
             }
         } actions: {
-            PanelFooterLink(title: "系统日历", action: openCalendarApp)
+            if page != .holidays, !hasUpcomingCard {
+                PanelFooterLink(title: "假期与调休", symbol: "chevron.right") {
+                    page = .holidays
+                }
                 .fixedSize()
-                .accessibilityLabel("打开系统日历")
+            }
         }
     }
 
@@ -430,7 +479,7 @@ struct CalendarPopover: View {
     }
 }
 
-/// Give the agenda the space left by the fixed calendar grid and any notice.
+/// Give the agenda the space left by the fixed calendar grid and holiday card.
 struct CalendarMonthContent<Content: View>: View {
     @Environment(\.panelContentHeightBudget) private var heightBudget
     @ViewBuilder let content: Content
@@ -458,16 +507,19 @@ private struct CalendarMonthViewport: Layout {
     private func fit(_ page: LayoutSubview, width: CGFloat?) -> (proposal: ProposedViewSize, size: CGSize) {
         let bounded = ProposedViewSize(width: width, height: heightBudget)
         let size = page.sizeThatFits(bounded)
-        // If even the fixed content and one event row cannot fit, let the
-        // panel scroll the whole page instead of nesting two active scrollers.
         guard let heightBudget, size.height > heightBudget + 0.5 else { return (bounded, size) }
         let unbounded = ProposedViewSize(width: width, height: nil)
         return (unbounded, page.sizeThatFits(unbounded))
     }
 }
 
+// MARK: - Editorial Header & Unified Segmented Capsule
+
 struct CalendarMonthHeader: View {
     let month: YearMonth
+    var referenceDate: Date?
+    var showLunar = true
+    var calendar: Calendar = CalendarModel.calendar
     let selectsToday: Bool
     let palette: CalendarPalette
     let onChooseMonth: () -> Void
@@ -475,86 +527,262 @@ struct CalendarMonthHeader: View {
     let onMove: (Int) -> Void
 
     var body: some View {
-        CalendarPagingHeader(title: month.title, isYearPicker: false, selectsToday: selectsToday, palette: palette,
-                             onTitle: onChooseMonth, onToday: onToday, onMove: onMove)
+        let sampleDate = referenceDate ?? month.firstDay(in: calendar) ?? .now
+        let subtitle = Lunar.headerSubtitle(for: sampleDate, showLunar: showLunar, calendar: calendar)
+
+        HStack(alignment: .center, spacing: 8) {
+            Button(action: onChooseMonth) {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(verbatim: String(month.year))
+                            .font(CalendarTypography.yearHeading)
+                            .foregroundStyle(palette.panel.secondary)
+                        Text(verbatim: "\(month.month)月")
+                            .font(CalendarTypography.monthHeading)
+                            .foregroundStyle(palette.panel.primary)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.panel.secondary)
+                            .padding(.leading, 1)
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: subtitle)
+                        .font(CalendarTypography.headerCaption)
+                        .foregroundStyle(palette.panel.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+            }
+            .buttonStyle(CalendarControlStyle(palette: palette, radius: 9))
+            .help("选择年月")
+            .accessibilityLabel("选择年月")
+            .accessibilityValue("\(month.title)，\(subtitle)")
+            .accessibilityAddTraits(.isHeader)
+
+            Spacer(minLength: 4)
+
+            CalendarNavigationCapsule(
+                previousTitle: "上个月",
+                nextTitle: "下个月",
+                selectsToday: selectsToday,
+                palette: palette,
+                onToday: onToday,
+                onMove: onMove,
+            )
+        }
     }
 }
 
-/// The title toggles the year picker and stays centered as the today action appears.
-private struct CalendarPagingHeader: View {
-    let title: String
-    let isYearPicker: Bool
+private struct CalendarYearPickerHeader: View {
+    let year: Int
     let selectsToday: Bool
     let palette: CalendarPalette
-    let onTitle: () -> Void
+    let onClose: () -> Void
     let onToday: () -> Void
     let onMove: (Int) -> Void
 
     var body: some View {
-        let titleAction = isYearPicker ? "返回月历" : "选择年月"
-        ZStack {
-            HStack(spacing: 2) {
-                CalendarNavigationButton(symbol: "chevron.left", title: isYearPicker ? "上一年" : "上个月", palette: palette) { onMove(-1) }
-                Spacer(minLength: 0)
-                CalendarTodayButton(palette: palette, isCurrent: selectsToday, action: onToday)
-                CalendarNavigationButton(symbol: "chevron.right", title: isYearPicker ? "下一年" : "下个月", palette: palette) { onMove(1) }
-            }
-            Button(action: onTitle) {
-                HStack(spacing: 5) {
-                    Text(verbatim: title)
-                        .font(CalendarTypography.heading)
-                        .foregroundStyle(isYearPicker ? palette.panel.accent : palette.panel.primary)
-                    CalendarChevron(symbol: isYearPicker ? "chevron.up" : "chevron.down", palette: palette)
+        HStack(alignment: .center, spacing: 8) {
+            Button(action: onClose) {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(verbatim: "\(year)年")
+                        .font(CalendarTypography.monthHeading)
+                        .foregroundStyle(palette.panel.accent)
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.panel.secondary)
+                        .accessibilityHidden(true)
                 }
-                .padding(.horizontal, CalendarMetrics.gap)
-                .frame(height: CalendarMetrics.controlHeight)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
             }
-            .buttonStyle(CalendarControlStyle(palette: palette))
-            .help(titleAction)
-            .accessibilityLabel(titleAction)
-            .accessibilityValue(title)
+            .buttonStyle(CalendarControlStyle(palette: palette, radius: 9))
+            .help("返回月历")
+            .accessibilityLabel("返回月历")
+            .accessibilityValue("\(year)年")
             .accessibilityAddTraits(.isHeader)
+
+            Spacer(minLength: 4)
+
+            CalendarNavigationCapsule(
+                previousTitle: "上一年",
+                nextTitle: "下一年",
+                selectsToday: selectsToday,
+                palette: palette,
+                onToday: onToday,
+                onMove: onMove,
+            )
         }
     }
 }
 
-private struct CalendarNavigationButton: View {
-    let symbol: String
-    let title: String
+private struct CalendarNavigationCapsule: View {
+    let previousTitle: String
+    let nextTitle: String
+    let selectsToday: Bool
     let palette: CalendarPalette
-    let action: () -> Void
+    let onToday: () -> Void
+    let onMove: (Int) -> Void
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(CalendarTypography.chevron)
-                .foregroundStyle(palette.panel.secondary)
-                .frame(width: CalendarMetrics.controlHeight, height: CalendarMetrics.controlHeight)
+        let shape = RoundedRectangle(cornerRadius: 9)
+        HStack(spacing: 1) {
+            Button { onMove(-1) } label: {
+                Image(systemName: "chevron.left")
+                    .font(CalendarTypography.chevron)
+                    .foregroundStyle(palette.panel.secondary)
+                    .frame(width: 26, height: 24)
+            }
+            .buttonStyle(CalendarControlStyle(palette: palette, radius: 7))
+            .help(previousTitle)
+            .accessibilityLabel(previousTitle)
+
+            Rectangle()
+                .fill(palette.rule.opacity(0.75))
+                .frame(width: 1, height: 13)
+                .accessibilityHidden(true)
+
+            Button(action: onToday) {
+                Text("今天")
+                    .font(CalendarTypography.action)
+                    .foregroundStyle(selectsToday ? palette.panel.secondary.opacity(0.52) : palette.panel.accent)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(
+                        selectsToday ? Color.clear : palette.liveRowFill,
+                        in: RoundedRectangle(cornerRadius: 7),
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(selectsToday)
+            .help("回到今天")
+            .accessibilityLabel("回到今天")
+
+            Rectangle()
+                .fill(palette.rule.opacity(0.75))
+                .frame(width: 1, height: 13)
+                .accessibilityHidden(true)
+
+            Button { onMove(1) } label: {
+                Image(systemName: "chevron.right")
+                    .font(CalendarTypography.chevron)
+                    .foregroundStyle(palette.panel.secondary)
+                    .frame(width: 26, height: 24)
+            }
+            .buttonStyle(CalendarControlStyle(palette: palette, radius: 7))
+            .help(nextTitle)
+            .accessibilityLabel(nextTitle)
         }
-        .buttonStyle(CalendarControlStyle(palette: palette))
-        .help(title)
-        .accessibilityLabel(title)
+        .padding(2)
+        .background(palette.capsuleFill, in: shape)
+        .overlay {
+            shape.strokeBorder(palette.rule, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
     }
 }
 
-private struct CalendarTodayButton: View {
+// MARK: - Dedicated Holiday Countdown Card & Footer Fallback Link
+
+struct CalendarHolidayCard: View {
+    let holiday: Holidays.HolidayBlock
+    var hasMakeupWorkday = false
+    let today: Date
+    let calendar: Calendar
     let palette: CalendarPalette
-    var isCurrent = false
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: "arrow.uturn.backward")
-                .font(CalendarTypography.chevron)
-                .foregroundStyle(palette.panel.accent)
-                .frame(width: CalendarMetrics.controlHeight, height: CalendarMetrics.controlHeight)
+        let delta = holiday.daysUntil(from: today, calendar: calendar)
+        let upcoming = delta > 0
+        let duration = holiday.days(in: calendar)
+        let dates = holiday.dateRangeLabel(relativeTo: today, calendar: calendar)
+        let progress = upcoming ? max(0.14, min(0.92, 1.0 - Double(min(delta, 45)) / 48.0)) : 1.0
+        let tagTitle = hasMakeupWorkday ? "需调休" : "免调休"
+        let tagFill = hasMakeupWorkday ? palette.allDayFill : palette.liveRowFill
+        let tagBorder = hasMakeupWorkday ? palette.allDayBorder : palette.liveRowBorder
+        let tagInk = hasMakeupWorkday ? palette.summary.lunarMonth : palette.summary.accent
+
+        return Button(action: action) {
+            HStack(spacing: 10) {
+                // Radial Countdown Ring + Sparkle Glyph
+                ZStack {
+                    Circle()
+                        .stroke(palette.rowBorder, lineWidth: 2.3)
+                    Circle()
+                        .trim(from: 0, to: progress)
+                        .stroke(palette.summary.accent, style: StrokeStyle(lineWidth: 2.3, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.summary.lunarMonth)
+                }
+                .frame(width: 30, height: 30)
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(holiday.name)
+                            .font(CalendarTypography.dateTitle)
+                            .foregroundStyle(palette.summary.primary)
+                            .lineLimit(1)
+                        Text(tagTitle)
+                            .font(CalendarTypography.pill)
+                            .foregroundStyle(tagInk)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(tagFill, in: RoundedRectangle(cornerRadius: 4.5))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 4.5)
+                                    .strokeBorder(tagBorder, lineWidth: 0.6)
+                                    .allowsHitTesting(false)
+                            }
+                            .fixedSize()
+                    }
+                    Text("\(dates) · 连休 \(duration) 天")
+                        .font(CalendarTypography.metadata)
+                        .foregroundStyle(palette.summary.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Rectangle()
+                    .fill(palette.rule.opacity(0.75))
+                    .frame(width: 1, height: 26)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .trailing, spacing: 1) {
+                    if upcoming {
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text(verbatim: String(delta))
+                                .font(CalendarTypography.countdownNumber)
+                                .foregroundStyle(palette.summary.accent)
+                            Text("天")
+                                .font(CalendarTypography.metadata)
+                                .foregroundStyle(palette.summary.secondary)
+                        }
+                        Text("倒计时")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.summary.secondary)
+                    } else {
+                        Text("第 \(1 - delta) 天")
+                            .font(CalendarTypography.action)
+                            .foregroundStyle(palette.summary.accent)
+                        Text("假期中")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.summary.secondary)
+                    }
+                }
+                .fixedSize()
+            }
+            .padding(.horizontal, CalendarMetrics.cardInset)
+            .padding(.vertical, 6.5)
         }
-        .buttonStyle(CalendarControlStyle(palette: palette))
-        .help("回到今天")
-        .accessibilityLabel("回到今天")
-        .accessibilityHidden(isCurrent)
-        .disabled(isCurrent)
-        .opacity(isCurrent ? 0 : 1)
+        .buttonStyle(CalendarControlStyle(palette: palette, appearance: .summary, radius: CalendarMetrics.cardRadius))
+        .help("查看假期与调休安排")
+        .accessibilityLabel("\(holiday.name)，\(tagTitle)，\(upcoming ? "还有 \(delta) 天" : "假期第 \(1 - delta) 天")，\(dates)，连休 \(duration) 天")
+        .accessibilityHint("打开假期与调休详情")
     }
 }
 
@@ -572,13 +800,13 @@ struct CalendarHolidayLink: View {
         }
         return Button(action: action) {
             HStack(spacing: 5) {
-                Image(systemName: "calendar.badge.clock")
+                Image(systemName: "sparkles")
                     .font(CalendarTypography.chevron)
-                    .foregroundStyle(palette.panel.secondary)
+                    .foregroundStyle(palette.panel.lunarMonth)
                     .accessibilityHidden(true)
                 Text(next?.name ?? "假期与调休")
                     .font(CalendarTypography.action)
-                    .foregroundStyle(next == nil ? palette.panel.primary : palette.panel.rest)
+                    .foregroundStyle(next == nil ? palette.panel.primary : palette.panel.accent)
                     .lineLimit(1)
                 if let timing {
                     Text(timing)

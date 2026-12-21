@@ -316,14 +316,14 @@ struct Theme: Sendable, Equatable {
         return theme
     }
 
-    /// Everforest Dark Hard.
+    /// Everforest Dark Hard (Sage standard: bg0 shell, bg_dim recessed wells, #A7C080 focal green).
     static let dark = Theme(
-        background: Color(hex: 0x1E2326),
-        cardBackground: Color(hex: 0x272E33),
-        cardBorder: Color(hex: 0x3D484D),
+        background: Color(hex: 0x272E33),
+        cardBackground: Color(hex: 0x1E2326),
+        cardBorder: Color(hex: 0x414B50),
         textPrimary: Color(hex: 0xD3C6AA),
         textSecondary: Color(hex: 0x859289),
-        accent: Color(hex: 0x7FBBB3),
+        accent: Color(hex: 0xA7C080),
         rest: Color(hex: 0xE67E80),
         warning: Color(hex: 0xDBBC7F),
         orange: Color(hex: 0xE69875),
@@ -331,14 +331,14 @@ struct Theme: Sendable, Equatable {
         aqua: Color(hex: 0x83C092),
     )
 
-    /// Everforest Light Hard.
+    /// Everforest Light Hard (paired warm parchment: bg0 #FFFBEF shell, bg_dim #F2EFDF recessed wells, #8DA101 olive-sage).
     static let light = Theme(
-        background: Color(hex: 0xFDF6E3),
-        cardBackground: Color(hex: 0xF4F0D9),
+        background: Color(hex: 0xFFFBEF),
+        cardBackground: Color(hex: 0xF2EFDF),
         cardBorder: Color(hex: 0xE0DCC7),
         textPrimary: Color(hex: 0x5C6A72),
-        textSecondary: Color(hex: 0x939F91),
-        accent: Color(hex: 0x3A94C5),
+        textSecondary: Color(hex: 0x829181),
+        accent: Color(hex: 0x8DA101),
         rest: Color(hex: 0xF85552),
         warning: Color(hex: 0xDFA000),
         orange: Color(hex: 0xF57D26),

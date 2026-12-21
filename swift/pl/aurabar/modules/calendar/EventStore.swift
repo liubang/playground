@@ -21,10 +21,75 @@ struct CalendarEvent: Identifiable, Sendable {
     let identifier: String
     let title: String
     let calendarTitle: String?
+    let location: String?
+    let url: URL?
     let color: CGColor?
     let start: Date
     let end: Date
     let isAllDay: Bool
+
+    init(
+        identifier: String,
+        title: String,
+        calendarTitle: String?,
+        location: String? = nil,
+        url: URL? = nil,
+        color: CGColor?,
+        start: Date,
+        end: Date,
+        isAllDay: Bool,
+    ) {
+        self.identifier = identifier
+        self.title = title
+        self.calendarTitle = calendarTitle
+        self.location = location
+        self.url = url
+        self.color = color
+        self.start = start
+        self.end = end
+        self.isAllDay = isAllDay
+    }
+
+    /// Detects an online meeting link from `url` or a URL embedded in `location`.
+    var meetingLink: (label: String, url: URL)? {
+        let candidates: [URL] = [
+            url,
+            location.flatMap { Self.extractURL(from: $0) },
+        ].compactMap(\.self)
+        for candidate in candidates {
+            guard let host = candidate.host?.lowercased() else { continue }
+            if host.contains("zoom.us") || host.contains("zoomgov.com") {
+                return ("Zoom", candidate)
+            }
+            if host.contains("feishu.cn") || host.contains("larksuite.com") {
+                return ("飞书", candidate)
+            }
+            if host.contains("meet.google.com") {
+                return ("Meet", candidate)
+            }
+            if host.contains("teams.microsoft.com") || host.contains("teams.live.com") {
+                return ("Teams", candidate)
+            }
+            if host.contains("meeting.tencent.com") || host.contains("voovmeeting.com") {
+                return ("腾讯", candidate)
+            }
+            if host.contains("webex.com") {
+                return ("Webex", candidate)
+            }
+        }
+        if let first = candidates.first, let scheme = first.scheme?.lowercased(), ["http", "https"].contains(scheme) {
+            return ("入会", first)
+        }
+        return nil
+    }
+
+    private static func extractURL(from text: String) -> URL? {
+        guard text.contains("http://") || text.contains("https://"),
+              let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+        else { return nil }
+        let range = NSRange(text.startIndex ..< text.endIndex, in: text)
+        return detector.firstMatch(in: text, options: [], range: range)?.url
+    }
 
     var id: ID {
         ID(identifier: identifier, start: start)
@@ -210,6 +275,8 @@ final class EventStore: ObservableObject, @unchecked Sendable {
                             identifier: event.eventIdentifier ?? event.calendarItemIdentifier,
                             title: event.title ?? "",
                             calendarTitle: event.calendar?.title,
+                            location: event.location,
+                            url: event.url,
                             color: event.calendar?.cgColor,
                             start: start,
                             end: end,

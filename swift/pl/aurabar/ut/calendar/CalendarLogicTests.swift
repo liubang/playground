@@ -191,31 +191,45 @@ final class CalendarLogicTests: XCTestCase {
     }
 
     @MainActor
-    func testRestBadgeKeepsItsBoxInAdjacentMonths() throws {
+    func testRestBadgeAnchorsToDigitShoulderInCurrentAndAdjacentMonths() throws {
         let palette = CalendarPalette(theme: .dark)
         let scale: CGFloat = 2
-        let cases: [(restDay: Date, current: YearMonth, adjacent: YearMonth)] = [
-            (date(2025, 1, 28), .init(year: 2025, month: 1), .init(year: 2025, month: 2)),
-            (date(2026, 1, 1), .init(year: 2026, month: 1), .init(year: 2025, month: 12)),
-        ]
-        for (restDay, current, adjacent) in cases {
-            let fills = try [current, adjacent].map { month in
-                let grid = CalendarModel.monthGrid(month, weekStart: .sunday, relativeTo: restDay, calendar: cal)
-                let cells = DayCellData.month(grid, showLunar: false, calendar: cal, holidays: Holidays.embedded)
-                let cell = try XCTUnwrap(cells.first { $0.id == restDay })
-                XCTAssertEqual(cell.holiday?.kind, .rest)
-                XCTAssertEqual(cell.day.isInDisplayedMonth, month == current)
-                let view = DayCell(data: cell, isSelected: false, eventCount: 0, calendar: cal, palette: palette) {}
-                    .frame(width: 44)
+        let width: CGFloat = 46
+        let restDay = date(2026, 1, 1)
+        for month in [YearMonth(year: 2026, month: 1), YearMonth(year: 2025, month: 12)] {
+            let grid = CalendarModel.monthGrid(month, weekStart: .monday, relativeTo: date(2026, 1, 15), calendar: cal)
+            let cells = DayCellData.month(grid, showLunar: true, calendar: cal, holidays: Holidays.embedded)
+            let current = try XCTUnwrap(cells.first { $0.id == restDay })
+            var withoutHoliday = current
+            withoutHoliday = DayCellData(day: current.day, boundaryMonth: current.boundaryMonth, annotation: current.annotation, holiday: nil)
+
+            func render(_ data: DayCellData) throws -> NSBitmapImageRep {
+                let view = DayCell(data: data, isSelected: false, eventCount: 0, calendar: cal, palette: palette) {}
+                    .frame(width: width)
+                    .background(palette.summaryFill)
                 let renderer = ImageRenderer(content: view)
                 renderer.scale = scale
-                let bitmap = try NSBitmapImageRep(cgImage: XCTUnwrap(renderer.cgImage))
-                // Sample the straight right edge of the box, away from the glyph.
-                let y = Int(CalendarMetrics.badgeSize * scale / 2)
-                return try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide - 1, y: y))
+                return try NSBitmapImageRep(cgImage: XCTUnwrap(renderer.cgImage))
             }
-            XCTAssertEqual(fills[0].alphaComponent, 1, accuracy: 0.01)
-            XCTAssertEqual(fills[0], fills[1], "rest badge for \(restDay)")
+
+            let withSeal = try render(current)
+            let plain = try render(withoutHoliday)
+            var diffX: [Int] = []
+            for y in 0 ..< Int(CalendarMetrics.numberHeight * scale) {
+                for x in 0 ..< withSeal.pixelsWide {
+                    let a = try XCTUnwrap(withSeal.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                    let b = try XCTUnwrap(plain.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                    let dist = hypot(hypot(a.redComponent - b.redComponent, a.greenComponent - b.greenComponent), a.blueComponent - b.blueComponent)
+                    if dist > 0.04 {
+                        diffX.append(x)
+                    }
+                }
+            }
+            let minX = try XCTUnwrap(diffX.min(), month.title)
+            let maxX = try XCTUnwrap(diffX.max(), month.title)
+            // Shoulder seal center sits right of the cell centerline and stays clear of the outer tile edge.
+            XCTAssertGreaterThan((minX + maxX) / 2, withSeal.pixelsWide / 2 + 6, month.title)
+            XCTAssertLessThan(maxX, withSeal.pixelsWide - 6, month.title)
         }
     }
 
@@ -286,7 +300,7 @@ final class CalendarLogicTests: XCTestCase {
                     @MainActor func bitmap(eventCount: Int) throws -> NSBitmapImageRep {
                         let view = DayCell(data: cell, isSelected: selected, eventCount: eventCount, calendar: cal, palette: palette) {}
                             .frame(width: width)
-                            .background(palette.panelTheme.background)
+                            .background(palette.summaryFill)
                         let renderer = ImageRenderer(content: view)
                         renderer.scale = 2
                         return try NSBitmapImageRep(cgImage: XCTUnwrap(renderer.cgImage))
@@ -294,7 +308,7 @@ final class CalendarLogicTests: XCTestCase {
 
                     let withoutDots = try bitmap(eventCount: 0)
                     let scale = CGFloat(withoutDots.pixelsHigh) / CalendarMetrics.dayHeight
-                    let lane = Int(ceil((CalendarMetrics.eventDotDiameter + 2) * scale))
+                    let lane = Int(ceil((CalendarMetrics.indicatorHeight + 3) * scale))
                     for count in [1, 3] {
                         let image = try bitmap(eventCount: count)
                         XCTAssertEqual(image.pixelsWide, withoutDots.pixelsWide)
@@ -304,8 +318,11 @@ final class CalendarLogicTests: XCTestCase {
                             for x in 0 ..< image.pixelsWide {
                                 let empty = try XCTUnwrap(withoutDots.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
                                 let dot = try XCTUnwrap(image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
-                                // Ignore the small rounding differences between renders.
-                                if abs(dot.redComponent - empty.redComponent) > 0.08 {
+                                let delta = hypot(
+                                    hypot(dot.redComponent - empty.redComponent, dot.greenComponent - empty.greenComponent),
+                                    dot.blueComponent - empty.blueComponent,
+                                )
+                                if delta > 0.08 {
                                     columns.insert(x)
                                 }
                             }
@@ -324,38 +341,36 @@ final class CalendarLogicTests: XCTestCase {
     }
 
     @MainActor
-    func testTodayDiscNeverStacksWithTheSelectionTile() throws {
+    func testTodayAndSelectionTilesSeparateAllStates() throws {
         let today = date(2026, 12, 21)
+        let other = date(2026, 12, 22)
         let grid = CalendarModel.monthGrid(.init(year: 2026, month: 12), weekStart: .monday, relativeTo: today)
-        let cells = DayCellData.month(grid, showLunar: false, calendar: cal, holidays: Holidays.embedded)
+        let cells = DayCellData.month(grid, showLunar: true, calendar: cal, holidays: Holidays.embedded)
         for theme in [Theme.light, .dark] {
             let palette = CalendarPalette(theme: theme)
-            // Render a reference swatch through the same color-management path.
-            let swatch = ImageRenderer(content: palette.todayFill.frame(width: 8, height: 8))
-            swatch.scale = 2
-            let reference = try NSBitmapImageRep(cgImage: XCTUnwrap(swatch.cgImage))
-            let accent = try XCTUnwrap(reference.colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB))
-            for day in [today, date(2026, 12, 22)] {
+            func sampleSide(day: Date, selected: Bool) throws -> NSColor {
                 let cell = try XCTUnwrap(cells.first { $0.id == day })
-                for selected in [true, false] {
-                    let dayCell = DayCell(data: cell, isSelected: selected, eventCount: 0, calendar: cal, palette: palette) {}
-                        .frame(width: 44)
-                    let renderer = ImageRenderer(content: dayCell)
-                    renderer.scale = 2
-                    let bitmap = try NSBitmapImageRep(cgImage: XCTUnwrap(renderer.cgImage))
-                    // Sample away from glyphs: at the side of the tile and near the top of the disc.
-                    let edge = try XCTUnwrap(bitmap.colorAt(x: 4, y: bitmap.pixelsHigh / 2))
-                    let center = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 7)?.usingColorSpace(.sRGB))
-                    let context = "dark: \(theme.isDark), today: \(cell.day.isToday), selected: \(selected)"
-                    XCTAssertEqual(edge.alphaComponent, selected && day != today ? 1 : 0, accuracy: 0.01, context)
-                    XCTAssertEqual(center.alphaComponent, selected || day == today ? 1 : 0, accuracy: 0.01, context)
-                    if day == today {
-                        XCTAssertEqual(center.redComponent, accent.redComponent, accuracy: 0.01, context)
-                        XCTAssertEqual(center.greenComponent, accent.greenComponent, accuracy: 0.01, context)
-                        XCTAssertEqual(center.blueComponent, accent.blueComponent, accuracy: 0.01, context)
-                    }
-                }
+                let view = DayCell(data: cell, isSelected: selected, eventCount: 0, calendar: cal, palette: palette) {}
+                    .frame(width: 44)
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = 2
+                let bitmap = try NSBitmapImageRep(cgImage: XCTUnwrap(renderer.cgImage))
+                return try XCTUnwrap(bitmap.colorAt(x: 6, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
             }
+
+            let plain = try sampleSide(day: other, selected: false)
+            let selectedOther = try sampleSide(day: other, selected: true)
+            let todayIdle = try sampleSide(day: today, selected: false)
+            let todaySelected = try sampleSide(day: today, selected: true)
+
+            XCTAssertEqual(plain.alphaComponent, 0, accuracy: 0.01)
+            XCTAssertEqual(selectedOther.alphaComponent, 1, accuracy: 0.01)
+            XCTAssertEqual(todayIdle.alphaComponent, 1, accuracy: 0.01)
+            XCTAssertEqual(todaySelected.alphaComponent, 1, accuracy: 0.01)
+            // Today+Selected (solid sage tile) must be visually distinct from Today-Idle (bg_green anchor) and Selected-Other.
+            XCTAssertNotEqual(todaySelected, todayIdle)
+            XCTAssertNotEqual(todaySelected, selectedOther)
+            XCTAssertNotEqual(todayIdle, selectedOther)
         }
     }
 
@@ -389,16 +404,22 @@ final class CalendarLogicTests: XCTestCase {
     }
 
     @MainActor
-    func testGridLeavesAllColumnsOnTheSameBackground() throws {
+    func testGridLeavesAllColumnsOnTheSameRecessedWellBackground() throws {
         let palette = CalendarPalette(theme: .dark)
         for weekStart in WeekStart.allCases {
             let view = CalendarMonthGrid(cells: [], weekStart: weekStart, selection: date(2026, 12, 21), calendar: cal, events: [:], palette: palette) { _ in }
                 .frame(width: CalendarMetrics.width - 2 * PanelMetrics.inset)
             let bitmap = try NSBitmapImageRep(cgImage: XCTUnwrap(ImageRenderer(content: view).cgImage))
+            var firstColumnColor: NSColor?
             for column in 0 ..< CalendarModel.daysPerWeek {
                 let x = (2 * column + 1) * bitmap.pixelsWide / (2 * CalendarModel.daysPerWeek)
-                let pixel = try XCTUnwrap(bitmap.colorAt(x: x, y: bitmap.pixelsHigh / 2))
-                XCTAssertEqual(pixel.alphaComponent, 0, "week starts \(weekStart), column \(column)")
+                let pixel = try XCTUnwrap(bitmap.colorAt(x: x, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+                XCTAssertEqual(pixel.alphaComponent, 1, accuracy: 0.01, "week starts \(weekStart), column \(column)")
+                if let expected = firstColumnColor {
+                    XCTAssertEqual(pixel, expected, "week starts \(weekStart), column \(column)")
+                } else {
+                    firstColumnColor = pixel
+                }
             }
         }
     }
@@ -415,34 +436,96 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(grid.count, 42)
         let cells = DayCellData.month(grid, showLunar: true, calendar: calendar, holidays: holidays)
         XCTAssertEqual(cells.first { $0.id == anotherDay }?.holiday?.kind, .work)
-        let nextHoliday = holidays.upcomingBlocks(from: today, limit: 1, calendar: calendar).first
+        let nextHoliday = try XCTUnwrap(holidays.upcomingBlocks(from: today, limit: 1, calendar: calendar).first)
         let events = [
             CalendarEvent(identifier: "trip", title: "年末出行", calendarTitle: "家庭", color: nil,
                           start: anotherDay, end: anotherDay.addingTimeInterval(24 * 3600), isAllDay: true),
-            CalendarEvent(identifier: "booking", title: "取预订书籍", calendarTitle: "个人", color: nil,
+            CalendarEvent(identifier: "booking", title: "取预订书籍", calendarTitle: "个人", location: "静安嘉里中心", color: nil,
                           start: anotherDay.addingTimeInterval(10 * 3600), end: anotherDay.addingTimeInterval(11 * 3600), isAllDay: false),
-            CalendarEvent(identifier: "dinner", title: "晚餐", calendarTitle: "个人", color: nil,
-                          start: anotherDay.addingTimeInterval(18 * 3600), end: anotherDay.addingTimeInterval(19 * 3600), isAllDay: false),
+            CalendarEvent(identifier: "dinner", title: "老友晚餐聚会", calendarTitle: "生活", location: "乌鲁木齐中路", color: nil,
+                          start: anotherDay.addingTimeInterval(18 * 3600), end: anotherDay.addingTimeInterval(19.5 * 3600), isAllDay: false),
         ]
+
+        // Also build the Dec 2026 multi-event busy day (all-day + ended + live with meeting URL + upcoming).
+        let decToday = try XCTUnwrap(CalendarModel.date(forDayKey: 20_261_220, calendar: calendar))
+        let decNow = decToday.addingTimeInterval(11 * 3600 + 36 * 60)
+        let decMonth = YearMonth.containing(decToday, calendar: calendar)
+        let decGrid = CalendarModel.monthGrid(decMonth, weekStart: .monday, relativeTo: decToday, calendar: calendar)
+        let decCells = DayCellData.month(decGrid, showLunar: true, calendar: calendar, holidays: holidays)
+        let decNextHoliday = try XCTUnwrap(holidays.upcomingBlocks(from: decToday, limit: 1, calendar: calendar).first)
+        let decEventsByDay: [Date: [CalendarEvent]] = try [
+            XCTUnwrap(CalendarModel.date(forDayKey: 20_261_201, calendar: calendar)): [
+                CalendarEvent(identifier: "w1", title: "周会", calendarTitle: "工作", color: nil, start: decToday, end: decToday, isAllDay: false),
+            ],
+            XCTUnwrap(CalendarModel.date(forDayKey: 20_261_207, calendar: calendar)): [
+                CalendarEvent(identifier: "w2", title: "大雪复盘", calendarTitle: "工作", color: nil, start: decToday, end: decToday, isAllDay: false),
+            ],
+            XCTUnwrap(CalendarModel.date(forDayKey: 20_261_217, calendar: calendar)): [
+                CalendarEvent(identifier: "d1", title: "排查", calendarTitle: "研发", color: nil, start: decToday, end: decToday, isAllDay: false),
+                CalendarEvent(identifier: "d2", title: "评审", calendarTitle: "设计", color: nil, start: decToday, end: decToday, isAllDay: false),
+            ],
+            XCTUnwrap(CalendarModel.date(forDayKey: 20_261_222, calendar: calendar)): [
+                CalendarEvent(identifier: "z1", title: "冬至聚餐", calendarTitle: "团队", color: nil, start: decToday, end: decToday, isAllDay: false),
+                CalendarEvent(identifier: "z2", title: "素材提交", calendarTitle: "发版", color: nil, start: decToday, end: decToday, isAllDay: false),
+            ],
+            decToday: [
+                CalendarEvent(identifier: "milestone", title: "AuraBar v2.0 视觉冻结里程碑", calendarTitle: "里程碑", color: nil,
+                              start: decToday, end: decToday.addingTimeInterval(24 * 3600), isAllDay: true),
+                CalendarEvent(identifier: "morning", title: "晨间独立开发冲刺回顾", calendarTitle: "书房", color: nil,
+                              start: decToday.addingTimeInterval(9.5 * 3600), end: decToday.addingTimeInterval(10.25 * 3600), isAllDay: false),
+                CalendarEvent(identifier: "live", title: "Everforest Dark Hard 配色验收", calendarTitle: "设计评审",
+                              url: URL(string: "https://zoom.us/j/123456"), color: nil,
+                              start: decToday.addingTimeInterval(11.25 * 3600), end: decToday.addingTimeInterval(12 * 3600), isAllDay: false),
+                CalendarEvent(identifier: "xcode", title: "SwiftUI NSPopover 毛玻璃调优", calendarTitle: "Xcode 结对",
+                              url: URL(string: "https://meet.google.com/abc-defg-hij"), color: nil,
+                              start: decToday.addingTimeInterval(14 * 3600), end: decToday.addingTimeInterval(15.25 * 3600), isAllDay: false),
+                CalendarEvent(identifier: "holiday-db", title: "2027 法定节假日数据源校对", calendarTitle: "GitHub #42", color: nil,
+                              start: decToday.addingTimeInterval(16.5 * 3600), end: decToday.addingTimeInterval(17.25 * 3600), isAllDay: false),
+                CalendarEvent(identifier: "walk", title: "周日晚餐 & 滨江散步", calendarTitle: "个人生活", location: "徐汇滨江", color: nil,
+                              start: decToday.addingTimeInterval(19 * 3600), end: decToday.addingTimeInterval(20.5 * 3600), isAllDay: false),
+            ],
+        ]
+        _ = decNow
+
         try await MainActor.run {
             for (appearance, theme) in [("light", Theme.light), ("dark", Theme.dark)] {
                 let palette = CalendarPalette(theme: theme)
-                @MainActor func render(selected: Date, appointments: [CalendarEvent]) throws -> CGImage {
+                @MainActor func render(
+                    month: YearMonth,
+                    today: Date,
+                    cells: [DayCellData],
+                    selected: Date,
+                    allEvents: [Date: [CalendarEvent]],
+                    nextBlock: Holidays.HolidayBlock,
+                    referenceNow: Date? = nil,
+                    expanded: Bool = false,
+                ) throws -> CGImage {
+                    let appointments = allEvents[selected] ?? []
                     let panel = PopoverPanel(overflow: .scrollOnly, backdrop: CalendarPalette.backdrop) {
-                        CalendarMonthHeader(month: month, selectsToday: selected == today, palette: palette, onChooseMonth: {}, onToday: {}, onMove: { _ in })
+                        CalendarMonthHeader(
+                            month: month,
+                            referenceDate: selected,
+                            showLunar: true,
+                            calendar: calendar,
+                            selectsToday: selected == today,
+                            palette: palette,
+                            onChooseMonth: {},
+                            onToday: {},
+                            onMove: { _ in },
+                        )
                     } content: {
                         CalendarMonthContent {
                             CalendarMonthGrid(cells: cells, weekStart: .monday, selection: selected, calendar: calendar,
-                                              events: [selected: appointments], palette: palette) { _ in }
+                                              events: allEvents, palette: palette) { _ in }
                             CalendarDayCard(date: selected, today: today, calendar: calendar, showLunar: true,
                                             holiday: holidays.entry(for: selected, calendar: calendar), events: appointments, status: .fullAccess,
-                                            isRequestingAccess: false, isPopoverOpen: false, palette: palette, showsAllEvents: .constant(false),
+                                            isRequestingAccess: false, isPopoverOpen: false, referenceNow: referenceNow,
+                                            palette: palette, showsAllEvents: .constant(expanded),
                                             onRequestAccess: {}, onOpenSettings: {})
+                            CalendarHolidayCard(holiday: nextBlock, hasMakeupWorkday: false, today: today, calendar: calendar, palette: palette) {}
                         }
                     } footer: {
                         PanelFooter {
-                            CalendarHolidayLink(next: nextHoliday, today: today, calendar: calendar, palette: palette) {}
-                        } actions: {
                             PanelFooterLink(title: "系统日历", action: {}).fixedSize()
                         }
                     }
@@ -455,10 +538,9 @@ final class CalendarLogicTests: XCTestCase {
                     .environment(\.panelSurface, .material)
                     .environment(\.panelHeightBudget, nil)
                     .background {
-                        // Simulate the native material's tonal range without a live NSPopover.
                         LinearGradient(
-                            stops: [.init(color: theme.isDark ? Color(hex: 0x666666) : .white, location: 0),
-                                    .init(color: Color(hex: theme.isDark ? 0x29363D : 0xD7DBE0), location: 0.25)],
+                            stops: [.init(color: theme.isDark ? Color(hex: 0x354742) : .white, location: 0),
+                                    .init(color: Color(hex: theme.isDark ? 0x1E2326 : 0xE6E2CC), location: 0.35)],
                             startPoint: .top, endPoint: .bottom,
                         )
                     }
@@ -466,17 +548,22 @@ final class CalendarLogicTests: XCTestCase {
                     renderer.scale = 2
                     let image = try XCTUnwrap(renderer.cgImage)
                     XCTAssertEqual(image.width, Int(CalendarMetrics.width * renderer.scale))
-                    XCTAssertLessThan(image.height, Int(PanelMetrics.maximumHeight * renderer.scale))
+                    if !expanded {
+                        XCTAssertLessThan(image.height, Int(PanelMetrics.maximumHeight * renderer.scale))
+                    }
                     XCTAssertGreaterThan(image.height, Int((6 * CalendarMetrics.dayHeight + 3 * CalendarMetrics.controlHeight) * renderer.scale))
                     return image
                 }
 
-                let busy = try render(selected: anotherDay, appointments: events)
-                let empty = try render(selected: today, appointments: [])
+                let busy = try render(month: month, today: today, cells: cells, selected: anotherDay,
+                                      allEvents: [anotherDay: events], nextBlock: nextHoliday)
+                let empty = try render(month: month, today: today, cells: cells, selected: today,
+                                       allEvents: [:], nextBlock: nextHoliday)
+                let multiBusy = try render(month: decMonth, today: decToday, cells: decCells, selected: decToday,
+                                           allEvents: decEventsByDay, nextBlock: decNextHoliday, referenceNow: decNow, expanded: true)
                 XCTAssertLessThan(empty.height, busy.height)
-                // Keep the renders available for visual review without starting AuraBar.
                 if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
-                    for (suffix, image) in [("", busy), ("-empty", empty)] {
+                    for (suffix, image) in [("", busy), ("-empty", empty), ("-busy6", multiBusy)] {
                         let file = URL(fileURLWithPath: output).appending(path: "calendar-\(appearance)\(suffix).png")
                         let data = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
                         try data.write(to: file)
@@ -571,16 +658,18 @@ final class CalendarLogicTests: XCTestCase {
     }
 
     @MainActor
-    func testDayDetailsOnlyAddsAFillForActualEvents() throws {
+    func testDayCardMaintainsConsistentRecessedWellAcrossStates() throws {
         let day = date(2026, 12, 21)
         let appointment = event("会议", start: day.addingTimeInterval(3600), end: day.addingTimeInterval(7200))
         let palette = CalendarPalette(theme: .dark)
-        for (status, events, filled) in [
-            (EventStore.Status.fullAccess, [], false),
-            (.fullAccess, nil, false),
-            (.notDetermined, nil, false),
-            (.denied, nil, false),
-            (.fullAccess, [appointment], true),
+        var emptyHeight = 0
+        var populatedHeight = 0
+        for (status, events) in [
+            (EventStore.Status.fullAccess, [] as [CalendarEvent]?),
+            (.fullAccess, nil),
+            (.notDetermined, nil),
+            (.denied, nil),
+            (.fullAccess, [appointment]),
         ] {
             let details = CalendarDayCard(date: day, today: day, calendar: cal, showLunar: true, holiday: nil,
                                           events: events, status: status, isRequestingAccess: false, isPopoverOpen: false,
@@ -588,9 +677,15 @@ final class CalendarLogicTests: XCTestCase {
                 .frame(width: CalendarMetrics.width - 2 * PanelMetrics.inset)
             let renderer = ImageRenderer(content: details)
             let bitmap = try NSBitmapImageRep(cgImage: XCTUnwrap(renderer.cgImage))
-            let pixel = try XCTUnwrap(bitmap.colorAt(x: 6, y: bitmap.pixelsHigh / 2))
-            XCTAssertEqual(pixel.alphaComponent, filled ? 1 : 0, accuracy: 0.01, "agenda: \(status), \(String(describing: events?.count))")
+            let pixel = try XCTUnwrap(bitmap.colorAt(x: 12, y: bitmap.pixelsHigh / 2))
+            XCTAssertEqual(pixel.alphaComponent, 1, accuracy: 0.01, "agenda: \(status), \(String(describing: events?.count))")
+            if events?.isEmpty == true {
+                emptyHeight = bitmap.pixelsHigh
+            } else if events?.count == 1 {
+                populatedHeight = bitmap.pixelsHigh
+            }
         }
+        XCTAssertGreaterThan(populatedHeight, emptyHeight)
     }
 
     // MARK: - Day keys
@@ -999,21 +1094,30 @@ final class CalendarLogicTests: XCTestCase {
                             Color(composite(paper, over: sample.resolve(in: environment), opacity: opacity, linear: linear))
                         }
                     }
-                    let surfaces = material + [theme.background, palette.hoverSurface]
+                    let surfaces = material + [theme.background, palette.hoverSurface, palette.capsuleFill]
                     let selectionSurfaces = [palette.selectionFill, palette.selectionHover]
-                    let summarySurfaces = [palette.summaryFill, palette.summaryHover]
-                    for (inks, backgrounds) in [(palette.panel, surfaces), (palette.selection, selectionSurfaces), (palette.summary, summarySurfaces)] {
+                    let summarySurfaces = [palette.summaryFill, palette.summaryHover, palette.gridHoverSurface]
+                    let todayIdleSurfaces = [palette.todayIdleFill]
+                    for (inks, backgrounds) in [
+                        (palette.panel, surfaces),
+                        (palette.selection, selectionSurfaces),
+                        (palette.summary, summarySurfaces),
+                        (palette.todayIdle, todayIdleSurfaces),
+                    ] {
                         let contrast = PaletteContrast(against: backgrounds)
-                        for ink in [inks.primary, inks.secondary, inks.accent, inks.rest, inks.work] {
+                        for ink in [inks.primary, inks.weekend, inks.secondary, inks.weekendHeader, inks.accent, inks.aqua, inks.lunarMonth, inks.rest, inks.work] {
                             XCTAssertGreaterThanOrEqual(contrast.contrast(ink.resolve(in: environment)), 4.5, variant)
                         }
                     }
                     let panel = PaletteContrast(against: surfaces)
+                    let summaryPanel = PaletteContrast(against: summarySurfaces)
                     XCTAssertGreaterThanOrEqual(panel.contrast(palette.adjacent.resolve(in: environment)), 4.5, variant)
-                    XCTAssertGreaterThanOrEqual(panel.contrast(palette.todayFill.resolve(in: environment)), 3, variant)
-                    XCTAssertGreaterThanOrEqual(PaletteContrast(against: [palette.todayFill])
-                        .contrast(palette.todayInk.resolve(in: environment)), 4.5, variant)
-                    XCTAssertGreaterThan(PaletteContrast(against: [theme.background])
+                    XCTAssertGreaterThanOrEqual(summaryPanel.contrast(palette.gridAdjacent.resolve(in: environment)), 4.5, variant)
+                    XCTAssertGreaterThanOrEqual(summaryPanel.contrast(palette.todayFill.resolve(in: environment)), 3, variant)
+                    let todayTileContrast = PaletteContrast(against: [palette.todayFill, palette.todayFillTop])
+                    XCTAssertGreaterThanOrEqual(todayTileContrast.contrast(palette.todayInk.resolve(in: environment)), 4.5, variant)
+                    XCTAssertGreaterThanOrEqual(todayTileContrast.contrast(palette.todaySubInk.resolve(in: environment)), 4.5, variant)
+                    XCTAssertGreaterThan(PaletteContrast(against: [palette.summaryFill])
                         .contrast(palette.selectionFill.resolve(in: environment)), 1.1, variant)
                     for badge in [palette.restBadge, palette.workBadge] {
                         XCTAssertGreaterThanOrEqual(PaletteContrast(against: [badge.fill])
@@ -1044,7 +1148,7 @@ final class CalendarLogicTests: XCTestCase {
                 XCTAssertEqual(custom.restBadge, palette.restBadge, variant)
                 XCTAssertEqual(custom.workBadge, palette.workBadge, variant)
                 XCTAssertNotEqual(custom.todayFill, palette.todayFill, variant)
-                XCTAssertNotEqual(custom.selectionFill, palette.selectionFill, variant)
+                XCTAssertNotEqual(custom.todayIdleFill, palette.todayIdleFill, variant)
                 XCTAssertNotEqual(custom.summary.accent, palette.summary.accent, variant)
             }
         }
@@ -1062,25 +1166,33 @@ final class CalendarLogicTests: XCTestCase {
         }
     }
 
-    func testCalendarEverforestDarkHardMatchesPandora() {
-        let theme = ThemePreference.dark.theme(for: .light, kind: .everforest, accentOverride: nil)
-        let palette = CalendarPalette(theme: theme)
-        XCTAssertEqual(palette.panelTheme.background, Color(hex: 0x1E2326))
-        XCTAssertEqual(palette.summaryFill, Color(hex: 0x272E33))
-        XCTAssertEqual(palette.rule, Color(hex: 0x3D484D))
-        XCTAssertEqual(palette.panel.primary, Color(hex: 0xD3C6AA))
-        XCTAssertEqual(palette.panel.secondary, Color(hex: 0x859289))
-        XCTAssertEqual(palette.todayFill, Color(hex: 0x7FBBB3))
-        XCTAssertEqual(palette.panel.rest, Color(hex: 0xE67E80))
-        XCTAssertEqual(palette.workBadge.fill, Color(hex: 0xDBBC7F))
+    func testCalendarEverforestDarkAndLightHardSagePair() {
+        let darkTheme = ThemePreference.dark.theme(for: .light, kind: .everforest, accentOverride: nil)
+        let dark = CalendarPalette(theme: darkTheme)
+        XCTAssertEqual(dark.panelTheme.background, Color(hex: 0x272E33))
+        XCTAssertEqual(dark.summaryFill, Color(hex: 0x1E2326))
+        XCTAssertEqual(dark.rule, Color(hex: 0x414B50))
+        XCTAssertEqual(dark.panel.primary, Color(hex: 0xD3C6AA))
+        XCTAssertEqual(dark.todayFill, Color(hex: 0xA7C080))
+        XCTAssertEqual(dark.todayInk, Color(hex: 0x1E2326))
+        XCTAssertEqual(dark.summary.aqua, Color(hex: 0x83C092))
+        XCTAssertEqual(dark.summary.lunarMonth, Color(hex: 0xDBBC7F))
+        XCTAssertEqual(dark.summary.rest, Color(hex: 0xE67E80))
 
         let environment = EnvironmentValues()
-        let contrast = PaletteContrast(against: [theme.background])
-        let current = contrast.contrast(palette.panel.primary.resolve(in: environment))
-        let weekend = contrast.contrast(palette.panel.secondary.resolve(in: environment))
-        let adjacent = contrast.contrast(palette.adjacent.resolve(in: environment))
-        XCTAssertGreaterThan(current, weekend * 1.25)
-        XCTAssertGreaterThan(weekend, adjacent * 1.035)
+        let wellContrast = PaletteContrast(against: [dark.summaryFill])
+        let workday = wellContrast.contrast(dark.summary.primary.resolve(in: environment))
+        let weekend = wellContrast.contrast(dark.summary.weekend.resolve(in: environment))
+        let adjacent = wellContrast.contrast(dark.gridAdjacent.resolve(in: environment))
+        XCTAssertGreaterThan(workday, weekend * 1.15)
+        XCTAssertGreaterThan(weekend, adjacent * 1.15)
+
+        let lightTheme = ThemePreference.light.theme(for: .dark, kind: .everforest, accentOverride: nil)
+        let light = CalendarPalette(theme: lightTheme)
+        XCTAssertEqual(light.panelTheme.background, Color(hex: 0xFFFBEF))
+        XCTAssertEqual(light.summaryFill, Color(hex: 0xF2EFDF))
+        XCTAssertEqual(light.rule, Color(hex: 0xE0DCC7))
+        XCTAssertEqual(light.panel.primary, Color(hex: 0x5C6A72))
     }
 
     func testPanelInkContrastOnSolidAndMaterialSurfaces() {
@@ -1234,8 +1346,9 @@ final class CalendarLogicTests: XCTestCase {
         XCTAssertEqual(preference.pinnedColorScheme(for: kind), .dark)
         for systemScheme in [ColorScheme.light, .dark] {
             let theme = preference.theme(for: systemScheme, kind: kind, accentOverride: nil)
-            XCTAssertEqual(theme.background, Color(hex: 0x1E2326))
-            XCTAssertEqual(theme.accent, Color(hex: 0x7FBBB3))
+            XCTAssertEqual(theme.background, Color(hex: 0x272E33))
+            XCTAssertEqual(theme.cardBackground, Color(hex: 0x1E2326))
+            XCTAssertEqual(theme.accent, Color(hex: 0xA7C080))
         }
     }
 

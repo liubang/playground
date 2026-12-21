@@ -152,6 +152,11 @@ struct CalendarHolidayPage: View {
                     .foregroundStyle(palette.workBadge.ink)
                     .frame(width: 22, height: 20)
                     .background(palette.workBadge.fill, in: RoundedRectangle(cornerRadius: 5))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 5)
+                            .strokeBorder(palette.workBadge.border, lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
                 Text("\(title) · \(weekday)")
                     .font(CalendarTypography.row)
                     .layoutPriority(1)
