@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A year index arranged in four quarters, without twelve separate cards.
+/// The year index replaces the six-week grid without making the popover jump.
 struct CalendarMonthPicker: View {
     let year: Int
     let displayed: YearMonth
@@ -8,23 +8,15 @@ struct CalendarMonthPicker: View {
     let palette: CalendarPalette
     let onSelect: (YearMonth) -> Void
 
+    private static let columns = Array(repeating: GridItem(.flexible(), spacing: CalendarMetrics.gap), count: 3)
+
     var body: some View {
-        VStack(spacing: 2) {
-            ForEach(0 ..< 4, id: \.self) { quarter in
-                HStack(spacing: 4) {
-                    Text("Q\(quarter + 1)")
-                        .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.secondary)
-                        .frame(width: 29)
-                        .accessibilityHidden(true)
-                    ForEach(1 ... 3, id: \.self) { offset in
-                        monthButton(YearMonth(year: year, month: quarter * 3 + offset))
-                    }
-                }
+        LazyVGrid(columns: Self.columns, spacing: CalendarMetrics.gap) {
+            ForEach(1 ... 12, id: \.self) { month in
+                monthButton(YearMonth(year: year, month: month))
             }
         }
-        .padding(CalendarMetrics.plateInset)
-        .background(palette.plate, in: RoundedRectangle(cornerRadius: CalendarMetrics.plateRadius))
+        .frame(height: CalendarMetrics.monthGridHeight)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("选择月份")
     }
@@ -32,25 +24,21 @@ struct CalendarMonthPicker: View {
     private func monthButton(_ target: YearMonth) -> some View {
         let selected = target == displayed
         let isCurrent = target == current
-        let secondary = selected ? palette.selectionSecondary : palette.secondary
+        let inks = selected ? palette.selection : palette.panel
         return Button {
             onSelect(target)
         } label: {
-            VStack(spacing: 0) {
-                HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text(target.month.formatted(.number.precision(.integerLength(2))))
-                        .font(CalendarTypography.month)
-                    Text("月")
-                        .font(CalendarTypography.metadata)
-                        .foregroundStyle(secondary)
-                }
+            VStack(spacing: 2) {
+                Text("\(target.month)月")
+                    .font(CalendarTypography.dateTitle)
+                    .foregroundStyle(inks.primary)
                 Text(isCurrent ? "本月" : "")
                     .font(CalendarTypography.annotation)
-                    .foregroundStyle(selected ? palette.selectionInk : palette.accent)
-                    .frame(height: 12)
+                    .foregroundStyle(inks.accent)
+                    .frame(height: CalendarMetrics.annotationHeight)
             }
-            .foregroundStyle(selected ? palette.selectionInk : palette.primary)
-            .frame(maxWidth: .infinity, minHeight: CalendarMetrics.monthHeight)
+            .frame(maxWidth: .infinity)
+            .frame(height: CalendarMetrics.monthHeight)
         }
         .buttonStyle(CalendarControlStyle(palette: palette, appearance: selected ? .selected : .plain))
         .accessibilityLabel(isCurrent ? "\(target.title)，本月" : target.title)

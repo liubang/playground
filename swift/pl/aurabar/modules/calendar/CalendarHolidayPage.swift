@@ -23,7 +23,7 @@ struct CalendarHolidayPage: View {
             } else {
                 section("下个假期") {
                     note("暂无已知的假期安排")
-                        .padding(.horizontal, CalendarMetrics.plateInset)
+                        .padding(.horizontal, CalendarMetrics.cardInset)
                 }
             }
             if blocks.count > 1 {
@@ -36,24 +36,25 @@ struct CalendarHolidayPage: View {
             section("近期补班") {
                 if workdays.isEmpty {
                     note("暂无已知的补班安排")
-                        .padding(.horizontal, CalendarMetrics.plateInset)
+                        .padding(.horizontal, CalendarMetrics.cardInset)
                 } else {
                     ForEach(workdays, id: \.date) { workday in
                         workdayRow(workday)
                     }
                 }
             }
-            PanelRule()
+            CalendarRule(color: palette.rule)
             syncSection
-                .padding(.horizontal, CalendarMetrics.plateInset)
+                .padding(.horizontal, CalendarMetrics.cardInset)
         }
-        .foregroundStyle(palette.primary)
+        .foregroundStyle(palette.panel.primary)
     }
 
     private func section(_ title: String, @ViewBuilder content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             sectionTitle(title)
-                .padding(.horizontal, CalendarMetrics.plateInset)
+                .padding(.horizontal, CalendarMetrics.cardInset)
+            CalendarRule(color: palette.rule)
             content()
         }
     }
@@ -69,48 +70,38 @@ struct CalendarHolidayPage: View {
         let upcoming = delta > 0
         let duration = holiday.days(in: calendar)
         let dates = holiday.dateRangeLabel(relativeTo: today, calendar: calendar)
-        let timing = upcoming ? "还有 \(delta) 天" : "第 \(1 - delta) 天"
+        let timing = upcoming ? "还有 \(delta) 天" : "假期第 \(1 - delta) 天"
         return Button {
             onSelect(holiday.start)
         } label: {
-            HStack(spacing: CalendarMetrics.gap) {
+            HStack(alignment: .firstTextBaseline, spacing: CalendarMetrics.gap) {
+                Image(systemName: "calendar")
+                    .font(CalendarTypography.chevron)
+                    .foregroundStyle(palette.summary.rest)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(upcoming ? "下个假期" : "假期中")
-                        .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.summarySecondary)
                     Text(holiday.name)
-                        .font(CalendarTypography.month)
+                        .font(CalendarTypography.dateTitle)
                         .fixedSize(horizontal: false, vertical: true)
                     Text("\(dates) · 共 \(duration) 天")
                         .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.summarySecondary)
+                        .foregroundStyle(palette.summary.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                VStack(alignment: .trailing, spacing: 1) {
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        if !upcoming {
-                            Text("第").font(CalendarTypography.metadata)
-                        }
-                        Text("\(upcoming ? delta : 1 - delta)")
-                            .font(CalendarTypography.index)
-                        Text("天").font(CalendarTypography.metadata)
-                    }
-                    .foregroundStyle(palette.summaryAccent)
-                    Text(upcoming ? "距放假" : "假期进度")
-                        .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.summarySecondary)
-                }
-                .fixedSize()
+                Text(timing)
+                    .font(CalendarTypography.metadata)
+                    .foregroundStyle(palette.summary.rest)
+                    .fixedSize()
                 Image(systemName: "chevron.right")
                     .font(CalendarTypography.chevron)
-                    .foregroundStyle(palette.summarySecondary)
+                    .foregroundStyle(palette.summary.secondary)
                     .accessibilityHidden(true)
             }
-            .foregroundStyle(palette.summaryInk)
-            .padding(PanelMetrics.cardInset)
+            .foregroundStyle(palette.summary.primary)
+            .padding(CalendarMetrics.cardInset)
         }
-        .buttonStyle(CalendarControlStyle(palette: palette, appearance: .summary, radius: CalendarMetrics.plateRadius))
+        .buttonStyle(CalendarControlStyle(palette: palette, appearance: .summary, radius: CalendarMetrics.cardRadius))
         .help("在月历中查看\(holiday.name)")
         .accessibilityLabel("\(holiday.name)，\(timing)，\(dates)，共 \(duration) 天")
         .accessibilityHint("在月历中定位假期首日")
@@ -129,17 +120,17 @@ struct CalendarHolidayPage: View {
                         .font(CalendarTypography.row)
                     Text("\(dates) · 共 \(duration) 天")
                         .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.secondary)
+                        .foregroundStyle(palette.panel.secondary)
                 }
                 Spacer(minLength: 0)
                 Text(timing)
                     .font(CalendarTypography.metadata)
-                    .foregroundStyle(palette.secondary)
+                    .foregroundStyle(palette.panel.rest)
                     .fixedSize()
-                chevron
+                CalendarChevron(palette: palette)
             }
-            .padding(.horizontal, CalendarMetrics.plateInset)
-            .padding(.vertical, 4)
+            .padding(.horizontal, CalendarMetrics.cardInset)
+            .padding(.vertical, 5)
         }
         .buttonStyle(CalendarControlStyle(palette: palette))
         .help("在月历中查看\(holiday.name)")
@@ -156,20 +147,22 @@ struct CalendarHolidayPage: View {
             onSelect(date)
         } label: {
             HStack(spacing: CalendarMetrics.gap) {
-                Text("班")
+                Text(Holidays.Kind.work.badge)
                     .font(CalendarTypography.action)
-                    .foregroundStyle(palette.work)
+                    .foregroundStyle(palette.workBadge.ink)
+                    .frame(width: 22, height: 20)
+                    .background(palette.workBadge.fill, in: RoundedRectangle(cornerRadius: 5))
                 Text("\(title) · \(weekday)")
-                    .font(CalendarTypography.metadata)
+                    .font(CalendarTypography.row)
                     .layoutPriority(1)
                 Spacer(minLength: 0)
                 Text(workday.holidayName)
                     .font(CalendarTypography.metadata)
-                    .foregroundStyle(palette.secondary)
+                    .foregroundStyle(palette.panel.secondary)
                     .lineLimit(1)
-                chevron
+                CalendarChevron(palette: palette)
             }
-            .padding(.horizontal, CalendarMetrics.plateInset)
+            .padding(.horizontal, CalendarMetrics.cardInset)
             .frame(minHeight: CalendarMetrics.controlHeight)
         }
         .buttonStyle(CalendarControlStyle(palette: palette))
@@ -195,7 +188,7 @@ struct CalendarHolidayPage: View {
                     sectionTitle("节假日数据")
                     Text(feedback.title)
                         .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.secondary)
+                        .foregroundStyle(palette.panel.secondary)
                         .help(feedback.detail ?? feedback.title)
                         .accessibilityHint(feedback.detail ?? "")
                 }
@@ -212,7 +205,7 @@ struct CalendarHolidayPage: View {
                         Text(isSyncing ? "同步中" : "同步")
                     }
                     .font(CalendarTypography.action)
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(palette.panel.accent)
                     .padding(.horizontal, CalendarMetrics.gap)
                     .frame(minHeight: CalendarMetrics.controlHeight)
                 }
@@ -233,14 +226,7 @@ struct CalendarHolidayPage: View {
     private func note(_ text: String) -> some View {
         Text(text)
             .font(CalendarTypography.metadata)
-            .foregroundStyle(palette.secondary)
+            .foregroundStyle(palette.panel.secondary)
             .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var chevron: some View {
-        Image(systemName: "chevron.right")
-            .font(CalendarTypography.chevron)
-            .foregroundStyle(palette.secondary)
-            .accessibilityHidden(true)
     }
 }

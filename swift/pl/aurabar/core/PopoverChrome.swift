@@ -209,14 +209,26 @@ enum PanelSurface: String, CaseIterable {
         reduceTransparency ? .solid : self
     }
 
-    func tintOpacity(isDark: Bool) -> Double {
-        // NSPopover already tones the backdrop. This wash only carries
-        // the theme's hue; it must not replace the native material.
-        self == .solid ? 1 : (isDark ? 0.36 : 0.26)
+    func tintOpacity(isDark: Bool, backdrop: PanelBackdropStyle = .highlighted) -> Double {
+        guard self == .material else { return 1 }
+        // Keep the calendar's theme color recognizable against bright wallpaper,
+        // without disabling the user's material setting.
+        if backdrop == .paper {
+            return isDark ? 0.97 : 0.93
+        }
+        return isDark ? 0.36 : 0.26
     }
 
     var cardOpacity: Double {
         self == .solid ? 1 : 0.58
+    }
+}
+
+enum PanelBackdropStyle: CaseIterable {
+    case highlighted, flat, paper
+
+    func highlight(in theme: Theme) -> Color? {
+        self == .highlighted ? theme.panelHighlight : nil
     }
 }
 
@@ -250,8 +262,10 @@ enum PanelTypography {
 }
 
 extension EnvironmentValues {
-    // An unbounded settings sample can use the settings page's own scroller.
+    /// An unbounded settings sample can use the settings page's own scroller.
     @Entry var panelHeightBudget: CGFloat? = PanelMetrics.maximumHeight
+    /// The space left for content after the header, footer and body insets.
+    @Entry var panelContentHeightBudget: CGFloat? = nil
     @Entry var panelWidth: CGFloat = PanelMetrics.width
     @Entry var isPanelPreview = false
     @Entry var panelSurface: PanelSurface = .material
@@ -260,7 +274,7 @@ extension EnvironmentValues {
 }
 
 enum PanelOverflow: Sendable {
-    case paging, native
+    case paging, native, scrollOnly
 }
 
 /// Identifies the entire scroll body, including its bottom inset.
@@ -272,7 +286,7 @@ enum PanelScrollTarget: Hashable {
 /// content hugs its natural height without replacing the ScrollView on overflow.
 struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
     let overflow: PanelOverflow
-    let flatBackdrop: Bool
+    let backdrop: PanelBackdropStyle
     let header: Header
     let content: Content
     let footer: Footer
@@ -285,13 +299,13 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
 
     init(
         overflow: PanelOverflow = .paging,
-        flatBackdrop: Bool = false,
+        backdrop: PanelBackdropStyle = .highlighted,
         @ViewBuilder header: () -> Header,
         @ViewBuilder content: () -> Content,
         @ViewBuilder footer: () -> Footer,
     ) {
         self.overflow = overflow
-        self.flatBackdrop = flatBackdrop
+        self.backdrop = backdrop
         self.header = header()
         self.content = content()
         self.footer = footer()
@@ -308,11 +322,11 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
                 .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { headerHeight = $0 }
 
             if let heightBudget {
-                PanelScrollBody(heightBudget: max(0, heightBudget - headerHeight - footerHeight), overflow: overflow) {
-                    sections
+                PanelScrollBody(heightBudget: max(0, heightBudget - headerHeight - footerHeight), overflow: overflow) { available in
+                    sections(heightBudget: available)
                 }
             } else {
-                sections
+                sections(heightBudget: nil)
             }
 
             VStack(spacing: 0) {
@@ -326,15 +340,17 @@ struct PopoverPanel<Header: View, Content: View, Footer: View>: View {
             .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { footerHeight = $0 }
         }
         .frame(width: width)
-        .background { PanelBackdrop(flat: flatBackdrop) }
+        .background { PanelBackdrop(style: backdrop) }
         .environment(\.cardSurface, surface)
     }
 
-    private var sections: some View {
-        VStack(alignment: .leading, spacing: PanelMetrics.sectionGap) { content }
+    private func sections(heightBudget: CGFloat?) -> some View {
+        let bottomInset: CGFloat = 10
+        return VStack(alignment: .leading, spacing: PanelMetrics.sectionGap) { content }
+            .environment(\.panelContentHeightBudget, heightBudget.map { max(0, $0 - bottomInset) })
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, PanelMetrics.inset)
-            .padding(.bottom, 10)
+            .padding(.bottom, bottomInset)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -362,7 +378,7 @@ struct PanelScrollExtent: Equatable, Sendable {
 private struct PanelScrollBody<Content: View>: View {
     let heightBudget: CGFloat
     let overflow: PanelOverflow
-    @ViewBuilder let content: Content
+    @ViewBuilder let content: (CGFloat) -> Content
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var extent: PanelScrollExtent?
@@ -374,10 +390,11 @@ private struct PanelScrollBody<Content: View>: View {
         let overflows = (extent?.contentHeight ?? 0) > heightBudget + 0.5
         let showsPaging = overflows && overflow == .paging && heightBudget >= controlsHeight * 2
         let available = heightBudget - (showsPaging ? controlsHeight : 0)
+        let showsIndicator = overflows && !showsPaging && overflow != .scrollOnly
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 ScrollView {
-                    content
+                    content(available)
                         .id(PanelScrollTarget.content)
                         .onGeometryChange(for: PanelScrollExtent.self) { [overflow] geometry in
                             let visible = overflow == .paging ? geometry.bounds(of: .scrollView(axis: .vertical)) : nil
@@ -389,7 +406,7 @@ private struct PanelScrollBody<Content: View>: View {
                         } action: { extent = $0 }
                 }
                 .scrollContentBackground(.hidden)
-                .scrollIndicators(overflows && !showsPaging ? .automatic : .never, axes: .vertical)
+                .scrollIndicators(showsIndicator ? .automatic : .never, axes: .vertical)
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(height: extent.map { min(ceil($0.contentHeight), available) })
                 .frame(maxHeight: available)
@@ -427,7 +444,7 @@ private struct PanelScrollBody<Content: View>: View {
 }
 
 private struct PanelBackdrop: View {
-    let flat: Bool
+    let style: PanelBackdropStyle
     @Environment(\.isPanelPreview) private var isPreview
     @Environment(\.theme) private var theme
     @Environment(\.panelSurface) private var surface
@@ -440,13 +457,13 @@ private struct PanelBackdrop: View {
                 Rectangle().fill(.thinMaterial)
             }
             Group {
-                if flat {
-                    theme.background
+                if let highlight = style.highlight(in: theme) {
+                    LinearGradient(colors: [highlight, theme.background], startPoint: .topLeading, endPoint: .bottomTrailing)
                 } else {
-                    LinearGradient(colors: [theme.panelHighlight, theme.background], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    theme.background
                 }
             }
-            .opacity(surface.tintOpacity(isDark: theme.isDark))
+            .opacity(surface.tintOpacity(isDark: theme.isDark, backdrop: style))
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)

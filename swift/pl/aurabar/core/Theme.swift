@@ -164,8 +164,8 @@ enum AccentColor {
 /// Semantic inks and derived surfaces for Aura and the bundled community
 /// schemes, following the system appearance or pinned to either side.
 ///
-/// Color language: teal marks "today"/accent, red marks rest (holidays,
-/// weekends, errors), yellow marks warnings (shifted workdays, the sun),
+/// Color language: teal marks "today"/accent, red marks statutory rest
+/// days and errors, yellow marks warnings (shifted workdays, the sun),
 /// orange is a warm highlight, green marks success, aqua marks cold/wet —
 /// "colors say what kind of day it is".
 struct Theme: Sendable, Equatable {
@@ -186,6 +186,21 @@ struct Theme: Sendable, Equatable {
     var ok: Color
     /// Aqua — cold/wet accent (snow, sleet).
     var aqua: Color
+
+    private struct TextSeeds: Equatable, Sendable {
+        let primary: Color
+        let secondary: Color
+    }
+
+    private var textSeeds: TextSeeds?
+
+    var textPrimarySeed: Color {
+        textSeeds?.primary ?? textPrimary
+    }
+
+    var textSecondarySeed: Color {
+        textSeeds?.secondary ?? textSecondary
+    }
 
     var rule: Color {
         cardBorder.opacity(0.75)
@@ -254,15 +269,29 @@ struct Theme: Sendable, Equatable {
         return (mark, Gradient(colors: [soft, mark]))
     }
 
-    /// Contrast targets for the light and dark *material*, not raw wallpaper.
-    /// AppKit chooses the actual backdrop; our tint goes over its tonal wash.
     private var materialPanel: PaletteContrast.SurfaceBounds {
+        materialPanel(for: .highlighted)
+    }
+
+    private func materialPanel(for style: PanelBackdropStyle) -> PaletteContrast.SurfaceBounds {
+        // The native popover is pinned to Dark Aqua for dark themes. For
+        // light paper also allow a dark patch behind the more opaque tint.
         let environment = EnvironmentValues()
+        let dark = isDark
         let backdrop = PaletteContrast.SurfaceBounds(
-            darkest: (isDark ? .black : Color(hex: 0xA6A6A6)).resolve(in: environment),
-            lightest: (isDark ? Color(hex: 0x666666) : .white).resolve(in: environment),
+            darkest: (dark || style == .paper ? .black : Color(hex: 0xA6A6A6)).resolve(in: environment),
+            lightest: (dark ? Color(hex: 0x666666) : .white).resolve(in: environment),
         )
-        return backdrop.tinted(from: panelHighlight, to: background, opacity: PanelSurface.material.tintOpacity(isDark: isDark))
+        return backdrop.tinted(
+            from: style.highlight(in: self) ?? background,
+            to: background,
+            opacity: PanelSurface.material.tintOpacity(isDark: dark, backdrop: style),
+        )
+    }
+
+    /// Surfaces behind content drawn directly on the panel, without card or hover fills.
+    func panelInkSurfaces(for style: PanelBackdropStyle) -> [Color] {
+        [background] + (style.highlight(in: self).map { [$0] } ?? []) + materialPanel(for: style).colors
     }
 
     private func cardSurfaces(over panel: PaletteContrast.SurfaceBounds) -> [Color] {
@@ -276,13 +305,14 @@ struct Theme: Sendable, Equatable {
         return [background, panelHighlight, insetSurface] + panel.colors + cardSurfaces(over: panel)
     }
 
-    /// Keep the seed colors intact for swatches and data graphics. A view
-    /// using a semantic color as text resolves it against that text's surface.
+    /// Keep the original text colors so a panel can resolve them against its
+    /// own surface instead of inheriting adjustments for the generic glass cards.
     fileprivate func withReadableText() -> Self {
         let contrast = PaletteContrast(against: inkSurfaces)
         var theme = self
-        theme.textPrimary = contrast.text(textPrimary)
-        theme.textSecondary = contrast.text(textSecondary)
+        theme.textSeeds = TextSeeds(primary: textPrimarySeed, secondary: textSecondarySeed)
+        theme.textPrimary = contrast.text(textPrimarySeed)
+        theme.textSecondary = contrast.text(textSecondarySeed)
         return theme
     }
 

@@ -72,9 +72,10 @@ struct CalendarSelection: Equatable {
     }
 }
 
-/// One cell in the month grid. `date` is the local start of day, so it
-/// doubles as a stable identity and a dictionary key for annotations.
+/// One date in the month grid. `slot` is its position in the six-week layout;
+/// `date` is the local start of day and the identity shared with the agenda.
 struct CalendarDay: Equatable, Sendable {
+    let slot: Int
     let date: Date
     let day: Int
     let isToday: Bool
@@ -88,6 +89,10 @@ struct CalendarDay: Equatable, Sendable {
 /// boundaries without a restart — the popover rebuilds its grid on
 /// `NSSystemTimeZoneDidChangeNotification`.
 enum CalendarModel {
+    static let daysPerWeek = 7
+    static let weeksPerGrid = 6
+    static let daysPerGrid = daysPerWeek * weeksPerGrid
+
     static let calendar: Calendar = {
         var c = Calendar(identifier: .gregorian)
         c.locale = Locale(identifier: "zh_CN")
@@ -119,12 +124,13 @@ enum CalendarModel {
 
     /// Local start of the given civil date, or nil if it cannot be represented.
     static func date(forDayKey key: Int, calendar: Calendar = CalendarModel.calendar) -> Date? {
-        guard let date = calendar.date(from: DateComponents(
-            year: key / 10000,
-            month: key / 100 % 100,
-            day: key % 100,
-        )), dayKey(for: date, calendar: calendar) == key else { return nil }
-        return calendar.startOfDay(for: date)
+        guard let date = localStart(forDayKey: key, calendar: calendar), dayKey(for: date, calendar: calendar) == key else { return nil }
+        return date
+    }
+
+    private static func localStart(forDayKey key: Int, calendar: Calendar) -> Date? {
+        let fields = DateComponents(year: key / 10000, month: key / 100 % 100, day: key % 100)
+        return calendar.date(from: fields).map { calendar.startOfDay(for: $0) }
     }
 
     static func isValidDayKey(_ key: Int) -> Bool {
@@ -154,53 +160,59 @@ enum CalendarModel {
         return "\(prefix)\(fields.month ?? 0)月\(fields.day ?? 0)日"
     }
 
-    /// Half-open interval shared by the grid and EventKit. Round out the
-    /// first and last weeks without adding a week made entirely of filler days.
+    /// The six-week, half-open interval shared by the month grid and EventKit.
+    /// Start on the configured weekday and keep all of the adjacent days visible.
     static func monthGridInterval(
         _ ym: YearMonth,
         weekStart: WeekStart,
         calendar: Calendar = CalendarModel.calendar,
     ) -> DateInterval? {
-        guard let first = ym.firstDay(in: calendar),
-              let month = calendar.dateInterval(of: .month, for: first)
+        // A skipped boundary date normalizes to the next local start, exactly
+        // where the first visible day or the exclusive end should land.
+        guard let first = firstGridDay(ym, weekStart: weekStart),
+              let afterLast = civilCalendar.date(byAdding: .day, value: daysPerGrid, to: first),
+              let start = localStart(forDayKey: dayKey(for: first, calendar: civilCalendar), calendar: calendar),
+              let end = localStart(forDayKey: dayKey(for: afterLast, calendar: civilCalendar), calendar: calendar)
         else { return nil }
-        let leadingDays = (calendar.component(.weekday, from: month.start) - weekStart.rawValue + 7) % 7
-        let trailingDays = (weekStart.rawValue - calendar.component(.weekday, from: month.end) + 7) % 7
-        guard let start = calendar.date(byAdding: .day, value: -leadingDays, to: month.start),
-              let end = calendar.date(byAdding: .day, value: trailingDays, to: month.end)
-        else { return nil }
-        return DateInterval(start: calendar.startOfDay(for: start), end: calendar.startOfDay(for: end))
+        return DateInterval(start: start, end: end)
     }
 
-    /// Four to six weeks, with adjacent dates only to complete a week.
+    private static func firstGridDay(_ ym: YearMonth, weekStart: WeekStart) -> Date? {
+        guard let first = ym.firstDay(in: civilCalendar) else { return nil }
+        let weekday = civilCalendar.component(.weekday, from: first)
+        let leadingDays = (weekday - weekStart.rawValue + daysPerWeek) % daysPerWeek
+        return civilCalendar.date(byAdding: .day, value: -leadingDays, to: first)
+    }
+
+    /// Six weeks of civil dates around the month. If a time zone skipped a whole day,
+    /// its slot stays empty instead of shifting every subsequent date to the wrong weekday.
     static func monthGrid(
         _ ym: YearMonth,
         weekStart: WeekStart,
         relativeTo now: Date = .now,
         calendar: Calendar = CalendarModel.calendar,
     ) -> [CalendarDay] {
-        guard let interval = monthGridInterval(ym, weekStart: weekStart, calendar: calendar) else { return [] }
+        guard let first = firstGridDay(ym, weekStart: weekStart) else { return [] }
         let today = calendar.startOfDay(for: now)
-        var cells: [CalendarDay] = []
-        var date = interval.start
-        while date < interval.end {
-            cells.append(CalendarDay(
+        return (0 ..< daysPerGrid).compactMap { slot in
+            guard let civilDate = civilCalendar.date(byAdding: .day, value: slot, to: first),
+                  let date = date(forDayKey: dayKey(for: civilDate, calendar: civilCalendar), calendar: calendar)
+            else { return nil }
+            return CalendarDay(
+                slot: slot,
                 date: date,
                 day: calendar.component(.day, from: date),
                 isToday: date == today,
                 isInDisplayedMonth: YearMonth.containing(date, calendar: calendar) == ym,
                 isWeekend: calendar.isDateInWeekend(date),
-            ))
-            guard let next = calendar.dateInterval(of: .day, for: date)?.end else { break }
-            date = next
+            )
         }
-        return cells
     }
 
     /// Short weekday headers in display order, e.g. 一二三四五六日.
     static func weekdaySymbols(weekStart: WeekStart) -> [String] {
         let base = ["日", "一", "二", "三", "四", "五", "六"]
-        return (0 ..< 7).map { base[(weekStart.rawValue - 1 + $0) % 7] }
+        return (0 ..< daysPerWeek).map { base[(weekStart.rawValue - 1 + $0) % daysPerWeek] }
     }
 
     static func weekdayName(_ date: Date, calendar: Calendar) -> String {

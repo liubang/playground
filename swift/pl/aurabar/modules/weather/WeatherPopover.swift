@@ -106,7 +106,7 @@ struct WeatherPanel: View {
     var body: some View {
         let palette = WeatherPalette(theme: theme)
         let detailsVisible = showsDetails
-        PopoverPanel(flatBackdrop: true) {
+        PopoverPanel(backdrop: .flat) {
             heading(palette)
         } content: {
             if let snapshot {

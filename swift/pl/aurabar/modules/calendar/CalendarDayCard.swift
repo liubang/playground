@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A date register followed by its agenda, on the same canvas as the month plate.
+/// Compact selected-day details, with one card surface when there's an agenda to scan.
 struct CalendarDayCard: View {
     let date: Date
     let today: Date
@@ -18,14 +18,15 @@ struct CalendarDayCard: View {
     let onRequestAccess: () -> Void
     let onOpenSettings: () -> Void
 
-    private var isToday: Bool {
-        date == today
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct AgendaScrollID: Hashable {
+        let date: Date
+        let isExpanded: Bool
     }
 
-    private var context: String {
-        let lunar = showLunar ? "农历 \(Lunar.longText(for: date, calendar: calendar))" : nil
-        let occasion = holiday.map { "\($0.kind == .rest ? "休假" : "补班")：\($0.name)" }
-        return [lunar, occasion].compactMap(\.self).joined(separator: " · ")
+    private var isToday: Bool {
+        date == today
     }
 
     private var eventStatus: String? {
@@ -33,68 +34,103 @@ struct CalendarDayCard: View {
         return events.isEmpty ? "无日程" : "\(events.count) 项日程"
     }
 
+    private var hasEvents: Bool {
+        status == .fullAccess && events?.isEmpty == false
+    }
+
     private var showsAgenda: Bool {
-        switch status {
-        case .notDetermined, .denied: true
-        case .fullAccess: events?.isEmpty != true
-        }
+        status != .fullAccess || events?.isEmpty != true
+    }
+
+    private var inks: CalendarPalette.Inks {
+        hasEvents ? palette.summary : palette.panel
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: CalendarMetrics.gap) {
             dateRegister
+                .fixedSize(horizontal: false, vertical: true)
+            if hasEvents {
+                CalendarRule(color: palette.rule)
+            }
             if showsAgenda {
-                PanelRule()
                 agenda
             }
         }
-        .padding(.horizontal, CalendarMetrics.plateInset)
+        .padding(.horizontal, CalendarMetrics.cardInset)
+        .padding(.vertical, hasEvents ? CalendarMetrics.cardInset : CalendarMetrics.dateStripInset)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .foregroundStyle(palette.primary)
+        .foregroundStyle(inks.primary)
+        .background {
+            if hasEvents {
+                let shape = RoundedRectangle(cornerRadius: CalendarMetrics.cardRadius)
+                shape.fill(palette.summaryFill)
+                    .overlay { shape.strokeBorder(palette.rule, lineWidth: 1) }
+            }
+        }
         .accessibilityElement(children: .contain)
     }
 
     private var dateRegister: some View {
-        let month = YearMonth.containing(date, calendar: calendar)
         let weekday = CalendarModel.weekdayName(date, calendar: calendar)
-        let period = month.year == calendar.component(.year, from: today) ? "\(month.month)月" : month.title
-        let context = context
-        let dateLabel = CalendarModel.dateLabel(date, includeYear: true, calendar: calendar)
-        let description = [dateLabel, weekday, isToday ? "今天" : nil, context.isEmpty ? nil : context, eventStatus]
-        return HStack(spacing: CalendarMetrics.gap) {
-            Text("\(calendar.component(.day, from: date))")
-                .font(CalendarTypography.index)
-                .frame(minWidth: 35, alignment: .leading)
+        let otherYear = !calendar.isDate(date, equalTo: today, toGranularity: .year)
+        let title = CalendarModel.dateLabel(date, includeYear: otherYear, calendar: calendar)
+        let fullDate = CalendarModel.dateLabel(date, includeYear: true, calendar: calendar)
+        var notes: [(text: String, ink: Color)] = []
+        if isToday {
+            notes.append(("今天", inks.accent))
+        }
+        if showLunar {
+            notes.append(("农历 \(Lunar.longText(for: date, calendar: calendar))", inks.secondary))
+        }
+        if let holiday {
+            let kind = holiday.kind == .rest ? "休假" : "补班"
+            notes.append(("\(kind)：\(holiday.name)", inks.holiday(holiday.kind)))
+        }
+        let description = [fullDate, weekday] + notes.map(\.text) + (eventStatus.map { [$0] } ?? [])
+        return HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: "calendar")
+                .foregroundStyle(inks.accent)
+                .frame(width: 14)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(verbatim: "\(period) · \(weekday)")
-                        .font(CalendarTypography.row)
-                    if isToday {
-                        Text("今天")
-                            .font(CalendarTypography.action)
-                            .foregroundStyle(palette.accent)
+                    Text(verbatim: title)
+                        .font(CalendarTypography.dateTitle)
+                        .fixedSize()
+                    Text(weekday)
+                        .foregroundStyle(inks.secondary)
+                    Spacer(minLength: 0)
+                    if let eventStatus {
+                        Text(eventStatus)
+                            .foregroundStyle(inks.secondary)
                             .fixedSize()
                     }
                 }
-                if !context.isEmpty {
-                    Text(context)
-                        .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.secondary)
+                if !notes.isEmpty {
+                    Text(dateNotes(notes))
+                        .foregroundStyle(inks.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Spacer(minLength: 0)
-            if let eventStatus {
-                Text(eventStatus)
-                    .font(CalendarTypography.metadata)
-                    .foregroundStyle(palette.secondary)
-                    .fixedSize()
-            }
         }
-        .frame(minHeight: CalendarMetrics.dayHeight)
+        .font(CalendarTypography.metadata)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(description.compactMap(\.self).joined(separator: "，"))
+        .accessibilityLabel(description.joined(separator: "，"))
         .accessibilityAddTraits(.isHeader)
+    }
+
+    private func dateNotes(_ notes: [(text: String, ink: Color)]) -> AttributedString {
+        var result = AttributedString()
+        for (index, note) in notes.enumerated() {
+            if index > 0 {
+                result.append(AttributedString(" · "))
+            }
+            var segment = AttributedString(note.text)
+            segment.swiftUI.foregroundColor = note.ink
+            result.append(segment)
+        }
+        return result
     }
 
     @ViewBuilder
@@ -124,9 +160,10 @@ struct CalendarDayCard: View {
             } else {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small).accessibilityHidden(true)
-                    Text("正在读取日程…").font(CalendarTypography.metadata).foregroundStyle(palette.secondary)
+                    Text("正在读取日程…").font(CalendarTypography.metadata).foregroundStyle(palette.panel.secondary)
                 }
                 .frame(minHeight: CalendarMetrics.controlHeight)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -139,35 +176,66 @@ struct CalendarDayCard: View {
             action()
                 .font(CalendarTypography.action)
                 .buttonStyle(.hoverablePlain)
-                .foregroundStyle(palette.accent)
+                .foregroundStyle(palette.panel.accent)
         }
         .font(CalendarTypography.metadata)
-        .foregroundStyle(palette.secondary)
+        .foregroundStyle(palette.panel.secondary)
         .frame(minHeight: CalendarMetrics.controlHeight)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func rows(_ rows: [CalendarAgenda.Row]) -> some View {
         let preview = CalendarAgenda.preview(rows)
         let hidden = rows.dropFirst(preview.count)
         let onlyEnded = hidden.allSatisfy(\.hasEnded)
-        return LazyVStack(alignment: .leading, spacing: 2) {
-            ForEach(preview) { row in
-                CalendarEventRow(row: row, day: date, calendar: calendar, palette: palette)
-            }
-            if !hidden.isEmpty {
-                PanelDisclosureButton(
-                    title: onlyEnded ? "查看 \(hidden.count) 项已结束日程" : "再看 \(hidden.count) 项日程",
-                    expandedTitle: onlyEnded ? "收起已结束日程" : "收起其他日程",
-                    isExpanded: $showsAllEvents,
-                    compact: false,
-                )
-                .padding(.top, preview.isEmpty ? 0 : 4)
-                if showsAllEvents {
-                    ForEach(hidden) { row in
-                        CalendarEventRow(row: row, day: date, calendar: calendar, palette: palette)
+        let visible = showsAllEvents ? rows[...] : preview
+        return VStack(alignment: .leading, spacing: 2) {
+            if !visible.isEmpty {
+                // Keep the date and disclosure outside the scroll region.
+                ViewThatFits(in: .vertical) {
+                    VStack(alignment: .leading, spacing: 2) { eventRows(visible) }
+                        .fixedSize(horizontal: false, vertical: true)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) { eventRows(visible) }
                     }
+                    .scrollContentBackground(.hidden)
+                    .scrollIndicators(.automatic, axes: .vertical)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(minHeight: CalendarMetrics.eventRowHeight)
+                    .accessibilityLabel("日程列表")
+                    .id(AgendaScrollID(date: date, isExpanded: showsAllEvents))
                 }
             }
+            if !hidden.isEmpty {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { showsAllEvents.toggle() }
+                } label: {
+                    let title = if showsAllEvents {
+                        onlyEnded ? "收起已结束日程" : "收起其他日程"
+                    } else {
+                        onlyEnded ? "查看 \(hidden.count) 项已结束日程" : "再看 \(hidden.count) 项日程"
+                    }
+                    HStack(spacing: 5) {
+                        Text(title)
+                        Image(systemName: showsAllEvents ? "chevron.up" : "chevron.down")
+                            .font(CalendarTypography.marker)
+                            .accessibilityHidden(true)
+                    }
+                    .font(CalendarTypography.action)
+                    .foregroundStyle(palette.summary.accent)
+                    .frame(minHeight: CalendarMetrics.controlHeight)
+                }
+                .buttonStyle(.hoverablePlain)
+                .accessibilityValue(showsAllEvents ? "已展开" : "已折叠")
+                .padding(.top, visible.isEmpty ? 0 : 4)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func eventRows(_ rows: ArraySlice<CalendarAgenda.Row>) -> some View {
+        ForEach(rows) { row in
+            CalendarEventRow(row: row, day: date, calendar: calendar, palette: palette)
         }
     }
 }
@@ -177,8 +245,6 @@ private struct CalendarEventRow: View {
     let day: Date
     let calendar: Calendar
     let palette: CalendarPalette
-
-    @Environment(\.theme) private var theme
 
     private var status: String? {
         switch row.state {
@@ -214,18 +280,18 @@ private struct CalendarEventRow: View {
 
     var body: some View {
         let source = row.event.calendarTitle.flatMap { $0.isEmpty ? nil : $0 }
-        let ink = row.event.color.map { theme.markInk(Color(cgColor: $0)) } ?? palette.accentMark
+        let ink = palette.eventMark(row.event.color.map { Color(cgColor: $0) })
         let timing = timeLabel
         let detail = [timing, source, status].compactMap(\.self)
         return HStack(alignment: .firstTextBaseline, spacing: CalendarMetrics.gap) {
             Text(timing)
-                .font(CalendarTypography.metadata)
-                .foregroundStyle(palette.secondary)
+                .font(CalendarTypography.time)
+                .foregroundStyle(palette.summary.secondary)
                 .fixedSize()
                 .padding(.leading, 11)
                 .overlay(alignment: .leading) {
                     Circle()
-                        .fill(row.hasEnded ? palette.adjacent : ink)
+                        .fill(row.hasEnded ? palette.summary.secondary : ink)
                         .frame(width: 5, height: 5)
                         .accessibilityHidden(true)
                 }
@@ -233,12 +299,12 @@ private struct CalendarEventRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(CalendarTypography.row)
-                    .foregroundStyle(row.hasEnded ? palette.secondary : palette.primary)
+                    .foregroundStyle(row.hasEnded ? palette.summary.secondary : palette.summary.primary)
                     .lineLimit(1)
                 if let source {
                     Text(source)
                         .font(CalendarTypography.metadata)
-                        .foregroundStyle(palette.secondary)
+                        .foregroundStyle(palette.summary.secondary)
                         .lineLimit(1)
                 }
             }
@@ -247,11 +313,11 @@ private struct CalendarEventRow: View {
             if let status {
                 Text(status)
                     .font(CalendarTypography.action)
-                    .foregroundStyle(row.hasEnded ? palette.secondary : palette.accent)
+                    .foregroundStyle(row.hasEnded ? palette.summary.secondary : palette.summary.accent)
                     .fixedSize()
             }
         }
-        .frame(minHeight: 32)
+        .frame(minHeight: CalendarMetrics.eventRowHeight)
         .help(([title] + detail).joined(separator: "\n"))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(([title] + detail).joined(separator: "，"))

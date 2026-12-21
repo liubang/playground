@@ -12,9 +12,22 @@ struct DayCellData: Equatable, Identifiable, Sendable {
             case let .lunar(text), let .solarTerm(text), let .festival(text): text
             }
         }
+
+        /// A compound holiday has room for its first name in a day cell; the
+        /// selected-day details and VoiceOver still use the complete name.
+        var shortText: String {
+            guard case let .festival(name) = self else { return text }
+            return name.split(separator: "、", maxSplits: 1).first.map(String.init) ?? name
+        }
+    }
+
+    enum NumberRole: Equatable {
+        case today, adjacent, statutoryRest, weekend, workday
     }
 
     let day: CalendarDay
+    /// Prefix the first date of each spillover run without replacing its annotation.
+    let boundaryMonth: Int?
     let annotation: Annotation?
     let holiday: Holidays.Entry?
 
@@ -28,11 +41,16 @@ struct DayCellData: Equatable, Identifiable, Sendable {
         calendar: Calendar,
         holidays: Holidays.Snapshot,
     ) -> [Self] {
+        // Label a holiday run once, even when it straddles the displayed month.
         var previousHoliday: Holidays.Entry?
+        var previousWasCurrent = true
         return grid.map { day in
             let holiday = holidays.entry(for: day.date, calendar: calendar)
-            guard day.isInDisplayedMonth else { return Self(day: day, annotation: nil, holiday: holiday) }
-            defer { previousHoliday = holiday }
+            let boundaryMonth = !day.isInDisplayedMonth && previousWasCurrent ? calendar.component(.month, from: day.date) : nil
+            defer {
+                previousHoliday = holiday
+                previousWasCurrent = day.isInDisplayedMonth
+            }
             let annotation: Annotation? = if let holiday, holiday.isStatutoryFestival, holiday != previousHoliday {
                 .festival(holiday.name)
             } else if showLunar {
@@ -44,116 +62,189 @@ struct DayCellData: Equatable, Identifiable, Sendable {
             } else {
                 nil
             }
-            return Self(day: day, annotation: annotation, holiday: holiday)
+            return Self(day: day, boundaryMonth: boundaryMonth, annotation: annotation, holiday: holiday)
         }
     }
 
     var isDayOff: Bool {
         Holidays.isDayOff(isWeekend: day.isWeekend, kind: holiday?.kind)
     }
+
+    var numberRole: NumberRole {
+        if day.isToday {
+            return .today
+        }
+        if !day.isInDisplayedMonth {
+            return .adjacent
+        }
+        if holiday?.kind == .rest {
+            return .statutoryRest
+        }
+        return isDayOff ? .weekend : .workday
+    }
 }
 
-/// Calendar type scale for a compact desktop popover.
+// MARK: - Calendar design tokens
+
+/// Rounded date figures with the compact proportions of a menu-bar calendar.
 enum CalendarTypography {
-    static let heading = PanelTypography.number(26)
-    static let index = PanelTypography.number(28)
-    static let month = PanelTypography.number(19)
-    static let day = PanelTypography.number(16, weight: .medium)
-    static let activeDay = PanelTypography.number(16)
-    static let adjacentDay = PanelTypography.number(14, weight: .regular)
-    static let section = Font.system(size: 14, weight: .semibold)
+    static let heading = PanelTypography.number(16)
+    static let dateTitle = PanelTypography.number(14)
+    static let day = PanelTypography.number(15, weight: .regular)
+    static let today = PanelTypography.number(15, weight: .bold)
+    static let adjacentDay = PanelTypography.number(12, weight: .regular)
+    static let monthPrefix = PanelTypography.number(9, weight: .medium)
+    static let section = Font.system(size: 13, weight: .semibold)
     static let row = Font.system(size: 13, weight: .medium)
     static let metadata = Font.system(size: 11).monospacedDigit()
+    static let time = Font.system(size: 11, weight: .medium).monospacedDigit()
     static let action = Font.system(size: 11, weight: .semibold)
+    static let weekday = Font.system(size: 10, weight: .medium)
+    static let weekendHeader = weekday.weight(.semibold)
     static let annotation = Font.system(size: 10)
+    static let namedAnnotation = annotation.weight(.medium)
+    static let holidayBadge = Font.system(size: 8, weight: .semibold)
     static let marker = Font.system(size: 9, weight: .semibold)
-    static let chevron = Font.system(size: 10, weight: .semibold)
+    static let chevron = Font.system(size: 11, weight: .semibold)
 }
 
 enum CalendarMetrics {
-    static let plateRadius: CGFloat = 14
-    static let plateInset: CGFloat = 8
+    static let width: CGFloat = 340
+    static let cardRadius: CGFloat = 9
+    static let cardInset: CGFloat = 10
+    static let dateStripInset: CGFloat = 4
     static let tileRadius: CGFloat = 7
     static let gap: CGFloat = 8
-    static let sectionGap: CGFloat = 12
+    static let sectionGap: CGFloat = 10
     static let controlHeight: CGFloat = 28
-    static let dayHeight: CGFloat = 42
-    static let monthHeight: CGFloat = 48
+    static let weekdayHeight: CGFloat = 16
+    static let weekdayGap: CGFloat = 4
+    static let dayHeight: CGFloat = 43
+    static let numberHeight: CGFloat = 24
+    static let todayDiameter: CGFloat = 22
+    static let adjacentTodayDiameter: CGFloat = 18
+    static let badgeSize: CGFloat = 10
+    static let annotationHeight: CGFloat = 12
+    static let eventDotDiameter: CGFloat = 3.5
+    static let eventRowHeight: CGFloat = 32
+    static let monthHeight: CGFloat = 50
+    static let monthGridHeight = weekdayHeight + weekdayGap + CGFloat(CalendarModel.weeksPerGrid) * dayHeight
 }
 
 struct CalendarPalette: Equatable {
-    let plate: Color
-    let hoverSurface: Color
-    let primary: Color
-    let secondary: Color
-    let adjacent: Color
-    let accent: Color
-    let rest: Color
-    let weekend: Color
-    let work: Color
-    let accentMark: Color
+    static let backdrop: PanelBackdropStyle = .paper
 
-    let selectionFill: Color
-    let selectionHover: Color
-    let selectionInk: Color
-    let selectionSecondary: Color
-    let selectionMark: Color
-    private let selectionRest: Color
-    private let selectionWork: Color
+    struct Inks: Equatable {
+        let primary: Color
+        let secondary: Color
+        let accent: Color
+        let rest: Color
+        let work: Color
 
-    let summaryFill: Color
-    let summaryHover: Color
-    let summaryInk: Color
-    let summarySecondary: Color
-    let summaryAccent: Color
+        fileprivate init(theme: Theme, contrast: PaletteContrast) {
+            primary = contrast.text(theme.textPrimarySeed)
+            secondary = contrast.text(theme.textSecondarySeed)
+            accent = contrast.text(theme.accent)
+            rest = contrast.text(theme.rest)
+            work = contrast.text(theme.warning)
+        }
 
-    init(theme: Theme) {
-        let isDark = theme.isDark
-        plate = theme.insetSurface
-        hoverSurface = PaletteContrast.blend(plate, toward: theme.textPrimary, by: isDark ? 0.055 : 0.065)
-        let contrast = PaletteContrast(against: theme.inkSurfaces + [plate, hoverSurface])
-        primary = contrast.text(theme.textPrimary)
-        secondary = contrast.text(theme.textSecondary)
-        adjacent = contrast.text(PaletteContrast.blend(theme.textSecondary, toward: theme.background, by: 0.24))
-        accent = contrast.text(theme.accent)
-        rest = contrast.text(theme.rest)
-        weekend = contrast.text(PaletteContrast.blend(theme.rest, toward: theme.textSecondary, by: 0.50))
-        work = contrast.text(theme.warning)
-        accentMark = contrast.mark(theme.accent)
-
-        // A tint keeps the plate's appearance; the outline identifies selection even with low-chroma accents.
-        selectionFill = theme.badgeFill(accentMark)
-        selectionHover = PaletteContrast.blend(selectionFill, toward: accentMark, by: isDark ? 0.035 : 0.07)
-        let onSelection = PaletteContrast(against: [selectionFill, selectionHover])
-        selectionInk = onSelection.text(theme.accent)
-        selectionSecondary = onSelection.text(theme.textSecondary)
-        selectionRest = onSelection.text(theme.rest)
-        selectionWork = onSelection.text(theme.warning)
-        selectionMark = PaletteContrast(against: [plate, selectionFill, selectionHover]).mark(accentMark)
-
-        // Wash the larger summary card more lightly than a selected tile.
-        summaryFill = PaletteContrast.blend(theme.cardBackground, toward: accentMark, by: isDark ? 0.08 : 0.06)
-        summaryHover = PaletteContrast.blend(summaryFill, toward: accentMark, by: isDark ? 0.035 : 0.05)
-        let onSummary = PaletteContrast(against: [summaryFill, summaryHover])
-        summaryInk = onSummary.text(theme.textPrimary)
-        summarySecondary = onSummary.text(theme.textSecondary)
-        summaryAccent = onSummary.text(theme.accent)
+        func holiday(_ kind: Holidays.Kind) -> Color {
+            kind == .rest ? rest : work
+        }
     }
 
-    func ink(for kind: Holidays.Kind, selected: Bool = false) -> Color {
-        switch (kind, selected) {
-        case (.rest, false): rest
-        case (.work, false): work
-        case (.rest, true): selectionRest
-        case (.work, true): selectionWork
+    struct Badge: Equatable {
+        let fill: Color
+        let ink: Color
+
+        fileprivate init(fill: Color, on theme: Theme) {
+            self.fill = fill
+            ink = theme.textInk(theme.background, on: fill)
         }
+    }
+
+    let panelTheme: Theme
+    let panel: Inks
+    let selection: Inks
+    let summary: Inks
+    let adjacent: Color
+    let rule: Color
+    let hoverSurface: Color
+    let todayFill: Color
+    let todayInk: Color
+    let selectionFill: Color
+    let selectionHover: Color
+    let summaryFill: Color
+    let summaryHover: Color
+    let restBadge: Badge
+    let workBadge: Badge
+
+    init(theme: Theme) {
+        let background = theme.background
+        let isDark = theme.isDark
+        // The panel, card and rule are the theme's actual colors. Resolve inks
+        // locally, without borrowing the app's brighter glass-card text.
+        rule = theme.cardBorder
+        summaryFill = theme.cardBackground
+        hoverSurface = PaletteContrast.blend(background, toward: summaryFill, by: 0.45)
+        summaryHover = PaletteContrast.blend(summaryFill, toward: theme.textPrimarySeed, by: 0.025)
+        let contrast = PaletteContrast(against: theme.panelInkSurfaces(for: Self.backdrop) + [hoverSurface])
+        panel = Inks(theme: theme, contrast: contrast)
+        adjacent = contrast.text(PaletteContrast.blend(theme.textSecondarySeed, toward: background, by: 0.35))
+        var chrome = theme
+        chrome.textPrimary = panel.primary
+        chrome.textSecondary = panel.secondary
+        panelTheme = chrome
+
+        todayFill = contrast.mark(theme.accent)
+        todayInk = theme.textInk(background, on: todayFill)
+        selectionFill = PaletteContrast.blend(background, toward: todayFill, by: isDark ? 0.11 : 0.21)
+        selectionHover = PaletteContrast.blend(selectionFill, toward: theme.textPrimarySeed, by: 0.025)
+        selection = Inks(theme: theme, contrast: PaletteContrast(against: [selectionFill, selectionHover]))
+        summary = Inks(theme: theme, contrast: PaletteContrast(against: [summaryFill, summaryHover]))
+        restBadge = Badge(fill: theme.rest, on: theme)
+        workBadge = Badge(fill: theme.warning, on: theme)
+    }
+
+    func badge(for kind: Holidays.Kind) -> Badge {
+        kind == .rest ? restBadge : workBadge
+    }
+
+    func eventMark(_ color: Color?) -> Color {
+        guard let color else { return summary.accent }
+        return PaletteContrast(against: [summaryFill]).mark(color)
+    }
+}
+
+struct CalendarRule: View {
+    let color: Color
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        Rectangle()
+            .fill(color)
+            .frame(height: 1 / displayScale)
+            .accessibilityHidden(true)
+    }
+}
+
+struct CalendarChevron: View {
+    var symbol = "chevron.right"
+    let palette: CalendarPalette
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(CalendarTypography.chevron)
+            .foregroundStyle(palette.panel.secondary)
+            .accessibilityHidden(true)
     }
 }
 
 /// Retains the native button semantics without putting a border around every control.
 struct CalendarControlStyle: ButtonStyle {
     enum Appearance {
-        case plain, selected, summary
+        case plain, today, selected, summary
     }
 
     let palette: CalendarPalette
@@ -179,20 +270,14 @@ struct CalendarControlStyle: ButtonStyle {
             let highlighted = enabled && (hovered || pressed)
             let fill = switch appearance {
             case .plain: highlighted ? palette.hoverSurface : Color.clear
+            case .today: Color.clear // The number disc is the whole indicator.
             case .selected: highlighted ? palette.selectionHover : palette.selectionFill
             case .summary: highlighted ? palette.summaryHover : palette.summaryFill
             }
             label
                 .background(fill, in: shape)
-                .overlay {
-                    if appearance == .selected {
-                        shape.strokeBorder(palette.selectionMark, lineWidth: 1.25)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .contentShape(shape)
-                .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
+                .contentShape(Rectangle())
+                .scaleEffect(enabled && pressed && !reduceMotion ? 0.97 : 1)
                 .onHover { hovered = $0 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pressed)
@@ -200,10 +285,8 @@ struct CalendarControlStyle: ButtonStyle {
     }
 }
 
-/// One day on the month plate: a number, one annotation and centered event dots.
-/// The corner badge keeps makeup days distinct without depending on color.
+/// The date, annotation and event dots share a centerline; the holiday mark lives in the margin.
 struct DayCell: View, Equatable {
-    private static let dotSize: CGFloat = 3.5
     private static let maximumDots = 3
 
     let data: DayCellData
@@ -218,40 +301,71 @@ struct DayCell: View, Equatable {
             && lhs.eventCount == rhs.eventCount && lhs.calendar == rhs.calendar && lhs.palette == rhs.palette
     }
 
-    /// A shifted workday (班) stays in the regular ink even on a weekend.
-    private var numberColor: Color {
-        if isSelected {
-            return palette.selectionInk
-        }
-        if !data.day.isInDisplayedMonth {
-            return palette.adjacent
-        }
-        if data.isDayOff {
-            return data.holiday == nil ? palette.weekend : palette.rest
-        }
-        return palette.primary
+    private var isSelectedTile: Bool {
+        isSelected && !data.day.isToday
     }
 
-    private var numberFont: Font {
-        if isSelected || data.day.isToday {
-            return CalendarTypography.activeDay
+    private var inks: CalendarPalette.Inks {
+        isSelectedTile ? palette.selection : palette.panel
+    }
+
+    private var quietInk: Color {
+        data.day.isInDisplayedMonth || isSelectedTile ? inks.secondary : palette.adjacent
+    }
+
+    private var numberColor: Color {
+        switch data.numberRole {
+        case .today: palette.todayInk
+        case .adjacent: quietInk
+        case .statutoryRest: inks.rest
+        case .weekend: inks.secondary
+        case .workday: inks.primary
         }
-        return data.day.isInDisplayedMonth ? CalendarTypography.day : CalendarTypography.adjacentDay
     }
 
     private var annotationColor: Color {
-        switch data.annotation {
-        case .festival: palette.ink(for: .rest, selected: isSelected)
-        case .solarTerm: isSelected ? palette.selectionSecondary : palette.primary
-        case .lunar, nil: isSelected ? palette.selectionSecondary : palette.secondary
+        guard data.day.isInDisplayedMonth else { return quietInk }
+        return switch data.annotation {
+        case .festival: inks.rest
+        case .solarTerm: inks.accent
+        case .lunar, nil: inks.secondary
         }
     }
 
-    private var eventMark: Color {
-        if isSelected {
-            return palette.selectionMark
+    private var annotationFont: Font {
+        switch data.annotation {
+        case .solarTerm, .festival: CalendarTypography.namedAnnotation
+        case .lunar, nil: CalendarTypography.annotation
         }
-        return data.day.isInDisplayedMonth ? palette.accentMark : palette.adjacent
+    }
+
+    private var number: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            if let month = data.boundaryMonth {
+                Text(verbatim: "\(month)/")
+                    .font(CalendarTypography.monthPrefix)
+                    .foregroundStyle(quietInk)
+            }
+            if data.day.isToday {
+                let inMonth = data.day.isInDisplayedMonth
+                let diameter = inMonth ? CalendarMetrics.todayDiameter : CalendarMetrics.adjacentTodayDiameter
+                Text(verbatim: String(data.day.day))
+                    .font(inMonth ? CalendarTypography.today : CalendarTypography.adjacentDay.weight(.bold))
+                    .foregroundStyle(numberColor)
+                    .frame(width: diameter, height: diameter)
+                    .background(palette.todayFill, in: Circle())
+            } else {
+                Text(verbatim: String(data.day.day))
+                    .font(data.day.isInDisplayedMonth ? CalendarTypography.day : CalendarTypography.adjacentDay)
+                    .foregroundStyle(numberColor)
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        // A spillover date with a corner badge needs room for both labels.
+        .padding(.trailing, data.boundaryMonth != nil && data.holiday != nil ? CalendarMetrics.badgeSize : 0)
+        .frame(maxWidth: .infinity)
+        .frame(height: CalendarMetrics.numberHeight)
     }
 
     private var accessibilityText: String {
@@ -281,16 +395,13 @@ struct DayCell: View, Equatable {
     var body: some View {
         Button(action: action) {
             VStack(spacing: 1) {
-                Text("\(data.day.day)")
-                    .font(numberFont)
-                    .foregroundStyle(numberColor)
-                    .frame(height: 18)
-                Text(data.annotation?.text ?? "")
-                    .font(CalendarTypography.annotation)
+                number
+                Text(data.annotation?.shortText ?? "")
+                    .font(annotationFont)
                     .foregroundStyle(annotationColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.9)
-                    .frame(height: 12)
+                    .frame(height: CalendarMetrics.annotationHeight)
                 dots
             }
             .padding(.horizontal, 2)
@@ -298,16 +409,9 @@ struct DayCell: View, Equatable {
             .frame(height: CalendarMetrics.dayHeight)
             .overlay(alignment: .topTrailing) { badge }
         }
-        .buttonStyle(CalendarControlStyle(palette: palette, appearance: isSelected ? .selected : .plain))
-        .overlay {
-            if data.day.isToday, !isSelected {
-                RoundedRectangle(cornerRadius: CalendarMetrics.tileRadius)
-                    .strokeBorder(palette.accentMark, lineWidth: 1)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
+        .buttonStyle(CalendarControlStyle(palette: palette, appearance: data.day.isToday ? .today : (isSelectedTile ? .selected : .plain)))
         .accessibilityLabel(accessibilityText)
+        .accessibilityHint(data.day.isInDisplayedMonth ? "" : "切换到该日期所在月份")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
@@ -316,23 +420,25 @@ struct DayCell: View, Equatable {
         HStack(spacing: 2) {
             ForEach(0 ..< min(eventCount, Self.maximumDots), id: \.self) { _ in
                 Circle()
-                    .fill(eventMark)
-                    .frame(width: Self.dotSize, height: Self.dotSize)
+                    .fill(quietInk)
+                    .frame(width: CalendarMetrics.eventDotDiameter, height: CalendarMetrics.eventDotDiameter)
             }
         }
-        .frame(height: Self.dotSize)
+        .frame(height: CalendarMetrics.eventDotDiameter)
         .accessibilityHidden(true)
     }
 
     @ViewBuilder
     private var badge: some View {
         if let holiday = data.holiday {
-            let ink = data.day.isInDisplayedMonth || isSelected ? palette.ink(for: holiday.kind, selected: isSelected) : palette.adjacent
+            let badge = palette.badge(for: holiday.kind)
+            let usesBox = holiday.kind == .rest || data.day.isInDisplayedMonth
             Text(holiday.kind.badge)
-                .font(CalendarTypography.marker)
-                .foregroundStyle(ink)
-                .padding(.top, 3)
-                .padding(.trailing, 3)
+                .font(CalendarTypography.holidayBadge)
+                .foregroundStyle(usesBox ? badge.ink : inks.holiday(holiday.kind))
+                .frame(width: CalendarMetrics.badgeSize, height: CalendarMetrics.badgeSize)
+                .background(usesBox ? badge.fill : .clear, in: RoundedRectangle(cornerRadius: 2))
+                .padding(.top, 1)
                 .accessibilityHidden(true)
         }
     }
