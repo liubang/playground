@@ -96,6 +96,19 @@ enum Holidays {
             }
             return "\(firstDate)–\(lastDate)"
         }
+
+        /// Compact month/day range for summary cards (e.g. "1月1日–3日").
+        func shortDateRangeLabel(in calendar: Calendar) -> String {
+            let m1 = calendar.component(.month, from: start)
+            let d1 = calendar.component(.day, from: start)
+            guard !calendar.isDate(start, inSameDayAs: end) else { return "\(m1)月\(d1)日" }
+            let m2 = calendar.component(.month, from: end)
+            let d2 = calendar.component(.day, from: end)
+            if m1 == m2 {
+                return "\(m1)月\(d1)日–\(d2)日"
+            }
+            return "\(m1)月\(d1)日–\(m2)月\(d2)日"
+        }
     }
 
     struct ShiftedWorkday: Equatable, Sendable {

@@ -194,7 +194,7 @@ final class CalendarLogicTests: XCTestCase {
     func testRestBadgeAnchorsToDigitShoulderInCurrentAndAdjacentMonths() throws {
         let palette = CalendarPalette(theme: .dark)
         let scale: CGFloat = 2
-        let width: CGFloat = 46
+        let width: CGFloat = 35
         let restDay = date(2026, 1, 1)
         for month in [YearMonth(year: 2026, month: 1), YearMonth(year: 2025, month: 12)] {
             let grid = CalendarModel.monthGrid(month, weekStart: .monday, relativeTo: date(2026, 1, 15), calendar: cal)
@@ -227,9 +227,9 @@ final class CalendarLogicTests: XCTestCase {
             }
             let minX = try XCTUnwrap(diffX.min(), month.title)
             let maxX = try XCTUnwrap(diffX.max(), month.title)
-            // Shoulder seal center sits right of the cell centerline and stays clear of the outer tile edge.
-            XCTAssertGreaterThan((minX + maxX) / 2, withSeal.pixelsWide / 2 + 6, month.title)
-            XCTAssertLessThan(maxX, withSeal.pixelsWide - 6, month.title)
+            // Shoulder seal center sits right of the cell centerline and stays inside the slim tile.
+            XCTAssertGreaterThan((minX + maxX) / 2, withSeal.pixelsWide / 2 + 4, month.title)
+            XCTAssertLessThan(maxX, withSeal.pixelsWide - 2, month.title)
         }
     }
 
@@ -1170,17 +1170,16 @@ final class CalendarLogicTests: XCTestCase {
         let darkTheme = ThemePreference.dark.theme(for: .light, kind: .everforest, accentOverride: nil)
         let dark = CalendarPalette(theme: darkTheme)
         XCTAssertEqual(dark.panelTheme.background, Color(hex: 0x272E33))
-        XCTAssertEqual(dark.summaryFill, Color(hex: 0x1E2326))
+        XCTAssertEqual(dark.summaryFill, Color(hex: 0x2E383C))
         XCTAssertEqual(dark.rule, Color(hex: 0x414B50))
         XCTAssertEqual(dark.panel.primary, Color(hex: 0xD3C6AA))
         XCTAssertEqual(dark.todayFill, Color(hex: 0xA7C080))
         XCTAssertEqual(dark.todayInk, Color(hex: 0x1E2326))
-        XCTAssertEqual(dark.summary.aqua, Color(hex: 0x83C092))
-        XCTAssertEqual(dark.summary.lunarMonth, Color(hex: 0xDBBC7F))
-        XCTAssertEqual(dark.summary.rest, Color(hex: 0xE67E80))
+        XCTAssertEqual(darkTheme.rest, Color(hex: 0xE67E80))
 
         let environment = EnvironmentValues()
         let wellContrast = PaletteContrast(against: [dark.summaryFill])
+        XCTAssertGreaterThanOrEqual(wellContrast.contrast(dark.summary.rest.resolve(in: environment)), 4.5)
         let workday = wellContrast.contrast(dark.summary.primary.resolve(in: environment))
         let weekend = wellContrast.contrast(dark.summary.weekend.resolve(in: environment))
         let adjacent = wellContrast.contrast(dark.gridAdjacent.resolve(in: environment))
@@ -1189,10 +1188,18 @@ final class CalendarLogicTests: XCTestCase {
 
         let lightTheme = ThemePreference.light.theme(for: .dark, kind: .everforest, accentOverride: nil)
         let light = CalendarPalette(theme: lightTheme)
-        XCTAssertEqual(light.panelTheme.background, Color(hex: 0xFFFBEF))
-        XCTAssertEqual(light.summaryFill, Color(hex: 0xF2EFDF))
+        XCTAssertEqual(light.panelTheme.background, Color(hex: 0xF2EFDF))
+        XCTAssertEqual(light.summaryFill, Color(hex: 0xFFFBEF))
         XCTAssertEqual(light.rule, Color(hex: 0xE0DCC7))
-        XCTAssertEqual(light.panel.primary, Color(hex: 0x5C6A72))
+        XCTAssertEqual(light.summary.primary, Color(hex: 0x5C6A72))
+
+        // Guard against fat horizontal cells: each grid column tile must remain upright (width < height).
+        let gridInnerWidth = CalendarMetrics.width - 2 * PanelMetrics.inset - 2 * CalendarMetrics.gridHorizontalInset
+        let cellWidth = (gridInnerWidth - CGFloat(CalendarModel.daysPerWeek - 1) * CalendarMetrics.columnGap) / CGFloat(CalendarModel.daysPerWeek)
+        XCTAssertLessThan(cellWidth, CalendarMetrics.dayHeight * 0.9)
+
+        // Event dots use a unified, understated monochrome mark rather than multi-colored rainbow dots.
+        XCTAssertGreaterThanOrEqual(wellContrast.contrast(dark.eventDot.resolve(in: environment)), 3.0)
     }
 
     func testPanelInkContrastOnSolidAndMaterialSurfaces() {
@@ -1347,7 +1354,7 @@ final class CalendarLogicTests: XCTestCase {
         for systemScheme in [ColorScheme.light, .dark] {
             let theme = preference.theme(for: systemScheme, kind: kind, accentOverride: nil)
             XCTAssertEqual(theme.background, Color(hex: 0x272E33))
-            XCTAssertEqual(theme.cardBackground, Color(hex: 0x1E2326))
+            XCTAssertEqual(theme.cardBackground, Color(hex: 0x2E383C))
             XCTAssertEqual(theme.accent, Color(hex: 0xA7C080))
         }
     }

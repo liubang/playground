@@ -60,7 +60,7 @@ struct CalendarDayCard: View {
         VStack(alignment: .leading, spacing: 6) {
             dateHeader
                 .fixedSize(horizontal: false, vertical: true)
-            CalendarRule(color: palette.rule.opacity(0.85), fadedEdges: true)
+            CalendarRule(color: palette.cardStroke, fadedEdges: true)
             agendaBody
         }
         .padding(.horizontal, CalendarMetrics.cardInset)
@@ -68,32 +68,39 @@ struct CalendarDayCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .foregroundStyle(palette.summary.primary)
         .background {
-            shape.fill(palette.summaryFill)
-                .overlay {
-                    shape.strokeBorder(palette.rule, lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
+            shape.fill(
+                LinearGradient(
+                    colors: [palette.summaryTopFill, palette.summaryFill],
+                    startPoint: .top,
+                    endPoint: .bottom,
+                ),
+            )
+            .overlay {
+                shape.strokeBorder(palette.cardStroke, lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
         }
         .accessibilityElement(children: .contain)
     }
 
     private var dateHeader: some View {
-        let weekday = CalendarModel.weekdayName(date, calendar: calendar)
+        let fullWeekday = CalendarModel.weekdayName(date, calendar: calendar)
         let otherYear = !calendar.isDate(date, equalTo: today, toGranularity: .year)
-        let title = "\(CalendarModel.dateLabel(date, includeYear: otherYear, calendar: calendar)) · \(weekday)"
+        let displayWeekday = otherYear ? CalendarModel.shortWeekdayName(date, calendar: calendar) : fullWeekday
+        let title = "\(CalendarModel.dateLabel(date, includeYear: otherYear, calendar: calendar)) · \(displayWeekday)"
         let fullDate = CalendarModel.dateLabel(date, includeYear: true, calendar: calendar)
         let relative = relativeDayLabel
 
-        var notes: [(text: String, ink: Color)] = []
+        var notes: [String] = []
         if showLunar {
-            notes.append(("农历\(Lunar.longText(for: date, calendar: calendar))", palette.summary.secondary))
+            notes.append("农历\(Lunar.longText(for: date, calendar: calendar))")
         }
         if let holiday {
             let kind = holiday.kind == .rest ? "休假" : "补班"
-            notes.append(("\(kind)：\(holiday.name)", palette.summary.holiday(holiday.kind)))
+            notes.append("\(kind) · \(holiday.name)")
         }
 
-        let voiceOver = [fullDate, weekday, relative] + notes.map(\.text) + (eventCountBadge.map { [$0] } ?? [])
+        let voiceOver = [fullDate, fullWeekday, relative] + notes + (eventCountBadge.map { [$0] } ?? [])
 
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
@@ -105,21 +112,13 @@ struct CalendarDayCard: View {
                 Spacer(minLength: 4)
                 if let eventCountBadge {
                     Text(eventCountBadge)
-                        .font(CalendarTypography.pill)
+                        .font(CalendarTypography.metadata)
                         .foregroundStyle(palette.summary.secondary)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2.5)
-                        .background(palette.rowFill, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 6)
-                                .strokeBorder(palette.rowBorder, lineWidth: 0.75)
-                                .allowsHitTesting(false)
-                        }
                         .fixedSize()
                 }
             }
             if !notes.isEmpty {
-                Text(attributedNotes(notes))
+                Text(verbatim: notes.joined(separator: " · "))
                     .font(CalendarTypography.metadata)
                     .foregroundStyle(palette.summary.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -131,43 +130,19 @@ struct CalendarDayCard: View {
     }
 
     private func relativePill(_ label: String) -> some View {
-        let shape = Capsule()
-        let fill = isToday ? palette.liveRowFill : palette.rowFill
-        let stroke = isToday ? palette.liveRowBorder : palette.rowBorder
-        let ink = isToday ? palette.summary.accent : palette.summary.secondary
-        return HStack(spacing: 4) {
-            if isToday {
-                Circle()
-                    .fill(palette.summary.accent)
-                    .frame(width: 5, height: 5)
+        let shape = RoundedRectangle(cornerRadius: 5)
+        let ink = isToday ? palette.summary.primary : palette.summary.secondary
+        return Text(label)
+            .font(CalendarTypography.pill)
+            .foregroundStyle(ink)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(palette.rowFill, in: shape)
+            .overlay {
+                shape.strokeBorder(palette.rowBorder.opacity(0.65), lineWidth: 0.6)
+                    .allowsHitTesting(false)
             }
-            Text(label)
-        }
-        .font(CalendarTypography.pill)
-        .foregroundStyle(ink)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2)
-        .background(fill, in: shape)
-        .overlay {
-            shape.strokeBorder(stroke, lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
-        .fixedSize()
-    }
-
-    private func attributedNotes(_ notes: [(text: String, ink: Color)]) -> AttributedString {
-        var result = AttributedString()
-        for (index, note) in notes.enumerated() {
-            if index > 0 {
-                var separator = AttributedString(" · ")
-                separator.swiftUI.foregroundColor = palette.summary.secondary
-                result.append(separator)
-            }
-            var segment = AttributedString(note.text)
-            segment.swiftUI.foregroundColor = note.ink
-            result.append(segment)
-        }
-        return result
+            .fixedSize()
     }
 
     @ViewBuilder
@@ -212,26 +187,19 @@ struct CalendarDayCard: View {
 
     private var emptyStateRow: some View {
         let text = isToday && isDayOff ? "今日无日程，享受静谧时光" : "当天暂无日程安排"
-        return HStack(spacing: 9) {
-            ZStack {
-                Circle()
-                    .fill(palette.liveRowFill)
-                    .overlay {
-                        Circle().strokeBorder(palette.liveRowBorder, lineWidth: 0.75)
-                    }
-                Image(systemName: isDayOff ? "moon.stars" : "checkmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(palette.summary.accent)
-            }
-            .frame(width: 22, height: 22)
-            .accessibilityHidden(true)
+        return HStack(spacing: 8) {
+            Image(systemName: isDayOff ? "moon.stars" : "calendar")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.summary.secondary.opacity(0.8))
+                .frame(width: 18)
+                .accessibilityHidden(true)
 
             Text(text)
                 .font(CalendarTypography.row)
                 .foregroundStyle(palette.summary.secondary)
             Spacer(minLength: 0)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -243,7 +211,7 @@ struct CalendarDayCard: View {
             action()
                 .font(CalendarTypography.action)
                 .buttonStyle(.hoverablePlain)
-                .foregroundStyle(palette.summary.accent)
+                .foregroundStyle(palette.summary.primary)
         }
         .font(CalendarTypography.metadata)
         .foregroundStyle(palette.summary.secondary)
@@ -307,7 +275,7 @@ struct CalendarDayCard: View {
                             .accessibilityHidden(true)
                     }
                     .font(CalendarTypography.action)
-                    .foregroundStyle(palette.summary.accent)
+                    .foregroundStyle(palette.summary.secondary)
                     .frame(minHeight: 18)
                 }
                 .buttonStyle(.hoverablePlain)
@@ -318,10 +286,9 @@ struct CalendarDayCard: View {
     }
 
     private func timedRows(_ items: [(offset: Int, element: CalendarAgenda.Row)]) -> some View {
-        ForEach(items, id: \.element.id) { index, row in
+        ForEach(items, id: \.element.id) { _, row in
             CalendarEventRow(
                 row: row,
-                slotIndex: index,
                 day: date,
                 calendar: calendar,
                 palette: palette,
@@ -331,7 +298,7 @@ struct CalendarDayCard: View {
     }
 }
 
-/// Compact pinned banner for all-day milestones and holidays (canonical Everforest `bg_yellow`).
+/// Quiet all-day row aligned flush left with the card margin and 34pt timeline axis.
 private struct CalendarAllDayBanner: View {
     let row: CalendarAgenda.Row
     let palette: CalendarPalette
@@ -342,15 +309,18 @@ private struct CalendarAllDayBanner: View {
 
     var body: some View {
         let source = row.event.calendarTitle.flatMap { $0.isEmpty ? nil : $0 }
-        let shape = RoundedRectangle(cornerRadius: 8)
-        return HStack(spacing: 7) {
+        return HStack(spacing: 8) {
             Text("全天")
                 .font(CalendarTypography.allDayTag)
-                .foregroundStyle(palette.summary.lunarMonth)
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 1.5)
-                .background(palette.summary.lunarMonth.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
-                .fixedSize()
+                .foregroundStyle(palette.summary.secondary)
+                .frame(width: 36)
+                .padding(.vertical, 2)
+                .background(palette.rowFill, in: RoundedRectangle(cornerRadius: 4.5))
+
+            Capsule()
+                .fill(palette.summary.secondary.opacity(0.36))
+                .frame(width: 2, height: 13)
+                .accessibilityHidden(true)
 
             Text(title)
                 .font(CalendarTypography.row)
@@ -362,26 +332,19 @@ private struct CalendarAllDayBanner: View {
             if let source {
                 Text(source)
                     .font(CalendarTypography.metadata)
-                    .foregroundStyle(palette.summary.lunarMonth.opacity(0.85))
+                    .foregroundStyle(palette.summary.secondary)
                     .lineLimit(1)
             }
         }
-        .padding(.horizontal, 8.5)
         .frame(minHeight: CalendarMetrics.allDayRowHeight)
-        .background(palette.allDayFill, in: shape)
-        .overlay {
-            shape.strokeBorder(palette.allDayBorder, lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([title, "全天", source].compactMap(\.self).joined(separator: "，"))
     }
 }
 
-/// Timed event row with dual-line tabular time axis, category bar, live highlight, and meeting join chip.
+/// Minimalist timed event row: warm neutral typography, calm stone vertical axis, and sage reserved strictly for live focus.
 private struct CalendarEventRow: View {
     let row: CalendarAgenda.Row
-    let slotIndex: Int
     let day: Date
     let calendar: Calendar
     let palette: CalendarPalette
@@ -439,47 +402,46 @@ private struct CalendarEventRow: View {
         return segments.isEmpty ? nil : segments.joined(separator: " · ")
     }
 
+    private var barColor: Color {
+        switch row.state {
+        case .inProgress:
+            palette.summary.primary.opacity(0.88)
+        case .next:
+            palette.summary.secondary.opacity(0.68)
+        case .scheduled:
+            palette.summary.secondary.opacity(0.42)
+        case .ended:
+            palette.summary.secondary.opacity(0.28)
+        }
+    }
+
     var body: some View {
         let times = timeColumns
-        let barColor = palette.eventMark(row.event.color.map { Color(cgColor: $0) }, fallbackSlot: slotIndex)
-        let shape = RoundedRectangle(cornerRadius: 9)
-        let fill: Color = if isLive {
-            palette.liveRowFill
-        } else if row.hasEnded {
-            .clear
-        } else {
-            palette.rowFill
-        }
-        let border: Color = if isLive {
-            palette.liveRowBorder
-        } else if row.hasEnded {
-            .clear
-        } else {
-            palette.rowBorder
-        }
+        let shape = RoundedRectangle(cornerRadius: 8)
+        let fill: Color = isLive ? palette.rowFill : .clear
 
         return HStack(spacing: 8) {
-            // 1. Tabular Dual-Line Start / End Time Axis
-            VStack(alignment: .trailing, spacing: 1) {
+            // 1. Tabular Dual-Line Start / End Time Axis (flush left at 34pt)
+            VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: times.top)
                     .font(CalendarTypography.timeStart)
-                    .foregroundStyle(isLive ? palette.summary.accent : palette.summary.primary)
+                    .foregroundStyle(palette.summary.primary)
                 if let bottom = times.bottom {
                     Text(verbatim: bottom)
                         .font(CalendarTypography.timeEnd)
                         .foregroundStyle(palette.summary.secondary)
                 }
             }
-            .frame(width: 36, alignment: .trailing)
+            .frame(width: 36, alignment: .leading)
 
-            // 2. Category Vertical Bar
+            // 2. Restrained Timeline Bar (Sage only when live/next, stone grey otherwise)
             Capsule()
                 .fill(barColor)
-                .frame(width: 2.5, height: 22)
+                .frame(width: 2, height: 22)
                 .accessibilityHidden(true)
 
             // 3. Title & Context Metadata
-            VStack(alignment: .leading, spacing: 1.5) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(title)
                     .font(CalendarTypography.row)
                     .foregroundStyle(palette.summary.primary)
@@ -489,50 +451,58 @@ private struct CalendarEventRow: View {
                     HStack(spacing: 4) {
                         if isLive {
                             Circle()
-                                .fill(palette.summary.accent)
-                                .frame(width: 5, height: 5)
+                                .fill(palette.summary.primary)
+                                .frame(width: 4.5, height: 4.5)
                         }
                         Text(meta)
                             .font(CalendarTypography.metadata)
-                            .foregroundStyle(isLive ? palette.summary.accent : palette.summary.secondary)
+                            .foregroundStyle(palette.summary.secondary)
                             .lineLimit(1)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // 4. Optional One-Click Meeting Join Chip
+            // 4. Subtle Neutral Meeting Join Chip
             if let meeting = row.event.meetingLink, !row.hasEnded {
                 Button {
                     guard !isPreview, NSWorkspace.shared.open(meeting.url) else { return }
                     NotificationCenter.default.post(name: .statusItemPopoverCloseRequest, object: nil)
                 } label: {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 3.5) {
                         Image(systemName: "video.fill")
                             .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(isLive ? palette.summary.primary : palette.summary.secondary)
                         Text(meeting.label)
                             .font(CalendarTypography.action)
+                            .foregroundStyle(palette.summary.primary)
                     }
-                    .foregroundStyle(isLive ? palette.todayInk : palette.summary.primary)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3.5)
                     .background(
-                        isLive ? palette.todayFill : palette.gridHoverSurface,
+                        isLive ? palette.selectionFill : palette.rowFill,
                         in: RoundedRectangle(cornerRadius: 6),
                     )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(palette.rowBorder.opacity(0.75), lineWidth: 0.6)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .buttonStyle(.plain)
                 .disabled(isPreview)
                 .help("打开线上会议：\(meeting.url.absoluteString)")
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
+        .padding(.vertical, 2)
         .frame(minHeight: CalendarMetrics.eventRowHeight)
-        .background(fill, in: shape)
-        .overlay {
-            if border != .clear {
-                shape.strokeBorder(border, lineWidth: 0.75)
+        .background {
+            if isLive {
+                shape.fill(fill)
+                    .overlay {
+                        shape.strokeBorder(palette.rowBorder.opacity(0.65), lineWidth: 0.6)
+                    }
+                    .padding(.horizontal, -4)
                     .allowsHitTesting(false)
             }
         }

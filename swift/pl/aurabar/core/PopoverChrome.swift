@@ -214,7 +214,7 @@ enum PanelSurface: String, CaseIterable {
         // Keep the calendar's theme color recognizable against bright wallpaper,
         // without disabling the user's material setting.
         if backdrop == .paper {
-            return isDark ? 0.97 : 0.93
+            return isDark ? 0.92 : 0.93
         }
         return isDark ? 0.36 : 0.26
     }

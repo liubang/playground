@@ -94,58 +94,58 @@ struct DayCellData: Equatable, Identifiable, Sendable {
 
 /// Rounded date figures with the crafted proportions of the Everforest menu-bar calendar.
 enum CalendarTypography {
-    static let yearHeading = PanelTypography.number(18, weight: .regular)
-    static let monthHeading = PanelTypography.number(19, weight: .semibold)
-    static let heading = PanelTypography.number(16, weight: .semibold)
-    static let headerCaption = Font.system(size: 10.5, weight: .regular).monospacedDigit()
-    static let dateTitle = PanelTypography.number(13.5, weight: .semibold)
-    static let day = PanelTypography.number(15, weight: .medium)
-    static let today = PanelTypography.number(15, weight: .semibold)
-    static let adjacentDay = PanelTypography.number(15, weight: .regular)
-    static let countdownNumber = PanelTypography.number(17, weight: .semibold)
-    static let section = Font.system(size: 13, weight: .semibold)
-    static let row = Font.system(size: 12, weight: .medium)
+    static let yearHeading = PanelTypography.number(19, weight: .regular)
+    static let monthHeading = PanelTypography.number(20.5, weight: .semibold)
+    static let heading = PanelTypography.number(16.5, weight: .semibold)
+    static let headerCaption = Font.system(size: 11, weight: .regular).monospacedDigit()
+    static let dateTitle = PanelTypography.number(14, weight: .semibold)
+    static let day = PanelTypography.number(15.5, weight: .medium)
+    static let today = PanelTypography.number(15.5, weight: .semibold)
+    static let adjacentDay = PanelTypography.number(15.5, weight: .regular)
+    static let countdownNumber = PanelTypography.number(18, weight: .semibold)
+    static let section = Font.system(size: 13.5, weight: .semibold)
+    static let row = Font.system(size: 12.2, weight: .medium)
     static let metadata = Font.system(size: 10.5).monospacedDigit()
-    static let timeStart = Font.system(size: 11, weight: .medium).monospacedDigit()
-    static let timeEnd = Font.system(size: 9.5, weight: .regular).monospacedDigit()
-    static let action = Font.system(size: 10.5, weight: .semibold)
-    static let pill = Font.system(size: 10, weight: .medium).monospacedDigit()
-    static let allDayTag = Font.system(size: 9.5, weight: .semibold)
-    static let weekday = Font.system(size: 10.5, weight: .medium)
-    static let weekendHeader = Font.system(size: 10.5, weight: .semibold)
-    static let annotation = Font.system(size: 10, weight: .regular)
-    static let namedAnnotation = Font.system(size: 10, weight: .medium)
-    static let holidayBadge = Font.system(size: 8.5, weight: .semibold)
-    static let marker = Font.system(size: 9, weight: .semibold)
-    static let chevron = Font.system(size: 10.5, weight: .semibold)
+    static let timeStart = Font.system(size: 11.2, weight: .medium).monospacedDigit()
+    static let timeEnd = Font.system(size: 9.8, weight: .regular).monospacedDigit()
+    static let action = Font.system(size: 11, weight: .semibold)
+    static let pill = Font.system(size: 10.5, weight: .medium).monospacedDigit()
+    static let allDayTag = Font.system(size: 10, weight: .semibold)
+    static let weekday = Font.system(size: 11, weight: .medium)
+    static let weekendHeader = Font.system(size: 11, weight: .semibold)
+    static let annotation = Font.system(size: 10.5, weight: .regular)
+    static let namedAnnotation = Font.system(size: 10.5, weight: .medium)
+    static let holidayBadge = Font.system(size: 8.2, weight: .semibold)
+    static let marker = Font.system(size: 9.5, weight: .semibold)
+    static let chevron = Font.system(size: 11, weight: .semibold)
 }
 
 enum CalendarMetrics {
-    static let width: CGFloat = 360
-    static let cardRadius: CGFloat = 15
-    static let cardInset: CGFloat = 11
-    static let gridHorizontalInset: CGFloat = 8
-    static let gridVerticalInset: CGFloat = 6.5
-    static let tileRadius: CGFloat = 10
+    static let width: CGFloat = 348
+    static let cardRadius: CGFloat = 14
+    static let cardInset: CGFloat = 12.5
+    static let gridHorizontalInset: CGFloat = 11.5
+    static let gridVerticalInset: CGFloat = 6
+    static let tileRadius: CGFloat = 8
     static let gap: CGFloat = 8
     static let sectionGap: CGFloat = 7
     static let controlHeight: CGFloat = 26
     static let weekdayHeight: CGFloat = 15
     static let weekdayGap: CGFloat = 4
     static let rowGap: CGFloat = 2
-    static let columnGap: CGFloat = 2
-    static let dayHeight: CGFloat = 38
-    static let numberHeight: CGFloat = 18
-    static let badgeSize: CGFloat = 11
-    static let badgeRadius: CGFloat = 3.5
-    static let annotationHeight: CGFloat = 11.5
-    static let indicatorHeight: CGFloat = 4
-    static let eventDotDiameter: CGFloat = 3.5
-    static let lunarBarWidth: CGFloat = 11
+    static let columnGap: CGFloat = 7.5
+    static let dayHeight: CGFloat = 40
+    static let numberHeight: CGFloat = 17.5
+    static let badgeSize: CGFloat = 10
+    static let badgeRadius: CGFloat = 3
+    static let annotationHeight: CGFloat = 12
+    static let indicatorHeight: CGFloat = 3.5
+    static let eventDotDiameter: CGFloat = 3.0
+    static let lunarBarWidth: CGFloat = 10.5
     static let lunarBarHeight: CGFloat = 1.5
     static let eventRowHeight: CGFloat = 30
     static let allDayRowHeight: CGFloat = 24
-    static let monthHeight: CGFloat = 44
+    static let monthHeight: CGFloat = 46
     static let monthGridInnerHeight =
         weekdayHeight + weekdayGap + 1 + weekdayGap
             + CGFloat(CalendarModel.weeksPerGrid) * dayHeight
@@ -169,7 +169,7 @@ struct CalendarPalette: Equatable {
 
         fileprivate init(theme: Theme, contrast: PaletteContrast) {
             primary = contrast.text(theme.textPrimarySeed)
-            weekend = contrast.text(PaletteContrast.blend(theme.textPrimarySeed, toward: theme.textSecondarySeed, by: 0.34))
+            weekend = contrast.text(PaletteContrast.blend(theme.textPrimarySeed, toward: theme.textSecondarySeed, by: 0.46))
             secondary = contrast.text(theme.textSecondarySeed)
             weekendHeader = contrast.text(theme.orange)
             accent = contrast.text(theme.accent)
@@ -205,6 +205,7 @@ struct CalendarPalette: Equatable {
     let adjacent: Color
     let gridAdjacent: Color
     let rule: Color
+    let cardStroke: Color
     let capsuleFill: Color
     let hoverSurface: Color
     let gridHoverSurface: Color
@@ -218,6 +219,7 @@ struct CalendarPalette: Equatable {
     let selectionHover: Color
     let selectionBorder: Color
     let summaryFill: Color
+    let summaryTopFill: Color
     let summaryHover: Color
     let rowFill: Color
     let rowBorder: Color
@@ -227,17 +229,17 @@ struct CalendarPalette: Equatable {
     let allDayBorder: Color
     let restBadge: Badge
     let workBadge: Badge
-    let eventSlots: [Color]
+    let eventDot: Color
 
     init(theme: Theme) {
         let background = theme.background
         let isDark = theme.isDark
         rule = theme.cardBorder
+        cardStroke = theme.cardBorder.opacity(isDark ? 0.58 : 0.72)
         summaryFill = theme.cardBackground
-        capsuleFill = isDark
-            ? PaletteContrast.blend(background, toward: theme.textPrimarySeed, by: 0.03)
-            : PaletteContrast.blend(background, toward: .white, by: 0.5)
-        hoverSurface = PaletteContrast.blend(background, toward: theme.textPrimarySeed, by: isDark ? 0.03 : 0.045)
+        summaryTopFill = PaletteContrast.blend(summaryFill, toward: .white, by: isDark ? 0.010 : 0.20)
+        capsuleFill = summaryFill
+        hoverSurface = PaletteContrast.blend(background, toward: theme.textPrimarySeed, by: isDark ? 0.04 : 0.045)
         gridHoverSurface = PaletteContrast.blend(summaryFill, toward: theme.textPrimarySeed, by: isDark ? 0.025 : 0.045)
         summaryHover = PaletteContrast.blend(summaryFill, toward: theme.textPrimarySeed, by: isDark ? 0.025 : 0.035)
 
@@ -250,10 +252,10 @@ struct CalendarPalette: Equatable {
         chrome.textSecondary = panel.secondary
         panelTheme = chrome
 
-        let summarySurfaces = [summaryFill, summaryHover, gridHoverSurface]
+        let summarySurfaces = [summaryFill, summaryTopFill, summaryHover, gridHoverSurface]
         let summaryContrast = PaletteContrast(against: summarySurfaces)
         summary = Inks(theme: theme, contrast: summaryContrast)
-        gridAdjacent = summaryContrast.text(PaletteContrast.blend(theme.textSecondarySeed, toward: summaryFill, by: 0.42))
+        gridAdjacent = summaryContrast.text(PaletteContrast.blend(theme.textSecondarySeed, toward: summaryFill, by: 0.62))
 
         // Solid jewel tile when Today is selected (Everforest Sage #A7C080 + #1E2326 dark ink).
         let todayBase = PaletteContrast(against: summarySurfaces + [background]).mark(theme.accent)
@@ -267,55 +269,45 @@ struct CalendarPalette: Equatable {
         ) >= 4.55
         todayFillTop = canSpan ? candidateTop : todayBase
         let todayContrast = PaletteContrast(against: [todayFill, todayFillTop])
-        let preferredTodaySeed = isDark ? summaryFill : background
+        let preferredTodaySeed = isDark ? Color(hex: 0x1E2326) : summaryFill
         todayInk = todayContrast.text(preferredTodaySeed)
         todaySubInk = todayContrast.text(PaletteContrast.blend(todayInk, toward: todayFill, by: 0.10))
 
         // Tinted bg_green anchor when Today is not selected.
-        todayIdleFill = PaletteContrast.blend(summaryFill, toward: todayFill, by: isDark ? 0.21 : 0.16)
-        todayIdleBorder = todayFill.opacity(isDark ? 0.46 : 0.42)
+        todayIdleFill = PaletteContrast.blend(summaryFill, toward: todayFill, by: isDark ? 0.18 : 0.15)
+        todayIdleBorder = todayFill.opacity(isDark ? 0.42 : 0.38)
         todayIdle = Inks(theme: theme, contrast: PaletteContrast(against: [todayIdleFill]))
 
-        // Elevated neutral frame when another date is selected (guaranteed > 1.1x contrast against summaryFill).
-        selectionFill = PaletteContrast.blend(summaryFill, toward: theme.textPrimarySeed, by: isDark ? 0.08 : 0.16)
-        selectionHover = PaletteContrast.blend(selectionFill, toward: theme.textPrimarySeed, by: 0.03)
+        // Elevated cool-slate frame when another date is selected (avoids warm khaki tint on dark slate cards).
+        let selectionTarget = isDark
+            ? PaletteContrast.blend(theme.textSecondarySeed, toward: .white, by: 0.35)
+            : PaletteContrast.blend(theme.textSecondarySeed, toward: .black, by: 0.35)
+        selectionFill = PaletteContrast.blend(summaryFill, toward: selectionTarget, by: isDark ? 0.06 : 0.15)
+        selectionHover = PaletteContrast.blend(selectionFill, toward: selectionTarget, by: 0.025)
         selection = Inks(theme: theme, contrast: PaletteContrast(against: [selectionFill, selectionHover]))
-        selectionBorder = selection.primary.opacity(isDark ? 0.30 : 0.26)
+        selectionBorder = PaletteContrast.blend(selection.secondary, toward: selection.primary, by: 0.30)
+            .opacity(isDark ? 0.34 : 0.28)
 
-        // Agenda row surfaces (canonical Everforest bg1, bg_green, bg_yellow).
-        rowFill = isDark
-            ? PaletteContrast.blend(summaryFill, toward: background, by: 0.78)
-            : PaletteContrast.blend(background, toward: .white, by: 0.55)
-        rowBorder = rule.opacity(isDark ? 0.68 : 0.75)
+        // Subtle monochrome sub-surfaces inside elevated cards (Everforest bg2 #374145).
+        rowFill = PaletteContrast.blend(summaryFill, toward: theme.textPrimarySeed, by: isDark ? 0.042 : 0.075)
+        rowBorder = theme.cardBorder.opacity(isDark ? 0.62 : 0.68)
         liveRowFill = todayIdleFill
-        liveRowBorder = todayFill.opacity(isDark ? 0.40 : 0.35)
-        allDayFill = PaletteContrast.blend(summaryFill, toward: theme.warning, by: isDark ? 0.18 : 0.16)
-        allDayBorder = summary.lunarMonth.opacity(isDark ? 0.28 : 0.24)
+        liveRowBorder = todayFill.opacity(isDark ? 0.36 : 0.32)
+        allDayFill = rowFill
+        allDayBorder = rowBorder
 
-        // Micro-seal holiday & makeup workday stamps (canonical bg_red + red / bg2 + grey2).
-        let restSealFill = PaletteContrast.blend(summaryFill, toward: theme.rest, by: isDark ? 0.16 : 0.14)
-        let workSealFill = PaletteContrast.blend(summaryFill, toward: theme.textSecondarySeed, by: isDark ? 0.22 : 0.15)
-        restBadge = Badge(fill: restSealFill, seed: theme.rest, borderOpacity: 0.32)
-        workBadge = Badge(fill: workSealFill, seed: theme.textSecondarySeed, borderOpacity: 0.26)
+        // Micro-seal holiday & makeup workday stamps: soft coral only on "休", pure neutral grey on "班".
+        let restSealFill = PaletteContrast.blend(summaryFill, toward: theme.rest, by: isDark ? 0.14 : 0.13)
+        let workSealFill = PaletteContrast.blend(summaryFill, toward: theme.textSecondarySeed, by: isDark ? 0.18 : 0.14)
+        restBadge = Badge(fill: restSealFill, seed: theme.rest, borderOpacity: 0.28)
+        workBadge = Badge(fill: workSealFill, seed: theme.textSecondarySeed, borderOpacity: 0.24)
 
-        let rowContrast = PaletteContrast(against: [summaryFill, rowFill, liveRowFill])
-        eventSlots = [
-            rowContrast.mark(theme.accent),
-            rowContrast.mark(theme.aqua),
-            rowContrast.mark(theme.orange),
-            rowContrast.mark(theme.warning),
-        ]
+        let dotContrast = PaletteContrast(against: [summaryFill, selectionFill, todayIdleFill])
+        eventDot = dotContrast.mark(theme.textSecondarySeed)
     }
 
     func badge(for kind: Holidays.Kind) -> Badge {
         kind == .rest ? restBadge : workBadge
-    }
-
-    func eventMark(_ color: Color?, fallbackSlot: Int = 0) -> Color {
-        guard let color else {
-            return eventSlots[abs(fallbackSlot) % eventSlots.count]
-        }
-        return PaletteContrast(against: [summaryFill, rowFill]).mark(color)
     }
 }
 
@@ -367,9 +359,18 @@ struct CalendarControlStyle: ButtonStyle {
     let palette: CalendarPalette
     var appearance: Appearance = .plain
     var radius = CalendarMetrics.tileRadius
+    /// Grid cells pass externally managed single-cell hover state to prevent stuck multi-hover in NSScrollView.
+    var externalHover: Bool?
 
     func makeBody(configuration: Configuration) -> some View {
-        Control(label: configuration.label, pressed: configuration.isPressed, palette: palette, appearance: appearance, radius: radius)
+        Control(
+            label: configuration.label,
+            pressed: configuration.isPressed,
+            palette: palette,
+            appearance: appearance,
+            radius: radius,
+            externalHover: externalHover,
+        )
     }
 
     private struct Control: View {
@@ -378,14 +379,16 @@ struct CalendarControlStyle: ButtonStyle {
         let palette: CalendarPalette
         let appearance: Appearance
         let radius: CGFloat
+        let externalHover: Bool?
         @Environment(\.isEnabled) private var enabled
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @State private var hovered = false
+        @State private var internalHovered = false
 
         var body: some View {
             let shape = RoundedRectangle(cornerRadius: radius)
+            let hovered = externalHover ?? internalHovered
             let highlighted = enabled && (hovered || pressed)
-            label
+            let styled = label
                 .background {
                     switch appearance {
                     case .plain:
@@ -405,7 +408,14 @@ struct CalendarControlStyle: ButtonStyle {
                     case .selected:
                         shape.fill(highlighted ? palette.selectionHover : palette.selectionFill)
                     case .summary:
-                        shape.fill(highlighted ? palette.summaryHover : palette.summaryFill)
+                        shape.fill(
+                            LinearGradient(
+                                colors: [highlighted ? palette.summaryHover : palette.summaryTopFill,
+                                         highlighted ? palette.summaryHover : palette.summaryFill],
+                                startPoint: .top,
+                                endPoint: .bottom,
+                            ),
+                        )
                     }
                 }
                 .overlay {
@@ -414,13 +424,13 @@ struct CalendarControlStyle: ButtonStyle {
                         shape.strokeBorder(Color.white.opacity(palette.panelTheme.isDark ? 0.24 : 0.28), lineWidth: 0.75)
                             .allowsHitTesting(false)
                     case .todayIdle:
-                        shape.strokeBorder(palette.todayIdleBorder, lineWidth: 1)
+                        shape.strokeBorder(palette.todayIdleBorder, lineWidth: 0.85)
                             .allowsHitTesting(false)
                     case .selected:
-                        shape.strokeBorder(palette.selectionBorder, lineWidth: 1)
+                        shape.strokeBorder(palette.selectionBorder, lineWidth: 0.85)
                             .allowsHitTesting(false)
                     case .summary:
-                        shape.strokeBorder(highlighted ? palette.panel.accent.opacity(0.45) : palette.rule, lineWidth: 1)
+                        shape.strokeBorder(highlighted ? palette.panel.primary.opacity(0.28) : palette.cardStroke, lineWidth: 0.75)
                             .allowsHitTesting(false)
                     case .plain, .gridPlain:
                         EmptyView()
@@ -428,59 +438,33 @@ struct CalendarControlStyle: ButtonStyle {
                 }
                 .contentShape(Rectangle())
                 .scaleEffect(enabled && pressed && !reduceMotion ? 0.96 : 1)
-                .onHover { hovered = $0 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pressed)
+
+            if externalHover == nil {
+                styled.onHover { internalHovered = $0 }
+            } else {
+                styled
+            }
         }
     }
 }
 
-/// Whole-cell rounded tile with optical shoulder-anchored holiday micro-seal and multi-color event dots.
+/// Whole-cell rounded tile with optical shoulder-anchored holiday micro-seal and calm monochrome event dots.
 struct DayCell: View, Equatable {
     private static let maximumDots = 3
 
     let data: DayCellData
     let isSelected: Bool
-    let eventColors: [Color]
+    var isHovered = false
+    let eventCount: Int
     let calendar: Calendar
     let palette: CalendarPalette
     let action: () -> Void
 
-    init(
-        data: DayCellData,
-        isSelected: Bool,
-        eventCount: Int,
-        calendar: Calendar,
-        palette: CalendarPalette,
-        action: @escaping () -> Void,
-    ) {
-        self.data = data
-        self.isSelected = isSelected
-        eventColors = (0 ..< min(eventCount, Self.maximumDots)).map { palette.eventMark(nil, fallbackSlot: $0) }
-        self.calendar = calendar
-        self.palette = palette
-        self.action = action
-    }
-
-    init(
-        data: DayCellData,
-        isSelected: Bool,
-        eventColors: [Color],
-        calendar: Calendar,
-        palette: CalendarPalette,
-        action: @escaping () -> Void,
-    ) {
-        self.data = data
-        self.isSelected = isSelected
-        self.eventColors = eventColors
-        self.calendar = calendar
-        self.palette = palette
-        self.action = action
-    }
-
     static func == (lhs: DayCell, rhs: DayCell) -> Bool {
-        lhs.data == rhs.data && lhs.isSelected == rhs.isSelected
-            && lhs.eventColors == rhs.eventColors && lhs.calendar == rhs.calendar && lhs.palette == rhs.palette
+        lhs.data == rhs.data && lhs.isSelected == rhs.isSelected && lhs.isHovered == rhs.isHovered
+            && lhs.eventCount == rhs.eventCount && lhs.calendar == rhs.calendar && lhs.palette == rhs.palette
     }
 
     private var isTodaySelected: Bool {
@@ -540,15 +524,11 @@ struct DayCell: View, Equatable {
             return palette.todaySubInk
         }
         if isDimmedAdjacent {
-            return switch data.annotation {
-            case .solarTerm, .festival: inks.aqua.opacity(0.62)
-            case let .lunar(label) where label.hasSuffix("月"): inks.lunarMonth.opacity(0.65)
-            default: palette.gridAdjacent
-            }
+            return palette.gridAdjacent
         }
         return switch data.annotation {
-        case .festival, .solarTerm: inks.aqua
-        case let .lunar(label) where label.hasSuffix("月"): inks.lunarMonth
+        case .festival, .solarTerm: inks.weekend
+        case let .lunar(label) where label.hasSuffix("月"): inks.weekend
         case .lunar, nil: inks.secondary
         }
     }
@@ -562,16 +542,11 @@ struct DayCell: View, Equatable {
     }
 
     private var numberRow: some View {
-        Text(verbatim: String(data.day.day))
+        let twoDigitWithSeal = data.holiday != nil && data.day.day >= 10
+        return Text(verbatim: String(data.day.day))
             .font(data.day.isToday ? CalendarTypography.today : (isDimmedAdjacent ? CalendarTypography.adjacentDay : CalendarTypography.day))
             .foregroundStyle(numberColor)
-            .overlay(alignment: .topTrailing) {
-                shoulderSeal
-                    .alignmentGuide(.top) { _ in 2 }
-                    .alignmentGuide(.trailing) { _ in
-                        data.day.day < 10 ? -2.0 : -1.2
-                    }
-            }
+            .offset(x: twoDigitWithSeal ? -2.2 : 0)
             .lineLimit(1)
             .frame(maxWidth: .infinity)
             .frame(height: CalendarMetrics.numberHeight)
@@ -591,24 +566,25 @@ struct DayCell: View, Equatable {
                 .frame(width: CalendarMetrics.badgeSize, height: CalendarMetrics.badgeSize)
                 .background(fill, in: shape)
                 .overlay {
-                    shape.strokeBorder(stroke, lineWidth: 0.6)
+                    shape.strokeBorder(stroke, lineWidth: 0.55)
                         .allowsHitTesting(false)
                 }
-                .opacity(isDimmedAdjacent ? 0.68 : 1)
+                .offset(x: data.day.day < 10 ? 9.6 : 10.3, y: 2.5)
+                .opacity(isDimmedAdjacent ? 0.42 : 1)
                 .accessibilityHidden(true)
         }
     }
 
     @ViewBuilder
     private var bottomIndicator: some View {
-        if !eventColors.isEmpty {
-            let count = min(eventColors.count, Self.maximumDots)
-            HStack(spacing: 2.2) {
+        if eventCount > 0, !isDimmedAdjacent {
+            let count = min(eventCount, Self.maximumDots)
+            HStack(spacing: 2.4) {
                 ForEach(0 ..< count, id: \.self) { index in
                     let dotFill: Color = if isTodaySelected {
-                        palette.todayInk.opacity(index == 0 ? 0.90 : (index == 1 ? 0.65 : 0.45))
+                        palette.todayInk.opacity(index == 0 ? 0.85 : (index == 1 ? 0.65 : 0.48))
                     } else {
-                        eventColors[index].opacity(isDimmedAdjacent ? 0.55 : 1)
+                        palette.eventDot.opacity(0.86)
                     }
                     Circle()
                         .fill(dotFill)
@@ -617,10 +593,10 @@ struct DayCell: View, Equatable {
             }
             .frame(height: CalendarMetrics.indicatorHeight)
             .accessibilityHidden(true)
-        } else if data.annotation?.isLunarMonth == true {
+        } else if data.annotation?.isLunarMonth == true, !isDimmedAdjacent {
             let barFill = isTodaySelected
-                ? palette.todayInk.opacity(0.72)
-                : inks.lunarMonth.opacity(isDimmedAdjacent ? 0.48 : 0.78)
+                ? palette.todayInk.opacity(0.70)
+                : inks.secondary.opacity(0.60)
             Capsule()
                 .fill(barFill)
                 .frame(width: CalendarMetrics.lunarBarWidth, height: CalendarMetrics.lunarBarHeight)
@@ -651,15 +627,15 @@ struct DayCell: View, Equatable {
         if let annotation = data.annotation, annotation.text != data.holiday?.name {
             parts.append(annotation.text)
         }
-        if !eventColors.isEmpty {
-            parts.append("\(eventColors.count) 项日程")
+        if eventCount > 0 {
+            parts.append("\(eventCount) 项日程")
         }
         return parts.joined(separator: "，")
     }
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 1) {
+            VStack(spacing: 0) {
                 numberRow
                 Text(data.annotation?.shortText ?? "")
                     .font(annotationFont)
@@ -667,13 +643,18 @@ struct DayCell: View, Equatable {
                     .lineLimit(1)
                     .minimumScaleFactor(0.88)
                     .frame(height: CalendarMetrics.annotationHeight)
+                    .padding(.top, 0.5)
                 bottomIndicator
+                    .padding(.top, 2.0)
             }
             .padding(.horizontal, 1.5)
             .frame(maxWidth: .infinity)
             .frame(height: CalendarMetrics.dayHeight)
+            .overlay(alignment: .top) {
+                shoulderSeal
+            }
         }
-        .buttonStyle(CalendarControlStyle(palette: palette, appearance: tileAppearance))
+        .buttonStyle(CalendarControlStyle(palette: palette, appearance: tileAppearance, externalHover: isHovered))
         .accessibilityLabel(accessibilityText)
         .accessibilityHint(data.day.isInDisplayedMonth ? "" : "切换到该日期所在月份")
         .accessibilityAddTraits(isSelected ? .isSelected : [])

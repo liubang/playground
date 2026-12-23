@@ -23,7 +23,7 @@ struct CalendarMonthPicker: View {
         .background {
             shape.fill(palette.summaryFill)
                 .overlay {
-                    shape.strokeBorder(palette.rule, lineWidth: 1)
+                    shape.strokeBorder(palette.cardStroke, lineWidth: 0.75)
                         .allowsHitTesting(false)
                 }
         }

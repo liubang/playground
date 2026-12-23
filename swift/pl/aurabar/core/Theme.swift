@@ -316,13 +316,13 @@ struct Theme: Sendable, Equatable {
         return theme
     }
 
-    /// Everforest Dark Hard (Sage standard: bg0 shell, bg_dim recessed wells, #A7C080 focal green).
+    /// Everforest Dark Hard (bg0 #272E33 shell, elevated bg1 #2E383C cards, grey2 #9DA9A0 crisp secondary ink).
     static let dark = Theme(
         background: Color(hex: 0x272E33),
-        cardBackground: Color(hex: 0x1E2326),
+        cardBackground: Color(hex: 0x2E383C),
         cardBorder: Color(hex: 0x414B50),
         textPrimary: Color(hex: 0xD3C6AA),
-        textSecondary: Color(hex: 0x859289),
+        textSecondary: Color(hex: 0x9DA9A0),
         accent: Color(hex: 0xA7C080),
         rest: Color(hex: 0xE67E80),
         warning: Color(hex: 0xDBBC7F),
@@ -331,10 +331,10 @@ struct Theme: Sendable, Equatable {
         aqua: Color(hex: 0x83C092),
     )
 
-    /// Everforest Light Hard (paired warm parchment: bg0 #FFFBEF shell, bg_dim #F2EFDF recessed wells, #8DA101 olive-sage).
+    /// Everforest Light Hard (warm bg_dim #F2EFDF shell, elevated bg0 #FFFBEF cream cards, #8DA101 olive-sage).
     static let light = Theme(
-        background: Color(hex: 0xFFFBEF),
-        cardBackground: Color(hex: 0xF2EFDF),
+        background: Color(hex: 0xF2EFDF),
+        cardBackground: Color(hex: 0xFFFBEF),
         cardBorder: Color(hex: 0xE0DCC7),
         textPrimary: Color(hex: 0x5C6A72),
         textSecondary: Color(hex: 0x829181),

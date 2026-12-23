@@ -219,4 +219,9 @@ enum CalendarModel {
         let names = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"]
         return names[calendar.component(.weekday, from: date) - 1]
     }
+
+    static func shortWeekdayName(_ date: Date, calendar: Calendar) -> String {
+        let names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        return names[calendar.component(.weekday, from: date) - 1]
+    }
 }

@@ -6,10 +6,12 @@ struct CalendarMonthGrid: View {
     let weekStart: WeekStart
     let selection: Date
     let calendar: Calendar
-    /// Appointments per day; up to three category-tinted dots render per tile.
+    /// Appointments per day; up to three quiet monochrome dots render per tile.
     let events: [Date: [CalendarEvent]]
     let palette: CalendarPalette
     let onSelect: (Date) -> Void
+
+    @State private var hoveredDate: Date?
 
     private static let columns = Array(
         repeating: GridItem(.flexible(), spacing: CalendarMetrics.columnGap),
@@ -21,19 +23,17 @@ struct CalendarMonthGrid: View {
         let shape = RoundedRectangle(cornerRadius: CalendarMetrics.cardRadius)
         return VStack(spacing: CalendarMetrics.weekdayGap) {
             header
-            CalendarRule(color: palette.rule.opacity(0.8), fadedEdges: true)
+            CalendarRule(color: palette.cardStroke, fadedEdges: true)
                 .frame(height: 1)
             LazyVGrid(columns: Self.columns, spacing: CalendarMetrics.rowGap) {
                 ForEach(0 ..< CalendarModel.daysPerGrid, id: \.self) { slot in
                     if let data = bySlot[slot] {
                         let dayEvents = events[data.id] ?? []
-                        let colors = dayEvents.enumerated().map { index, event in
-                            palette.eventMark(event.color.map { Color(cgColor: $0) }, fallbackSlot: index)
-                        }
                         DayCell(
                             data: data,
                             isSelected: selection == data.id,
-                            eventColors: colors,
+                            isHovered: hoveredDate == data.id,
+                            eventCount: dayEvents.count,
                             calendar: calendar,
                             palette: palette,
                         ) {
@@ -41,6 +41,13 @@ struct CalendarMonthGrid: View {
                         }
                         .equatable()
                         .id(data.id)
+                        .onHover { isInside in
+                            if isInside {
+                                hoveredDate = data.id
+                            } else if hoveredDate == data.id {
+                                hoveredDate = nil
+                            }
+                        }
                     } else {
                         Color.clear
                             .frame(height: CalendarMetrics.dayHeight)
@@ -49,13 +56,21 @@ struct CalendarMonthGrid: View {
                     }
                 }
             }
+            .onHover { isInside in
+                if !isInside {
+                    hoveredDate = nil
+                }
+            }
+            .onChange(of: cells) { _, _ in
+                hoveredDate = nil
+            }
         }
         .padding(.horizontal, CalendarMetrics.gridHorizontalInset)
         .padding(.vertical, CalendarMetrics.gridVerticalInset)
         .background {
             shape.fill(palette.summaryFill)
                 .overlay {
-                    shape.strokeBorder(palette.rule, lineWidth: 1)
+                    shape.strokeBorder(palette.cardStroke, lineWidth: 0.75)
                         .allowsHitTesting(false)
                 }
         }
@@ -68,11 +83,9 @@ struct CalendarMonthGrid: View {
         LazyVGrid(columns: Self.columns, spacing: CalendarMetrics.columnGap) {
             let symbols = CalendarModel.weekdaySymbols(weekStart: weekStart)
             ForEach(symbols.indices, id: \.self) { index in
-                let weekday = (weekStart.rawValue - 1 + index) % CalendarModel.daysPerWeek + 1
-                let weekend = weekday == 1 || weekday == 7
                 Text(symbols[index])
-                    .font(weekend ? CalendarTypography.weekendHeader : CalendarTypography.weekday)
-                    .foregroundStyle(weekend ? palette.summary.weekendHeader : palette.summary.secondary)
+                    .font(CalendarTypography.weekday)
+                    .foregroundStyle(palette.summary.secondary)
                     .frame(maxWidth: .infinity)
                     .frame(height: CalendarMetrics.weekdayHeight)
             }

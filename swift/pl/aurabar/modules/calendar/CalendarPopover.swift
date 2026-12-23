@@ -436,7 +436,7 @@ struct CalendarPopover: View {
                     HStack(spacing: 5) {
                         Image(systemName: "calendar")
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.panel.aqua)
+                            .foregroundStyle(palette.panel.secondary)
                             .accessibilityHidden(true)
                         Text("系统日历")
                         Image(systemName: "arrow.up.right")
@@ -588,7 +588,7 @@ private struct CalendarYearPickerHeader: View {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(verbatim: "\(year)年")
                         .font(CalendarTypography.monthHeading)
-                        .foregroundStyle(palette.panel.accent)
+                        .foregroundStyle(palette.panel.primary)
                     Image(systemName: "chevron.up")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.panel.secondary)
@@ -639,28 +639,24 @@ private struct CalendarNavigationCapsule: View {
             .accessibilityLabel(previousTitle)
 
             Rectangle()
-                .fill(palette.rule.opacity(0.75))
+                .fill(palette.cardStroke)
                 .frame(width: 1, height: 13)
                 .accessibilityHidden(true)
 
             Button(action: onToday) {
                 Text("今天")
                     .font(CalendarTypography.action)
-                    .foregroundStyle(selectsToday ? palette.panel.secondary.opacity(0.52) : palette.panel.accent)
+                    .foregroundStyle(selectsToday ? palette.panel.secondary.opacity(0.45) : palette.panel.primary)
                     .padding(.horizontal, 9)
                     .frame(height: 24)
-                    .background(
-                        selectsToday ? Color.clear : palette.liveRowFill,
-                        in: RoundedRectangle(cornerRadius: 7),
-                    )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CalendarControlStyle(palette: palette, appearance: .gridPlain, radius: 7))
             .disabled(selectsToday)
             .help("回到今天")
             .accessibilityLabel("回到今天")
 
             Rectangle()
-                .fill(palette.rule.opacity(0.75))
+                .fill(palette.cardStroke)
                 .frame(width: 1, height: 13)
                 .accessibilityHidden(true)
 
@@ -677,7 +673,7 @@ private struct CalendarNavigationCapsule: View {
         .padding(2)
         .background(palette.capsuleFill, in: shape)
         .overlay {
-            shape.strokeBorder(palette.rule, lineWidth: 1)
+            shape.strokeBorder(palette.cardStroke, lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
     }
@@ -700,23 +696,20 @@ struct CalendarHolidayCard: View {
         let dates = holiday.dateRangeLabel(relativeTo: today, calendar: calendar)
         let progress = upcoming ? max(0.14, min(0.92, 1.0 - Double(min(delta, 45)) / 48.0)) : 1.0
         let tagTitle = hasMakeupWorkday ? "需调休" : "免调休"
-        let tagFill = hasMakeupWorkday ? palette.allDayFill : palette.liveRowFill
-        let tagBorder = hasMakeupWorkday ? palette.allDayBorder : palette.liveRowBorder
-        let tagInk = hasMakeupWorkday ? palette.summary.lunarMonth : palette.summary.accent
 
         return Button(action: action) {
             HStack(spacing: 10) {
-                // Radial Countdown Ring + Sparkle Glyph
+                // Monochrome Radial Countdown Ring + Subtle Glyph
                 ZStack {
                     Circle()
-                        .stroke(palette.rowBorder, lineWidth: 2.3)
+                        .stroke(palette.rowBorder, lineWidth: 2)
                     Circle()
                         .trim(from: 0, to: progress)
-                        .stroke(palette.summary.accent, style: StrokeStyle(lineWidth: 2.3, lineCap: .round))
+                        .stroke(palette.summary.primary.opacity(0.72), style: StrokeStyle(lineWidth: 2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                     Image(systemName: "sparkles")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(palette.summary.lunarMonth)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(palette.summary.secondary)
                 }
                 .frame(width: 30, height: 30)
                 .accessibilityHidden(true)
@@ -729,18 +722,19 @@ struct CalendarHolidayCard: View {
                             .lineLimit(1)
                         Text(tagTitle)
                             .font(CalendarTypography.pill)
-                            .foregroundStyle(tagInk)
+                            .foregroundStyle(palette.summary.secondary)
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 1)
-                            .background(tagFill, in: RoundedRectangle(cornerRadius: 4.5))
+                            .background(palette.rowFill, in: RoundedRectangle(cornerRadius: 4.5))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 4.5)
-                                    .strokeBorder(tagBorder, lineWidth: 0.6)
+                                    .strokeBorder(palette.rowBorder.opacity(0.65), lineWidth: 0.6)
                                     .allowsHitTesting(false)
                             }
                             .fixedSize()
                     }
-                    Text("\(dates) · 连休 \(duration) 天")
+                    let dateLabel = holiday.shortDateRangeLabel(in: calendar)
+                    Text("\(dateLabel) · 连休 \(duration) 天")
                         .font(CalendarTypography.metadata)
                         .foregroundStyle(palette.summary.secondary)
                         .lineLimit(1)
@@ -748,7 +742,7 @@ struct CalendarHolidayCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 Rectangle()
-                    .fill(palette.rule.opacity(0.75))
+                    .fill(palette.cardStroke)
                     .frame(width: 1, height: 26)
                     .accessibilityHidden(true)
 
@@ -757,7 +751,7 @@ struct CalendarHolidayCard: View {
                         HStack(alignment: .firstTextBaseline, spacing: 2) {
                             Text(verbatim: String(delta))
                                 .font(CalendarTypography.countdownNumber)
-                                .foregroundStyle(palette.summary.accent)
+                                .foregroundStyle(palette.summary.primary)
                             Text("天")
                                 .font(CalendarTypography.metadata)
                                 .foregroundStyle(palette.summary.secondary)
@@ -768,7 +762,7 @@ struct CalendarHolidayCard: View {
                     } else {
                         Text("第 \(1 - delta) 天")
                             .font(CalendarTypography.action)
-                            .foregroundStyle(palette.summary.accent)
+                            .foregroundStyle(palette.summary.primary)
                         Text("假期中")
                             .font(.system(size: 9.5))
                             .foregroundStyle(palette.summary.secondary)
@@ -777,7 +771,7 @@ struct CalendarHolidayCard: View {
                 .fixedSize()
             }
             .padding(.horizontal, CalendarMetrics.cardInset)
-            .padding(.vertical, 6.5)
+            .padding(.vertical, 7)
         }
         .buttonStyle(CalendarControlStyle(palette: palette, appearance: .summary, radius: CalendarMetrics.cardRadius))
         .help("查看假期与调休安排")
@@ -802,11 +796,11 @@ struct CalendarHolidayLink: View {
             HStack(spacing: 5) {
                 Image(systemName: "sparkles")
                     .font(CalendarTypography.chevron)
-                    .foregroundStyle(palette.panel.lunarMonth)
+                    .foregroundStyle(palette.panel.secondary)
                     .accessibilityHidden(true)
                 Text(next?.name ?? "假期与调休")
                     .font(CalendarTypography.action)
-                    .foregroundStyle(next == nil ? palette.panel.primary : palette.panel.accent)
+                    .foregroundStyle(palette.panel.primary)
                     .lineLimit(1)
                 if let timing {
                     Text(timing)
