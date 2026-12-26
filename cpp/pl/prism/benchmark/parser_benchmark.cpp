@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <nanobench.h>
 #include <random>
 #include <string>
@@ -331,7 +332,7 @@ bool validate(const Workload& w) {
 
 int main(int argc, char** argv) {
     Gen gen(20260914);
-    const std::vector<Workload> workloads = {
+    std::vector<Workload> workloads = {
         {"dashboard_s", gen.dashboard(12, 2, 3)},
         {"dashboard_m", gen.dashboard(60, 4, 6)},
         {"dashboard_l", gen.dashboard(260, 6, 10)},
@@ -340,6 +341,19 @@ int main(int argc, char** argv) {
         {"expr_deep", gen.expr_deep(24, 11)},
         {"subquery_nest", gen.subquery_nest(10)},
     };
+
+    // Benchmark one real-world SQL file with the same lex/parse/print/plan
+    // pipeline instead of the synthetic workloads.
+    if (argc >= 3 && std::string(argv[1]) == "--sql-file") {
+        std::ifstream input(argv[2], std::ios::binary);
+        if (!input) {
+            std::cerr << "cannot read SQL file: " << argv[2] << '\n';
+            return 1;
+        }
+        std::string sql((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        workloads.clear();
+        workloads.push_back({std::filesystem::path(argv[2]).filename().string(), std::move(sql)});
+    }
 
     for (const Workload& w : workloads) {
         if (!validate(w)) {
