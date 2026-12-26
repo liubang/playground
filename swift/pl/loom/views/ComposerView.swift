@@ -738,7 +738,7 @@ extension SessionApprovalMode {
     var hint: String {
         switch self {
         case .requestApproval: "需要审批的工具调用会询问你。"
-        case .autoReview: "符合条件的调用由模型审批。MCP 工具需要在设置中单独允许自动审批。"
+        case .autoReview: "符合条件的调用由模型审批。MCP 工具可在「设置 → MCP」展开服务器后开启自动审批。"
         case .fullAccess: "此会话运行工具时不受沙箱隔离，也不会请求审批。"
         }
     }

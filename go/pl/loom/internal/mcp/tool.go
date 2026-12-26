@@ -92,12 +92,15 @@ func capabilitiesForSpec(spec ToolSpec) []domain.Capability {
 // happens exclusively in Execute, preserving loom's prepare→approve→execute
 // contract.
 type ToolAdapter struct {
-	client     *Client
-	serverName string
-	toolName   string // server-local name sent on the wire
-	def        domain.ToolDefinition
-	autoReview bool
-	key        [32]byte
+	client            *Client
+	serverName        string
+	toolName          string // server-local name sent on the wire
+	def               domain.ToolDefinition
+	autoReview        bool
+	autoReviewBlocker string // non-empty when auto_review_tools opt-in cannot enable auto review
+	readOnly          bool
+	destructive       bool
+	key               [32]byte
 }
 
 type adapterFingerprint struct {
@@ -126,9 +129,21 @@ func newToolAdapter(client *Client, serverName string, spec ToolSpec, autoReview
 	inputSchema = ensurePropertiesKey(inputSchema)
 
 	description := strings.TrimSpace(spec.Description)
+	readOnly, destructive := false, false
+	if spec.Annotations != nil {
+		readOnly = spec.Annotations.ReadOnlyHint
+		destructive = spec.Annotations.DestructiveHint
+	}
 	// A placeholder description is not sufficient review evidence. Hints
 	// can tighten the user opt-in, never enable review on their own.
-	autoReview = autoReview && description != "" && (spec.Annotations == nil || !spec.Annotations.DestructiveHint)
+	var blockReason string
+	switch {
+	case description == "":
+		blockReason = "该工具缺少描述（description），加入 auto_review_tools 后仍需人工审批"
+	case destructive:
+		blockReason = "该工具声明了破坏性（destructiveHint），加入 auto_review_tools 后仍需人工审批"
+	}
+	autoReview = autoReview && blockReason == ""
 	if description == "" {
 		description = fmt.Sprintf("MCP tool %q from server %q.", spec.Name, serverName)
 	} else {
@@ -150,7 +165,11 @@ func newToolAdapter(client *Client, serverName string, spec ToolSpec, autoReview
 	if _, err := rand.Read(key[:]); err != nil {
 		return nil, domain.NewError(domain.ErrInternal, "failed to initialize tool verifier", domain.WithCause(err))
 	}
-	return &ToolAdapter{client: client, serverName: serverName, toolName: spec.Name, def: def, autoReview: autoReview, key: key}, nil
+	return &ToolAdapter{
+		client: client, serverName: serverName, toolName: spec.Name,
+		def: def, autoReview: autoReview, autoReviewBlocker: blockReason,
+		readOnly: readOnly, destructive: destructive, key: key,
+	}, nil
 }
 
 // ensurePropertiesKey inserts "properties":{} into an object schema that

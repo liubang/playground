@@ -267,21 +267,46 @@ struct McpTabView: View {
         let isOpen = store.openMcpId == card.id
         let trimmedName = card.name.trimmingCharacters(in: .whitespaces)
         let status = store.mcpStatus.first { $0.name == trimmedName }
+        let autoReviewCount = mcpListTextItems(card.common["auto_review_tools"]?.textValue ?? "").count
         return SettingsCard(
             isOpen: isOpen,
             onToggle: { store.openMcpId = isOpen ? nil : card.id },
         ) {
-            HStack(spacing: 8) {
-                Text(trimmedName.isEmpty ? "（未命名服务器）" : trimmedName)
-                    .font(.system(size: Theme.textMd, weight: .semibold))
-                    .foregroundStyle(trimmedName.isEmpty ? Theme.muted : Theme.fg)
-                SettingsCardTag(card.transport.rawValue)
-                statusBadge(status)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(trimmedName.isEmpty ? "（未命名服务器）" : trimmedName)
+                        .font(.system(size: Theme.textMd, weight: .semibold))
+                        .foregroundStyle(trimmedName.isEmpty ? Theme.muted : Theme.fg)
+                    SettingsCardTag(card.transport.rawValue)
+                    statusBadge(status)
+                    if autoReviewCount > 0 {
+                        StatusPill(title: "自动审批 \(autoReviewCount)", foreground: Theme.successText)
+                            .help("auto_review_tools 已配置 \(autoReviewCount) 个工具名（展开卡片可勾选管理）")
+                    }
+                }
+                Text(mcpSummaryMeta(card))
+                    .font(.system(size: Theme.textXs))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
         } trailing: {
             let name = trimmedName.isEmpty ? "未命名服务器" : trimmedName
             SettingsRemoveButton(title: "删除 MCP 服务器：\(name)") { confirmDelete(card) }
         } content: {
+            McpToolsSection(
+                store: store,
+                card: card,
+                status: status,
+                serverName: trimmedName,
+            )
+
+            Hairline(axis: .horizontal)
+            Text("服务器配置")
+                .font(Theme.sectionLabelFont)
+                .foregroundStyle(Theme.muted)
+                .accessibilityAddTraits(.isHeader)
+
             FieldRow(
                 spec: FieldSpec("name", label: "名称", ph: "服务器名称（全局唯一，必填）", required: true),
                 value: .text(card.name),
@@ -318,7 +343,9 @@ struct McpTabView: View {
                 )
                 .id("\(card.id.uuidString):\(spec.key)")
             }
-            ForEach(mcpCommonFields, id: \.key) { spec in
+            // auto_review_tools is rendered interactively in McpToolsSection
+            // (per-tool switches + collapsible manual editor).
+            ForEach(mcpCommonFields.filter { $0.key != mcpAutoReviewField.key }, id: \.key) { spec in
                 FieldRow(
                     spec: spec,
                     value: card.common[spec.key] ?? spec.emptyState,
@@ -326,22 +353,6 @@ struct McpTabView: View {
                     onChange: { store.patchMcpCommon(card.id, key: spec.key, $0) },
                 )
                 .id("\(card.id.uuidString):\(spec.key)")
-            }
-
-            if !trimmedName.isEmpty {
-                HStack(spacing: 8) {
-                    Button("重新连接") {
-                        Task { await store.reconnectMcpServer(trimmedName) }
-                    }
-                    .buttonStyle(OutlineButtonStyle())
-                    .help("保存配置后手动重新连接该服务器")
-                    if let error = status?.error, !error.isEmpty {
-                        Text(error)
-                            .font(.system(size: Theme.textXs))
-                            .foregroundStyle(Theme.errorText)
-                            .lineLimit(2)
-                    }
-                }
             }
         }
     }

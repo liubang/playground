@@ -234,16 +234,20 @@ let mcpHTTPFields: [FieldSpec] = [
     ),
 ]
 
+/// Shared spec for auto_review_tools: edited via per-tool switches in
+/// McpToolsSection, or via its manual DisclosureGroup text editor.
+let mcpAutoReviewField = FieldSpec(
+    "auto_review_tools", label: "允许自动审批的工具",
+    hint: "服务器端工具名列表（每行一个）。留空时，MCP 工具仍需人工审批。仅在「自动审批」模式下生效；只勾选可信且允许将参数发送给审批模型的工具。",
+    type: .listText,
+)
+
 let mcpCommonFields: [FieldSpec] = [
     FieldSpec("startup_timeout_sec", label: "启动超时（秒）", ph: "30", type: .number),
     FieldSpec("tool_timeout_sec", label: "工具调用超时（秒）", ph: "300", type: .number),
-    FieldSpec("enabled_tools", label: "工具允许列表", hint: "留空 = 注册全部工具", type: .listText),
-    FieldSpec("disabled_tools", label: "工具拒绝列表", type: .listText),
-    FieldSpec(
-        "auto_review_tools", label: "允许自动审批的工具",
-        hint: "每行填写一个服务器端工具名，如 date_resolve。留空时，MCP 工具仍需人工审批。只填写可信且允许将参数发送给审批模型的工具。",
-        type: .listText,
-    ),
+    FieldSpec("enabled_tools", label: "工具允许列表", hint: "每行一个服务器端工具名（展开上方工具行可复制）。留空 = 注册全部工具", type: .listText),
+    FieldSpec("disabled_tools", label: "工具拒绝列表", hint: "每行一个服务器端工具名", type: .listText),
+    mcpAutoReviewField,
 ]
 
 let skillsConfigFields: [FieldSpec] = [

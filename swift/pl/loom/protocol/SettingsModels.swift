@@ -122,9 +122,35 @@ struct McpServerStatus: Decodable, Sendable, Identifiable {
         name
     }
 
-    struct McpTool: Decodable, Sendable {
+    struct McpTool: Decodable, Sendable, Identifiable {
+        /// Qualified model-visible name (mcp__{server}__{tool}, sanitized/hashed).
         let name: String
+        /// Server-local name sent on tools/call — what auto_review_tools matches.
+        let localName: String?
         let description: String?
+        let inputSchema: JSONValue?
+        /// Why listing the tool in auto_review_tools alone cannot enable auto review.
+        let autoReviewBlocker: String?
+        let readOnly: Bool?
+        let destructive: Bool?
+
+        /// local_name is unique per server, whereas two local names (e.g.
+        /// `date.resolve` and `date_resolve`) can sanitize to the same `name`.
+        var id: String {
+            if let localName, !localName.isEmpty {
+                return localName
+            }
+            return name
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case name, description
+            case localName = "local_name"
+            case inputSchema = "input_schema"
+            case autoReviewBlocker = "auto_review_blocker"
+            case readOnly = "read_only"
+            case destructive
+        }
     }
 }
 

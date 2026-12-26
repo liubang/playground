@@ -93,6 +93,7 @@ final class SettingsStore {
     private var editVersion: UInt64 = 0
     private var replacingDraft = false
     private var loadGeneration: UInt64 = 0
+    private var mcpStatusGeneration: UInt64 = 0
     private var loadFallbackState: LoadState = .idle
     var dirty = false
     var saving = false
@@ -119,6 +120,9 @@ final class SettingsStore {
     private(set) var skillsLoaded = false
     private(set) var skillsError: String?
     private(set) var mcpStatus: [McpServerStatus] = []
+    private(set) var mcpStatusLoading = false
+    private(set) var mcpStatusError: String?
+    private(set) var mcpReconnecting: Set<String> = []
     private(set) var environment: EnvironmentReport?
     private(set) var environmentError: String?
 
@@ -732,6 +736,7 @@ final class SettingsStore {
             try Task.checkCancellation()
             revision = result.revision ?? submittedRevision
             let pathExtraChanged = getPath(cfg, "tools.path_extra") != getPath(baseline, "tools.path_extra")
+            let mcpChanged = cfg["mcp_servers"] != baseline["mcp_servers"]
             origCfg = cfg
             loadState = .loaded
             dirty = skippedCards > 0 || editVersion != submittedVersion
@@ -749,7 +754,9 @@ final class SettingsStore {
                 try? await Task.sleep(for: .milliseconds(1300))
                 self?.flashSave = false
             }
-            await loadMcpStatus()
+            if mcpChanged || activeTab == "mcp" {
+                await loadMcpStatus()
+            }
             if pathExtraChanged {
                 await loadEnvironment()
             }
@@ -852,25 +859,86 @@ final class SettingsStore {
     }
 
     func loadMcpStatus() async {
-        mcpStatus = await (try? api.listMcpServers()) ?? mcpStatus
+        mcpStatusGeneration &+= 1
+        let generation = mcpStatusGeneration
+        mcpStatusLoading = true
+        mcpStatusError = nil
+        defer {
+            if mcpStatusGeneration == generation {
+                mcpStatusLoading = false
+            }
+        }
+        do {
+            let servers = try await api.listMcpServers()
+            guard mcpStatusGeneration == generation, !Task.isCancelled else { return }
+            mcpStatus = servers
+        } catch is CancellationError {
+            return
+        } catch {
+            // Switching away from the MCP tab cancels .task (surfaced by
+            // URLSession as transport "cancelled"); ignore stale/cancelled loads.
+            guard mcpStatusGeneration == generation, !Task.isCancelled else { return }
+            mcpStatusError = error.localizedDescription
+        }
+    }
+
+    // MARK: MCP auto-review allowlist editing (auto_review_tools listText)
+
+    func setMcpToolAutoReview(_ cardId: UUID, tool: String, enabled: Bool) {
+        guard let index = draft.mcpServers.firstIndex(where: { $0.id == cardId }) else { return }
+        let current = draft.mcpServers[index].common["auto_review_tools"]?.textValue ?? ""
+        draft.mcpServers[index].common["auto_review_tools"] = .text(
+            togglingMcpAutoReview(current, tool: tool, enabled: enabled),
+        )
+        markDirty()
+    }
+
+    /// enabled=true adds `tools` to the allowlist; enabled=false clears it.
+    func setMcpAutoReviewSelection(_ cardId: UUID, tools: [String], enabled: Bool) {
+        guard let index = draft.mcpServers.firstIndex(where: { $0.id == cardId }) else { return }
+        let current = mcpListTextItems(draft.mcpServers[index].common["auto_review_tools"]?.textValue ?? "")
+        let next: [String]
+        if enabled {
+            var seen = Set(current)
+            next = current + tools.filter { !$0.isEmpty && seen.insert($0).inserted }
+        } else {
+            next = []
+        }
+        draft.mcpServers[index].common["auto_review_tools"] = .text(next.joined(separator: "\n"))
+        markDirty()
     }
 
     func reconnectMcpServer(_ name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !mcpReconnecting.contains(trimmed) else { return }
+        mcpReconnecting.insert(trimmed)
+        // Invalidate any in-flight status GET so a pre-reconnect snapshot
+        // cannot overwrite the fresh status returned by reconnect below.
+        mcpStatusGeneration &+= 1
+        mcpStatusLoading = false
+        mcpStatusError = nil
+        defer { mcpReconnecting.remove(trimmed) }
         do {
-            try await api.reconnectMcpServer(trimmed)
-            await loadMcpStatus()
-            if let status = mcpStatus.first(where: { $0.name == trimmed }) {
-                if status.connected == true {
-                    ToastCenter.shared.post("MCP 服务器 \(trimmed) 已连接", info: true)
-                } else {
-                    ToastCenter.shared.post("MCP 服务器 \(trimmed) 连接失败：\(status.error ?? "原因未知")")
-                }
+            let status = try await api.reconnectMcpServer(trimmed)
+            if let index = mcpStatus.firstIndex(where: { $0.name == trimmed }) {
+                mcpStatus[index] = status
+            } else {
+                mcpStatus.append(status)
+                mcpStatus.sort { $0.name < $1.name }
+            }
+            if status.connected == true {
+                ToastCenter.shared.post("MCP 服务器 \(trimmed) 已连接", info: true)
+            } else {
+                ToastCenter.shared.post("MCP 服务器 \(trimmed) 连接失败：\(status.error ?? "原因未知")")
             }
         } catch {
-            showMsg("重新连接失败：\(error.localizedDescription)", isError: true)
-            ToastCenter.shared.post("重新连接失败：\(error.localizedDescription)")
+            let message = error.localizedDescription
+            if message.contains("unknown mcp server") {
+                ToastCenter.shared.post("该服务器不在已保存的配置中（改名或新增后请先保存）")
+            } else {
+                showMsg("重新连接失败：\(message)", isError: true)
+                ToastCenter.shared.post("重新连接失败：\(message)")
+            }
         }
     }
 

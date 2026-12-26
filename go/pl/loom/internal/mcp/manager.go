@@ -19,6 +19,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -100,11 +101,24 @@ func (c ServerConfig) allows(tool string) bool {
 	return true
 }
 
-// ToolInfo is one exposed tool's qualified name and its description as
-// advertised by the server's tools/list response.
+// ToolInfo is one exposed tool's model-visible definition plus the
+// server-local metadata settings UIs need to render tool lists, input
+// schemas, and the auto_review_tools allowlist.
 type ToolInfo struct {
-	Name        string `json:"name"`
+	Name string `json:"name"`
+	// LocalName is the server-local tool name sent on tools/call — the
+	// exact identifier auto_review_tools / enabled_tools / disabled_tools
+	// match against (Name is sanitized, prefixed, and possibly hashed).
+	LocalName   string `json:"local_name,omitempty"`
 	Description string `json:"description,omitempty"`
+	// InputSchema is the JSON Schema advertised by tools/list (normalized
+	// to carry a properties key), used for parameter/schema inspection.
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	// AutoReviewBlocker explains why listing the tool in auto_review_tools
+	// alone cannot enable auto review (empty description / destructiveHint).
+	AutoReviewBlocker string `json:"auto_review_blocker,omitempty"`
+	ReadOnly          bool   `json:"read_only,omitzero"`
+	Destructive       bool   `json:"destructive,omitzero"`
 }
 
 // ServerStatus is the read-only projection of one configured MCP server,
@@ -133,7 +147,19 @@ func (e *serverEntry) status(name string) ServerStatus {
 	s := ServerStatus{Name: name, Connected: e.client != nil, Error: e.err}
 	for _, t := range e.tools {
 		def := t.Definition()
-		s.Tools = append(s.Tools, ToolInfo{Name: def.Name, Description: def.Description})
+		info := ToolInfo{
+			Name:        def.Name,
+			LocalName:   def.Name,
+			Description: def.Description,
+			InputSchema: def.InputSchema,
+		}
+		if adapter, ok := t.(*ToolAdapter); ok {
+			info.LocalName = adapter.toolName
+			info.AutoReviewBlocker = adapter.autoReviewBlocker
+			info.ReadOnly = adapter.readOnly
+			info.Destructive = adapter.destructive
+		}
+		s.Tools = append(s.Tools, info)
 	}
 	sort.Slice(s.Tools, func(i, j int) bool { return s.Tools[i].Name < s.Tools[j].Name })
 	return s
