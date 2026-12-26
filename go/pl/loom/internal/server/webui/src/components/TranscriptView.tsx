@@ -565,9 +565,16 @@ export function TranscriptView({
   const readingClosureRunIds = useStore(controller.store, (s) => s.readingClosureRunIds)
   const following = useStore(controller.store, (s) => s.following)
   const turnInFlight = active || unknownActivity || activeRunIds.length > 0
+  const processActivity = useMemo(
+    () => ({
+      activeRunIds: new Set([...activeRunIds, ...deferredClosureRunIds]),
+      unknownActivity,
+    }),
+    [activeRunIds, deferredClosureRunIds, unknownActivity],
+  )
   const turns = useMemo(
-    () => projectTurnIndex(blocks, closures, turnInFlight),
-    [blocks, closures, turnInFlight],
+    () => projectTurnIndex(blocks, closures, turnInFlight, processActivity),
+    [blocks, closures, turnInFlight, processActivity],
   )
   const latestTurnId = turns.at(-1)?.id
   const jumpToTurn = useCallback(
@@ -639,9 +646,8 @@ export function TranscriptView({
     for (const runId of searchRuns) expandedRunIds.add(runId)
     const excluded = new Set([...revealedIds, ...(search?.matches ?? [])])
     return projectRenderItems(blocks, active, excluded, {
+      ...processActivity,
       closures,
-      activeRunIds: new Set([...activeRunIds, ...deferredClosureRunIds]),
-      unknownActivity,
       expandedRunIds,
     })
   }, [
@@ -651,9 +657,7 @@ export function TranscriptView({
     search?.matches,
     search?.query,
     closures,
-    activeRunIds,
-    unknownActivity,
-    deferredClosureRunIds,
+    processActivity,
     readingClosureRunIds,
     controller,
     currentProcessState,

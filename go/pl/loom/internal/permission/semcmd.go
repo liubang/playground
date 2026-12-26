@@ -125,9 +125,8 @@ func deriveStepRec(step ExecStep, depth int, env DeriveEnv) Effect {
 		}
 	}
 
-	// Wrapper programs change how a command runs, not what it does:
-	// strip and derive the wrapped command. The stdin shape rides
-	// along — `curl x | env sh` still feeds sh's stdin.
+	// Strip wrappers that will execute an operand. Keep the stdin shape:
+	// `curl x | env sh` still feeds sh's stdin.
 	if rest, ok := stripWrapper(base, argv[1:]); ok {
 		return deriveStepRec(ExecStep{
 			Argv:          rest,
@@ -162,7 +161,7 @@ func deriveStdinProgram(base string, step ExecStep) (Effect, bool) {
 	if _, interpreter := stdinExecPrograms[base]; !interpreter {
 		return Effect{}, false
 	}
-	if consumerRunsScriptFile(base, step.Argv) {
+	if consumerUsesArgvProgram(base, step.Argv) {
 		return Effect{}, false
 	}
 	reason := base + " executes a program arriving on stdin — content not statically analyzable"
@@ -193,14 +192,16 @@ var stdinExecPrograms = map[string]struct{}{
 	"python": {}, "python3": {}, "node": {}, "perl": {}, "ruby": {},
 }
 
-// consumerRunsScriptFile reports whether the command's PROGRAM comes
-// from its argv — an inline eval form (-c/-e/--eval) or a script-file
-// positional — in which case stdin is data, not code. A bare "-" is an
-// explicit stdin marker, and a shell's -s flag forces stdin execution
-// even when positionals follow (sh -s -- args runs the PIPED script).
-func consumerRunsScriptFile(program string, argv []string) bool {
+// consumerUsesArgvProgram reports whether the command selects its program
+// from argv (inline code, a module, or a script file) or only prints info.
+// A bare "-" is a stdin marker, and a shell's -s flag forces stdin
+// execution even when arguments follow.
+func consumerUsesArgvProgram(program string, argv []string) bool {
 	if len(argv) < 2 {
 		return false
+	}
+	if isPythonProgram(program) {
+		return pythonUsesArgvProgram(argv[1:])
 	}
 	isShell := process.IsShellProgram(program)
 	for _, arg := range argv[1:] {
@@ -226,6 +227,52 @@ func consumerRunsScriptFile(program string, argv []string) bool {
 			return true // first positional is the script file
 		}
 		return scriptFileToken(arg)
+	}
+	return false
+}
+
+func isPythonProgram(program string) bool {
+	return program == "python" || program == "python3"
+}
+
+// pythonUsesArgvProgram follows Python's option parsing up to the program
+// selector. -W and -X consume a value, which must not be mistaken for a
+// selector; -i can read code from stdin after running a program.
+func pythonUsesArgvProgram(args []string) bool {
+nextArg:
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "-":
+			return false
+		case "--":
+			return i+1 < len(args) && args[i+1] != "-"
+		case "--help", "--help-env", "--help-xoptions", "--help-all", "--version":
+			return true
+		case "--check-hash-based-pycs":
+			i++
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") {
+			return true // Python script filenames need not have an extension.
+		}
+		for j, opt := range arg[1:] {
+			switch opt {
+			case 'c', 'm':
+				return j+2 < len(arg) || i+1 < len(args)
+			case 'W', 'X':
+				if j+2 == len(arg) {
+					i++
+				}
+				continue nextArg
+			case 'h', '?', 'V':
+				return true
+			case 'b', 'B', 'd', 'E', 'I', 'O', 'P', 'q', 's', 'S', 'u', 'v', 'x':
+				// Ordinary interpreter flags, no value.
+			default:
+				return false // Includes -i and options we cannot classify.
+			}
+		}
 	}
 	return false
 }
@@ -257,7 +304,21 @@ func stripWrapper(base string, args []string) ([]string, bool) {
 			}
 		}
 		return nil, false
-	case "nice", "nohup", "stdbuf", "timeout", "time", "command", "builtin":
+	case "command":
+		for i, arg := range args {
+			if arg == "--" {
+				return args[i+1:], i+1 < len(args)
+			}
+			if !strings.HasPrefix(arg, "-") || arg == "-" {
+				return args[i:], true
+			}
+			for _, opt := range arg[1:] {
+				if opt != 'p' {
+					return nil, false // -v and -V look up operands, rather than running them.
+				}
+			}
+		}
+	case "nice", "nohup", "stdbuf", "timeout", "time", "builtin":
 		skipPositional := base == "timeout"
 		for i := 0; i < len(args); i++ {
 			arg := args[i]

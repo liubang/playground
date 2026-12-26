@@ -215,7 +215,7 @@ struct ApprovalCard: View {
         let button = Button("仅允许这次") { onResolve(.allow) }
             .lineLimit(1)
             .keyboardShortcut(shortcutsEnabled && !resolving ? KeyboardShortcut(.return, modifiers: .option) : nil)
-            .help("仅允许这次（⌥↩）")
+            .help(shortcutsEnabled && !resolving ? "仅允许这次（⌥↩）" : "仅允许这次")
         return Group {
             if approval.risk >= 3 {
                 button.buttonStyle(OutlineButtonStyle())
@@ -230,7 +230,7 @@ struct ApprovalCard: View {
             .lineLimit(1)
             .buttonStyle(OutlineButtonStyle(color: Theme.errorText))
             .keyboardShortcut(shortcutsEnabled && !resolving ? KeyboardShortcut(.delete, modifiers: .option) : nil)
-            .help("拒绝（⌥⌫）")
+            .help(shortcutsEnabled && !resolving ? "拒绝（⌥⌫）" : "拒绝")
     }
 }
 
@@ -242,9 +242,9 @@ struct ToolApprovalReceipt: View {
         result.decision == "allow"
     }
 
-    private var reviewer: String {
+    private var reviewer: String? {
         if result.reviewer == .autoReview {
-            return LoomCopy.autoReview
+            return nil
         }
         if let actor = result.actor?.trimmingCharacters(in: .whitespacesAndNewlines), !actor.isEmpty {
             return actor
@@ -255,10 +255,12 @@ struct ToolApprovalReceipt: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Label(allowed ? LoomCopy.approvalAllowed : LoomCopy.approvalDenied, systemImage: allowed ? "checkmark.shield" : "xmark.shield")
+                Label(LoomCopy.approvalReceiptTitle(result), systemImage: allowed ? "checkmark.shield" : "xmark.shield")
                     .fontWeight(.semibold)
-                    .foregroundStyle(allowed ? Theme.successText : Theme.errorText)
-                Text("· \(reviewer)")
+                    .foregroundStyle(allowed ? Theme.successText : Theme.warningText)
+                if let reviewer {
+                    Text("· \(reviewer)")
+                }
             }
             if let reason = result.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
                 Text(verbatim: reason)

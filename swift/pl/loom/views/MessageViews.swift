@@ -493,8 +493,8 @@ struct ToolGroupView: View {
 
 // MARK: - Tool calls
 
-/// Summary on top, detailed output and changes on demand. Pending approvals
-/// and failures remain visible even when the surrounding process is folded.
+/// Summary on top, detailed diagnostics and output on demand. An approval
+/// request can stay actionable even when the surrounding process is folded.
 struct ToolBlock: View {
     let model: ToolRenderModel
     /// Authenticated loader for result artifacts, including command attachments.
@@ -506,17 +506,27 @@ struct ToolBlock: View {
     @State private var targetExpanded = false
     @State private var outputExpanded = false
     @State private var reviewExpanded = false
+    @State private var diagnosticExpanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            header
+            header.background {
+                // A running status lives in the header, not the potentially
+                // tall output/diff below it. Only live draft tools can run.
+                if model.status == .running, let callId = model.callId {
+                    Color.clear
+                        .modifier(TranscriptScrollTarget(target: .liveTool(callId)))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             approvalDetails
 
             if let error = model.errorMessage, !error.isEmpty {
-                errorPreview(error)
+                diagnosticDetails(error)
             }
-            if let output = model.output, !output.isEmpty {
+            if let output = model.distinctOutput, !output.isEmpty {
                 outputDisclosure(output)
             }
             ForEach(model.images.indices, id: \.self) { index in
@@ -539,12 +549,36 @@ struct ToolBlock: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(grouped ? .clear : Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+        .onChange(of: toolRevealRequest, initial: true) { _, request in
+            guard let request, request.callId == model.callId, model.needsAttention else { return }
+            if model.displayStatus == .approvalDenied, !model.approvals.results.isEmpty {
+                reviewExpanded = true
+            } else if model.errorMessage?.isEmpty == false {
+                diagnosticExpanded = true
+            } else if model.distinctOutput?.isEmpty == false {
+                outputExpanded = true
+            }
+        }
+    }
+
+    private func diagnosticDetails(_ error: String) -> some View {
+        DisclosureGroup(isExpanded: $diagnosticExpanded) {
+            VStack(alignment: .trailing, spacing: 4) {
+                errorPreview(error)
+                TranscriptCopyButton(text: error, title: "复制诊断")
+            }
+            .padding(.top, 4)
+        } label: {
+            Text(LoomCopy.errorDetails)
+                .font(.system(size: Theme.textSm))
+                .foregroundStyle(Theme.muted)
+        }
     }
 
     private func errorPreview(_ error: String) -> some View {
-        let content = Text(error)
+        let content = Text(verbatim: error)
             .font(.system(size: Theme.textSm))
-            .foregroundStyle(Theme.errorText)
+            .foregroundStyle(Theme.fg)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
         return ViewThatFits(in: .vertical) {
@@ -567,9 +601,8 @@ struct ToolBlock: View {
                 }
                 .modifier(TranscriptScrollTarget(target: .approval(request.scrollId)))
             }
-            .onAppear { reviewExpanded = true }
         }
-        if let first = model.approvals.results.first {
+        if !model.approvals.results.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Button {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { reviewExpanded.toggle() }
@@ -577,10 +610,9 @@ struct ToolBlock: View {
                     HStack(spacing: 6) {
                         Image(systemName: reviewExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9, weight: .medium))
-                        Text(model.approvals.results.count > 1 ? "审批结果" :
-                            (first.decision == "allow" ? LoomCopy.approvalAllowed : LoomCopy.approvalDenied))
+                        Text("审批详情")
                     }
-                    .foregroundStyle(first.decision == "deny" ? Theme.warningText : Theme.muted)
+                    .foregroundStyle(Theme.muted)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -635,7 +667,7 @@ struct ToolBlock: View {
                 StatusPill(title: LoomCopy.awaitingApproval, foreground: Theme.warningText)
                     .fixedSize()
             }
-            if let durationMs = model.durationMs {
+            if let durationMs = model.executionDurationMs {
                 Text(formatDuration(durationMs))
                     .font(Theme.monoXs)
                     .foregroundStyle(Theme.muted)
@@ -669,12 +701,13 @@ struct ToolBlock: View {
                 .help("执行成功")
                 .accessibilityLabel("执行成功")
         case .failed:
-            HStack(spacing: 4) {
-                Image(systemName: "xmark")
-                Text("失败")
-            }
-            .font(.system(size: Theme.textSm, weight: .semibold))
-            .foregroundStyle(Theme.errorText)
+            Label("执行失败", systemImage: "xmark.circle").foregroundStyle(Theme.errorText)
+        case .preparationFailed:
+            Label("准备失败 · 未执行", systemImage: "exclamationmark.circle").foregroundStyle(Theme.warningText)
+        case .approvalDenied:
+            Label(LoomCopy.approvalNotExecuted, systemImage: "xmark.shield").foregroundStyle(Theme.warningText)
+        case .permissionBlocked:
+            Label("权限阻止 · 未执行", systemImage: "shield").foregroundStyle(Theme.warningText)
         case .cancelled:
             HStack(spacing: 4) {
                 Image(systemName: "nosign")

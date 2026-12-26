@@ -25,6 +25,7 @@ package permission
 
 import (
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
@@ -82,7 +83,7 @@ var curlOpts = OptTable{
 		"remote-name-all": false, "user": true, "user-agent": true,
 		"referer": true, "cookie": true, "cookie-jar": true,
 		"upload-file": true, "form": true, "form-string": true,
-		"proxy": true, "proxy-user": true, "max-time": true,
+		"proxy": true, "proxy-user": true, "config": true, "connect-to": true, "max-time": true,
 		"connect-timeout": true, "retry": true, "retry-delay": true,
 		"retry-max-time": true, "cacert": true, "cert": true, "key": true,
 		"capath": true, "resolve": true, "write-out": true,
@@ -137,21 +138,24 @@ func semDeriveCurl(argv []string, _ DeriveEnv) (Effect, bool) {
 		return Effect{}, false
 	}
 	e := Effect{Proven: true, Consequence: ConsequenceConfined, Reason: "curl"}
-	for _, pos := range opts.Positional {
-		if host, isURL := hostOfURL(pos); isURL {
-			// Loopback targets are sandbox-permitted: not a network
-			// requirement, but kept in NamedHosts for deny matching.
-			if !domain.IsLoopbackHost(host) {
-				e.Network.Hosts = unionStrings(e.Network.Hosts, []string{host})
-			}
-			e.NamedHosts = unionStrings(e.NamedHosts, []string{host})
+	unknownTarget := false
+	for _, target := range slices.Concat(opts.Positional, opts.Values["--url"]) {
+		host, ok := hostOfURL(target)
+		if !ok {
+			unknownTarget = true
+			continue
 		}
+		// Loopback targets are sandbox-permitted: not a network
+		// requirement, but kept in NamedHosts for deny matching.
+		if !domain.IsLoopbackHost(host) {
+			e.Network.Hosts = unionStrings(e.Network.Hosts, []string{host})
+		}
+		e.NamedHosts = unionStrings(e.NamedHosts, []string{host})
 	}
-	if opts.Has("-x", "--proxy", "-K", "--config", "--resolve", "--connect-to") {
-		// The real egress goes through a proxy or a config file's
-		// additional URLs — the coverage requirement widens to Any,
-		// but NamedHosts keeps the argv-visible targets for deny
-		// matching.
+	if unknownTarget || opts.Has("-x", "--proxy", "-K", "--config", "--resolve", "--connect-to") {
+		// A target we cannot parse or an egress override prevents the
+		// argv-visible hosts from bounding the network requirement.
+		// Keep those hosts available for explicit rules.
 		e.Network = HostSet{Any: true}
 	} else if len(e.NamedHosts) == 0 && !opts.Has("--version", "-V", "--help", "-h", "--manual", "-M") {
 		// curl without a URL reads config/stdin for targets — the
@@ -302,10 +306,12 @@ func semDeriveRsync(argv []string, _ DeriveEnv) (Effect, bool) {
 	return e, true
 }
 
-// semDeriveSSH classifies ssh: remote execution over an arbitrary host.
-// The remote command runs OUTSIDE loom's sandbox, so ssh carries a
-// standing indicator.
+// semDeriveSSH distinguishes the local version query from remote execution,
+// which runs outside the sandbox and carries a standing indicator.
 func semDeriveSSH(argv []string, _ DeriveEnv) (Effect, bool) {
+	if len(argv) == 2 && argv[1] == "-V" {
+		return Effect{Proven: true, Reason: "ssh -V prints the client version"}, true
+	}
 	return Effect{
 		Proven:      true,
 		Consequence: ConsequenceConfined,

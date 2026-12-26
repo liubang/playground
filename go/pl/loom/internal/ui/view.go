@@ -916,6 +916,7 @@ func (m Model) renderPlanPanel() string {
 	for i := 0; i < shown; i++ {
 		item := m.plan.Items[i]
 		mark := icons.PlanTodo
+		label := item.Goal
 		style := lipgloss.NewStyle()
 		// Normalize: sessions recorded before the pending/completed
 		// rename replay plan snapshots carrying todo/done.
@@ -926,6 +927,11 @@ func (m Model) renderPlanPanel() string {
 		case domain.PlanItemInProgress:
 			mark = icons.PlanCurrent
 			style = lipgloss.NewStyle().Foreground(m.theme.Highlight)
+		case domain.PlanItemBlocked:
+			mark = "!"
+			if reason := strings.Join(strings.Fields(render.SanitizeText(item.Blocker)), " "); reason != "" {
+				label += " — " + reason
+			}
 		}
 		// Items indent two columns under the title; a tree stub on the first
 		// row draws the parent→children grouping while keeping every step's
@@ -934,7 +940,7 @@ func (m Model) renderPlanPanel() string {
 		if i == 0 {
 			indent = "└ "
 		}
-		b.WriteString("\n" + indent + style.Render(truncateDisplayWidth(mark+" "+item.Goal, width-3)))
+		b.WriteString("\n" + indent + style.Render(truncateDisplayWidth(mark+" "+label, width-3)))
 	}
 	if len(m.plan.Items) > shown {
 		b.WriteString("\n  " + m.theme.Dim.Render(fmt.Sprintf("… +%d more", len(m.plan.Items)-shown)))
@@ -950,6 +956,9 @@ func (m Model) planPanelTitle(width int) string {
 	title := strings.TrimSpace(m.plan.Title)
 	if title == "" {
 		title = fmt.Sprintf("plan · %d/%d done", planDoneCount(m.plan), len(m.plan.Items))
+	}
+	if m.plan.FirstBlocked() != nil {
+		title = "Waiting for user · " + title + " · " + domain.ResumeTaskCommand
 	}
 	return m.theme.Dim.Render(truncateDisplayWidth(title, width))
 }

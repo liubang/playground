@@ -1563,17 +1563,25 @@ struct PlanPanel: View {
         items.firstIndex { $0.status == "in_progress" }
     }
 
+    private var blockedIndex: Int? {
+        items.firstIndex { $0.status == "blocked" }
+    }
+
+    private var scrollIndex: Int? {
+        blockedIndex ?? currentIndex
+    }
+
     private var allDone: Bool {
         doneCount == items.count
     }
 
-    /// The wire status renamed todo/done → pending/completed; pre-rename
-    /// sessions replay the legacy names, so accept both, mapping onto the
-    /// panel's internal rendering vocabulary (done/in_progress/todo).
+    private static let waitingForUser = "等待用户"
+
+    /// Accept the legacy todo/done spellings and treat unknown statuses as todo.
     private static func renderStatus(_ status: String) -> String {
         switch status {
         case "completed", "done": "done"
-        case "in_progress": "in_progress"
+        case "in_progress", "blocked": status
         default: "todo"
         }
     }
@@ -1621,7 +1629,7 @@ struct PlanPanel: View {
         }
         .onChange(of: currentIndex) { _, _ in currentSince = Date() }
         .onChange(of: expanded) { _, isExpanded in
-            if isExpanded, let currentIndex {
+            if isExpanded, blockedIndex == nil, let currentIndex {
                 flashTask?.cancel()
                 flashedStep = currentIndex
                 flashTask = Task {
@@ -1640,9 +1648,7 @@ struct PlanPanel: View {
 
     // MARK: Header (steady state: the one "now playing" line)
 
-    /// Two jobs, two texts: collapsed = "now playing" (current step),
-    /// expanded = summary (plan title) — the current step then lives ONLY
-    /// in the highlighted list row, never duplicated in the header.
+    /// Collapsed shows the blocked or current step; expanded shows the plan title.
     private var headerText: String {
         if expanded {
             let title = plan.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1651,10 +1657,20 @@ struct PlanPanel: View {
         if allDone {
             return "已完成全部 \(items.count) 步"
         }
-        if let currentIndex {
-            return items[currentIndex].goal
+        if let scrollIndex {
+            return items[scrollIndex].goal
         }
         return items.first { Self.renderStatus($0.status) != "done" }?.goal ?? "执行计划"
+    }
+
+    private var headerStatus: String {
+        if blockedIndex != nil {
+            return "blocked"
+        }
+        if allDone {
+            return "done"
+        }
+        return currentIndex == nil ? "todo" : "in_progress"
     }
 
     private var headerTint: Color {
@@ -1664,7 +1680,18 @@ struct PlanPanel: View {
         if allDone {
             return Theme.successText
         }
-        return currentIndex == nil ? Theme.muted : Theme.fg
+        return scrollIndex == nil ? Theme.muted : Theme.fg
+    }
+
+    private var headerHint: String {
+        blockedIndex == nil ? headerText : "\(Self.waitingForUser)：\(headerText)"
+    }
+
+    private var waitingLabel: some View {
+        Text(Self.waitingForUser)
+            .font(.system(size: Theme.textXs, weight: .medium))
+            .foregroundStyle(Theme.warningText)
+            .fixedSize()
     }
 
     private var headerRow: some View {
@@ -1672,7 +1699,7 @@ struct PlanPanel: View {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { expanded.toggle() }
         } label: {
             HStack(spacing: 10) {
-                PlanStepNode(status: allDone ? "done" : currentIndex != nil ? "in_progress" : "todo")
+                PlanStepNode(status: headerStatus)
                     .frame(width: 16, height: 16)
                     .frame(width: 18)
                 Text(headerText)
@@ -1684,6 +1711,9 @@ struct PlanPanel: View {
                     // Step advance = a departure-board flip, not a silent swap.
                     .id(headerText)
                     .transition(.opacity)
+                if blockedIndex != nil {
+                    waitingLabel
+                }
                 if expanded, let finishedAt {
                     Text("总用时 \(formatElapsedTime(max(0, finishedAt.timeIntervalSince(startedAt))))")
                         .font(.system(size: Theme.textXs))
@@ -1709,8 +1739,8 @@ struct PlanPanel: View {
         .onChange(of: hovered) { _, _ in updateRetirement() }
         .onChange(of: headerFocused) { _, _ in updateRetirement() }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: currentIndex)
-        .help(headerText)
-        .accessibilityLabel("\(headerText)，共 \(items.count) 步，已完成 \(doneCount) 步")
+        .help(headerHint)
+        .accessibilityLabel("\(headerHint)，共 \(items.count) 步，已完成 \(doneCount) 步")
         .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
         .accessibilityHint(expanded ? "收起执行计划" : "展开执行计划")
     }
@@ -1720,34 +1750,51 @@ struct PlanPanel: View {
     private var itemRows: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                HStack(spacing: 10) {
-                    PlanStepNode(status: Self.renderStatus(item.status), base: Theme.bg1)
-                        .frame(width: 16, height: 16)
-                        .frame(width: 18)
-                    Text(item.goal)
-                        .font(.system(
-                            size: Theme.textSm,
-                            weight: item.status == "in_progress" ? .medium : .regular,
-                        ))
-                        .foregroundStyle(item.status == "in_progress" ? Theme.fg : Theme.muted)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    if item.status == "in_progress" {
-                        PlanElapsedText(since: currentSince)
+                let status = Self.renderStatus(item.status)
+                let emphasized = status == "in_progress" || status == "blocked"
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 10) {
+                        PlanStepNode(status: status, base: Theme.bg1)
+                            .frame(width: 16, height: 16)
+                            .frame(width: 18)
+                        Text(item.goal)
+                            .font(.system(size: Theme.textSm, weight: emphasized ? .medium : .regular))
+                            .foregroundStyle(emphasized ? Theme.fg : Theme.muted)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        if status == "in_progress" {
+                            PlanElapsedText(since: currentSince)
+                        } else if status == "blocked" {
+                            waitingLabel
+                        }
+                    }
+                    .frame(height: 24)
+                    if status == "blocked" {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if let reason = item.blocker?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                                Text(reason)
+                            }
+                            if index == blockedIndex {
+                                Text("处理后发送 `/resume-task`。")
+                            }
+                        }
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 28)
+                        .padding(.bottom, 4)
                     }
                 }
-                .frame(height: 24)
                 .background(
                     flashedStep == index ? Theme.primary.opacity(0.12) : Color.clear,
                     in: RoundedRectangle(cornerRadius: Theme.radiusSm),
                 )
                 .background(alignment: .topLeading) {
-                    // Continuous center-to-center segment (rows are
-                    // contiguous 24pt, so node centers are 24 apart); each
-                    // node's opaque base occludes the rail where they meet.
+                    // Span the full row, including a wrapped blocker, from
+                    // this node's center to the next node's center.
                     if index < items.count - 1 {
-                        PlanRailLine(status: Self.renderStatus(item.status))
-                            .frame(width: 2, height: 24)
+                        PlanRailLine(status: status)
+                            .frame(width: 2)
                             .offset(x: 8, y: 12)
                     }
                 }
@@ -1771,18 +1818,19 @@ struct PlanPanel: View {
     private var itemList: some View {
         // Leading inset aligns the rail with the header's node column
         // (header padding 10 + node column 18 ⇒ node center x = 19).
-        if items.count > 6 {
+        if items.count > 6 || blockedIndex != nil {
             ScrollViewReader { proxy in
+                let anchor: UnitPoint = blockedIndex == nil ? .center : .top
                 ScrollView { itemRows }
-                    .frame(maxHeight: 168) // ~7 rows
-                    .onChange(of: currentIndex, initial: true) { previous, current in
+                    .frame(maxHeight: 168) // ~7 single-line rows
+                    .onChange(of: scrollIndex, initial: true) { previous, current in
                         guard isActive, let current else { return }
                         let animation = !reduceMotion && previous != current ? Animation.easeOut(duration: 0.2) : nil
-                        withAnimation(animation) { proxy.scrollTo(current, anchor: .center) }
+                        withAnimation(animation) { proxy.scrollTo(current, anchor: anchor) }
                     }
                     .onChange(of: isActive) { _, active in
-                        if active, let currentIndex {
-                            proxy.scrollTo(currentIndex, anchor: .center)
+                        if active, let scrollIndex {
+                            proxy.scrollTo(scrollIndex, anchor: anchor)
                         }
                     }
             }
@@ -1858,6 +1906,11 @@ private struct PlanStepNode: View {
                     .frame(width: 6, height: 6)
                     .scaleEffect(reduceMotion ? 1 : (breathing ? 1.25 : 0.8))
                     .opacity(reduceMotion ? 1 : (breathing ? 1 : 0.55))
+            case "blocked":
+                Circle().strokeBorder(Theme.warningText, lineWidth: 1)
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(Theme.warningText)
             default:
                 Circle().strokeBorder(Theme.muted.opacity(0.42), lineWidth: 1)
             }

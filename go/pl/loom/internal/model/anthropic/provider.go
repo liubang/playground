@@ -561,11 +561,8 @@ func toAnthropicTools(defs []domain.ToolDefinition) ([]map[string]any, error) {
 	return out, nil
 }
 
-// toolResultContent renders plain text when the result is purely textual
-// (shared with the openai provider via wireutil), image blocks when the
-// result carries images (the API accepts either a string or a block array
-// in tool_result content), otherwise a structured JSON envelope — the
-// model reads any of these forms.
+// toolResultContent renders an image-bearing result as typed content blocks.
+// Other results use the shared text and status/error rendering.
 func toolResultContent(result domain.ToolResult) any {
 	if result.Error == nil && wireutil.ToolResultHasImages(result) {
 		return toolResultBlocks(result)

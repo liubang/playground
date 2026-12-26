@@ -125,21 +125,53 @@ func TestToolResultTextErrorEnvelope(t *testing.T) {
 	}
 }
 
-func TestToolResultTextStructuredFallback(t *testing.T) {
-	img := domain.ImageContent{MediaType: "image/png", Data: "eHh4"}
+func TestToolResultTextPreservesProcessExitDiagnostics(t *testing.T) {
+	ref := domain.ArtifactRef{ID: domain.NewArtifactID()}
+	result := domain.ToolResult{
+		CallID: domain.NewToolCallID(), Status: domain.ToolStatusError,
+		Error: &domain.ToolError{Code: domain.ToolErrorProcessExit, Message: "process exited with code 7"},
+		Content: []domain.ContentPart{
+			{Kind: domain.PartText, Text: `{"stderr":"official sign-in required","exit_code":7}`},
+			{Kind: domain.PartArtifact, Artifact: &ref},
+		},
+	}
+	got := ToolResultText(result)
+	if !strings.Contains(got, `"output":{"stderr":"official sign-in required","exit_code":7}`) ||
+		!strings.Contains(got, `"code":"process_exit"`) || strings.Contains(got, ref.ID.String()) {
+		t.Fatalf("process exit envelope = %q", got)
+	}
+	result.Content[0].Text = "Warning: output truncated.\n...[middle omitted]...\nofficial sign-in required"
+	got = ToolResultText(result)
+	if !strings.Contains(got, `"output":"Warning: output truncated.`) || !strings.Contains(got, "official sign-in required") || strings.Contains(got, ref.ID.String()) {
+		t.Fatalf("process exit envelope lost the truncated diagnostic: %q", got)
+	}
+}
+
+func TestToolResultTextKeepsImagesOutOfModelText(t *testing.T) {
+	img := domain.ImageContent{MediaType: "image/png", Data: "c3ludGhldGljIGltYWdl"}
+	ref := domain.ArtifactRef{ID: domain.NewArtifactID(), Size: 1024}
 	result := domain.ToolResult{
 		CallID: domain.NewToolCallID(), Status: domain.ToolStatusSuccess,
 		Content: []domain.ContentPart{
-			{Kind: domain.PartText, Text: "saw it"},
 			{Kind: domain.PartImage, Image: &img},
+			{Kind: domain.PartArtifact, Artifact: &ref},
 		},
+		Metadata: map[string]string{"summary": "inspection finished"},
 	}
 	if !ToolResultHasImages(result) {
 		t.Fatal("ToolResultHasImages = false, want true")
 	}
-	got := ToolResultText(result)
-	if !strings.Contains(got, `"status"`) || !strings.Contains(got, `"content"`) {
-		t.Fatalf("structured envelope = %q", got)
+	if got := ToolResultText(result); strings.Contains(got, img.Data) || strings.Contains(got, ref.ID.String()) ||
+		!strings.Contains(got, `"status":"success"`) || !strings.Contains(got, `"summary":"inspection finished"`) {
+		t.Errorf("image-only result = %q, want status/metadata without pixels or artifact refs", got)
+	}
+
+	result.Content = append(result.Content,
+		domain.ContentPart{Kind: domain.PartText, Text: "saw it"},
+		domain.ContentPart{Kind: domain.PartText, Text: " clearly"},
+	)
+	if got := ToolResultText(result); got != "saw it clearly" {
+		t.Errorf("mixed result = %q, want the original text only", got)
 	}
 	if ToolResultHasImages(domain.ToolResult{CallID: domain.NewToolCallID(), Status: domain.ToolStatusSuccess}) {
 		t.Fatal("ToolResultHasImages = true, want false")

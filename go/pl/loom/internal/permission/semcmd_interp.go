@@ -24,11 +24,13 @@
 package permission
 
 import (
+	"flag"
+	"io"
 	"strings"
 )
 
-// informationalInterpreterFlags print and exit without executing user
-// code; they are the only fully-provable interpreter invocations.
+// informationalInterpreterFlags lists common print-and-exit options. Some
+// interpreters differ: Python's -v enables verbose imports and keeps running.
 var informationalInterpreterFlags = map[string]struct{}{
 	"-v": {}, "--version": {}, "-V": {}, "-h": {}, "--help": {},
 }
@@ -49,7 +51,7 @@ func semDeriveInterpreter(argv []string, _ DeriveEnv) (Effect, bool) {
 	}
 	first := argv[1]
 	if strings.HasPrefix(first, "-") {
-		if _, harmless := informationalInterpreterFlags[first]; harmless {
+		if _, harmless := informationalInterpreterFlags[first]; harmless && !(isPythonProgram(base) && first == "-v") {
 			return Effect{
 				Proven: true, Consequence: ConsequenceConfined,
 				Reason: base + " " + first + " prints information and exits",
@@ -253,7 +255,12 @@ func semDeriveGo(argv []string, _ DeriveEnv) (Effect, bool) {
 		return Effect{Proven: true, Consequence: ConsequenceConfined, Reason: "go"}, true
 	}
 	switch argv[1] {
-	case "mod", "get", "install":
+	case "mod":
+		if len(argv) > 2 && argv[2] == "edit" {
+			return deriveGoModEdit(argv[3:])
+		}
+		fallthrough
+	case "get", "install":
 		return Effect{
 			Proven: true, Consequence: ConsequenceConfined,
 			Network: HostSet{Any: true},
@@ -264,6 +271,53 @@ func semDeriveGo(argv []string, _ DeriveEnv) (Effect, bool) {
 		Proven: true, Consequence: ConsequenceConfined,
 		Reason: "go " + argv[1],
 	}, true
+}
+
+// deriveGoModEdit models local module-file edits and stdout previews. Neither
+// resolves dependencies; toolchain selection still runs under the sandbox
+// and is not itself evidence of a need for outbound access.
+func deriveGoModEdit(args []string) (Effect, bool) {
+	// Match cmd/go's option parsing, including boolean overrides, repeated
+	// edits, and stopping at the first positional filename.
+	flags := flag.NewFlagSet("go mod edit", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	asJSON := flags.Bool("json", false, "")
+	asText := flags.Bool("print", false, "")
+	modFile := flags.String("modfile", "", "")
+	overlay := flags.String("overlay", "", "")
+	for _, name := range []string{"fmt", "n", "x", "modcacherw"} {
+		flags.Bool(name, false, "")
+	}
+	for _, name := range []string{
+		"module", "go", "toolchain", "godebug", "dropgodebug", "require", "droprequire",
+		"exclude", "dropexclude", "replace", "dropreplace", "retract", "dropretract",
+		"tool", "droptool", "ignore", "dropignore",
+	} {
+		flags.String(name, "", "")
+	}
+	if flags.Parse(args) != nil || (*asJSON && *asText) || flags.NArg() > 1 {
+		return Effect{}, false
+	}
+
+	target := *modFile
+	if flags.NArg() == 1 {
+		target = flags.Arg(0)
+	}
+	e := Effect{Reason: "go mod edit operates on local module files; toolchain selection is not analyzed"}
+	for _, path := range []string{target, *overlay} {
+		if path == "" {
+			continue
+		}
+		if reason := sensitiveReadTarget(path); reason != "" {
+			e.Indicators = unionStrings(e.Indicators, []string{"go mod edit " + reason})
+		}
+	}
+	if target != "" && !*asJSON && !*asText {
+		if reason := sensitiveRedirectTarget(expandTilde(target)); reason != "" {
+			e.Indicators = unionStrings(e.Indicators, []string{reason})
+		}
+	}
+	return e, true
 }
 
 // semDeriveDocker classifies docker invocations: push mutates shared

@@ -108,9 +108,17 @@
 .pp-dot.is-done {
   background: var(--success);
 }
-.pp-dot.is-cur {
+.pp-dot.is-in_progress {
   background: var(--primary);
   animation: pulse 1.6s ease-in-out infinite;
+}
+.pp-dot.is-blocked {
+  background: var(--warning);
+}
+.plan-panel.has-blocked .pp-dots {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 .pp-dot.just {
   animation: dotpop 0.35s ease;
@@ -144,6 +152,16 @@
 }
 .pp-now.is-done-all b {
   color: var(--success);
+}
+.pp-waiting {
+  flex: none;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: color-mix(in srgb, var(--warning) 24%, var(--fg));
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  border-radius: 4px;
+  padding: 0 4px;
 }
 
 /* —— Expansion area: grid-template-rows transition for smooth expand/collapse (equivalent to the old max-height transition,
@@ -216,6 +234,13 @@
   border: 1px solid transparent;
   animation: pulse 1.6s ease-in-out infinite;
 }
+.pp-item.is-blocked {
+  align-items: flex-start;
+}
+.pp-item.is-blocked .pp-num {
+  color: var(--fg);
+  border: 1px solid var(--warning);
+}
 .pp-item.is-done .pp-num {
   color: var(--on-accent);
   background: var(--success);
@@ -244,12 +269,29 @@
 .pp-item.is-todo .pp-goal {
   color: var(--muted);
 }
-.pp-item.is-in_progress .pp-goal {
+.pp-item.is-in_progress .pp-goal,
+.pp-item.is-blocked .pp-goal {
   color: var(--fg);
   font-weight: 500;
 }
 .pp-item.is-done .pp-goal {
   color: var(--muted);
+}
+.pp-blocked-content {
+  min-width: 0;
+}
+.pp-blocked-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pp-blocker,
+.pp-resume-hint {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 /* The done strikethrough is handled by ::after: text-decoration cannot animate, so the transition uses a ruler-straight sweep */
 .pp-item.is-done .pp-goal::after {

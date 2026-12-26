@@ -237,6 +237,21 @@ func SuccessResult(callID domain.ToolCallID, startedAt time.Time, payload any) d
 	}
 }
 
+// WithProcessExit attaches the process failure without discarding its output
+// or overriding a prior error in the tool/capture layer.
+func WithProcessExit(result domain.ToolResult, exitCode int, signal string) domain.ToolResult {
+	if result.Status != domain.ToolStatusSuccess || (exitCode == 0 && signal == "") {
+		return result
+	}
+	message := fmt.Sprintf("process exited with code %d", exitCode)
+	if signal != "" {
+		message = fmt.Sprintf("process terminated by signal %s", signal)
+	}
+	result.Status = domain.ToolStatusError
+	result.Error = &domain.ToolError{Code: domain.ToolErrorProcessExit, Message: message}
+	return result
+}
+
 // boundedDetail renders the diagnostic suffix an error message carries
 // into the tool result, capped so a runaway stderr cannot flood the
 // context: the model cannot correct what it cannot see, and an

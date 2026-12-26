@@ -408,7 +408,9 @@ enum LoomCopy {
     static let running = "运行中"
     static let stopping = "正在停止…"
     static let connecting = "正在连接…"
-    static let awaitingApproval = "等待审批"
+    static let awaitingApproval = "等待人工确认"
+    static let reviewingPermissions = "正在审核权限…"
+    static let autoReviewInProgress = "正在自动审核…"
     static let awaitingAnswer = "等待回答"
     static let submitting = "正在提交…"
     static let generatingReply = "正在生成回复…"
@@ -424,12 +426,20 @@ enum LoomCopy {
     static let noToolCalls = "未调用工具"
     static let approvalAllowed = "已允许"
     static let approvalDenied = "已拒绝"
+    static let approvalNotExecuted = "审批拒绝 · 未执行"
     static let unknown = "未知"
     static let messageInput = "消息输入框"
     static let contextUsage = "上下文占用"
     static let updatingApprovalMode = "正在切换审批模式…"
     static let autoReview = "自动审批"
     static let errorDetails = "错误详情"
+
+    static func approvalReceiptTitle(_ result: ApprovalResolvedPayload) -> String {
+        if result.reviewer == .autoReview {
+            return result.decision == "allow" ? "自动审核通过" : "自动审核拒绝 · 未执行"
+        }
+        return result.decision == "allow" ? approvalAllowed : approvalDenied
+    }
 
     static func matchCount(_ count: Int) -> String {
         "\(count) 项匹配"

@@ -216,6 +216,59 @@ func TestRequestApprovalBaselineFlow(t *testing.T) {
 		}
 	})
 
+	t.Run("dynamic workspace write runs without approval", func(t *testing.T) {
+		f := newPermissionFixture(t)
+		run, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{
+			"command": `log=build.log; printf '%s' report > "$log"`,
+		}))
+		if got := len(approver.Requests()); got != 0 {
+			t.Fatalf("approver requests = %d, want 0", got)
+		}
+		if text := transcriptText(run); !strings.Contains(text, `"isolation":"`+process.SeatbeltIsolation.Name()+`"`) {
+			t.Fatalf("command did not run in the default sandbox: %s", text)
+		}
+		if data, err := os.ReadFile(filepath.Join(f.ws, "build.log")); err != nil || string(data) != "report" {
+			t.Fatalf("sandboxed workspace write = %q, %v", data, err)
+		}
+	})
+
+	t.Run("declared scratch write needs no approval in unattended mode", func(t *testing.T) {
+		f := newPermissionFixture(t)
+		cache := filepath.Join(os.TempDir(), "build-cache")
+		run, approver := f.drive(t, testPolicy(permission.ModeUnattended), toolCall(t, "run_cmd", map[string]any{
+			"command":        `mkdir -p "$TMPDIR/build-cache" && printf '%s' report > "$TMPDIR/build-cache/report"`,
+			"writable_paths": []string{cache},
+		}))
+		if got := len(approver.Requests()); got != 0 {
+			t.Fatalf("approver requests = %d, want 0", got)
+		}
+		if text := transcriptText(run); !strings.Contains(text, `"isolation":"`+process.SeatbeltIsolation.Name()+`"`) {
+			t.Fatalf("scratch write did not run in the default sandbox: %s", text)
+		}
+		if data, err := os.ReadFile(filepath.Join(cache, "report")); err != nil || string(data) != "report" {
+			t.Fatalf("sandboxed scratch write = %q, %v", data, err)
+		}
+	})
+
+	t.Run("protected metadata stays read-only with a dynamic path", func(t *testing.T) {
+		f := newPermissionFixture(t)
+		if err := os.Mkdir(filepath.Join(f.ws, ".loom"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		run, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{
+			"command": `log=.loom/fixture.log; printf '%s' report > "$log"`,
+		}))
+		if got := len(approver.Requests()); got != 0 {
+			t.Fatalf("approver requests = %d, want 0 for a baseline-only run", got)
+		}
+		if text := transcriptText(run); !strings.Contains(text, `"exit_code":`) || strings.Contains(text, `"exit_code":0`) {
+			t.Fatalf("expected sandbox-denied redirect: %s", text)
+		}
+		if _, err := os.Stat(filepath.Join(f.ws, ".loom", "fixture.log")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("protected write was not blocked: %v", err)
+		}
+	})
+
 	t.Run("declared network need asks and runs after approval", func(t *testing.T) {
 		f := newPermissionFixture(t)
 		run, approver := f.drive(t, policy, toolCall(t, "run_cmd", map[string]any{

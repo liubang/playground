@@ -90,7 +90,7 @@ func closureFromEvent(evt domain.Event) (runtimeevent.TurnClosure, bool) {
 	closure := runtimeevent.TurnClosure{
 		RunID: payload.RunID, Outcome: payload.Outcome, DurationMs: max(0, payload.DurationMs),
 	}
-	if payload.Outcome == domain.OutcomeSucceeded {
+	if payload.Outcome.AllowsFinalAnswer() {
 		for _, id := range payload.FinalAnswerMessageIDs {
 			if id.IsZero() {
 				return closure, true

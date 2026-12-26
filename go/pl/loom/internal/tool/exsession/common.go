@@ -126,6 +126,14 @@ type sessionOutput struct {
 	Note               string `json:"note,omitempty"`
 }
 
+func sessionResult(callID domain.ToolCallID, startedAt time.Time, output sessionOutput) domain.ToolResult {
+	result := toolkit.SuccessResult(callID, startedAt, output)
+	if output.Status == "exited" {
+		return toolkit.WithProcessExit(result, output.ExitCode, output.Signal)
+	}
+	return result
+}
+
 // awaitYield blocks until the yield budget expires, the session exits, or
 // the caller cancels — whichever comes first.
 func awaitYield(ctx context.Context, entry *sessionEntry, yieldMs int64) {

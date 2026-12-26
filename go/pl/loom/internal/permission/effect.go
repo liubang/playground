@@ -48,18 +48,17 @@ type HostSet struct {
 // IsZero reports whether no network is required.
 func (h HostSet) IsZero() bool { return !h.Any && len(h.Hosts) == 0 }
 
-// PathSet is a write-path requirement with the same zero/Any/enumerated
-// contract as HostSet. Paths are canonical absolute paths.
+// PathSet carries known extra write paths and separately records uncertainty
+// about dynamic targets. Paths are canonical absolute paths. An unresolved
+// target is not itself a request to widen the default write boundary.
 type PathSet struct {
-	Any   bool     `json:"any,omitempty"`
-	Paths []string `json:"paths,omitempty"`
+	Paths   []string `json:"paths,omitempty"`
+	Dynamic bool     `json:"dynamic,omitzero"`
 }
 
-// IsZero reports whether no writes outside the default sandbox are
-// required. Writes INSIDE the sandbox boundary (workspace, scratch,
-// toolchain caches) are not requirements at all — the default sandbox
-// already covers them — so they never appear here.
-func (p PathSet) IsZero() bool { return !p.Any && len(p.Paths) == 0 }
+// IsZero reports whether there are no known extra write requirements.
+// Workspace, scratch and toolchain cache writes need no grant.
+func (p PathSet) IsZero() bool { return len(p.Paths) == 0 }
 
 // Consequence classifies what an operation does to the world, ordered by
 // severity. Unlike the old blacklist's text patterns, the class is
@@ -130,7 +129,7 @@ type Effect struct {
 	// named host must still bite. Allow-side host coverage never
 	// consults NamedHosts — only deny matching does.
 	NamedHosts []string
-	// Writes lists write targets outside the default sandbox boundary.
+	// Writes lists extra write targets and flags unresolved redirects.
 	Writes PathSet
 	// GUIOpen requires driving macOS GUI applications (open / Apple
 	// Events) — asks in every approval mode (TCC attribution).
@@ -214,9 +213,7 @@ func (e Effect) Describe() string {
 		} else if len(e.Network.Hosts) > 0 {
 			parts = append(parts, "需要访问 "+strings.Join(e.Network.Hosts, ", "))
 		}
-		if e.Writes.Any {
-			parts = append(parts, "需要写入工作区外的路径（目标不可静态证明）")
-		} else if len(e.Writes.Paths) > 0 {
+		if !e.Writes.IsZero() {
 			parts = append(parts, "需要写入 "+strings.Join(e.Writes.Paths, ", "))
 		}
 		if e.GUIOpen {
@@ -248,11 +245,8 @@ func joinEffects(steps []Effect) Effect {
 			out.Network.Hosts = unionStrings(out.Network.Hosts, s.Network.Hosts)
 		}
 		out.NamedHosts = unionStrings(out.NamedHosts, s.NamedHosts)
-		if s.Writes.Any {
-			out.Writes = PathSet{Any: true}
-		} else if !out.Writes.Any {
-			out.Writes.Paths = unionStrings(out.Writes.Paths, s.Writes.Paths)
-		}
+		out.Writes.Paths = unionStrings(out.Writes.Paths, s.Writes.Paths)
+		out.Writes.Dynamic = out.Writes.Dynamic || s.Writes.Dynamic
 		out.GUIOpen = out.GUIOpen || s.GUIOpen
 		out.Unsandboxed = out.Unsandboxed || s.Unsandboxed
 		out.OpaquePayload = out.OpaquePayload || s.OpaquePayload

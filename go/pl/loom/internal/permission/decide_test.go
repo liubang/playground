@@ -62,15 +62,142 @@ func TestParseApprovalMode(t *testing.T) {
 func TestDecideDefaultSandbox(t *testing.T) {
 	for _, argv := range [][]string{
 		{"go", "test", "./..."},
+		{"sh", "-c", "go mod edit -json"},
+		{"sh", "-c", "go mod edit -print ./submodule/go.mod"},
+		{"sh", "-c", "go mod edit -fmt --print=true -- 'sub module/go.mod'"},
+		{"sh", "-c", "go mod edit -fmt -json -json=false"},
+		{"sh", "-c", "go mod edit -fmt"},
+		{"sh", "-c", "go mod edit -require=example.com/lib@v1.0.0 -json"},
+		{"sh", "-c", "command -v ssh"},
+		{"sh", "-c", "command -pV -- ssh"},
+		{"sh", "-c", "/usr/bin/ssh -V"},
+		{"sh", "-c", `printf '%s\n' '{"ok":true}' | python3 -m json.tool`},
+		{"sh", "-c", `printf '%s\n' '{"ok":true}' | python3 -I -W ignore -m json.tool`},
+		{"sh", "-c", `printf '%s\n' '{"ok":true}' | python3 -Imjson.tool`},
 		{"git", "status"},
 		{"make", "build"},
+		{"sh", "-c", `log=build.log; make build > "$log" 2>&1`},
+		{"sh", "-c", `npm test > "${TMPDIR}/test.log"`},
+		{"sh", "-c", `sh -c 'printf report > "$output"'`},
 		{"rm", "-rf", "build"},
 	} {
 		for _, mode := range []ApprovalMode{ModeRequestApproval, ModeAutoReview, ModeUnattended} {
-			if v := newPolicy(mode).Evaluate(execCall(argv)); v.Decision != domain.DecisionAllow || v.Source != "baseline" {
-				t.Errorf("%s %v = %s (%s), want baseline allow", mode, argv, v.Decision, v.Source)
+			if v := newPolicy(mode).Evaluate(execCall(argv)); v.Decision != domain.DecisionAllow || v.Source != "baseline" || !v.Grant.IsZero() {
+				t.Errorf("%s %v = %+v, want baseline allow without a grant", mode, argv, v)
 			}
 		}
+	}
+}
+
+func TestDecideGoModApprovalBoundaries(t *testing.T) {
+	policy := newPolicy(ModeAutoReview)
+	for _, tc := range []struct {
+		name    string
+		call    domain.PreparedCall
+		wantSrc string
+		grant   domain.ExecGrant
+	}{
+		{
+			name:    "module download",
+			call:    execCall([]string{"go", "mod", "download"}),
+			wantSrc: "baseline", grant: domain.ExecGrant{NetworkFull: true},
+		},
+		{
+			name:    "explicit network request",
+			call:    execCall([]string{"go", "mod", "edit", "-json"}, needsNet),
+			wantSrc: "baseline", grant: domain.ExecGrant{NetworkFull: true},
+		},
+		{
+			name:    "explicit unsandboxed request",
+			call:    execCall([]string{"go", "mod", "edit", "-print"}, escalated),
+			wantSrc: "baseline", grant: domain.ExecGrant{Unsandboxed: true},
+		},
+		{
+			name:    "sensitive input path",
+			call:    execCall([]string{"go", "mod", "edit", "-json", ".ssh/fixture.mod"}),
+			wantSrc: "indicator",
+		},
+		{
+			name:    "sensitive alternate module file",
+			call:    execCall([]string{"go", "mod", "edit", "-json", "-modfile=.ssh/fixture.mod"}),
+			wantSrc: "indicator",
+		},
+		{
+			name:    "boolean override leaves a protected write",
+			call:    execCall([]string{"go", "mod", "edit", "-fmt", "-json", "-json=false", ".loom/fixture.mod"}),
+			wantSrc: "indicator",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if v := policy.Evaluate(tc.call); v.Decision != domain.DecisionAsk || !v.HumanOnly || v.Source != tc.wantSrc || !reflect.DeepEqual(v.Grant, tc.grant) {
+				t.Errorf("verdict = %+v, want human-only ask from %s with grant %+v", v, tc.wantSrc, tc.grant)
+			}
+		})
+	}
+}
+
+func TestDecideProgramSourceBoundaries(t *testing.T) {
+	policy := newPolicy(ModeAutoReview)
+	for _, tc := range []struct {
+		command     string
+		wantNetwork bool
+	}{
+		{command: "command -p ssh example.com", wantNetwork: true},
+		{command: "command -- ssh example.com", wantNetwork: true},
+		{command: "printf 'print(1)' | python3 -"},
+		{command: "printf 'print(1)' | python3 -W ignore"},
+		{command: "printf 'print(1)' | python3 -i -m json.tool"},
+	} {
+		v := policy.Evaluate(execCall([]string{"sh", "-c", tc.command}))
+		want := domain.ExecGrant{NetworkFull: tc.wantNetwork}
+		if v.Decision != domain.DecisionAsk || v.Source != "indicator" || !v.HumanOnly || !reflect.DeepEqual(v.Grant, want) {
+			t.Errorf("%s: verdict = %+v, want human-only indicator with grant %+v", tc.command, v, want)
+		}
+	}
+}
+
+func TestDecideRedundantWriteRequests(t *testing.T) {
+	const scratch = "/scratch/build-cache"
+	env := DeriveEnv{Roots: []string{"/ws", "/scratch", "/toolchains/go-cache"}}
+	call := execCall([]string{"go", "test", "./..."}, func(req *domain.ExecRequest) {
+		req.WritablePaths = []string{"/ws", scratch, "/toolchains/go-cache/logs"}
+	})
+	for _, mode := range []ApprovalMode{ModeRequestApproval, ModeAutoReview, ModeUnattended} {
+		policy := newPolicy(mode)
+		policy.Env = env
+		if v := policy.Evaluate(call); v.Decision != domain.DecisionAllow || v.Source != "baseline" || !v.Grant.IsZero() {
+			t.Errorf("%s already-writable paths: verdict = %+v, want baseline allow with no grant", mode, v)
+		}
+	}
+
+	for _, decision := range []domain.Decision{domain.DecisionAsk, domain.DecisionDeny} {
+		policy := policyWith(ModeAutoReview, Package{
+			Bind:     Binding{Kind: BindPath, Path: scratch + "/private"},
+			Decision: decision,
+		})
+		policy.Env = env
+		if v := policy.Evaluate(call); v.Decision != decision || v.Source != "rule" || !v.Grant.IsZero() ||
+			(decision == domain.DecisionAsk && !v.HumanOnly) {
+			t.Errorf("explicit %s on an already-writable path: verdict = %+v", decision, v)
+		}
+	}
+
+	policy := newPolicy(ModeAutoReview)
+	policy.Env = env
+	protected := execCall([]string{"go", "test", "./..."}, needsWrite("/ws/.loom"))
+	if v := policy.Evaluate(protected); v.Decision != domain.DecisionAsk || !v.HumanOnly {
+		t.Errorf("protected metadata under the workspace root: verdict = %+v, want human-only review", v)
+	}
+
+	const outside = "/scratch-other/logs"
+	call.ExecRequest.WritablePaths = append(call.ExecRequest.WritablePaths, outside)
+	want := domain.ExecGrant{WritablePaths: []string{outside}}
+	if v := policy.Evaluate(call); v.Decision != domain.DecisionAsk || v.HumanOnly || !reflect.DeepEqual(v.Grant, want) {
+		t.Errorf("mixed paths: verdict = %+v, want review for only %+v", v, want)
+	}
+	policy.Mode = ModeUnattended
+	if v := policy.Evaluate(call); v.Decision != domain.DecisionDeny || !v.Grant.IsZero() {
+		t.Errorf("mixed paths unattended: verdict = %+v, want deny with no grant", v)
 	}
 }
 
@@ -280,14 +407,16 @@ func TestDecideScopedExecReview(t *testing.T) {
 			grant:     domain.ExecGrant{WritablePaths: []string{logs}},
 		},
 		{
-			name:      "dynamic write target",
+			name:      "dynamic write with a declared external path",
 			call:      execCall([]string{"sh", "-c", `node ./report.js > "$output"`}, needsWrite(logs)),
-			wantHuman: true, // no path grant for a destination the policy cannot bind
+			wantHuman: true,
+			grant:     domain.ExecGrant{WritablePaths: []string{logs}},
 		},
 		{
-			name:      "nested shell with a dynamic write target",
-			call:      execCall([]string{"sh", "-c", `sh -c 'node ./report.js > "$output"'`}, needsWrite(logs)),
+			name:      "both dynamic and literal external redirects",
+			call:      execCall([]string{"sh", "-c", `printf report > "$output" 2>` + logs + "/errors.log"}),
 			wantHuman: true,
+			grant:     domain.ExecGrant{WritablePaths: []string{logs + "/errors.log"}},
 		},
 		{
 			name:  "nested shell with a literal external redirect",
@@ -303,6 +432,12 @@ func TestDecideScopedExecReview(t *testing.T) {
 		{
 			name:      "interactive session with new network for a named host",
 			call:      sessionCall("curl -s https://api.example.com/status"),
+			wantHuman: true,
+			grant:     domain.ExecGrant{NetworkFull: true},
+		},
+		{
+			name:      "new outbound access with a dynamic redirect",
+			call:      execCall([]string{"sh", "-c", `curl -s https://api.example.com/status > "$output"`}),
 			wantHuman: true,
 			grant:     domain.ExecGrant{NetworkFull: true},
 		},
@@ -379,6 +514,24 @@ func TestDecideScopedExecPathRules(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDecideDynamicRedirectKeepsRulesAndIndicators(t *testing.T) {
+	const restricted = "/outside/tool/private"
+	call := execCall([]string{"sh", "-c", `printf report > "$output" 2>` + restricted + "/errors.log"})
+	policy := policyWith(ModeAutoReview, Package{
+		Bind:     Binding{Kind: BindPath, Path: restricted},
+		Decision: domain.DecisionDeny,
+	})
+	if v := policy.Evaluate(call); v.Decision != domain.DecisionDeny || v.Source != "rule" || !v.Grant.IsZero() {
+		t.Errorf("dynamic redirect masked the explicit deny: %+v", v)
+	}
+
+	call = execCall([]string{"sh", "-c", `printf report > "$output" 2> /ws/.loom/log`})
+	policy.Env = DeriveEnv{Roots: []string{"/ws"}}
+	if v := policy.Evaluate(call); v.Decision != domain.DecisionAsk || v.Source != "indicator" || !v.HumanOnly || !v.Grant.IsZero() {
+		t.Errorf("dynamic redirect masked the protected-path check: %+v", v)
 	}
 }
 

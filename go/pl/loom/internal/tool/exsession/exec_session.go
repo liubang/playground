@@ -147,7 +147,8 @@ func NewExecSessionTool(validator *workspacepkg.PathValidator, manager *Manager)
 			"run_cmd's sandbox rules and scoped flags apply to start — needs_gui_open covers a session opening URLs/apps, " +
 			"sandbox_permissions='require_escalated' with a justification runs the session OUTSIDE the sandbox. " +
 			"Every call returns the merged stdout/stderr produced since the previous call, the status " +
-			"('running', 'exited', or 'killed') and the exit code once finished. Keep polling a session you started " +
+			"('running', 'exited', or 'killed') and the exit code once finished. A nonzero exit is reported as process_exit with output preserved. " +
+			"Keep polling a session you started " +
 			"until it exits or kill it when no longer needed — sessions are killed automatically after 30 minutes " +
 			"without interaction.",
 		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["start","write","poll","kill"],"description":"The session operation (default: inferred — command present means start, session_id with chars means write, session_id alone means poll)."},"command":{"type":"string","minLength":1,"maxLength":32768,"description":"The shell command to run as a session, via 'sh -c' (required for start)."},"session_id":{"type":"string","minLength":1,"maxLength":64,"description":"The session to drive (required for write/poll/kill)."},"chars":{"type":"string","maxLength":8192,"description":"Input to write to the session's stdin (write only)."},"working_dir":{"type":"string","minLength":1,"maxLength":4096,"default":".","description":"Run directory, relative to the workspace root (start only)."},"env":{"type":"object","maxProperties":64,"additionalProperties":{"type":"string","maxLength":8192},"description":"Extra environment variables (sandbox-filtered allowlist; start only)."},"yield_time_ms":{"type":"integer","minimum":0,"maximum":300000,"description":"Milliseconds to wait for output before returning (start default 1000, write 250, poll 5000)."},"max_output_tokens":{"type":"integer","minimum":0,"maximum":16384,"default":4096,"description":"Maximum tokens of merged output returned (1 token is roughly 4 bytes)."},"sandbox_permissions":{"type":"string","enum":["use_default","require_escalated"],"default":"use_default","description":"'require_escalated' runs the session OUTSIDE the sandbox after explicit approval; requires justification (start only)."},"needs_gui_open":{"type":"boolean","description":"Allow the session to open URLs/apps (macOS 'open', Apple Events) inside the sandbox after a lightweight approval (start only)."},"justification":{"type":"string","minLength":1,"maxLength":240,"description":"Short note shown at approval time; required with require_escalated."}},"required":[]}`),
@@ -349,7 +350,7 @@ func (t *ExecSessionTool) executeStart(ctx context.Context, prepared domain.Prep
 
 	awaitYield(ctx, entry, yieldMs)
 	output := drainSession(ctx, t.manager, entry, outputBytesFor(args))
-	return toolkit.SuccessResult(prepared.Call.ID, startedAt, output)
+	return sessionResult(prepared.Call.ID, startedAt, output)
 }
 
 // executeDrive implements write and poll: feed optional input, wait the
@@ -379,7 +380,7 @@ func (t *ExecSessionTool) executeDrive(ctx context.Context, prepared domain.Prep
 	}
 	awaitYield(ctx, entry, yieldMs)
 	output := drainSession(ctx, t.manager, entry, outputBytesFor(args))
-	return toolkit.SuccessResult(prepared.Call.ID, startedAt, output)
+	return sessionResult(prepared.Call.ID, startedAt, output)
 }
 
 func (t *ExecSessionTool) executeKill(ctx context.Context, prepared domain.PreparedCall, args sessionArgs, startedAt time.Time) domain.ToolResult {
@@ -398,7 +399,7 @@ func (t *ExecSessionTool) executeKill(ctx context.Context, prepared domain.Prepa
 	}
 	awaitYield(ctx, entry, yieldMs)
 	output := drainSession(ctx, t.manager, entry, outputBytesFor(args))
-	return toolkit.SuccessResult(prepared.Call.ID, startedAt, output)
+	return sessionResult(prepared.Call.ID, startedAt, output)
 }
 
 // outputBytesFor derives the byte budget from the model-facing token

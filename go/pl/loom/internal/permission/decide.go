@@ -80,13 +80,13 @@ func (p Policy) decide(d Derivation, call domain.PreparedCall) domain.Verdict {
 	case len(e.Indicators) != 0:
 		return p.ask(e, grant, "indicator", strings.Join(e.Indicators, "; "), true)
 	case d.ForcedAsk != "" || e.Consequence > ConsequenceConfined || e.CrossesBoundary():
-		// Missing static proof is not itself a reason to require a person
-		// for bounded writes. But don't grant new outbound access when its
-		// use is unproven or the targets are unknown, and don't let review
-		// of a session's initial command authorize its future input.
+		// Unresolved redirects alone stay in the default sandbox. If some
+		// other effect needs approval, do not automatically approve a
+		// dynamic redirect, unproven network use, or a session whose future
+		// input will run with the approved grant.
 		unreviewableNetwork := grant.NetworkFull && (e.Network.Any || !e.Proven)
 		manual := e.Unsandboxed || e.GUIOpen || e.OpaquePayload || e.Consequence >= ConsequenceSharedDestructive ||
-			call.Call.Name == "exec_session" || unreviewableNetwork ||
+			call.Call.Name == "exec_session" || unreviewableNetwork || e.Writes.Dynamic ||
 			(call.ExecRequest == nil && !e.Proven && e.CrossesBoundary()) ||
 			(call.ExecRequest != nil && !e.Writes.IsZero() && !reviewableWriteScope(e.Writes, call))
 		reason := d.ForcedAsk
@@ -108,11 +108,10 @@ func (p Policy) decide(d Derivation, call domain.PreparedCall) domain.Verdict {
 }
 
 // reviewableWriteScope checks the scope, not what the command does with it.
-// Interactive exec sessions can receive new input after review, so only
-// one-shot commands are eligible for automatic approval of extra writes.
+// Only one-shot commands are eligible for automatic approval of extra writes.
 func reviewableWriteScope(writes PathSet, call domain.PreparedCall) bool {
 	if call.Call.Name != "run_cmd" || call.Definition.Source != domain.ToolSourceBuiltin ||
-		call.URLRequest != nil || call.WriteRequest != nil || writes.Any || len(writes.Paths) == 0 {
+		call.URLRequest != nil || call.WriteRequest != nil || writes.IsZero() {
 		return false
 	}
 	for _, path := range writes.Paths {

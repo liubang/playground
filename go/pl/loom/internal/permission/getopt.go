@@ -38,12 +38,19 @@ type OptTable struct {
 	Short map[rune]bool
 }
 
-// Opts is the normalized result: canonical flag tokens (long options
-// keep their full spelling; short options are split one per token,
-// values dropped) and the positional arguments in order.
+// Opts holds canonical flag tokens, values keyed by canonical flag, and
+// positional arguments. Repeated values are kept in encounter order.
 type Opts struct {
 	Flags      []string
+	Values     map[string][]string
 	Positional []string
+}
+
+func (o *Opts) addValue(flag, value string) {
+	if o.Values == nil {
+		o.Values = make(map[string][]string)
+	}
+	o.Values[flag] = append(o.Values[flag], value)
 }
 
 // Has reports whether a flag was present (canonical long spelling or
@@ -70,14 +77,20 @@ func ParseOpts(args []string, t OptTable) (Opts, bool) {
 			out.Positional = append(out.Positional, args[i+1:]...)
 			return out, true
 		case strings.HasPrefix(a, "--"):
-			name, _, hasValue := strings.Cut(a[2:], "=")
+			name, value, hasValue := strings.Cut(a[2:], "=")
 			canonical, takesValue, ok := resolveLong(name, t)
 			if !ok {
 				return Opts{}, false
 			}
-			out.Flags = append(out.Flags, "--"+canonical)
-			if takesValue && !hasValue {
-				i++ // value is the next token
+			flag := "--" + canonical
+			out.Flags = append(out.Flags, flag)
+			if takesValue {
+				if hasValue {
+					out.addValue(flag, value)
+				} else if i+1 < len(args) {
+					i++
+					out.addValue(flag, args[i])
+				}
 			}
 		case len(a) > 1 && a[0] == '-':
 			letters := []rune(a[1:])
@@ -86,13 +99,15 @@ func ParseOpts(args []string, t OptTable) (Opts, bool) {
 				if !known {
 					return Opts{}, false
 				}
-				out.Flags = append(out.Flags, "-"+string(letters[j]))
+				flag := "-" + string(letters[j])
+				out.Flags = append(out.Flags, flag)
 				if takesValue {
-					if j+1 == len(letters) {
-						i++ // value is the next token
+					if j+1 < len(letters) {
+						out.addValue(flag, string(letters[j+1:]))
+					} else if i+1 < len(args) {
+						i++
+						out.addValue(flag, args[i])
 					}
-					// Otherwise the rest of the token is the
-					// attached value (-n5) — stop scanning.
 					break
 				}
 			}

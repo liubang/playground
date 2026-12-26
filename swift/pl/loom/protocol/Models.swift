@@ -474,6 +474,7 @@ struct MazeNode: Decodable, Sendable, Identifiable {
 enum MazeToolPhase: String, Sendable {
     case pending, queued, running
     case awaitingApproval = "awaiting_approval"
+    case autoReviewing = "auto_reviewing"
     case awaitingResult = "awaiting_result"
 }
 

@@ -317,12 +317,58 @@ func TestRunCmdToolSuccessAndNonZeroExit(t *testing.T) {
 		t.Fatalf("Prepare(non-zero) error = %v", err)
 	}
 	nonZero := tool.Execute(context.Background(), nonZeroPrepared)
-	if nonZero.Status != domain.ToolStatusSuccess {
-		t.Fatalf("Execute(non-zero) status = %s, want success: %+v", nonZero.Status, nonZero.Error)
+	if nonZero.Status != domain.ToolStatusError || nonZero.Error == nil || nonZero.Error.Code != domain.ToolErrorProcessExit || nonZero.Error.Retryable {
+		t.Fatalf("Execute(non-zero) status = %s, want non-retryable process_exit: %+v", nonZero.Status, nonZero.Error)
 	}
 	decodeToolResult(t, nonZero, &output)
 	if output.ExitCode != 7 || output.Stderr != "boom\n" {
 		t.Fatalf("unexpected non-zero output: %+v", output)
+	}
+}
+
+func TestRunCmdSuccessfulStderrDoesNotSuggestEscalation(t *testing.T) {
+	validator, _ := newValidator(t)
+	runner := newRunner(t, validator, process.RunnerOptions{Sandbox: process.ExplicitTestSandbox{}})
+	tool := newTool(t, validator, runner)
+	prepared, err := tool.Prepare(t.Context(), newToolCall(t, rawRunCmdArgs{
+		Command: new("printf '%s\\n' 'warning: historical log says permission denied' >&2"),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out runCmdOutput
+	decodeToolResult(t, tool.Execute(t.Context(), prepared), &out)
+	if out.ExitCode != 0 || !strings.Contains(out.Stderr, "permission denied") || out.Note != "" {
+		t.Fatalf("successful warning = %+v, want stderr preserved with no permission guidance", out)
+	}
+}
+
+func TestRunCmdReportsListenerConflictWithMaskedExit(t *testing.T) {
+	validator, _ := newValidator(t)
+	runner := newRunner(t, validator, process.RunnerOptions{Sandbox: process.ExplicitTestSandbox{}})
+	tool := newTool(t, validator, runner)
+	const failure = `(printf '%s\n' 'listen tcp 127.0.0.1:5173: bind: address already in use' >&2; exit 7)`
+	for _, tc := range []struct {
+		name string
+		cmd  string
+		exit int
+	}{
+		{"command exit retained", failure, 7},
+		{"later shell step masks the failure", failure + `; echo "exit=$?"`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared, err := tool.Prepare(t.Context(), newToolCall(t, rawRunCmdArgs{Command: new(tc.cmd)}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := tool.Execute(t.Context(), prepared)
+			var out runCmdOutput
+			decodeToolResult(t, result, &out)
+			if out.ExitCode != tc.exit || !strings.Contains(out.Stderr, "address already in use") ||
+				!strings.Contains(out.Note, "local listener conflict") || !strings.Contains(out.Note, "Do not repeat the command or request more permissions") {
+				t.Fatalf("output = %+v, want shell exit %d and a port-conflict hint without escalation", out, tc.exit)
+			}
+		})
 	}
 }
 
@@ -964,43 +1010,79 @@ func TestCommandNotFoundNote(t *testing.T) {
 }
 
 func TestSandboxGuidanceNote(t *testing.T) {
-	t.Run("denial fingerprints point at escalation", func(t *testing.T) {
+	failure := func(stderr string) process.Result {
+		return process.Result{ExitCode: 1, Stderr: []byte(stderr)}
+	}
+	const (
+		dns = "dial tcp: lookup api.example.com: no such host"
+		gui = "LSOpenURLsWithRole failed (NSOSStatusErrorDomain)"
+	)
+	t.Run("suggest only a relevant scoped permission", func(t *testing.T) {
 		cases := []struct {
-			stderr string
-			hit    bool
+			stderr  string
+			grant   domain.ExecGrant
+			want    string
+			request string
 		}{
-			{"dial tcp: lookup supabase.example.com: no such host", true},
-			{"listen tcp 127.0.0.1:19528: bind: operation not permitted", true},
-			{"curl: (6) Could not resolve host: example.com", true},
-			{"cp: /protected/file: Read-only file system", true},
-			{"wget: unable to resolve host address 'x'", false},
-			{"compiling main.go", false},
-			{"", false},
+			{dns, domain.ExecGrant{}, "Only if the command needs outbound access", "needs_network=true"},
+			{dns, domain.ExecGrant{NetworkFull: true}, "Check the hostname", ""},
+			{gui, domain.ExecGrant{}, "while opening a URL or application", "needs_gui_open=true"},
+			{gui, domain.ExecGrant{GUIOpen: true}, "", ""},
+			{"cp: /outside/log: Read-only file system", domain.ExecGrant{}, "prefer a workspace or scratch path", "writable_paths"},
+			{"sh: ./build.sh: Permission denied", domain.ExecGrant{}, "does not identify a sandbox denial", ""},
+			{"listen tcp 127.0.0.1:5173: bind: operation not permitted", domain.ExecGrant{}, "does not identify a sandbox denial", ""},
+			{"compiling main.go", domain.ExecGrant{}, "", ""},
 		}
 		for _, tc := range cases {
-			note := sandboxGuidanceNote(tc.stderr, false, false, false)
-			if tc.hit && note == "" {
-				t.Errorf("sandboxGuidanceNote(%q) = %q, want a note", tc.stderr, note)
+			note := sandboxGuidanceNote(failure(tc.stderr), false, tc.grant)
+			if (tc.want == "" && note != "") || !strings.Contains(note, tc.want) {
+				t.Errorf("%q: note = %q, want %q", tc.stderr, note, tc.want)
 			}
-			if !tc.hit && note != "" {
-				t.Errorf("sandboxGuidanceNote(%q) = %q, want empty", tc.stderr, note)
-			}
-			if tc.hit {
-				// Regression guard: the note must route through the
-				// require_escalated approval path, and must never delegate
-				// the command to the user's local terminal (the old advice
-				// taught the model to give up instead of escalating).
-				if !strings.Contains(note, "require_escalated") {
-					t.Errorf("sandboxGuidanceNote(%q) = %q, want escalation guidance", tc.stderr, note)
-				}
-				if strings.Contains(note, "local terminal") {
-					t.Errorf("sandboxGuidanceNote(%q) = %q, must not delegate to the user's terminal", tc.stderr, note)
+			for _, request := range []string{"require_escalated", "needs_network=true", "writable_paths", "needs_gui_open=true"} {
+				if strings.Contains(note, request) != (tc.request == request) {
+					t.Errorf("%q: note = %q, want only %q, checking %q", tc.stderr, note, tc.request, request)
 				}
 			}
 		}
 	})
 
-	t.Run("security-framework TLS fingerprints explain the limitation", func(t *testing.T) {
+	t.Run("listener conflicts are not permission failures", func(t *testing.T) {
+		const bindError = "listen tcp 127.0.0.1:5173: bind: address already in use"
+		for _, tc := range []struct {
+			name   string
+			result process.Result
+			grant  domain.ExecGrant
+			want   bool
+		}{
+			{name: "Go bind", result: failure(bindError), want: true},
+			{name: "Node listen", result: failure("Error: listen EADDRINUSE: address already in use ::1:5173"), want: true},
+			{name: "Python bind", result: failure("error while attempting to bind on address: address already in use"), want: true},
+			{name: "subcommand error despite zero shell exit", result: process.Result{Stderr: []byte(bindError)}, want: true},
+			{name: "merged output on failed command", result: process.Result{ExitCode: 1, Stdout: []byte(bindError)}, want: true},
+			{name: "escalated command still has port conflicts", result: failure(bindError), grant: domain.ExecGrant{Unsandboxed: true}, want: true},
+			{name: "timeout with prior bind error", result: process.Result{ExitCode: -1, TimedOut: true, Stderr: []byte(bindError)}, want: true},
+			{name: "successful log read", result: process.Result{Stdout: []byte(bindError)}},
+			{name: "unrelated lines", result: failure("listening on localhost\nwarning: address already in use elsewhere")},
+			{name: "cancelled command", result: process.Result{Cancelled: true, Stderr: []byte(bindError)}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				note := sandboxGuidanceNote(tc.result, false, tc.grant)
+				if tc.want && (!strings.Contains(note, "local listener conflict") || !strings.Contains(note, "not a permission denial")) {
+					t.Fatalf("note = %q, want a port-conflict diagnostic", note)
+				}
+				if !tc.want && note != "" {
+					t.Fatalf("note = %q, want no diagnostic", note)
+				}
+				for _, flag := range []string{"require_escalated", "needs_gui_open", "needs_network", "writable_paths"} {
+					if strings.Contains(note, flag) {
+						t.Errorf("note = %q, must not suggest %s for a listener conflict", note, flag)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("TLS failures point to trust diagnostics", func(t *testing.T) {
 		cases := []struct {
 			stderr string
 			hit    bool
@@ -1008,50 +1090,42 @@ func TestSandboxGuidanceNote(t *testing.T) {
 			{"Get \"https://x\": tls: failed to verify certificate: x509: OSStatus -26276", true},
 			{"x509: certificate signed by unknown authority", true},
 			{"curl: (60) SSL certificate problem: unable to get local issuer certificate", true},
-			{"WARNING: Retrying... SSLError(SSLCertVerificationError('OSStatus -26276')): /simple/six/", true},
+			{"WARNING: SSLError(SSLCertVerificationError('OSStatus -26276'))", true},
 			{"go: downloading github.com/x/y v1.0.0", false},
 		}
 		for _, tc := range cases {
-			note := sandboxGuidanceNote(tc.stderr, false, false, false)
+			note := sandboxGuidanceNote(failure(tc.stderr), false, domain.ExecGrant{})
 			if tc.hit && note == "" {
 				t.Errorf("sandboxGuidanceNote(%q) = %q, want a note", tc.stderr, note)
 			}
 			if !tc.hit && note != "" {
 				t.Errorf("sandboxGuidanceNote(%q) = %q, want empty", tc.stderr, note)
 			}
-			if tc.hit {
-				if !strings.Contains(note, "curl") {
-					t.Errorf("sandboxGuidanceNote(%q) = %q, want curl workaround hint", tc.stderr, note)
-				}
-				if !strings.Contains(note, "require_escalated") {
-					t.Errorf("sandboxGuidanceNote(%q) = %q, want escalation option", tc.stderr, note)
+			if tc.hit && (!strings.Contains(note, "runtime's trust store") || strings.Contains(note, "require_escalated")) {
+				t.Errorf("%q: note = %q, want trust guidance without escalation", tc.stderr, note)
+			}
+		}
+	})
+
+	t.Run("no permission guidance without a relevant failure", func(t *testing.T) {
+		for _, result := range []process.Result{
+			{Stderr: []byte("warning: permission denied in a previous run")},
+			{ExitCode: -1, TimedOut: true, Stderr: []byte("still building")},
+			{ExitCode: -1, Cancelled: true, Stderr: []byte(dns)},
+		} {
+			for _, proxy := range []bool{false, true} {
+				if note := sandboxGuidanceNote(result, proxy, domain.ExecGrant{}); note != "" {
+					t.Errorf("result %+v, proxy=%v: note = %q, want empty", result, proxy, note)
 				}
 			}
 		}
 	})
 
-	t.Run("timeout suggests a sandbox network hang", func(t *testing.T) {
-		note := sandboxGuidanceNote("still working...", true, false, false)
-		if note == "" {
-			t.Fatal("timeout note = empty, want guidance")
-		}
-		if !strings.Contains(note, "require_escalated") || !strings.Contains(note, "timeout") {
-			t.Fatalf("timeout note = %q, want timeout + escalation guidance", note)
-		}
-	})
-
-	t.Run("denial fingerprint wins over timeout", func(t *testing.T) {
-		note := sandboxGuidanceNote("dial tcp: no such host", true, false, false)
-		if !strings.HasPrefix(note, "outbound network and DNS are denied") {
-			t.Fatalf("note = %q, want the denial variant", note)
-		}
-	})
-
 	t.Run("escalated runs get no note", func(t *testing.T) {
-		if note := sandboxGuidanceNote("dial tcp: no such host", true, true, false); note != "" {
+		if note := sandboxGuidanceNote(failure(dns), false, domain.ExecGrant{Unsandboxed: true}); note != "" {
 			t.Fatalf("escalated note = %q, want empty", note)
 		}
-		if note := sandboxGuidanceNote("", false, true, true); note != "" {
+		if note := sandboxGuidanceNote(failure(dns), true, domain.ExecGrant{Unsandboxed: true}); note != "" {
 			t.Fatalf("escalated note = %q, want empty", note)
 		}
 	})
@@ -1064,7 +1138,7 @@ func TestSandboxGuidanceNote(t *testing.T) {
 			"blocked by loom egress policy: request capture service",
 			"curl: (56) Received HTTP code 403 from proxy after CONNECT",
 		} {
-			note := sandboxGuidanceNote(stderr, false, false, true)
+			note := sandboxGuidanceNote(failure(stderr), true, domain.ExecGrant{})
 			if !strings.Contains(note, "egress proxy denied") {
 				t.Errorf("sandboxGuidanceNote(%q, proxy) = %q, want policy-denial wording", stderr, note)
 			}
@@ -1075,31 +1149,23 @@ func TestSandboxGuidanceNote(t *testing.T) {
 				t.Errorf("sandboxGuidanceNote(%q, proxy) = %q, must not recommend bypassing a domain policy denial", stderr, note)
 			}
 		}
-		// A hand-rolled proxy request without the token gets the 407 hint.
-		if note := sandboxGuidanceNote("Received HTTP code 407 from proxy after CONNECT", false, false, true); !strings.Contains(note, "credentials") {
-			t.Errorf("407 note = %q, want the embedded-credentials hint", note)
+		if note := sandboxGuidanceNote(process.Result{Stderr: []byte("Received HTTP code 403 from proxy after CONNECT")}, true, domain.ExecGrant{}); !strings.Contains(note, "Do not bypass the egress filter") {
+			t.Errorf("a later successful shell step must not mask the proxy refusal: %q", note)
 		}
-		// A direct-connection failure is reframed as "the tool bypassed
-		// the injected proxy env", never as a needs_network grant case.
-		note := sandboxGuidanceNote("dial tcp: lookup api.example.com: no such host", false, false, true)
-		if !strings.Contains(note, "bypassed the proxy environment") {
-			t.Errorf("proxy network note = %q, want the bypass explanation", note)
+		// Preserve the proxy environment hint even when the shell itself
+		// later returns success; it does not request more access.
+		for _, code := range []int{0, 56} {
+			result := process.Result{ExitCode: code, Stderr: []byte("Received HTTP code 407 from proxy after CONNECT")}
+			if note := sandboxGuidanceNote(result, true, domain.ExecGrant{}); !strings.Contains(note, "HTTP_PROXY/HTTPS_PROXY") {
+				t.Errorf("407 note (exit %d) = %q, want the embedded-credentials hint", code, note)
+			}
+		}
+		note := sandboxGuidanceNote(failure(dns), true, domain.ExecGrant{})
+		if !strings.Contains(note, "Use the configured egress proxy") {
+			t.Errorf("proxy network note = %q, want proxy diagnostics", note)
 		}
 		if strings.Contains(note, "needs_network=true") {
 			t.Errorf("proxy network note = %q, must not recommend the no-op needs_network", note)
-		}
-		// writable_paths advice survives the posture switch.
-		if !strings.Contains(note, "writable_paths") {
-			t.Errorf("proxy network note = %q, want the writable_paths branch kept", note)
-		}
-		// Timeout under the proxy names the proxy-env bypass hang.
-		timeoutNote := sandboxGuidanceNote("still working...", true, false, true)
-		if !strings.Contains(timeoutNote, "egress proxy") || strings.Contains(timeoutNote, "needs_network=true") {
-			t.Errorf("proxy timeout note = %q, want proxy wording without needs_network", timeoutNote)
-		}
-		// Off posture is untouched by the flag plumbing.
-		if offNote := sandboxGuidanceNote("dial tcp: no such host", false, false, false); !strings.Contains(offNote, "needs_network=true") {
-			t.Errorf("off-posture note = %q, want the classic needs_network advice", offNote)
 		}
 	})
 }
@@ -1289,8 +1355,11 @@ func TestValidateWritablePaths(t *testing.T) {
 		// Granting "~" would open ~/.ssh/authorized_keys to a plain
 		// write, which the seatbelt read/unlink denies do not cover.
 		for _, p := range []string{"~", canonicalHome, filepath.Join(canonicalHome, ".config")} {
-			if _, err := validateWritablePaths([]string{p}); err == nil {
-				t.Errorf("writable_paths entry %q must fail (covers a credential location)", p)
+			_, err := validateWritablePaths([]string{p})
+			if agentErr, ok := errors.AsType[*domain.AgentError](err); !ok || agentErr.Code != domain.ErrSecurity {
+				t.Errorf("writable_paths entry %q: got %v, want a security rejection", p, err)
+			} else if !strings.Contains(agentErr.Message, "specific non-sensitive path") || strings.Contains(agentErr.Message, "require_escalated") {
+				t.Errorf("writable_paths entry %q: got %v, want narrow-path guidance without escalation", p, err)
 			}
 		}
 	})
@@ -1607,7 +1676,7 @@ func TestSanitizeUTF8(t *testing.T) {
 	}
 }
 
-func TestRunCmdToolClassifySignalStillSuccess(t *testing.T) {
+func TestRunCmdToolReportsSignalAsProcessExit(t *testing.T) {
 	python := ensurePython3(t)
 	validator, root := newValidator(t)
 	runner := newRunner(t, validator, process.RunnerOptions{
@@ -1629,9 +1698,9 @@ func TestRunCmdToolClassifySignalStillSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prepare() error = %v", err)
 	}
-	result := tool.Execute(context.Background(), prepared)
-	if result.Status != domain.ToolStatusSuccess {
-		t.Fatalf("result.Status = %s, want success", result.Status)
+	result := tool.Execute(t.Context(), prepared)
+	if result.Status != domain.ToolStatusError || result.Error == nil || result.Error.Code != domain.ToolErrorProcessExit {
+		t.Fatalf("result = %+v, want process_exit", result)
 	}
 	var output runCmdOutput
 	decodeToolResult(t, result, &output)

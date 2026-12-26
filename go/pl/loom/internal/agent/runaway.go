@@ -130,10 +130,11 @@ func (d *runawayDetector) trackToolCall(cfg domain.RunawayConfig, tool string, a
 // trackExecResult feeds the consecutive-execution-failure detector and
 // returns the termination reason when the streak hits the threshold.
 // Only execution-phase outcomes count: prepare failures are the model
-// struggling with a schema (covered by repeat detection instead), and
-// successful calls reset the streak.
+// struggling with a schema (covered by repeat detection instead). Observing
+// a nonzero exit is not a tool execution failure. It resets the streak just
+// like a zero exit; repeated identical commands are still detected separately.
 func (d *runawayDetector) trackExecResult(cfg domain.RunawayConfig, result domain.ToolResult) string {
-	if result.Status == domain.ToolStatusError {
+	if result.Status == domain.ToolStatusError && (result.Error == nil || result.Error.Code != domain.ToolErrorProcessExit) {
 		d.consecutiveExecFailures++
 	} else {
 		d.consecutiveExecFailures = 0

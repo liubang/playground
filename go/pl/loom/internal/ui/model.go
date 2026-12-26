@@ -142,11 +142,11 @@ type Model struct {
 	// compactions counts context compaction passes observed in this session
 	// view (shown in the status bar once non-zero).
 	compactions int
-	// plan is the latest task plan published via plan.updated (empty when the
-	// model never called update_task). planHidden is the ctrl+t toggle that
-	// collapses the pinned plan panel above the composer.
-	plan       domain.Plan
-	planHidden bool
+	// The plan can arrive via a snapshot or plan.updated. The watermark
+	// prevents a late snapshot or a buffered event from rolling it back.
+	plan         domain.Plan
+	planEventSeq uint64
+	planHidden   bool // ctrl+t collapses the pinned plan panel
 	// contextOccupancy is the calibrated token occupancy of the next model
 	// request (context.usage events: the provider-metered footprint of the
 	// last call plus estimated growth, or a full request estimate before

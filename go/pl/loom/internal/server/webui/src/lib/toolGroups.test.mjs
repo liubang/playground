@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import ts from 'typescript'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 // Production TS uses bundler-style extensionless imports. Resolve those to
 // their source files for real controller regressions under Node's TS runner.
 const sourceImports = registerHooks({
@@ -54,6 +56,7 @@ const { analyzeAnswerMarkdown, projectAnswerMarkdown } = await import('./markdow
 const { AppController, captureQueueClearTarget, captureStopTarget } =
   await import('../app/controller.ts')
 const { TranscriptController } = await import('../app/transcript.ts')
+const { PlanPanel } = await import('../components/blocks/PlanPanel.tsx')
 sourceImports.deregister()
 
 const owned = (b, runId = 'r', sourceMessageId = 'process') => ({ ...b, runId, sourceMessageId })
@@ -444,6 +447,45 @@ test('reading anchor respects changed padding and the new scroll limit', () => {
   assert.equal(readingAnchorTop(before, after, 154, 24, 40, 12, 200), 270)
   const shortened = geometry(items, [44, 100])
   assert.equal(readingAnchorTop(before, shortened, 154, 24, 24, 12, 150), 70)
+})
+
+test('blocked plan shows waiting in the summary and the blocker only in details', (t) => {
+  const { controller, flush } = webController(t)
+  controller.store.set({ sessionId: 's' })
+  controller.onRuntimeEvent({
+    kind: 'plan.updated',
+    session_id: 's',
+    payload: {
+      title: 'Publish',
+      items: [
+        { goal: 'Prepared', status: 'done' },
+        { goal: 'Unrelated work', status: 'in_progress' },
+        { goal: 'Sign in', status: 'blocked', blocker: '  Sign in before continuing.  ' },
+        { goal: 'Verify', status: 'blocked' },
+        { goal: 'Future step', status: 'future_status', blocker: 'Do not show' },
+      ],
+    },
+  })
+  flush()
+  const { plan } = controller.store.get()
+  const markup = renderToStaticMarkup(createElement(PlanPanel, { plan }))
+  const summary = markup.match(/<summary>(.*?)<\/summary>/)?.[1]
+  assert.ok(summary)
+  assert.match(summary, /Waiting for user/)
+  assert.match(summary, /Sign in/)
+  assert.match(summary, /1\/5/)
+  assert.match(summary, /pp-dot is-blocked/)
+  assert.doesNotMatch(summary, /before continuing|In progress:/)
+  assert.match(markup, /class="pp-blocker">Sign in before continuing\.<\//)
+  assert.equal((markup.match(/class="pp-blocker"/g) ?? []).length, 1)
+  assert.equal((markup.match(/<code>\/resume-task<\/code>/g) ?? []).length, 1)
+  assert.match(markup, /pp-item is-todo[^>]*>.*Future step/)
+  assert.doesNotMatch(markup, /Do not show/)
+
+  const updated = { ...plan, items: plan.items.filter((it) => it.status !== 'blocked') }
+  const working = renderToStaticMarkup(createElement(PlanPanel, { plan: updated }))
+  assert.match(working, /In progress: <b>Unrelated work<\/b>/)
+  assert.doesNotMatch(working, /Waiting for user/)
 })
 
 test('success hides process only, retaining all final body parts and rich deliveries', () => {
@@ -1015,6 +1057,82 @@ controllerTest(
     ])
   },
 )
+
+controllerTest('needs_user retains the answer when a new prompt resumes', (controller) => {
+  const request = 'Sign in and send a new message to continue.'
+  const progress = 'Not part of the answer'
+  const message = (id, role, text, run_id = 'r', kind) => ({
+    id,
+    role,
+    status: 'final',
+    metadata: { run_id, kind },
+    parts: [{ kind: 'text', text }],
+  })
+  const auth = {
+    id: 'auth',
+    role: 'assistant',
+    status: 'final',
+    metadata: { run_id: 'r' },
+    parts: [
+      { kind: 'tool_call', tool_call: { id: 'auth', name: 'read_file' } },
+      { kind: 'tool_result', tool_result: { call_id: 'auth', status: 'error' } },
+    ],
+  }
+  const messages = [
+    message('prompt', 'user', 'Publish'),
+    auth,
+    message('reconcile', 'user', 'Check the plan', 'r', 'plan_reconcile'),
+    message('context', 'assistant', 'Ready to publish.'),
+    message('answer', 'assistant', request),
+    message('progress', 'assistant', progress),
+  ]
+  const closed = closure('r', 'needs_user', ['context', 'answer'])
+  controller.applySnapshot({ state: 'idle', messages, turn_closures: [closed] })
+  const { blocks, closures } = controller.store.get()
+  const answer = blocks.find((b) => b.sourceMessageId === 'answer')
+  const rendered = controllerProjection(controller)
+  const head = rendered.find((item) => item.kind === 'process-head')
+  assert.equal(head.hidden, true)
+  assert.equal(head.toolSummary.failed, 1)
+  assert.equal(rendered.find((item) => item.id === answer.id).block, answer)
+  assert.ok(rendered.some((item) => item.block?.sourceMessageId === 'context'))
+  assert.ok(!rendered.some((item) => item.block?.sourceMessageId === 'progress'))
+  assert.equal(projectTurnIndex(blocks, closures, false)[0].reply, request)
+
+  controller.applySnapshot({
+    state: 'running',
+    run_id: 'next',
+    messages: [...messages, message('next', 'user', 'Signed in. Continue.', 'next')],
+    turn_closures: [closed],
+  })
+  assert.deepEqual(
+    projectTurnIndex(controller.store.get().blocks, closures, true, {
+      activeRunIds: new Set(['next']),
+    }).map(({ prompt, reply }) => [prompt, reply]),
+    [
+      ['Publish', request],
+      ['Signed in. Continue.', undefined],
+    ],
+  )
+
+  for (const patch of [
+    { closures: [{ run_id: 'r', outcome: 'needs_user' }] },
+    { closures: [closure('r', 'needs_user', [])] },
+    { closures: [closure('r', 'needs_user', { length: 1 })] },
+    { closures: [closure('r', 'needs_user', ['answer', 'missing'])] },
+    { closures: [closure('r', 'needs_user', ['answer', 'answer'])] },
+    { closures: [closed, closure('r', 'failed', ['answer'])] },
+    { activeRunIds: new Set(['r']) },
+    { unknownActivity: true },
+  ]) {
+    const opts = options({ closures, ...patch })
+    assertRefs(processProjection(blocks, opts), blocks)
+    assert.equal(projectTurnIndex(blocks, opts.closures, false, opts)[0].reply, progress)
+  }
+  const dangling = blocks.map((b) => (b.kind === 'tool' ? { ...b, completion: undefined } : b))
+  assertRefs(processProjection(dangling, { closures }), dangling)
+  assert.equal(projectTurnIndex(dangling, closures, false)[0].reply, progress)
+})
 
 controllerTest('live steers do not add a turn, but the next started prompt does', (controller) => {
   const index = () => {

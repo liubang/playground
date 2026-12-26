@@ -202,15 +202,22 @@ struct SidebarView: View {
     // MARK: Navigation
 
     private var newSessionControl: some View {
-        HStack(spacing: 0) {
+        let workspaceName = destination?.name ?? LoomCopy.defaultWorkspace
+        return HStack(spacing: 4) {
             newSessionButton
             if list.workspaces.count > 1 {
-                Hairline(axis: .vertical).frame(height: 22)
-                WorkspaceCreationMenu(list: list, onSelect: onNewSession)
-                    .padding(.horizontal, 5)
+                WorkspaceCreationMenu(
+                    list: list, title: workspaceName, excluding: destination?.id,
+                    placement: .sidebar, onSelect: onNewSession,
+                )
+            } else {
+                SidebarWorkspaceName(name: workspaceName)
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, SidebarRowLayout.horizontalInset)
+                    .help(workspaceName)
+                    .accessibilityHidden(true)
             }
         }
-        .outlinedSurface(radius: Theme.radiusMd, border: Theme.borderSubtle)
     }
 
     private var workspaceBar: some View {
@@ -240,48 +247,40 @@ struct SidebarView: View {
         Button {
             onNewSession(destination)
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: SidebarRowLayout.labelSpacing) {
                 Group {
                     if list.isCreatingSession {
                         ProgressView().controlSize(.mini)
                     } else {
                         Image(systemName: "square.and.pencil")
-                            .font(.system(size: Theme.textMd, weight: .medium))
-                            .foregroundStyle(Theme.heading)
+                            .font(.system(size: Theme.textSm, weight: .medium))
                     }
                 }
-                .frame(width: 16, height: 16)
+                .frame(width: SidebarRowLayout.iconWidth, height: SidebarRowLayout.iconWidth)
                 .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(list.isCreatingSession ? LoomCopy.creatingSession : LoomCopy.newSession)
-                        .font(Theme.navigationTitleFont)
-                        .foregroundStyle(Theme.heading)
-                    Text(destination?.name ?? LoomCopy.defaultWorkspace)
-                        .font(.system(size: Theme.textXs))
-                        .foregroundStyle(Theme.muted)
-                        .truncationMode(.middle)
-                }
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                if !list.isCreatingSession {
-                    ShortcutKey("⌘N")
-                }
+
+                Text(LoomCopy.newSession)
+                    .font(Theme.navigationTitleFont)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .foregroundStyle(Theme.heading)
+            .padding(.horizontal, SidebarRowLayout.horizontalInset)
+            .frame(maxWidth: .infinity, minHeight: SidebarRowLayout.minHeight, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(HoverFillButtonStyle(
-            hovered: newSessionHovered || newSessionFocused,
+            hovered: !list.isCreatingSession && (newSessionHovered || newSessionFocused),
             idleBackground: .clear,
             hoverBackground: Theme.bg2,
-            cornerRadius: Theme.radiusMd,
+            cornerRadius: Theme.radiusSm,
         ))
-        .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: newSessionFocused)
+        .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: newSessionFocused)
         .focused($newSessionFocused)
         .onHover { newSessionHovered = $0 }
         .disabled(list.isCreatingSession)
         .help(LoomCopy.newSessionHint(in: destination?.name))
+        .accessibilityLabel(list.isCreatingSession ? LoomCopy.creatingSession : LoomCopy.newSession)
+        .accessibilityValue(destination?.name ?? LoomCopy.defaultWorkspace)
     }
 
     // MARK: Session tree (.ws-group / .ws-node / .ws-sessions)
@@ -861,15 +860,24 @@ private struct AddWorkspaceView: View {
     }
 }
 
-/// Alternative workspace for the adjacent New Session action. The main
-/// button always states its destination; the menu never changes it silently.
+/// Opens a new session in another workspace without changing the default.
 struct WorkspaceCreationMenu: View {
+    enum Placement { case standalone, sidebar }
+
     let list: SessionListStore
-    var title: String?
+    let title: String
     var excluding: String?
+    var placement: Placement = .standalone
     let onSelect: (Workspace) -> Void
 
+    @State private var hovered = false
+    @FocusState private var focused: Bool
+
     var body: some View {
+        let inSidebar = placement == .sidebar
+        let highlighted = inSidebar && !list.isCreatingSession && (hovered || focused)
+        let hint = inSidebar ? "在其他工作区新建会话" : title
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusSm)
         Menu {
             ForEach(list.workspaces.filter { $0.id != excluding }) { workspace in
                 Button(workspace.name + (workspace.isDefault == true ? "（默认）" : "")) {
@@ -878,22 +886,43 @@ struct WorkspaceCreationMenu: View {
             }
         } label: {
             HStack(spacing: 5) {
-                if let title {
+                if inSidebar {
+                    SidebarWorkspaceName(name: title)
+                } else {
                     Text(title).font(.system(size: Theme.textSm))
                 }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .semibold))
                     .accessibilityHidden(true)
             }
-            .foregroundStyle(Theme.muted)
-            .frame(minWidth: 22, minHeight: 26)
+            .foregroundStyle(highlighted ? Theme.fg : Theme.muted)
+            .padding(.horizontal, inSidebar ? SidebarRowLayout.horizontalInset : 0)
+            .frame(minWidth: 22, minHeight: inSidebar ? SidebarRowLayout.minHeight : 26)
+            .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .background(highlighted ? Theme.bg2 : .clear, in: shape)
+        .controlOutline(in: shape, focused: inSidebar && focused)
+        .focused($focused)
+        .onHover { hovered = $0 }
         .disabled(list.isCreatingSession)
-        .help(title ?? "选择新会话的工作区")
-        .accessibilityLabel(title ?? "选择新会话的工作区")
+        .help(hint)
+        .accessibilityLabel(inSidebar ? "\(title)，\(hint)" : title)
+    }
+}
+
+private struct SidebarWorkspaceName: View {
+    let name: String
+
+    var body: some View {
+        Text(name)
+            .font(.system(size: Theme.textXs))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            // Leave room for the primary action even at the minimum sidebar width.
+            .frame(maxWidth: 68, alignment: .trailing)
     }
 }
 

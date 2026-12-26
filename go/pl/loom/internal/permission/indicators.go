@@ -52,7 +52,7 @@ func planIndicators(plan ExecPlan) []string {
 		if _, interpreter := stdinExecPrograms[pipe.Consumer]; !interpreter {
 			continue
 		}
-		if consumerRunsScriptFile(pipe.Consumer, pipe.ConsumerArgv) {
+		if consumerUsesArgvProgram(pipe.Consumer, pipe.ConsumerArgv) {
 			continue
 		}
 		if _, remote := networkProducers[pipe.Producer]; remote {

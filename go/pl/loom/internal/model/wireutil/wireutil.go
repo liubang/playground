@@ -160,44 +160,50 @@ func ToolResultHasImages(result domain.ToolResult) bool {
 	return false
 }
 
-// ToolResultText renders a tool result as a single string: a structured
-// error envelope for failures, the raw concatenated text when the result is
-// text-only, and a structured JSON envelope otherwise. Artifact references
-// stay in the canonical ToolResult — tools embed model-safe reference
-// metadata in their bounded text payload, so refs are not duplicated here
-// (accidentally re-inlining them would blow context budgets).
+// ToolResultText renders only the textual view of a tool result: an error
+// envelope, concatenated text, or status and metadata if there is no text.
+// Never marshal the content slice here: providers transport image parts in
+// their image fields, and artifact references stay in the canonical result.
 func ToolResultText(result domain.ToolResult) string {
 	if result.Error != nil {
-		payload, err := json.Marshal(map[string]any{
-			"status": result.Status,
-			"error":  result.Error,
-		})
+		envelope := map[string]any{"status": result.Status, "error": result.Error}
+		if result.Error.Code == domain.ToolErrorProcessExit {
+			// A captured exit is an error with useful structured diagnostics.
+			// Keep refs/images out of the error envelope just as for success.
+			for _, part := range result.Content {
+				if part.Kind != domain.PartText || part.Text == "" {
+					continue
+				}
+				if json.Valid([]byte(part.Text)) {
+					envelope["output"] = json.RawMessage(part.Text)
+				} else {
+					// The ingestion cap can truncate a structured result into
+					// an excerpt. Preserve that bounded text instead of losing it.
+					envelope["output"] = part.Text
+				}
+				break
+			}
+		}
+		payload, err := json.Marshal(envelope)
 		if err == nil {
 			return string(payload)
 		}
 		return result.Error.Message
 	}
 
-	pureText := true
 	var text strings.Builder
 	for _, part := range result.Content {
-		switch part.Kind {
-		case domain.PartText:
+		if part.Kind == domain.PartText {
 			text.WriteString(part.Text)
-		case domain.PartArtifact:
-			// References stay in the canonical result only.
-		default:
-			pureText = false
 		}
 	}
-	if pureText && text.Len() > 0 {
+	if text.Len() > 0 {
 		return text.String()
 	}
 
 	payload, err := json.Marshal(map[string]any{
-		"status":  result.Status,
-		"content": result.Content,
-		"meta":    result.Metadata,
+		"status": result.Status,
+		"meta":   result.Metadata,
 	})
 	if err == nil {
 		return string(payload)

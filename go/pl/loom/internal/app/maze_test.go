@@ -456,6 +456,48 @@ func TestSessionMazeSeparatesApprovalWaitFromExecution(t *testing.T) {
 	}
 }
 
+func TestMazeSeparatesAutomaticReviewFromHumanApproval(t *testing.T) {
+	reqID, runID := domain.NewEventID(), domain.NewRunID()
+	call := mazeToolCall(t, "run_cmd", `{"command":"report status"}`)
+	response := mazeAssistantMsg(t, 2, reqID, "", call)
+	response.Message.Metadata["run_id"] = runID.String()
+	ts := mazeBase
+	at := func(seconds int) time.Time { return ts.Add(time.Duration(seconds) * time.Second) }
+	base := []domain.Event{
+		mazeEvent(t, 1, domain.EventUserMessageAdded, mazeUserMsg("Read the report"), ts),
+		mazeEvent(t, 2, domain.EventModelRequestStarted, mazeRequestStartedDTO{RequestID: reqID}, at(1)),
+		mazeEvent(t, 3, domain.EventModelResponseCompleted, response, at(2)),
+	}
+	clk := mazeClock{now: at(5), live: true, runID: runID.String()}
+	for _, tc := range []struct {
+		name     string
+		reviewer domain.ApprovalReviewerKind
+		phase    mazeToolPhase
+	}{
+		{"automatic", domain.ApprovalReviewerAuto, mazeToolAutoReviewing},
+		{"human", domain.ApprovalReviewerHuman, mazeToolAwaitingApproval},
+		{"legacy", "", mazeToolAwaitingApproval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := mazeCallDTO{CallID: call.ID, Reviewer: tc.reviewer}
+			events := append(base, mazeEvent(t, 4, domain.EventPermissionRequested, payload, at(3)))
+			check := func(events []domain.Event, want mazeToolPhase) {
+				t.Helper()
+				data := buildMaze(domain.NewSessionID(), "", events, nil, clk)
+				if len(data.Lanes) != 1 || len(data.Lanes[0].Main) != 1 || len(data.Lanes[0].Main[0].Tools) != 1 {
+					t.Fatalf("expected one live tool, got %+v", data)
+				}
+				item := data.Lanes[0].Main[0].Tools[0]
+				if item.Phase != want || item.E != nil {
+					t.Errorf("tool = %+v, want phase %q without an execution span", item, want)
+				}
+			}
+			check(events, tc.phase)
+			check(append(events, mazeEvent(t, 5, domain.EventPermissionResolved, payload, at(4))), mazeToolPending)
+		})
+	}
+}
+
 func TestMazeWorkerSnapshotDoesNotOverrideDurableResult(t *testing.T) {
 	call := mazeToolCall(t, "read_file", `{"path":"a.go"}`)
 	reqID, runID := domain.NewEventID(), domain.NewRunID()

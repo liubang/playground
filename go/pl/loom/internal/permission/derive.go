@@ -61,6 +61,9 @@ type Derivation struct {
 	Host string
 	// WritePath is the write contract's canonical target (write, edit).
 	WritePath string
+	// DeclaredWritePaths retains the original exec scope for explicit path
+	// rules, including paths that do not need an additional sandbox grant.
+	DeclaredWritePaths []string
 	// ToolName is the call's tool name (tool bindings, MCP handling).
 	ToolName string
 	// ForcedAsk explains additional context for calls requiring approval,
@@ -138,7 +141,14 @@ func (d *Derivation) deriveExec(req *domain.ExecRequest, env DeriveEnv) {
 	if req.NeedsGUIOpen {
 		e.GUIOpen = true
 	}
+	d.DeclaredWritePaths = slices.Clone(req.WritablePaths)
 	for _, w := range req.WritablePaths {
+		// A request for an ordinary path already writable by the sandbox
+		// is not a capability gap. Keep protected targets on the existing
+		// review path, and retain every declaration for explicit rules.
+		if pathUnderRoots(env.Roots, w) && !workspacepkg.CoversSensitiveLocation(w) && sensitiveRedirectTarget(w) == "" {
+			continue
+		}
 		e.Writes.Paths = unionStrings(e.Writes.Paths, []string{w})
 	}
 	if e.Reason == "" && e.Proven && len(argv) != 0 {
@@ -194,7 +204,7 @@ func redirectEffect(plan ExecPlan, env DeriveEnv) Effect {
 		e.Writes.Paths = unionStrings(e.Writes.Paths, []string{clean})
 	}
 	if plan.DynamicWrites {
-		e.Writes.Any = true
+		e.Writes.Dynamic = true
 		e.Proven = false
 		e.Reason = "a write redirect has a dynamic target"
 	}

@@ -17,7 +17,11 @@
 
 package domain
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
 
 // PlanItemStatus tracks the state of a single plan item.
 type PlanItemStatus string
@@ -31,10 +35,14 @@ const (
 	PlanItemPending    PlanItemStatus = "pending"
 	PlanItemInProgress PlanItemStatus = "in_progress"
 	PlanItemCompleted  PlanItemStatus = "completed"
+	PlanItemBlocked    PlanItemStatus = "blocked"
 )
 
+// ResumeTaskCommand is the explicit user confirmation to resume a blocked plan.
+const ResumeTaskCommand = "/resume-task"
+
 // legacyPlanItemStatuses maps loom's pre-rename statuses and common
-// cross-harness variants onto the canonical trio. Models trained on other
+// cross-harness variants onto the canonical statuses. Models trained on other
 // agents' transcripts emit these no matter what the schema says; mapping
 // them costs nothing and saves a full tool round-trip per occurrence.
 var legacyPlanItemStatuses = map[PlanItemStatus]PlanItemStatus{
@@ -62,15 +70,27 @@ type PlanItem struct {
 	Goal     string         `json:"goal"`
 	Status   PlanItemStatus `json:"status"`
 	Evidence []string       `json:"evidence,omitempty"`
+	// Blocker records the user action needed before this step can resume.
+	Blocker string `json:"blocker,omitempty"`
 }
 
 // Validate checks the plan item.
 func (p PlanItem) Validate() error {
 	switch p.Status {
 	case PlanItemPending, PlanItemInProgress, PlanItemCompleted:
+		if p.Blocker != "" {
+			return fmt.Errorf("only a blocked step can have a blocker")
+		}
+	case PlanItemBlocked:
+		if strings.TrimSpace(p.Blocker) == "" {
+			return fmt.Errorf("blocked step requires a blocker describing the user action needed to resume")
+		}
+		if utf8.RuneCountInString(p.Blocker) > 1024 {
+			return fmt.Errorf("blocker must be at most 1024 characters")
+		}
 	default:
-		return fmt.Errorf("invalid plan item status %q (valid: %s, %s, %s)",
-			p.Status, PlanItemPending, PlanItemInProgress, PlanItemCompleted)
+		return fmt.Errorf("invalid plan item status %q (valid: %s, %s, %s, %s)",
+			p.Status, PlanItemPending, PlanItemInProgress, PlanItemCompleted, PlanItemBlocked)
 	}
 	if p.Goal == "" {
 		return fmt.Errorf("plan item goal required")
@@ -120,6 +140,16 @@ func (p Plan) CurrentInProgress() *PlanItem {
 func (p Plan) NextPending() *PlanItem {
 	for i := range p.Items {
 		if p.Items[i].Status == PlanItemPending {
+			return &p.Items[i]
+		}
+	}
+	return nil
+}
+
+// FirstBlocked returns the first step awaiting user action, if any.
+func (p Plan) FirstBlocked() *PlanItem {
+	for i := range p.Items {
+		if p.Items[i].Status == PlanItemBlocked {
 			return &p.Items[i]
 		}
 	}

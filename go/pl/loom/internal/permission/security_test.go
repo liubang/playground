@@ -254,6 +254,8 @@ func TestLoopbackEgressIsConfined(t *testing.T) {
 		{"curl", "-s", "http://127.0.0.1:5173/"},
 		{"curl", "-s", "http://localhost:3000"},
 		{"curl", "-s", "http://[::1]:8080/"},
+		{"curl", "-s", "--url", "http://127.0.0.1:5173/health"},
+		{"curl", "-s", "--url=http://[::1]:8080/health", "--url", "http://localhost:3000/health"},
 	} {
 		d := deriveExec(argv)
 		if !d.Effect.Network.IsZero() {
@@ -273,13 +275,30 @@ func TestLoopbackEgressIsConfined(t *testing.T) {
 		Decision: domain.DecisionDeny, Scope: ScopeUser,
 	})
 	policy := Policy{Packages: set, Mode: ModeRequestApproval}
-	if v := policy.Evaluate(execCall([]string{"curl", "-s", "http://127.0.0.1:5173/"})); v.Decision != domain.DecisionDeny {
-		t.Fatalf("denied loopback host = %s, want deny", v.Decision)
+	for _, args := range [][]string{
+		{"curl", "-s", "http://127.0.0.1:5173/"},
+		{"curl", "-s", "--url", "http://127.0.0.1:5173/health"},
+	} {
+		if v := policy.Evaluate(execCall(args)); v.Decision != domain.DecisionDeny || v.Source != "rule" || !v.Grant.IsZero() {
+			t.Errorf("%v: denied loopback host = %+v, want deny", args, v)
+		}
 	}
 	// A mixed call keeps only the public host as the requirement.
-	d := deriveExec([]string{"curl", "-s", "http://127.0.0.1:1", "https://example.com/x"})
-	if len(d.Effect.Network.Hosts) != 1 || d.Effect.Network.Hosts[0] != "example.com" {
-		t.Fatalf("mixed loopback+public hosts = %v, want [example.com]", d.Effect.Network.Hosts)
+	for _, args := range [][]string{
+		{"curl", "-s", "http://127.0.0.1:1", "https://example.com/x"},
+		{"curl", "-s", "http://127.0.0.1:1", "--url=https://example.com/x"},
+	} {
+		d := deriveExec(args)
+		if len(d.Effect.Network.Hosts) != 1 || d.Effect.Network.Hosts[0] != "example.com" {
+			t.Errorf("%v: mixed loopback+public hosts = %v, want [example.com]", args, d.Effect.Network.Hosts)
+		}
+		if v := newPolicy(ModeAutoReview).Evaluate(execCall(args)); v.Decision != domain.DecisionAsk || v.HumanOnly || !v.Grant.NetworkFull {
+			t.Errorf("%v: verdict = %+v, want review for outbound access", args, v)
+		}
+	}
+	call := execCall([]string{"curl", "--url", "http://127.0.0.1:5173/health", "--config", "curl.conf"})
+	if v := newPolicy(ModeAutoReview).Evaluate(call); v.Decision != domain.DecisionAsk || !v.HumanOnly || !v.Grant.NetworkFull {
+		t.Errorf("loopback plus a curl config = %+v, want human-only review for unknown destinations", v)
 	}
 }
 

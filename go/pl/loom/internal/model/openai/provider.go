@@ -327,9 +327,17 @@ func apiRole(msg domain.Message, index int) domain.Role {
 
 func toOpenAIMessages(messages []domain.Message) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(messages))
+	// Chat requires the results of parallel tool calls to be contiguous.
+	// Queue synthetic user image messages until the whole tool block ends.
+	var toolImages []map[string]any
+	flushToolImages := func() {
+		out = append(out, toolImages...)
+		toolImages = toolImages[:0]
+	}
 	for i, msg := range messages {
 		switch role := apiRole(msg, i); role {
 		case domain.RoleSystem, domain.RoleUser:
+			flushToolImages()
 			content, err := chatUserContent(msg)
 			if err != nil {
 				return nil, err
@@ -342,6 +350,7 @@ func toOpenAIMessages(messages []domain.Message) ([]map[string]any, error) {
 			assistantParts := newAssistantMessageParts()
 			flushAssistant := func() {
 				if !assistantParts.empty() {
+					flushToolImages()
 					out = append(out, assistantParts.toMap())
 					assistantParts = newAssistantMessageParts()
 				}
@@ -363,7 +372,7 @@ func toOpenAIMessages(messages []domain.Message) ([]map[string]any, error) {
 					flushAssistant()
 					out = append(out, toolResultMessage(*part.ToolResult))
 					if extra := toolResultImageMessage(*part.ToolResult); extra != nil {
-						out = append(out, extra)
+						toolImages = append(toolImages, extra)
 					}
 				case domain.PartReasoning:
 					// Reasoning traces are transcript-local for OpenAI-compatible
@@ -378,6 +387,7 @@ func toOpenAIMessages(messages []domain.Message) ([]map[string]any, error) {
 			return nil, fmt.Errorf("openai provider: unsupported role %q", msg.Role)
 		}
 	}
+	flushToolImages()
 	return out, nil
 }
 
@@ -436,8 +446,8 @@ func imageURLPart(img domain.ImageContent) map[string]any {
 
 // toolResultImageMessage handles images inside a tool result on the chat
 // wire: a tool message's content cannot carry images, so the image is
-// re-homed into a following user message (the same workaround codex uses
-// for chat-completions vendors), with a pointer back to the tool call.
+// re-homed into a user message after the tool results, with the call ID
+// identifying its source even when several tools ran in parallel.
 func toolResultImageMessage(result domain.ToolResult) map[string]any {
 	var images []domain.ImageContent
 	for _, part := range result.Content {
@@ -451,7 +461,7 @@ func toolResultImageMessage(result domain.ToolResult) map[string]any {
 	parts := make([]map[string]any, 0, len(images)+1)
 	parts = append(parts, map[string]any{
 		"type": "text",
-		"text": "[image output from the tool call above]",
+		"text": fmt.Sprintf("[image output from tool call %s]", result.CallID),
 	})
 	for _, img := range images {
 		parts = append(parts, imageURLPart(img))
@@ -595,14 +605,7 @@ func responseFunctionCallOutputItem(result domain.ToolResult) map[string]any {
 // a plain string when textual, or a content-part array mixing input_text
 // and input_image parts when the result carries images.
 func responseFunctionCallOutput(result domain.ToolResult) any {
-	hasImages := false
-	for _, part := range result.Content {
-		if part.Kind == domain.PartImage {
-			hasImages = true
-			break
-		}
-	}
-	if !hasImages {
+	if result.Error != nil || !wireutil.ToolResultHasImages(result) {
 		return wireutil.ToolResultText(result)
 	}
 	parts := make([]map[string]any, 0, len(result.Content))

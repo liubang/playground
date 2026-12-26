@@ -709,6 +709,98 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(store.pendingQuestions.isEmpty)
     }
 
+    func testInlineProcessKeepsIdentityAndManualChoiceThroughTerminalHandoff() async throws {
+        for expanded in [true, false] {
+            LifecycleURLProtocol.reset()
+            let (api, session) = try makeAPI()
+            defer { session.invalidateAndCancel() }
+            let frames = LifecycleFrames()
+            let store = makeStore(api, frames: frames)
+            defer { store.stop() }
+            store.start()
+            try await waitFor { frames.attachments == [1] }
+            frames.yield(connected)
+            frames.yield(event(2, "turn.started", #"{"turn_id":"current","prompt":"Work please","turn_index":1}"#, runId: "old"))
+            try await waitFor { store.liveActivity == .preparing }
+            let id = try XCTUnwrap(store.currentProcessID)
+            XCTAssertEqual(store.projectedRows.suffix(2).map(\.id), ["local-2", id])
+            XCTAssertNil(store.activeRunId)
+            store.setCurrentProcessExpanded(true)
+            if !expanded {
+                store.setCurrentProcessExpanded(false)
+            }
+
+            frames.yield(event(3, "model.text_delta", #"{"request_id":"req","delta":"answer"}"#, runId: "r"))
+            try await waitFor { store.streamRevision == 1 }
+            frames.yield(event(4, "steer.injected", #"{"message_id":"steer","text":"Also check this"}"#))
+            try await waitFor { store.projectedRows.last?.id == "steer" }
+            XCTAssertEqual(store.currentProcessID, id)
+            let liveRow = TranscriptModel.Row.process(.init(id: id, runId: "r", expanded: expanded, isLive: true))
+            XCTAssertEqual(store.projectedRows.suffix(3).first?.id, "local-2")
+            XCTAssertEqual(store.projectedRows.suffix(2).first, liveRow)
+            store.setTranscriptFollowingBottom(false)
+
+            LifecycleURLProtocol.hold([2])
+            let closure = #"{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"],"duration_ms":12400}"#
+            frames.yield(event(5, "turn.finished", #"{"closure":\#(closure),"turn_id":"current"}"#, runId: "r"))
+            try await waitFor { LifecycleURLProtocol.snapshotHits == 2 }
+            XCTAssertNil(store.liveActivity)
+            XCTAssertEqual(store.closingProcessDurationMs, 12400)
+            XCTAssertEqual(store.projectedRows.suffix(2).first, liveRow)
+
+            LifecycleURLProtocol.release(2, body: Data(#"""
+            {"state":"idle","session_id":"s","model_name":"test","run_id":"r","turn_id":"current","turn_count":1,"event_seq":5,
+             "messages":[{"id":"prompt","role":"user","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"Work please"}]},
+             {"id":"work","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"work"}]},
+             {"id":"final","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"answer"}]}],
+             "turn_closures":[\#(closure)]}
+            """#.utf8))
+            try await waitFor { store.draft == nil && store.transcript.processes["r"] != nil }
+            XCTAssertNil(store.currentProcessID)
+            XCTAssertEqual(store.projectedRows.map(\.id), expanded ? ["prompt", id, "work", "final"] : ["prompt", id, "final"])
+            XCTAssertEqual(store.projectedRows[1], .process(.init(id: id, runId: "r", expanded: expanded)))
+            XCTAssertFalse(store.processState.followingBottom)
+            store.setTranscriptFollowingBottom(true)
+            XCTAssertEqual(store.processState.expandedRuns.contains("r"), expanded)
+        }
+    }
+
+    func testInlineProcessSurvivesSameTurnResyncBeforeRunIsKnown() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        store.start()
+        try await waitFor { frames.attachments == [1] }
+        frames.yield(event(2, "turn.started", #"{"turn_id":"current","prompt":"Work please","turn_index":2}"#))
+        try await waitFor { store.isBusy && store.currentProcessID != nil }
+        let id = try XCTUnwrap(store.currentProcessID)
+        store.setCurrentProcessExpanded(true)
+
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"running","session_id":"s","model_name":"test","turn_id":"current","turn_count":2,"event_seq":3,
+         "messages":[{"id":"prompt","role":"user","parts":[{"kind":"text","text":"Work please"}]}]}
+        """#.utf8))
+        frames.yield(SSEFrame(content: .event(id: nil, event: "server.resync", data: "{}")))
+        try await waitFor { frames.attachments == [1, 3] }
+        XCTAssertNil(store.activeRunId)
+        XCTAssertEqual(store.currentProcessID, id)
+        XCTAssertTrue(store.showsLiveProcess)
+
+        store.pause()
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"idle","session_id":"s","model_name":"test","turn_id":"current","turn_count":2,"event_seq":4,
+         "messages":[{"id":"prompt","role":"user","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"Work please"}]},
+         {"id":"work","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"work"}]},
+         {"id":"final","role":"assistant","status":"final","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"answer"}]}],
+         "turn_closures":[{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["final"]}]}
+        """#.utf8))
+        await store.refresh()
+        XCTAssertEqual(store.projectedRows.map(\.id), ["prompt", id, "work", "final"])
+        XCTAssertEqual(store.projectedRows[1], .process(.init(id: id, runId: "r", expanded: true)))
+    }
+
     func testClosingReviewStaysAfterDraftUntilCanonicalSnapshot() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
@@ -722,7 +814,7 @@ final class SessionLifecycleTests: XCTestCase {
         frames.yield(event(3, "model.response_completed", #"{"request_id":"req_edit","has_tool_calls":false,"text":"partial work"}"#, runId: "r", turn: 2))
         try await waitFor { store.draft?.isEmpty == false }
         XCTAssertFalse(store.showsLiveProcess)
-        store.setLiveProcessVisible(true)
+        store.setCurrentProcessExpanded(true)
 
         LifecycleURLProtocol.hold([2])
         frames.yield(event(4, "turn.finished", #"{"turn_id":"older","changes":[{"path":"old.txt","edits":1}]}"#, runId: "old", turn: 1))
@@ -1018,13 +1110,16 @@ final class SessionLifecycleTests: XCTestCase {
         LifecycleURLProtocol.respond(body: processSnapshot(state: "running", sequence: 2, closure: true))
         await store.refresh()
         XCTAssertNil(store.activeRunId)
-        XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "final"])
+        XCTAssertEqual(store.projectedRows.dropLast().map(\.id), ["process-r", "final"])
+        XCTAssertEqual(store.projectedRows.last?.id, store.currentProcessID)
+        XCTAssertEqual(Set(store.projectedRows.map(\.id)).count, store.projectedRows.count)
         let cold = SessionStore(sessionId: "cold", api: api)
         defer { cold.stop() }
         await cold.refresh()
         XCTAssertNil(cold.activeRunId)
         XCTAssertFalse(cold.processState.observedRuns.contains("r"))
-        XCTAssertEqual(cold.projectedRows.map(\.id), ["process-r", "final"])
+        XCTAssertEqual(cold.projectedRows.dropLast().map(\.id), ["process-r", "final"])
+        XCTAssertEqual(cold.projectedRows.last?.id, cold.currentProcessID)
 
         // Missing run_id can still recover an unclosed assistant run.
         LifecycleURLProtocol.respond(body: processSnapshot(state: "running", sequence: 3, closure: false))
@@ -1072,7 +1167,8 @@ final class SessionLifecycleTests: XCTestCase {
         frames.yield(event(2, "turn.started", #"{"prompt":"next","turn_index":2}"#, runId: "r"))
         try await waitFor { store.isBusy }
         XCTAssertNil(store.activeRunId)
-        let expected = ["process-r", "final", "local-2"]
+        let inlineID = try XCTUnwrap(store.currentProcessID)
+        let expected = ["process-r", "final", "local-2", inlineID]
         XCTAssertEqual(store.projectedRows.map(\.id), expected)
 
         frames.yield(event(3, "model.request_started", #"{"request_id":"new"}"#, runId: "r2"))
@@ -2295,16 +2391,19 @@ final class SessionLifecycleTests: XCTestCase {
         let store = makeStore(api, frames: frames)
         defer { store.stop() }
         LifecycleURLProtocol.respond(body: processSnapshot(state: "running", sequence: 1, closure: false, runId: "r"))
-        LifecycleURLProtocol.respond(
-            to: "/v1/sessions/s/approval-mode", status: 200, json: #"{"mode":"auto-review","full_access_allowed":true}"#,
-        )
+        let getMode = "GET /v1/sessions/s/approval-mode"
+        LifecycleURLProtocol.holdCommand(getMode)
         store.start()
-        try await waitFor { frames.attachments.count == 1 && store.approvalModeStatus?.mode == .autoReview }
+        try await waitFor { frames.attachments.count == 1 && LifecycleURLProtocol.commands.contains(getMode) }
         frames.yield(connected)
         frames.yield(event(2, "run.phase_changed", #"{"phase":"awaiting_approval"}"#, runId: "r"))
         try await waitFor { store.state == .awaitingApproval }
-        XCTAssertEqual(store.liveActivity, .working)
+        XCTAssertNil(store.approvalModeStatus)
+        XCTAssertEqual(store.liveActivity, .reviewingPermissions)
         XCTAssertEqual(store.pendingRequestCount, 0)
+        LifecycleURLProtocol.replyToCommand(getMode, json: #"{"mode":"auto-review","full_access_allowed":true}"#)
+        try await waitFor { store.approvalModeStatus?.mode == .autoReview }
+        XCTAssertEqual(store.liveActivity, .reviewingPermissions)
 
         let automatic = #"{"approval_id":"auto","call_id":"c","decision":"allow","reviewer":"auto_review","reason":"Within the workspace."}"#
         frames.yield(event(3, "tool.prepared", #"{"call_id":"c","tool_name":"run_cmd"}"#, runId: "r"))
@@ -2316,6 +2415,8 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertEqual(automated.decision, "allow")
         XCTAssertEqual(automated.reviewer, .autoReview)
         XCTAssertEqual(automated.reason, "Within the workspace.")
+        XCTAssertEqual(LoomCopy.approvalReceiptTitle(automated), "自动审核通过")
+        XCTAssertNotEqual(store.liveActivity, .reviewingPermissions)
 
         frames.yield(event(5, "approval.requested", #"{"approval_id":"human","call_id":"h","tool_name":"run_cmd","risk":2,"description":"review","args_hash":"hash"}"#, runId: "r"))
         try await waitFor { !store.unmatchedApprovalTools.isEmpty }
@@ -2328,6 +2429,8 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(store.unmatchedApprovalTools.isEmpty)
         XCTAssertEqual(store.draft?.toolModels["c"]?.approvals.results, [automated])
         XCTAssertEqual(store.draft?.toolModels["h"]?.approvals.pending.map(\.approvalId), ["human"])
+        let refused = try XCTUnwrap(store.draft?.toolModels["h"]?.approvals.results.first)
+        XCTAssertEqual(LoomCopy.approvalReceiptTitle(refused), "自动审核拒绝 · 未执行")
         XCTAssertEqual(store.draft?.visibleSegments(showingProcess: false).count, 1)
         XCTAssertEqual(store.liveActivity, .awaitingApproval(approvalId: "human", target: "run_cmd"))
         XCTAssertEqual(store.state, .awaitingApproval)
@@ -2338,9 +2441,24 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertEqual(store.state, .running)
         let human = try XCTUnwrap(store.draft?.toolModels["h"]?.approvals.results.last)
         XCTAssertEqual(human.decision, "deny")
+        XCTAssertEqual(LoomCopy.approvalReceiptTitle(human), LoomCopy.approvalDenied)
         XCTAssertEqual(human.actor, "other-client")
         XCTAssertEqual(human.callId, "h")
         XCTAssertTrue(try XCTUnwrap(store.draft?.toolModels["h"]?.approvals.pending).isEmpty)
+        XCTAssertTrue(store.draft?.visibleSegments(showingProcess: false).isEmpty == true)
+        XCTAssertEqual(store.currentProcessSummary.issueLabel, "1 次审批拒绝")
+
+        frames.yield(event(10, "tool.completed", #"""
+        {"call_id":"h","tool_name":"run_cmd","status":"error","error":"permission_denied",
+         "error_message":"Not approved","preview":"Not approved","duration_ms":3}
+        """#, runId: "r"))
+        try await waitFor { store.draft?.toolModels["h"]?.errorCode == "permission_denied" }
+        let tool = try XCTUnwrap(store.draft?.toolModels["h"])
+        XCTAssertEqual(tool.displayStatus, .approvalDenied)
+        XCTAssertEqual(tool.errorMessage, "Not approved")
+        XCTAssertNil(tool.executionDurationMs)
+        XCTAssertNil(tool.distinctOutput)
+        XCTAssertEqual(store.currentProcessSummary.issues.map(\.id), ["h"])
     }
 
     func testEverforestBaseColorsKeepTheirDarkAndLightValues() {
@@ -2592,7 +2710,9 @@ final class SessionLifecycleTests: XCTestCase {
     }
 
     /// Host the production chat without launching the Loom application.
-    private func hostChat(_ store: SessionStore, layoutObserver: TurnChangeLayoutObserver? = nil) -> NSWindow {
+    private func hostChat(
+        _ store: SessionStore, layoutObserver: TurnChangeLayoutObserver? = nil, progressObserver: ProgressLayoutObserver? = nil,
+    ) -> NSWindow {
         _ = NSApplication.shared
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 720, height: 600),
@@ -2601,7 +2721,8 @@ final class SessionLifecycleTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: ChatView(
             store: store, viewMode: .constant(.chat),
-        ).environment(\.turnChangeLayoutObserver, layoutObserver))
+        ).environment(\.turnChangeLayoutObserver, layoutObserver)
+            .environment(\.progressLayoutObserver, progressObserver))
         // Order the window for native layout without showing it or taking focus.
         window.alphaValue = 0
         window.orderBack(nil)
@@ -2621,8 +2742,8 @@ final class SessionLifecycleTests: XCTestCase {
         return descendants(of: content).max { $0.bounds.height < $1.bounds.height }
     }
 
-    private func isApprovalVisible(_ id: String, in scroll: NSScrollView) -> Bool {
-        let identifier = NSUserInterfaceItemIdentifier("approval-\(id)")
+    private func isRequestVisible(_ id: String, in scroll: NSScrollView) -> Bool {
+        let identifier = NSUserInterfaceItemIdentifier(id)
         func marker(in view: NSView) -> NSView? {
             if view.identifier == identifier {
                 return view
@@ -2718,6 +2839,215 @@ final class SessionLifecycleTests: XCTestCase {
         return scroll
     }
 
+    func testChatShowsProgressShortcutOnlyWhenInlineProcessIsOffscreen() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"running","session_id":"s","run_id":"r","model_name":"test","turn_count":2,"event_seq":1,
+         "messages":[\#(approvalScrollHistory(rowCount: 26)),
+         {"id":"prompt","role":"user","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"Latest prompt"}]}]}
+        """#.utf8))
+        var regions: [ProgressLayoutObserver.Region: CGRect] = [:]
+        let window = hostChat(store, progressObserver: ProgressLayoutObserver { regions[$0] = $1 })
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        store.start()
+        try await waitFor { frames.attachments == [1] && store.currentProcessID != nil }
+        let id = try XCTUnwrap(store.currentProcessID)
+        let scroll = try XCTUnwrap(transcriptScrollView(in: window))
+        func windowPoint(_ frame: CGRect) -> NSPoint {
+            host.convert(NSPoint(x: frame.midX, y: host.isFlipped ? frame.midY : host.bounds.maxY - frame.midY), to: nil)
+        }
+        func showsInlineProgress() -> Bool {
+            guard let frame = regions[.process(id)], !frame.isNull, let document = scroll.documentView else { return false }
+            return scroll.documentVisibleRect.contains(document.convert(windowPoint(frame), from: nil))
+        }
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            guard let document = scroll.documentView, document.bounds.height > scroll.documentVisibleRect.height + 350
+            else { return false }
+            if self.transcriptBottomGap(scroll) > 2 {
+                self.scrollTranscript(scroll, toBottomGap: 0)
+                return false
+            }
+            return showsInlineProgress() && (regions[.shortcut] ?? .null).isNull
+        }
+
+        scrollTranscript(scroll, toBottomGap: 360)
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return !store.processState.followingBottom && !showsInlineProgress() && !(regions[.shortcut] ?? .null).isNull
+        }
+        let shortcut = try XCTUnwrap(regions[.shortcut])
+        try click(windowPoint(shortcut), in: window)
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return showsInlineProgress() && (regions[.shortcut] ?? .null).isNull
+        }
+        XCTAssertFalse(store.showsLiveProcess, "locating progress must not expand it")
+
+        // A long current answer puts its header offscreen above the live tail.
+        // The same shortcut must jump up to the header, not down to the tail.
+        let shortHeight = try XCTUnwrap(scroll.documentView).bounds.height
+        frames.yield(event(2, "model.request_started", #"{"request_id":"live"}"#, runId: "r"))
+        let reply = String(repeating: #"A paragraph in the live answer.\n\n"#, count: 54)
+        frames.yield(event(3, "model.text_delta", #"{"request_id":"live","delta":"\#(reply)"}"#, runId: "r"))
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            guard let document = scroll.documentView, document.bounds.height > shortHeight + scroll.documentVisibleRect.height
+            else { return false }
+            if self.transcriptBottomGap(scroll) > 2 {
+                self.scrollTranscript(scroll, toBottomGap: 0)
+                return false
+            }
+            return !showsInlineProgress() && !(regions[.shortcut] ?? .null).isNull
+        }
+        try click(windowPoint(XCTUnwrap(regions[.shortcut])), in: window)
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return showsInlineProgress() && (regions[.shortcut] ?? .null).isNull && !store.processState.followingBottom
+        }
+        XCTAssertGreaterThan(transcriptBottomGap(scroll), 100)
+        XCTAssertFalse(store.showsLiveProcess)
+    }
+
+    func testChatProgressShortcutLocatesRunningToolRatherThanTheProcessHeading() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: Data(#"""
+        {"state":"running","session_id":"s","run_id":"r","model_name":"test","turn_count":2,"event_seq":1,
+         "messages":[\#(approvalScrollHistory(rowCount: 26)),
+         {"id":"prompt","role":"user","metadata":{"run_id":"r"},"parts":[{"kind":"text","text":"Latest prompt"}]}]}
+        """#.utf8))
+        var regions: [ProgressLayoutObserver.Region: CGRect] = [:]
+        let window = hostChat(store, progressObserver: ProgressLayoutObserver { regions[$0] = $1 })
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        store.start()
+        try await waitFor { frames.attachments == [1] && store.currentProcessID != nil }
+        let heading = try ProgressLayoutObserver.Region.process(XCTUnwrap(store.currentProcessID))
+        let tool = ProgressLayoutObserver.Region.liveTool("worker")
+        let scroll = try XCTUnwrap(transcriptScrollView(in: window))
+        func windowPoint(_ frame: CGRect) -> NSPoint {
+            host.convert(NSPoint(x: frame.midX, y: host.isFlipped ? frame.midY : host.bounds.maxY - frame.midY), to: nil)
+        }
+        func showsInline(_ region: ProgressLayoutObserver.Region) -> Bool {
+            guard let frame = regions[region], !frame.isNull, let document = scroll.documentView else { return false }
+            return scroll.documentVisibleRect.contains(document.convert(windowPoint(frame), from: nil))
+        }
+        func hasShortcut() -> Bool {
+            !(regions[.shortcut] ?? .null).isNull
+        }
+
+        frames.yield(connected)
+        let reply = String(repeating: #"A paragraph before the running tool.\n\n"#, count: 54)
+        frames.yield(event(2, "model.response_completed", #"""
+        {"request_id":"live","has_tool_calls":true,"text":"\#(reply)"}
+        """#, runId: "r"))
+        frames.yield(event(3, "tool.activity", #"{"call_id":"worker","tool_name":"run_cmd","running":true}"#, runId: "r"))
+        try await waitFor { store.draft?.toolModels["worker"]?.status == .running }
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            guard let document = scroll.documentView,
+                  document.bounds.height > scroll.documentVisibleRect.height + 900 else { return false }
+            if self.transcriptBottomGap(scroll) > 2 {
+                self.scrollTranscript(scroll, toBottomGap: 0)
+                return false
+            }
+            return !showsInline(heading) && hasShortcut()
+        }
+        XCTAssertFalse(store.showsLiveProcess)
+        XCTAssertFalse(showsInline(tool))
+        try click(windowPoint(XCTUnwrap(regions[.shortcut])), in: window)
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return store.showsLiveProcess && showsInline(tool) && !showsInline(heading) && !hasShortcut()
+        }
+
+        // An on-screen heading is not a substitute for the offscreen tool.
+        let document = try XCTUnwrap(scroll.documentView)
+        let point = try document.convert(windowPoint(XCTUnwrap(regions[heading])), from: nil)
+        let distanceToBottom = document.isFlipped ? document.bounds.maxY - point.y : point.y - document.bounds.minY
+        scrollTranscript(scroll, toBottomGap: distanceToBottom - scroll.documentVisibleRect.height / 2)
+        try await waitFor { showsInline(heading) && !showsInline(tool) && hasShortcut() }
+        try click(windowPoint(XCTUnwrap(regions[.shortcut])), in: window)
+        try await waitFor { showsInline(tool) && !showsInline(heading) && !hasShortcut() }
+
+        frames.yield(event(4, "tool.completed", #"{"call_id":"worker","tool_name":"run_cmd","status":"success"}"#, runId: "r"))
+        try await waitFor {
+            store.draft?.toolModels["worker"]?.status == .success && !showsInline(heading) && hasShortcut()
+        }
+        try click(windowPoint(XCTUnwrap(regions[.shortcut])), in: window)
+        try await waitFor { showsInline(heading) && !hasShortcut() }
+    }
+
+    func testChatDockPrioritizesOffscreenApprovalThenQuestionAndKeepsLatestSeparate() async throws {
+        let (api, session) = try makeAPI()
+        defer { session.invalidateAndCancel() }
+        let frames = LifecycleFrames()
+        let store = makeStore(api, frames: frames)
+        defer { store.stop() }
+        LifecycleURLProtocol.respond(body: chatSnapshotForApprovalScroll(rowCount: 28))
+        var regions: [ProgressLayoutObserver.Region: CGRect] = [:]
+        let window = hostChat(store, progressObserver: ProgressLayoutObserver { regions[$0] = $1 })
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        store.start()
+        let scroll = try await chatReadingHistory(store, in: window, frames: frames)
+        func clickShortcut(_ region: ProgressLayoutObserver.Region) throws {
+            let frame = try XCTUnwrap(regions[region])
+            XCTAssertFalse(frame.isNull)
+            let point = NSPoint(x: frame.midX, y: host.isFlipped ? frame.midY : host.bounds.maxY - frame.midY)
+            try click(host.convert(point, to: nil), in: window)
+        }
+        func shows(_ region: ProgressLayoutObserver.Region) -> Bool {
+            !(regions[region] ?? .null).isNull
+        }
+
+        frames.yield(connected)
+        frames.yield(event(2, "question.asked", #"{"question_id":"q","text":"Which approach?","options":[{"label":"A"}]}"#, runId: "r"))
+        frames.yield(chatApprovalEvent(3, id: "review", callId: "c"))
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return store.pendingRequestCount == 2 && shows(.requestShortcut) && shows(.latestShortcut) && !shows(.shortcut)
+        }
+        XCTAssertFalse(store.processState.followingBottom)
+        XCTAssertFalse(isRequestVisible("approval-review", in: scroll))
+        try clickShortcut(.requestShortcut)
+        try await waitFor { self.isRequestVisible("approval-review", in: scroll) }
+        XCTAssertFalse(store.showsLiveProcess)
+        XCTAssertEqual(store.pendingRequestCount, 2)
+
+        // With the approval visible, the other offscreen request is reachable.
+        try await waitFor { shows(.requestShortcut) && shows(.latestShortcut) }
+        try clickShortcut(.latestShortcut)
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return self.transcriptBottomGap(scroll) <= 1 && !self.isRequestVisible("approval-review", in: scroll)
+                && shows(.requestShortcut) && !shows(.latestShortcut) && !shows(.shortcut)
+        }
+
+        // If the only remaining request is already inline, neither a request
+        // button nor a redundant "waiting for answer" progress button appears.
+        frames.yield(chatApprovalVerdict(4, id: "review", callId: "c"))
+        try await waitFor {
+            host.layoutSubtreeIfNeeded()
+            return store.pendingApprovals.isEmpty && !shows(.requestShortcut) && !shows(.shortcut)
+        }
+        scrollTranscript(scroll, toBottomGap: 600)
+        try await waitFor { shows(.requestShortcut) && !shows(.shortcut) }
+        try clickShortcut(.requestShortcut)
+        try await waitFor { self.isRequestVisible("question-q", in: scroll) && !shows(.requestShortcut) }
+        XCTAssertEqual(store.pendingQuestions.map(\.id), ["q"])
+        XCTAssertFalse(store.showsLiveProcess)
+    }
+
     func testChatSendingFollowUpResumesFollowingBeforeTheTurnStarts() async throws {
         let (api, session) = try makeAPI()
         defer { session.invalidateAndCancel() }
@@ -2749,7 +3079,8 @@ final class SessionLifecycleTests: XCTestCase {
         frames.yield(event(2, "turn.started", #"{"prompt":"Follow-up","turn_index":2}"#))
         try await waitFor {
             window.contentView?.layoutSubtreeIfNeeded()
-            return store.projectedRows.last?.id == "local-2" && store.processState.followingBottom
+            return store.projectedRows.suffix(2).first?.id == "local-2"
+                && store.projectedRows.last?.id == store.currentProcessID && store.processState.followingBottom
                 && self.transcriptBottomGap(scroll) < 8
         }
         let document = try XCTUnwrap(scroll.documentView)
@@ -2969,7 +3300,7 @@ final class SessionLifecycleTests: XCTestCase {
         // plain snap to the transcript's bottom leaves it entirely offscreen.
         try await waitFor {
             guard let scroll = self.transcriptScrollView(in: window) else { return false }
-            return self.isApprovalVisible("review", in: scroll) && self.transcriptBottomGap(scroll) > 8
+            return self.isRequestVisible("approval-review", in: scroll) && self.transcriptBottomGap(scroll) > 8
         }
         XCTAssertTrue(store.processState.followingBottom)
     }
@@ -2996,7 +3327,7 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(store.pendingApprovals.isEmpty)
         XCTAssertEqual(store.transcript.processSummaries["r"]?.durationMs, 126_000)
         XCTAssertEqual(store.transcript.processSummaries["r"]?.firstIssue?.id, "c")
-        XCTAssertEqual(store.projectedRows.first, .process(runId: "r", expanded: false))
+        XCTAssertEqual(store.projectedRows.first, .process(.init(id: "process-r", runId: "r", expanded: false)))
         XCTAssertFalse(store.projectedRows.contains { $0.id == "tools" })
         XCTAssertEqual(store.projectedRows.last?.id, "final")
 
@@ -3099,7 +3430,7 @@ final class SessionLifecycleTests: XCTestCase {
         store.start()
         try await waitFor { frames.attachments.count == 1 }
         let request = try XCTUnwrap(store.pendingApprovals.first)
-        XCTAssertEqual(store.projectedRows.map(\.id), ["tools"])
+        XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "tools"])
         XCTAssertTrue(store.unmatchedApprovalTools.isEmpty)
 
         let submission = Task { await store.resolveApproval(request, decision: .deny) }
@@ -3109,7 +3440,7 @@ final class SessionLifecycleTests: XCTestCase {
         await store.refresh()
         XCTAssertEqual(store.resolvingApprovalIds, ["review"])
         XCTAssertEqual(store.pendingApprovals, [request])
-        XCTAssertEqual(store.projectedRows.map(\.id), ["tools"])
+        XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "tools"])
 
         LifecycleURLProtocol.replyToPost(to: path, status: 409, json: #"{"error":{"code":"binding_mismatch","message":"Retry approval"}}"#)
         await submission.value
@@ -3120,7 +3451,7 @@ final class SessionLifecycleTests: XCTestCase {
         LifecycleURLProtocol.respond(to: path, status: 200, json: #"{"resolved":true}"#)
         await store.resolveApproval(request, decision: .deny)
         XCTAssertEqual(store.resolvingApprovalIds, ["review"])
-        XCTAssertEqual(store.projectedRows.map(\.id), ["tools"])
+        XCTAssertEqual(store.projectedRows.map(\.id), ["process-r", "tools"])
         frames.yield(event(2, "approval.resolved", #"{"approval_id":"review","call_id":"c","decision":"deny","reviewer":"human","actor":"loom-native"}"#, runId: "r"))
         try await waitFor { store.pendingApprovals.isEmpty }
         XCTAssertTrue(store.resolvingApprovalIds.isEmpty)

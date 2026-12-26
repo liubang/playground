@@ -62,17 +62,9 @@ export function projectTurnIndex(
   blocks: readonly BlockModel[],
   closures: readonly TurnClosure[],
   active: boolean,
+  activity?: Pick<ProcessOptions, 'activeRunIds' | 'unknownActivity'>,
 ): TurnIndexEntry[] {
-  const finalsByRun = new Map<string, Set<string> | null>()
-  for (const closure of closures) {
-    const ids = closure.final_answer_message_ids
-    finalsByRun.set(
-      closure.run_id,
-      !finalsByRun.has(closure.run_id) && closure.outcome === 'succeeded' && ids?.length
-        ? new Set(ids)
-        : null,
-    )
-  }
+  const answerRuns = validatedAnswerRuns(blocks, closures, activity)
   const turns: TurnIndexEntry[] = []
   const seen = new Set<string>()
   let reply = ''
@@ -99,9 +91,9 @@ export function projectTurnIndex(
           turnExcerpt(block.text, 120) || (block.images?.length ? 'Image message' : 'No text'),
       })
     } else if (turns.length && (block.kind === 'assistant' || block.kind === 'stream')) {
-      const finals = block.runId ? finalsByRun.get(block.runId) : undefined
-      if ((!finals || finals.has(block.sourceMessageId ?? '')) && block.text.trim())
-        reply = block.text
+      const finals = block.runId ? answerRuns.get(block.runId)?.finalIds : undefined
+      if (finals && (!finals.has(block.sourceMessageId ?? '') || !isFinalContent(block))) continue
+      if (block.text.trim()) reply = block.text
     }
   }
   if (!active) finishTurn()
@@ -154,7 +146,8 @@ export function hasCompleteFinalReferences(
 ): boolean {
   const ids = closure.final_answer_message_ids
   return (
-    !!ids?.length &&
+    Array.isArray(ids) &&
+    ids.length > 0 &&
     new Set(ids).size === ids.length &&
     ids.every(
       (id) =>
@@ -244,13 +237,15 @@ function summarizeProcessTools(members: readonly BlockModel[]): ProcessToolSumma
   return summary
 }
 
-// No positional inference: only canonical message/run attribution can hide rows.
-export function processMembers(
+// Only a completed answer with no unresolved work can replace the fallback
+// transcript preview or hide process rows; needing the user is not a failure.
+function validatedAnswerRuns(
   blocks: readonly BlockModel[],
-  options: ProcessOptions,
-): Map<string, BlockModel[]> {
-  const result = new Map<string, BlockModel[]>()
-  if (options.unknownActivity) return result
+  closures: readonly TurnClosure[],
+  activity?: Pick<ProcessOptions, 'activeRunIds' | 'unknownActivity'>,
+): Map<string, { rows: BlockModel[]; finalIds: ReadonlySet<string> }> {
+  const result = new Map<string, { rows: BlockModel[]; finalIds: ReadonlySet<string> }>()
+  if (activity?.unknownActivity || !closures.length) return result
   const byRun = new Map<string, BlockModel[]>()
   for (const b of blocks) {
     if (!b.runId) continue
@@ -259,17 +254,15 @@ export function processMembers(
     byRun.set(b.runId, rows)
   }
   const closureCounts = new Map<string, number>()
-  for (const closure of options.closures)
+  for (const closure of closures)
     closureCounts.set(closure.run_id, (closureCounts.get(closure.run_id) || 0) + 1)
-  for (const closure of options.closures) {
+  for (const closure of closures) {
     const runId = closure.run_id
-    const ids = closure.final_answer_message_ids
     if (
       !runId ||
       closureCounts.get(runId) !== 1 ||
-      closure.outcome !== 'succeeded' ||
-      !ids?.length ||
-      options.activeRunIds.has(runId)
+      (closure.outcome !== 'succeeded' && closure.outcome !== 'needs_user') ||
+      activity?.activeRunIds.has(runId)
     )
       continue
     const rows = byRun.get(runId) || []
@@ -294,7 +287,19 @@ export function processMembers(
       )
     )
       continue
-    const finals = new Set(ids)
+    result.set(runId, { rows, finalIds: new Set(closure.final_answer_message_ids) })
+  }
+  return result
+}
+
+// No positional inference: only canonical message/run attribution can hide rows.
+export function processMembers(
+  blocks: readonly BlockModel[],
+  options: ProcessOptions,
+): Map<string, BlockModel[]> {
+  const result = new Map<string, BlockModel[]>()
+  const answerRuns = validatedAnswerRuns(blocks, options.closures, options)
+  for (const [runId, { rows, finalIds }] of answerRuns) {
     const members = rows.filter((b) => {
       if (b.sourceRole && b.sourceRole !== 'assistant') {
         // Synthetic user-role nudges are process, but genuine steers and all
@@ -318,7 +323,7 @@ export function processMembers(
         b.kind === 'image' ||
         b.kind === 'artifact'
       )
-        return !finals.has(b.sourceMessageId)
+        return !finalIds.has(b.sourceMessageId)
       return false
     })
     if (members.length) result.set(runId, members)
@@ -653,7 +658,9 @@ export function projectRenderItems(
     const deliveries = new Map<string, RenderItem[]>()
     const anchors = new Map<BlockModel, string>()
     const finalIds = new Map(
-      process.closures.map((c) => [c.run_id, new Set(c.final_answer_message_ids)]),
+      process.closures
+        .filter((c) => members.has(c.run_id))
+        .map((c) => [c.run_id, new Set(c.final_answer_message_ids)]),
     )
     const firstFinal = new Map<string, BlockModel>()
     const lastFinal = new Map<string, BlockModel>()

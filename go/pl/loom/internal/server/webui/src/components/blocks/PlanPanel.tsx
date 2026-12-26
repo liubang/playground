@@ -2,7 +2,7 @@
 //
 // V2 variant A form: bare row — normally a single status line without card chrome:
 //   ▸ title · ●●●○○○○ 3/7 · working on: xxx
-//   - segmented progress dots: one dot per item; color is the status (green done / teal in_progress(breathe) / gray todo)
+//   - segmented progress dots: one per item (green done / breathing teal in_progress / amber blocked / gray todo)
 //   - a background tint appears on hover to hint it is clickable; on click-to-expand the header and list merge into one card (chrome only appears on active inspection)
 //   - done strikethrough is drawn from the left by the goal::after ruler (text-decoration cannot animate) + green check pops in
 //   - animations are unified under the breathe family; pulse is no longer used
@@ -16,13 +16,15 @@ import { memo, useEffect, useRef, useState } from 'react'
 import type { Plan, PlanItem } from '../../protocol/events'
 import { Icon } from '../../lib/icons'
 
-type PlanStatus = 'todo' | 'in_progress' | 'done'
+type PlanStatus = 'todo' | 'in_progress' | 'done' | 'blocked'
+
+const waitingForUser = 'Waiting for user'
 
 // The wire status renamed todo/done → pending/completed; accept both the
 // canonical values and the legacy ones replayed from pre-rename session
 // history, mapping onto the panel's internal (CSS-class) vocabulary.
 function normStatus(status?: string): PlanStatus {
-  if (status === 'in_progress') return 'in_progress'
+  if (status === 'in_progress' || status === 'blocked') return status
   if (status === 'completed' || status === 'done') return 'done'
   return 'todo'
 }
@@ -49,6 +51,7 @@ const PlanBody = memo(function PlanBody({ title, items }: { title: string; items
   const statuses = items.map((it) => normStatus(it.status))
   const done = statuses.filter((s) => s === 'done').length
   const curIdx = statuses.indexOf('in_progress')
+  const blockedItem = items[statuses.indexOf('blocked')]
   const allDone = done === items.length
   const sig = statuses.join('|')
 
@@ -121,7 +124,9 @@ const PlanBody = memo(function PlanBody({ title, items }: { title: string; items
     <details
       ref={panelRef}
       id="plan-panel"
-      className={'plan-panel' + (retiring ? ' is-retiring' : '')}
+      className={
+        'plan-panel' + (retiring ? ' is-retiring' : '') + (blockedItem ? ' has-blocked' : '')
+      }
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
       <summary>
@@ -129,38 +134,42 @@ const PlanBody = memo(function PlanBody({ title, items }: { title: string; items
           {title}
         </span>
         <span className="pp-dots" ref={dotsRef}>
-          {items.map((_, i) => (
-            <span
-              key={i}
-              data-i={i}
-              className={
-                'pp-dot' +
-                (statuses[i] === 'done'
-                  ? ' is-done'
-                  : statuses[i] === 'in_progress'
-                    ? ' is-cur'
-                    : '')
-              }
-            />
+          {statuses.map((status, i) => (
+            <span key={i} data-i={i} className={'pp-dot is-' + status} />
           ))}
         </span>
         <span className={'pp-count' + (allDone ? ' is-done-all' : '')}>
           {done}/{items.length}
         </span>
-        <span className={'pp-now' + (curIdx >= 0 ? ' is-live' : allDone ? ' is-done-all' : '')}>
-          {curIdx >= 0 ? (
-            <>
-              In progress: <b key={sig}>{items[curIdx].goal || ''}</b>
-            </>
-          ) : (
-            <b key={'s' + (allDone ? '1' : '0')}>{allDone ? 'All done ✓' : 'Not started…'}</b>
-          )}
-        </span>
+        {blockedItem ? (
+          <>
+            <span className="pp-waiting">{waitingForUser}</span>
+            <span className="pp-now">
+              <b>{blockedItem.goal || ''}</b>
+            </span>
+          </>
+        ) : (
+          <span className={'pp-now' + (curIdx >= 0 ? ' is-live' : allDone ? ' is-done-all' : '')}>
+            {curIdx >= 0 ? (
+              <>
+                In progress: <b key={sig}>{items[curIdx].goal || ''}</b>
+              </>
+            ) : (
+              <b key={'s' + (allDone ? '1' : '0')}>{allDone ? 'All done ✓' : 'Not started…'}</b>
+            )}
+          </span>
+        )}
       </summary>
       <div className="pp-body">
         <ul className="pp-list" ref={listRef}>
           {items.map((it, i) => {
             const st = statuses[i]
+            const goal = (
+              <span className="pp-goal" title={it.goal || ''}>
+                {it.goal || ''}
+              </span>
+            )
+            const blocker = st === 'blocked' ? it.blocker?.trim() : undefined
             return (
               <li key={i} data-i={i} className={'pp-item is-' + st}>
                 <span className="pp-num">
@@ -172,9 +181,22 @@ const PlanBody = memo(function PlanBody({ title, items }: { title: string; items
                     <span className="pp-num-txt">{i + 1}</span>
                   )}
                 </span>
-                <span className="pp-goal" title={it.goal || ''}>
-                  {it.goal || ''}
-                </span>
+                {st === 'blocked' ? (
+                  <div className="pp-blocked-content">
+                    <div className="pp-blocked-title">
+                      {goal}
+                      <span className="pp-waiting">{waitingForUser}</span>
+                    </div>
+                    {blocker && <div className="pp-blocker">{blocker}</div>}
+                    {it === blockedItem && (
+                      <div className="pp-resume-hint">
+                        When resolved, send <code>/resume-task</code>.
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  goal
+                )}
               </li>
             )
           })}

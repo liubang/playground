@@ -65,7 +65,7 @@ func newFakeApprovalStack(t *testing.T, mode permission.ApprovalMode, requireIso
 	return newFakeApprovalStackAt(t, t.TempDir(), mode, requireIsolation, mainScript, reviewScript)
 }
 
-func newFakeApprovalStackAt(t *testing.T, base string, mode permission.ApprovalMode, requireIsolation bool, mainScript, reviewScript []fakes.ScriptEntry) *fakeApprovalStack {
+func newFakeApprovalStackAt(t *testing.T, base string, mode permission.ApprovalMode, requireIsolation bool, mainScript, reviewScript []fakes.ScriptEntry, adjust ...func(*config.ResolvedConfig)) *fakeApprovalStack {
 	t.Helper()
 	userHome := filepath.Join(base, "home")
 	scratch := filepath.Join(base, "tmp")
@@ -106,6 +106,9 @@ func newFakeApprovalStackAt(t *testing.T, base string, mode permission.ApprovalM
 			ProxyUnmatchedAllow: true,
 		},
 		Storage: config.ResolvedStorage{BaseDir: loomHome},
+	}
+	for _, option := range adjust {
+		option(resolved)
 	}
 	if err := os.MkdirAll(resolved.Storage.SessionsDir(), 0o700); err != nil {
 		t.Fatal(err)

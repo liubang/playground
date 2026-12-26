@@ -73,11 +73,43 @@ final class TranscriptModelTests: XCTestCase {
             .init(id: "next", number: 2, prompt: "Where are files stored?", reply: nil),
         ])
         for expanded in [Set<String>(), ["r"]] {
-            let rows = model.projectedRows(expandedRuns: expanded, showsLiveProcess: false)
+            let rows = model.projectedRows(
+                expandedRuns: expanded,
+                currentProcess: .init(id: "process-next-run", runId: "next-run", expanded: false, isLive: true),
+            )
             XCTAssertEqual(rows.map(\.id).filter { ["first", "next"].contains($0) }, ["first", "next"])
         }
         let settled = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
         XCTAssertEqual(settled.turnIndex.last?.reply, "Still working")
+    }
+
+    func testNeedsUserKeepsBlockingAnswerVisibleWhenNextPromptStarts() {
+        let request = "Sign in and send a new message to continue."
+        var continuation = user("reconcile", "Check the plan")
+        continuation.metadata = ["kind": "plan_reconcile", "run_id": "r"]
+        let messages = [
+            user("first", "Deploy"),
+            runMessage("auth", [call("auth"), result("auth", status: "error")]),
+            continuation,
+            runMessage("context", [.text("Deployment is ready.")]),
+            runMessage("final", [.text(request)]),
+            runMessage("progress", [.text("Not part of the answer")]),
+        ]
+        let closure = TurnClosure(runId: "r", outcome: "needs_user", finalAnswerMessageIds: ["context", "final"])
+        let stopped = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [closure])
+        XCTAssertEqual(stopped.projectedRows(expandedRuns: []).map(\.id), ["first", "process-r", "context", "final"])
+        XCTAssertEqual(stopped.turnIndex.map(\.reply), [request])
+        XCTAssertEqual(stopped.processSummaries["r"]?.tools.map(\.status), [.failed])
+
+        let next = [user("next", "Signed in. Continue."), runMessage("live", [.text("Resuming")], run: "next-run", status: .draft)]
+        let resumed = TranscriptModel.build(
+            messages: messages + next, midTurn: true, turnClosures: [closure], activeRunId: "next-run",
+        )
+        XCTAssertEqual(resumed.turnIndex, [
+            .init(id: "first", number: 1, prompt: "Deploy", reply: request),
+            .init(id: "next", number: 2, prompt: "Signed in. Continue.", reply: nil),
+        ])
+        XCTAssertEqual(resumed.projectedRows(expandedRuns: []).map(\.id), ["first", "process-r", "context", "final", "next", "live"])
     }
 
     func testTurnIndexBoundsPreviewsAndKeepsImageOnlyPrompts() {
@@ -110,26 +142,25 @@ final class TranscriptModelTests: XCTestCase {
         let messages = [runMessage("process", [.text("working")]), runMessage("final", [.text("done")])]
         let legacy = TranscriptModel.build(messages: messages, midTurn: false)
         XCTAssertEqual(legacy.projectedRows(expandedRuns: []), legacy.rows)
-        for closure in [
-            TurnClosure(),
-            TurnClosure(runId: "r", outcome: "succeeded"),
-            TurnClosure(runId: "r", outcome: "succeeded", finalAnswerMessageIds: []),
-            TurnClosure(runId: "r", outcome: "succeeded", finalAnswerMessageIds: ["final", "missing"]),
-            TurnClosure(runId: "r", outcome: "succeeded", finalAnswerMessageIds: ["final", "final"]),
-        ] {
+        for outcome in ["succeeded", "needs_user"] {
+            let invalidIDs: [[String]?] = [nil, [], [""], ["final", "missing"], ["final", "final"]]
+            for ids in invalidIDs {
+                let closure = TurnClosure(runId: "r", outcome: outcome, finalAnswerMessageIds: ids)
+                let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [closure])
+                XCTAssertTrue(model.processes.isEmpty)
+                XCTAssertEqual(model.projectedRows(expandedRuns: []), legacy.rows)
+            }
+            let closure = TurnClosure(runId: "r", outcome: outcome, finalAnswerMessageIds: ["final"])
             let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [closure])
-            XCTAssertTrue(model.processes.isEmpty)
-            XCTAssertEqual(model.projectedRows(expandedRuns: []), legacy.rows)
+            XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["process-r", "final"])
+            let live = TranscriptModel.build(messages: messages, midTurn: true, turnClosures: [closure], activeRunId: "r")
+            XCTAssertTrue(live.processes.isEmpty)
+            XCTAssertTrue(TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [closure, closure]).processes.isEmpty)
         }
-        for outcome in ["failed", "cancelled", "budget_exhausted", "truncated", "unknown"] {
+        for outcome in [nil, "failed", "cancelled", "budget_exhausted", "truncated", "unknown"] {
             let closure = TurnClosure(runId: "r", outcome: outcome, finalAnswerMessageIds: ["final"])
             XCTAssertTrue(TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [closure]).processes.isEmpty)
         }
-        let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
-        XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["process-r", "final"])
-        let live = TranscriptModel.build(messages: messages, midTurn: true, turnClosures: [successClosure], activeRunId: "r")
-        XCTAssertTrue(live.processes.isEmpty)
-        XCTAssertTrue(TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure, successClosure]).processes.isEmpty)
     }
 
     func testFinalReferencesRequireSameRunFinalStatusAndAnswerContent() {
@@ -147,14 +178,15 @@ final class TranscriptModelTests: XCTestCase {
         XCTAssertTrue(TranscriptModel.build(messages: [duplicate, duplicate], midTurn: false, turnClosures: [successClosure]).processes.isEmpty)
     }
 
-    func testApprovalProjectionMatchesOnlyTheOwningRunAndForcesPendingProcessOpen() throws {
+    func testApprovalProjectionMatchesOnlyTheOwningRunWithoutOpeningTheProcess() throws {
         var request = try LoomJSON.decoder.decode(ApprovalRequestedPayload.self, from: Data(#"{"approval_id":"pending","call_id":"shared","tool_name":"run_cmd","risk":2,"description":"review","args_hash":"hash"}"#.utf8))
         request.runId = "r"
         let result = try LoomJSON.decoder.decode(ApprovalResolvedPayload.self, from: Data(#"{"approval_id":"old-review","call_id":"shared","run_id":"old","decision":"deny","reviewer":"auto_review","reason":"Outside scope"}"#.utf8))
         let ambiguous = try LoomJSON.decoder.decode(ApprovalResolvedPayload.self, from: Data(#"{"approval_id":"untagged","call_id":"shared","decision":"allow"}"#.utf8))
         let messages = [
             runMessage("old-call", [call("shared", name: "run_cmd"), self.result("shared")], run: "old"),
-            runMessage("current-call", [call("shared", name: "run_cmd"), self.result("shared")]),
+            runMessage("hidden-process", [.text("Intermediate log"), call("unrelated"), self.result("unrelated")]),
+            runMessage("current-call", [.text("More intermediate log"), call("shared", name: "run_cmd"), self.result("shared")]),
             runMessage("final", [.text("answer")]),
         ]
         let model = TranscriptModel.build(
@@ -162,17 +194,60 @@ final class TranscriptModelTests: XCTestCase {
             pendingApprovals: [request], approvalResults: [result, ambiguous],
         )
         XCTAssertEqual(model.pendingApprovalRows, ["pending": "current-call"])
-        XCTAssertEqual(model.pendingApprovalRuns, ["r"])
-        XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["old-call", "process-r", "current-call", "final"])
+        let folded = model.projectedRows(expandedRuns: [])
+        XCTAssertEqual(folded.map(\.id), ["old-call", "process-r", "current-call", "final"])
+        XCTAssertEqual(folded[1], .process(.init(id: "process-r", runId: "r", expanded: false)))
         guard case let .message(old) = model.rows[0], case let .tool(oldTool) = old.items.first,
-              case let .message(current) = model.rows[1], case let .tool(currentTool) = current.items.first
+              case let .message(current) = folded[2], case let .tool(currentTool) = current.items.first
         else { return XCTFail("missing tool rows") }
         XCTAssertEqual(oldTool.approvals, ToolApprovals(results: [result]))
         XCTAssertEqual(currentTool.approvals, ToolApprovals(pending: [request]))
+        XCTAssertEqual(current.items, [.tool(currentTool)])
+        XCTAssertEqual(model.projectedRows(expandedRuns: ["r"]).map(\.id), ["old-call", "process-r", "hidden-process", "current-call", "final"])
 
         let settled = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure], approvalResults: [result])
         XCTAssertEqual(settled.projectedRows(expandedRuns: []).map(\.id), ["old-call", "process-r", "final"])
         XCTAssertEqual(settled.rows.first, model.rows.first)
+    }
+
+    func testInlineProcessFollowsPromptBeforeSteersAndKeepsItsIdentityAfterCompletion() {
+        var prompt = user("u", "question")
+        prompt.metadata = ["run_id": "r"]
+        var steer = user("steer", "one more thing")
+        steer.metadata = ["kind": "steer", "run_id": "r"]
+        let liveMessages = [prompt, steer, runMessage("read", [call("c"), result("c")]),
+                            runMessage("failed", [call("bad"), result("bad", status: "error")]),
+                            runMessage("progress", [.text("Working")])]
+        let live = TranscriptModel.build(messages: liveMessages, midTurn: true, activeRunId: "r")
+        let id = "process-pending-turn"
+        let compact = TranscriptModel.ProcessRowModel(id: id, runId: "r", expanded: false, isLive: true)
+        XCTAssertEqual(live.projectedRows(expandedRuns: [], currentProcess: compact).map(\.id),
+                       ["u", id, "steer", "progress"])
+        XCTAssertEqual(live.currentProcessTools.map(\.id), ["c", "bad"])
+        XCTAssertEqual(live.currentProcessTools.map(\.status), [.success, .failed])
+        XCTAssertTrue(live.toolLocation(callId: "bad", runId: "r")?.isLiveProcess == true)
+        let expanded = TranscriptModel.ProcessRowModel(id: id, runId: "r", expanded: true, isLive: true)
+        XCTAssertEqual(live.projectedRows(expandedRuns: ["r"], currentProcess: expanded).map(\.id),
+                       ["u", id, "steer", "read", "failed", "progress"])
+
+        let closing = TranscriptModel.build(messages: liveMessages, midTurn: false, closingProcessRunId: "r")
+        XCTAssertEqual(closing.projectedRows(expandedRuns: [], currentProcess: compact).map(\.id),
+                       ["u", id, "steer", "progress"])
+        let finished = TranscriptModel.build(
+            messages: liveMessages + [runMessage("final", [.text("answer")])], midTurn: false, turnClosures: [successClosure],
+        )
+        let completed = finished.projectedRows(expandedRuns: [], currentProcess: compact, processRowIDs: ["r": id])
+        XCTAssertEqual(completed.map(\.id), ["u", id, "steer", "final"])
+        XCTAssertEqual(completed[1], .process(.init(id: id, runId: "r", expanded: false)))
+    }
+
+    func testInlineProcessWithoutPromptDoesNotInsertIntoCompletedHistory() {
+        let messages = [user("previous", "question"), runMessage("work", [.text("working")]),
+                        runMessage("final", [.text("answer")])]
+        let live = TranscriptModel.build(messages: messages, midTurn: true, turnClosures: [successClosure], activeRunId: "new")
+        let process = TranscriptModel.ProcessRowModel(id: "process-new", runId: "new", expanded: false, isLive: true)
+        XCTAssertEqual(live.projectedRows(expandedRuns: [], currentProcess: process).map(\.id),
+                       ["previous", "process-r", "final", "process-new"])
     }
 
     func testPureQADoesNotCreateEmptyProcessEntryEvenWithDuration() {
@@ -197,7 +272,7 @@ final class TranscriptModelTests: XCTestCase {
             closure.durationMs = elapsed
             let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [closure])
             let summary = try XCTUnwrap(model.processSummaries["r"])
-            let disclosure = ProcessDisclosure(expanded: false, summary: summary, keepsOpenForApproval: false, toggle: {}, onLocate: { _ in })
+            let disclosure = ProcessDisclosure(expanded: false, summary: summary, toggle: {}, onLocate: { _ in })
             XCTAssertEqual(disclosure.title, title)
             XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["process-r", "final"])
         }
@@ -240,7 +315,7 @@ final class TranscriptModelTests: XCTestCase {
         else { return XCTFail("missing detailed report") }
         XCTAssertEqual(reportRow.items, [.markdown(report)])
         XCTAssertEqual(reportRow.message, messages[2])
-        XCTAssertEqual(model.processSummaries["r"]?.issueLabel, "1 次失败")
+        XCTAssertEqual(model.processSummaries["r"]?.issueLabel, "1 次执行失败")
         XCTAssertEqual(model.toolLocation(callId: "close", runId: "r")?.rowId, "report")
 
         let expanded = model.projectedRows(expandedRuns: ["r"]).filter { $0.id != "process-r" }
@@ -361,8 +436,9 @@ final class TranscriptModelTests: XCTestCase {
         let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
         XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["process-r", "final"])
         let summary = model.processSummaries["r"]
-        XCTAssertEqual(summary?.issueLabel, "4 次失败 · 1 次取消")
-        XCTAssertEqual(summary?.tools.map(\.status), [.failed, .failed, .failed, .cancelled, .failed, .success])
+        XCTAssertEqual(summary?.issueLabel, "3 次执行失败 · 1 次准备失败 · 1 次取消")
+        XCTAssertEqual(summary?.tools.map(\.status), [.preparationFailed, .failed, .failed, .cancelled, .failed, .success])
+        XCTAssertEqual(summary?.issues.map(\.id), ["bad", "edit", "timeout", "cancelled", "unexpected"])
         XCTAssertEqual(summary?.firstIssue?.id, "bad")
         XCTAssertEqual(model.toolLocation(callId: "bad", runId: "r")?.processRunId, "r")
         XCTAssertEqual(Array(model.projectedRows(expandedRuns: ["r"]).dropFirst()), model.rows)
@@ -384,7 +460,7 @@ final class TranscriptModelTests: XCTestCase {
         ]
         let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
         XCTAssertEqual(model.projectedRows(expandedRuns: []).map(\.id), ["process-r", "final"])
-        XCTAssertEqual(model.processSummaries["r"]?.issueLabel, "1 次失败")
+        XCTAssertEqual(model.processSummaries["r"]?.issueLabel, "1 次执行失败")
         XCTAssertEqual(model.processSummaries["r"]?.firstIssue?.id, "cmd")
     }
 
@@ -394,13 +470,19 @@ final class TranscriptModelTests: XCTestCase {
             [result("c", status: "unknown")], [result("c"), result("c", status: "error")],
         ]
         for results in badResults {
-            let messages = [runMessage("work", [.text("working"), call("c")]),
+            let messages = [user("prompt", "Work"),
+                            runMessage("work", [.text("working"), call("c")]),
                             runMessage("results", results),
                             runMessage("recovery", [call("recovered"), result("recovered")]),
-                            runMessage("final", [.text("done")])]
-            let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [successClosure])
-            XCTAssertTrue(model.processes.isEmpty)
-            XCTAssertEqual(model.projectedRows(expandedRuns: []), model.rows)
+                            runMessage("final", [.text("done")]),
+                            runMessage("progress", [.text("still working")])]
+            for outcome in ["succeeded", "needs_user"] {
+                let closure = TurnClosure(runId: "r", outcome: outcome, finalAnswerMessageIds: ["final"])
+                let model = TranscriptModel.build(messages: messages, midTurn: false, turnClosures: [closure])
+                XCTAssertTrue(model.processes.isEmpty)
+                XCTAssertEqual(model.projectedRows(expandedRuns: []), model.rows)
+                XCTAssertEqual(model.turnIndex.first?.reply, "still working")
+            }
         }
         let orphan = TranscriptModel.build(messages: [runMessage("work", [.text("work"), result("orphan", status: "error")]),
                                                       runMessage("final", [.text("done")])], midTurn: false, turnClosures: [successClosure])
@@ -1015,7 +1097,7 @@ final class TranscriptModelTests: XCTestCase {
             let recovered = TranscriptModel.build(messages: failed, midTurn: false,
                                                   turnSummaries: [summary("r", ["x"])], turnClosures: [successClosure])
             XCTAssertEqual(recovered.projectedRows(expandedRuns: []).map(\.id), ["u", "process-r", "steer", "final", "tsm-r"])
-            XCTAssertEqual(recovered.processSummaries["r"]?.issueLabel, "1 次失败")
+            XCTAssertEqual(recovered.processSummaries["r"]?.issueLabel, "1 次执行失败")
             XCTAssertEqual(recovered.rows.filter {
                 if case .turnSummary = $0 {
                     return true
@@ -1610,6 +1692,56 @@ final class TranscriptModelTests: XCTestCase {
             result: nil,
         ))
         XCTAssertEqual(pending.status, .pending)
+    }
+
+    func testDeniedApprovalDoesNotHideAnActualCommandFailureOrDuplicateItsDiagnostic() throws {
+        let denial = try LoomJSON.decoder.decode(ApprovalResolvedPayload.self, from: Data(#"{"approval_id":"a","call_id":"cmd","reviewer":"auto_review","decision":"deny","reason":"Outside scope"}"#.utf8))
+        var state = ToolCallState(id: "cmd", name: "run_cmd", status: .error)
+        state.durationMs = 3
+        state.errorCode = "permission_denied"
+        state.errorMessage = "Not executed"
+        state.preview = "Not executed"
+        let blocked = ToolRenderModel(live: state)
+        XCTAssertEqual(blocked.displayStatus, .permissionBlocked)
+        XCTAssertNil(blocked.executionDurationMs)
+        XCTAssertNil(blocked.distinctOutput)
+        XCTAssertEqual(blocked.fullOutput, "Not executed")
+
+        var denied = blocked
+        denied.approvals.results = [denial]
+        let summary = try ProcessSummary(tools: [XCTUnwrap(denied.processSummaryEntry)], durationMs: nil)
+        XCTAssertEqual(summary.issueLabel, "1 次审批拒绝")
+        XCTAssertEqual(denied.displayStatus, .approvalDenied)
+
+        state.errorCode = "execution_failed"
+        state.preview = #"{"stdout":"","stderr":"file unavailable","exit_code":1}"#
+        var failed = ToolRenderModel(live: state)
+        failed.approvals.results = [denial]
+        XCTAssertEqual(failed.displayStatus, .failed)
+        XCTAssertEqual(failed.executionDurationMs, 3)
+        XCTAssertTrue(failed.distinctOutput?.contains("file unavailable") == true)
+    }
+
+    func testLiveIssueSummaryPrefersTerminalHistoryAndPreservesFailureDeliverables() {
+        let pdf = ContentPart.Artifact(id: "report", size: 10, mediaType: "application/pdf")
+        let snapshot = TranscriptModel.build(messages: [
+            runMessage("saved", [call("shared")]),
+            runMessage("failure", [call("with-output"), richResult("with-output", [.artifact(pdf)], status: "error")]),
+        ], midTurn: true, activeRunId: "r")
+        let compact = TranscriptModel.ProcessRowModel(id: "process-r", runId: "r", expanded: false, isLive: true)
+        let rows = snapshot.projectedRows(expandedRuns: [], currentProcess: compact)
+        XCTAssertEqual(rows.map(\.id), ["process-r", "failure"])
+        guard case let .message(row) = rows.last, case let .toolDelivery(output) = row.items.first else {
+            return XCTFail("failed tool's deliverable should survive without its log")
+        }
+        XCTAssertEqual(output.deliveryArtifacts, [pdf])
+        var draft = DraftTurn()
+        draft.upsertTool(ToolCallState(id: "shared", name: "read_file", status: .error))
+        draft.upsertTool(ToolCallState(id: "with-output", name: "read_file", status: .running))
+        XCTAssertTrue(draft.visibleSegments(showingProcess: false).isEmpty)
+        let summary = ProcessSummary.merge(saved: snapshot.currentProcessTools, draft: draft.processTools, durationMs: nil)
+        XCTAssertEqual(summary.issues.map(\.id), ["shared", "with-output"])
+        XCTAssertEqual(summary.issueLabel, "2 次执行失败")
     }
 
     func testEditArgsProduceUnifiedDiffWithPathHeader() {

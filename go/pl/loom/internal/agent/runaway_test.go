@@ -168,6 +168,21 @@ func TestRunawayConsecutiveExecFailures(t *testing.T) {
 	}
 }
 
+func TestRunawayProcessExitDoesNotCountAsToolFailure(t *testing.T) {
+	cfg := domain.RunawayConfig{MaxConsecutiveFailures: 2}
+	var detector runawayDetector
+	failure := domain.ToolResult{Status: domain.ToolStatusError, Error: &domain.ToolError{Code: "unavailable"}}
+	processExit := domain.ToolResult{Status: domain.ToolStatusError, Error: &domain.ToolError{Code: domain.ToolErrorProcessExit}}
+	for _, result := range []domain.ToolResult{failure, processExit, processExit, failure} {
+		if reason := detector.trackExecResult(cfg, result); reason != "" {
+			t.Fatalf("observed process exits should break the tool failure streak: %s", reason)
+		}
+	}
+	if reason := detector.trackExecResult(cfg, failure); reason == "" {
+		t.Fatal("consecutive tool failures should still terminate")
+	}
+}
+
 // A stall — turns with no progress signal at all — earns a converge
 // reminder but never a termination.
 func TestRunawayStallWarnsWithoutTerminating(t *testing.T) {

@@ -211,6 +211,8 @@ func TestToolCanonicalContract(t *testing.T) {
 			`{"action":"goal","objective":"ship it","title":"stray title"}`,
 			`{"action":"plan","title":"t2",` +
 				`"plan":[{"goal":"a","status":"done"},{"goal":"b","status":"in-progress"}]}`,
+			`{"action":"plan","blocker":null,"plan":[{"goal":"draft","status":"completed"},` +
+				`{"goal":"verify","status":"blocked","blocker":"  Sign in via the official client  "}]}`,
 		}},
 		{"memory", memTool, nil, []string{
 			`{"action":"add_note","filename":"prefer-go.md","note":"User prefers Go"}`,

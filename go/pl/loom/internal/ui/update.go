@@ -72,6 +72,7 @@ var slashCommands = []slashCommand{
 	{name: "/new", usage: "/new", desc: "Start a new session"},
 	{name: "/sessions", usage: "/sessions", desc: "Pick a session to resume"},
 	{name: "/resume", usage: "/resume <id>", desc: "Resume a session by ID"},
+	{name: domain.ResumeTaskCommand, usage: domain.ResumeTaskCommand, desc: "Resume the blocked task after resolving its blocker"},
 	{name: "/clear", usage: "/clear", desc: "Clear transcript view (history retained)"},
 	{name: "/stop", usage: "/stop [--clear-queue]", desc: "Stop (keep queue); --clear-queue drops pending"},
 	{name: "/withdraw", usage: "/withdraw <prompt-id>", desc: "Withdraw one pending prompt by its queue ID"},
@@ -623,6 +624,11 @@ func (m Model) completionCandidates() []slashCommand {
 	}
 	var out []slashCommand
 	for _, cmd := range slashCommands {
+		// Don't make a partially typed /resume ambiguous in ordinary
+		// sessions. The task command is relevant only while blocked.
+		if cmd.name == domain.ResumeTaskCommand && m.plan.FirstBlocked() == nil {
+			continue
+		}
 		if strings.HasPrefix(cmd.name, value) {
 			out = append(out, cmd)
 		}
@@ -1288,7 +1294,7 @@ func (m Model) submitUserInput(raw string) (tea.Model, tea.Cmd) {
 	if value == "" && len(m.attachedImages) == 0 {
 		return m, nil
 	}
-	if strings.HasPrefix(value, "/") {
+	if strings.HasPrefix(value, "/") && value != domain.ResumeTaskCommand {
 		return m.handleSlashCommand(value)
 	}
 	if m.eventsDead {
@@ -1752,6 +1758,7 @@ func (m Model) handleSessionSwitched(msg sessionSwitchedMsg) (tea.Model, tea.Cmd
 	m.lastActivityAt = time.Time{}
 	m.spinning = false
 	m.plan = domain.Plan{}
+	m.planEventSeq = 0
 	m.planHidden = false
 	m.compactions = 0
 	m.contextOccupancy = 0
@@ -2621,6 +2628,7 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 		m.queueRevision, m.queueGapRevision = 0, 0
 		m.turnID, m.turnEventSeq = domain.TurnID{}, 0
 		m.modelSettingSeq = 0
+		m.planEventSeq = 0
 	}
 
 	var retry tea.Cmd
@@ -2639,6 +2647,13 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 	}
 
 	m.sessionID = msg.snapshot.SessionID
+	if msg.snapshot.EventSeq >= m.planEventSeq {
+		m.planEventSeq = msg.snapshot.EventSeq
+		m.plan = domain.Plan{}
+		if msg.snapshot.Plan != nil {
+			m.plan = *msg.snapshot.Plan
+		}
+	}
 	settingsSeq := msg.snapshot.EventSeq
 	if msg.snapshot.ModelSettingsSeq != nil {
 		settingsSeq = *msg.snapshot.ModelSettingsSeq
@@ -2960,12 +2975,12 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 				m.pendingFollowups = m.pendingFollowups[1:]
 			}
 		}
-		// The panel shows the current turn's plan only: a new prompt starts
-		// the display fresh (Claude Code clears tasks between turns). The
-		// runtime plan itself is untouched — an unfinished plan is still
-		// re-injected into the model's context, and the next update_task
-		// revision brings the panel right back.
-		m.plan = domain.Plan{}
+		// Unfinished plans survive the turn boundary. The controller
+		// archives a complete plan; hide it immediately for older servers too.
+		if m.plan.IsComplete() && evt.Sequence >= m.planEventSeq {
+			m.plan = domain.Plan{}
+			m.planEventSeq = evt.Sequence
+		}
 	case runtimeevent.KindSteerQueued:
 		var payload runtimeevent.SteerQueuedPayload
 		if err := json.Unmarshal(evt.Payload, &payload); err != nil {
@@ -3145,9 +3160,12 @@ func (m Model) handleRuntimeEvent(evt runtimeevent.RuntimeEvent) (Model, tea.Cmd
 			m.applyModelSetting(evt.Sequence, payload.Model, payload.Effective.Label(), payload.Overridden, payload.FallbackFrom)
 		}
 	case runtimeevent.KindPlanUpdated:
+		if evt.Sequence <= m.planEventSeq && m.planEventSeq != 0 {
+			break
+		}
 		var plan domain.Plan
 		if err := json.Unmarshal(evt.Payload, &plan); err == nil {
-			m.plan = plan
+			m.plan, m.planEventSeq = plan, evt.Sequence
 		}
 	case runtimeevent.KindRunCancelRequested:
 		var payload runtimeevent.RunCancelRequestedPayload

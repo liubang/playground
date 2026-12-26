@@ -120,6 +120,7 @@ type mazeToolPhase string
 const (
 	mazeToolPending          mazeToolPhase = "pending"
 	mazeToolAwaitingApproval mazeToolPhase = "awaiting_approval"
+	mazeToolAutoReviewing    mazeToolPhase = "auto_reviewing"
 	mazeToolQueued           mazeToolPhase = "queued"
 	mazeToolRunning          mazeToolPhase = "running"
 	mazeToolAwaitingResult   mazeToolPhase = "awaiting_result"
@@ -200,7 +201,8 @@ type mazeRequestFailedDTO struct {
 }
 
 type mazeCallDTO struct {
-	CallID domain.ToolCallID `json:"call_id"`
+	CallID   domain.ToolCallID           `json:"call_id"`
+	Reviewer domain.ApprovalReviewerKind `json:"reviewer,omitempty"`
 }
 
 type mazeExecCompletedDTO struct {
@@ -444,7 +446,11 @@ func scanSteps(events []domain.Event, clk mazeClock) []*mazeStep {
 			if t := byCall[p.CallID]; t != nil {
 				switch evt.Type {
 				case domain.EventPermissionRequested:
-					t.Phase = mazeToolAwaitingApproval
+					if p.Reviewer == domain.ApprovalReviewerAuto {
+						t.Phase = mazeToolAutoReviewing
+					} else {
+						t.Phase = mazeToolAwaitingApproval
+					}
 				case domain.EventPermissionResolved:
 					t.Phase = ""
 				case domain.EventToolExecutionStarted:

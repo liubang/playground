@@ -355,6 +355,36 @@ func TestApplyRuntimeEventBudgetNotice(t *testing.T) {
 	}
 }
 
+func TestPlanPanelRendersBlockedStep(t *testing.T) {
+	m := Model{theme: NoColorTheme(), width: 100, plan: domain.Plan{Title: "Query", Items: []domain.PlanItem{
+		{Goal: "draft", Status: domain.PlanItemCompleted},
+		{Index: 1, Goal: "preflight", Status: domain.PlanItemBlocked, Blocker: "Sign in via the official client"},
+	}}}
+	panel := m.renderPlanPanel()
+	if !strings.Contains(panel, "Waiting for user · Query · "+domain.ResumeTaskCommand) || !strings.Contains(panel, "! preflight — Sign in via the official client") {
+		t.Fatalf("panel did not show the actionable blocker:\n%s", panel)
+	}
+}
+
+func TestBlockedPlanSurvivesTurnAndSnapshot(t *testing.T) {
+	m := NewModel(newTestController(t), "model", "/ws")
+	blocked := domain.Plan{Title: "Query", Items: []domain.PlanItem{{Goal: "Preflight", Status: domain.PlanItemBlocked, Blocker: "Sign in"}}}
+	updated, _ := m.handleSnapshot(snapshotMsg{snapshot: app.Snapshot{EventSeq: 10, Plan: &blocked}})
+	m = updated.(Model)
+	m, _ = m.handleRuntimeEvent(runtimeevent.RuntimeEvent{Sequence: 11, Kind: runtimeevent.KindTurnStarted})
+	m, _ = m.handleRuntimeEvent(runtimeevent.RuntimeEvent{Sequence: 9, Kind: runtimeevent.KindPlanUpdated, Payload: mustPayload(t, domain.Plan{})})
+	updated, _ = m.handleSnapshot(snapshotMsg{snapshot: app.Snapshot{EventSeq: 9}})
+	m = updated.(Model)
+	if got := m.plan.FirstBlocked(); got == nil || got.Blocker != "Sign in" {
+		t.Fatalf("expected the restored plan to remain blocked, got %+v", m.plan)
+	}
+	updated, _ = m.handleSnapshot(snapshotMsg{snapshot: app.Snapshot{EventSeq: 12}})
+	m = updated.(Model)
+	if len(m.plan.Items) != 0 {
+		t.Fatal("newer snapshot did not clear the plan")
+	}
+}
+
 func TestPlanPanelRendersChecklistAndHides(t *testing.T) {
 	m := Model{theme: NoColorTheme(), width: 100}
 	m.plan = domain.Plan{Items: []domain.PlanItem{
@@ -620,7 +650,7 @@ func TestSessionSwitchResetsEventStreamLockout(t *testing.T) {
 	}
 }
 
-func TestTurnStartedClearsPlanPanel(t *testing.T) {
+func TestTurnStartedClearsCompletedPlanPanel(t *testing.T) {
 	m := NewModel(newTestController(t), "test-model", "/ws")
 	m.plan = domain.Plan{Items: []domain.PlanItem{
 		{Index: 0, Goal: "read code", Status: domain.PlanItemCompleted},
@@ -631,8 +661,8 @@ func TestTurnStartedClearsPlanPanel(t *testing.T) {
 		t.Fatal("panel must render while a plan is present")
 	}
 
-	// A new turn starts the display fresh; the next plan revision brings the
-	// panel back.
+	// Older servers do not emit plan.updated when archiving a completed
+	// plan; it should still disappear at the next turn boundary.
 	updated, _ := m.handleRuntimeEvent(runtimeevent.RuntimeEvent{Kind: runtimeevent.KindTurnStarted})
 	m = updated
 	if len(m.plan.Items) != 0 {
@@ -3111,8 +3141,8 @@ func TestCompletionCandidatesFiltering(t *testing.T) {
 	m := NewModel(ctrl, "model", "/ws")
 
 	m.textArea.SetValue("/")
-	if got := len(m.completionCandidates()); got != len(slashCommands) {
-		t.Fatalf("\"/\" candidates = %d, want %d", got, len(slashCommands))
+	if got, want := len(m.completionCandidates()), len(slashCommands)-1; got != want {
+		t.Fatalf("\"/\" candidates = %d, want %d (without resume-task)", got, want)
 	}
 	if !m.completionVisible() {
 		t.Fatal("completion should be visible for \"/\"")
@@ -3171,8 +3201,8 @@ func TestCompletionNavigationAndTabApply(t *testing.T) {
 	// Wrap around upwards.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
 	m = updated.(Model)
-	if m.completionCursor != len(slashCommands)-1 {
-		t.Fatalf("cursor wrap = %d, want %d", m.completionCursor, len(slashCommands)-1)
+	if want := len(m.completionCandidates()) - 1; m.completionCursor != want {
+		t.Fatalf("cursor wrap = %d, want %d", m.completionCursor, want)
 	}
 
 	// Tab applies the selected command without submitting.
@@ -3214,6 +3244,28 @@ func TestEnterCompletesPartialCommandBeforeSubmit(t *testing.T) {
 	m = updated.(Model)
 	if m.mode != ModeHelp {
 		t.Fatalf("submitting /help should open help, mode=%s", m.mode)
+	}
+}
+
+func TestResumeTaskCompletionAndSubmission(t *testing.T) {
+	ctrl := newTestController(t)
+	m := NewModel(ctrl, "model", "/ws")
+	m.plan = domain.Plan{Items: []domain.PlanItem{{Goal: "Verify", Status: domain.PlanItemBlocked, Blocker: "Sign in"}}}
+	m.textArea.SetValue("/resume-t")
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if cmd != nil || m.textArea.Value() != domain.ResumeTaskCommand {
+		t.Fatalf("completion = %q, want %q without submitting", m.textArea.Value(), domain.ResumeTaskCommand)
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("resume did not dispatch a prompt")
+	}
+	// The real controller is not blocked (only the view is). It must
+	// reject the prompt, proving the view sent it through to the server.
+	result, ok := cmd().(promptSubmittedMsg)
+	if !ok || result.prompt != domain.ResumeTaskCommand || result.err == nil {
+		t.Fatalf("resume submission = %+v, want server rejection for an unblocked session", result)
 	}
 }
 

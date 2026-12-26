@@ -1418,6 +1418,7 @@ private struct MazeToolCard: View {
         switch tool.phase {
         case .pending: "待执行"
         case .awaitingApproval: LoomCopy.awaitingApproval
+        case .autoReviewing: LoomCopy.autoReviewInProgress
         case .queued: "排队中"
         case .running: LoomCopy.running
         case .awaitingResult: "待回写"

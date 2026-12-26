@@ -797,7 +797,7 @@ func TestE2EImageRequestBudget(t *testing.T) {
 				t.Fatalf("gateway got %d requests, want %d", len(requests), len(tt.wantImages))
 			}
 			for i, want := range tt.wantImages {
-				if got := requestImageSize(t, requests[i]); got != want {
+				if got, _ := requestImage(t, requests[i]); got != want {
 					t.Errorf("request %d: image dimensions %v, want %v", i+1, got, want)
 				}
 				if tt.gateway > 0 {
@@ -876,6 +876,144 @@ func TestE2EImageRequestBudget(t *testing.T) {
 	}
 }
 
+// TestE2EImageToolChatWire covers the artifact-backed image tools through
+// Loom's HTTP API, the real OpenAI adapter, and durable session replay.
+func TestE2EImageToolChatWire(t *testing.T) {
+	ctx := t.Context()
+	const prompt = "Inspect the red image and show the preview."
+	const followup = "Recheck the previous observation."
+	const followupAnswer = "The earlier picture is red."
+	const viewPath, previewPath = "inspect.png", "preview.png"
+	viewSize := image.Pt(1536, 1024)
+	viewPNG := largeRedPNG(t, viewSize)
+	previewPNG := solidPNG(t, 192, 112, color.RGBA{G: 255, A: 255})
+	fixtureStore, err := artifact.Open(t.TempDir(), domain.DefaultLimits().MaxArtifactBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := fixtureStore.PutBytes(ctx, previewPNG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previewLink := "loom-image:" + preview.ID.String()
+	answer := "The picture is red.\n\n![Preview](" + previewLink + ")"
+	mock := newMockOpenAI(t, []mockEntry{
+		{Tools: []mockToolCall{
+			{Name: "view_image", Args: `{"path":"inspect.png"}`},
+			{Name: "present_image", Args: `{"path":"preview.png"}`},
+		}, UsageIn: 86_008, UsageOut: 64},
+		{Text: answer, Match: previewLink, UsageIn: 87_300, UsageOut: 20},
+		{Text: followupAnswer, Match: followup, UsageIn: 87_400, UsageOut: 10},
+	})
+	env := newImageBudgetEnv(t, mock.server.URL, 0)
+	for name, png := range map[string][]byte{viewPath: viewPNG, previewPath: previewPNG} {
+		if err := os.WriteFile(filepath.Join(env.Workspace, name), png, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseURL, token := startImageShareServer(t, env.Svc)
+	c := client.NewHTTP(baseURL, token)
+	if err := c.NewSession(ctx); err != nil {
+		t.Fatal(err)
+	}
+	watcher := watchRuntimeEvents(t, c)
+	for i, text := range []string{prompt, followup} {
+		if _, err := c.SubmitPrompt(ctx, text, nil); err != nil {
+			t.Fatal(err)
+		}
+		watcher.waitTurn(t, i+1, 10*time.Second)
+	}
+
+	mock.mu.Lock()
+	requests := slices.Clone(mock.requests)
+	mock.mu.Unlock()
+	if len(requests) != 3 {
+		t.Fatalf("gateway got %d requests, want initial, tool continuation and follow-up", len(requests))
+	}
+	if got, _ := requestImage(t, requests[0]); got != (image.Point{}) {
+		t.Fatalf("initial request already carried pixels: %v", got)
+	}
+	var wirePixels string
+	for i, body := range requests[1:] {
+		size, pixels := requestImage(t, body)
+		if size != viewSize {
+			t.Fatalf("request %d: model image = %v, want %v", i+2, size, viewSize)
+		}
+		if got := bytes.Count(body, []byte(pixels)); got != 1 {
+			t.Errorf("request %d: image bytes appear %d times, want once in image_url and never in text", i+2, got)
+		}
+		if i == 0 {
+			wirePixels = pixels
+		} else if pixels != wirePixels {
+			t.Error("the follow-up did not replay the same image")
+		}
+		text := mock.requestText(t, i+1)
+		if !strings.Contains(text, prompt) || !strings.Contains(text, "image: "+viewPath) || !strings.Contains(text, previewLink) {
+			t.Errorf("request %d: missing prompt, inspection text or display reference", i+2)
+		}
+		if i != 0 && !strings.Contains(text, answer) {
+			t.Error("the follow-up did not replay the previous answer with the display reference")
+		}
+	}
+
+	snap, err := c.RequestSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.LastError != nil || lastAssistantText(snap.Messages) != followupAnswer {
+		t.Fatalf("follow-up answer = %q, error = %+v", lastAssistantText(snap.Messages), snap.LastError)
+	}
+	assertNoInlineImages(t, snap.Messages)
+	store := env.OpenStoreReadOnly(t)
+	events, err := store.LoadEvents(ctx, c.SessionID(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, evt := range events {
+		switch evt.Type {
+		case domain.EventContextCompacted, domain.EventModelRequestRetrying, domain.EventModelRequestFailed:
+			t.Errorf("unexpected event %s on the image or follow-up turn", evt.Type)
+		}
+		if bytes.Contains(evt.Payload, []byte("data:image/")) || bytes.Contains(evt.Payload, []byte(wirePixels)) {
+			t.Fatalf("inline image leaked to durable event %s", evt.Type)
+		}
+	}
+	replayed, err := session.Replay(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoInlineImages(t, replayed.Messages)
+	seen := make(map[bool]bool)
+	for _, msg := range replayed.Messages {
+		for _, part := range msg.Parts {
+			if part.ToolResult == nil {
+				continue
+			}
+			for _, content := range part.ToolResult.Content {
+				if content.Kind != domain.PartArtifact || content.Artifact == nil {
+					continue
+				}
+				if content.PresentOnly == content.ModelOnly || seen[content.ModelOnly] {
+					t.Fatalf("unexpected image artifact flags: model_only=%t, present_only=%t", content.ModelOnly, content.PresentOnly)
+				}
+				seen[content.ModelOnly] = true
+				want := previewPNG
+				if content.ModelOnly {
+					want = viewPNG
+				}
+				got, err := c.ReadArtifact(ctx, *content.Artifact)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("read original image (model_only=%t): %d bytes, want %d unchanged bytes, error: %v",
+						content.ModelOnly, len(got), len(want), err)
+				}
+			}
+		}
+	}
+	if !seen[true] || !seen[false] {
+		t.Fatal("replayed session is missing an inspection or display artifact")
+	}
+}
+
 func newImageBudgetEnv(t *testing.T, modelURL string, bodyLimit int) *harness.Env {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
@@ -915,9 +1053,9 @@ subagent:
 	return env
 }
 
-// requestImageSize verifies that an OpenAI chat request contains decodable
-// pixels, not just an image-shaped part or a reference to the original.
-func requestImageSize(t *testing.T, body []byte) image.Point {
+// requestImage verifies that an OpenAI chat request contains at most one
+// decodable red image and returns its dimensions and exact inline payload.
+func requestImage(t *testing.T, body []byte) (size image.Point, pixels string) {
 	t.Helper()
 	var req struct {
 		Messages []struct {
@@ -928,9 +1066,8 @@ func requestImageSize(t *testing.T, body []byte) image.Point {
 	if err := json.Unmarshal(body, &req); err != nil {
 		t.Fatal(err)
 	}
-	var size image.Point
 	for _, msg := range req.Messages {
-		if msg.Role != "user" || !bytes.HasPrefix(msg.Content, []byte("[")) {
+		if !bytes.HasPrefix(msg.Content, []byte("[")) {
 			continue
 		}
 		var parts []struct {
@@ -946,13 +1083,17 @@ func requestImageSize(t *testing.T, body []byte) image.Point {
 			if part.Type != "image_url" {
 				continue
 			}
-			if size != (image.Point{}) {
-				t.Fatal("gateway received multiple images, want one attachment")
+			if msg.Role != "user" {
+				t.Fatalf("gateway received an image_url in a %s message, want user", msg.Role)
+			}
+			if pixels != "" {
+				t.Fatal("gateway received multiple images, want at most one")
 			}
 			_, data, ok := strings.Cut(part.ImageURL.URL, ";base64,")
 			if !ok {
 				t.Fatal("gateway image URL does not carry inline pixels")
 			}
+			pixels = data
 			img, _, err := image.Decode(base64.NewDecoder(base64.StdEncoding, strings.NewReader(data)))
 			if err != nil {
 				t.Fatalf("gateway image is not decodable: %v", err)
@@ -964,7 +1105,7 @@ func requestImageSize(t *testing.T, body []byte) image.Point {
 			}
 		}
 	}
-	return size
+	return size, pixels
 }
 
 func countUnresolved(messages []domain.Message) int {

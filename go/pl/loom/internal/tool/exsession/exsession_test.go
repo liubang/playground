@@ -80,6 +80,41 @@ func TestExecSessionLifecycle(t *testing.T) {
 	}
 }
 
+func TestExecSessionPollReportsNonzeroExitWithOutput(t *testing.T) {
+	validator, _ := newValidator(t)
+	manager := newManager(t, validator)
+	tool := newExecSessionTool(t, validator, manager)
+	ctx := t.Context()
+	start := prepareCall(t, tool, "exec_session", sessionArgs{Command: "read answer; printf 'checked: %s\\n' \"$answer\" >&2; exit 7"})
+	running := decodeSuccess(t, tool.Execute(ctx, start))
+	if running.Status != "running" {
+		t.Fatalf("start status = %q, want running", running.Status)
+	}
+
+	write := prepareCall(t, tool, "exec_session", sessionArgs{
+		Action: actionWrite, SessionID: running.SessionID, Chars: "invalid\n",
+	})
+	// A short-lived child can exit during the write's yield. Keep its
+	// incremental output and check that even a later poll reports the exit.
+	written := tool.Execute(ctx, write)
+	var writeOutput sessionOutput
+	if len(written.Content) != 1 || json.Unmarshal([]byte(written.Content[0].Text), &writeOutput) != nil {
+		t.Fatalf("write did not preserve process output: %+v", written)
+	}
+	poll := prepareCall(t, tool, "exec_session", sessionArgs{Action: actionPoll, SessionID: running.SessionID, YieldTimeMs: 5000})
+	result := tool.Execute(ctx, poll)
+	if result.Status != domain.ToolStatusError || result.Error == nil || result.Error.Code != domain.ToolErrorProcessExit || result.Error.Retryable {
+		t.Fatalf("poll = %+v, want non-retryable process_exit", result)
+	}
+	var output sessionOutput
+	if len(result.Content) != 1 || json.Unmarshal([]byte(result.Content[0].Text), &output) != nil {
+		t.Fatalf("poll did not preserve process output: %+v", result)
+	}
+	if output.Status != "exited" || output.ExitCode != 7 || !strings.Contains(writeOutput.Output+output.Output, "checked: invalid") {
+		t.Fatalf("unexpected output: %+v + %+v", writeOutput, output)
+	}
+}
+
 // TestWriteFeedsInteractiveProcess drives a stdin-reading program
 // through the session.
 func TestWriteFeedsInteractiveProcess(t *testing.T) {

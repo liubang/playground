@@ -246,7 +246,7 @@ export function Composer({ controller }: { controller: AppController }) {
   // Trigger detection: @ must follow line start/whitespace (avoids emails); / only at input start
   useEffect(() => {
     const ta = taRef.current
-    if (!ta || locked) {
+    if (!ta || locked || text.trim() === '/resume-task') {
       setAc(null)
       return
     }

@@ -171,6 +171,10 @@ func (c ToolCall) Validate() error {
 	return nil
 }
 
+// ToolErrorProcessExit distinguishes an observed nonzero process exit from a
+// failure to start or observe the process. The result retains its output.
+const ToolErrorProcessExit = "process_exit"
+
 // ToolError represents an error from tool execution.
 type ToolError struct {
 	Code      string `json:"code"`

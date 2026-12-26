@@ -404,6 +404,7 @@ struct ToolCompletedPayload: Decodable, Sendable {
     let toolName: String
     let status: Status
     let durationMs: Int64?
+    let errorCode: String?
     let errorMessage: String?
     let preview: String?
     /// Artifact references found in the tool result (runtimeevent
@@ -426,6 +427,7 @@ struct ToolCompletedPayload: Decodable, Sendable {
         case toolName = "tool_name"
         case status
         case durationMs = "duration_ms"
+        case errorCode = "error"
         case errorMessage = "error_message"
         case preview
         case artifacts
@@ -513,6 +515,8 @@ struct PlanPayload: Decodable, Sendable {
         /// strings; decoding it as a single String used to fail the
         /// whole snapshot with a typeMismatch.
         let evidence: [String]?
+        /// User action needed before a blocked step can resume.
+        let blocker: String?
 
         var id: Int {
             index

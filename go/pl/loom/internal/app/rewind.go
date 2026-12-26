@@ -216,6 +216,8 @@ func (c *Controller) handleRewind(cmd controllerCommand) {
 	c.turnClosures = turnClosuresFromEvents(inspection.Events)
 	c.approvalResults = approvalResultsFromEvents(inspection.Events)
 	c.lastUsage = run.Usage
+	c.plan = run.Plan
+	c.hasPlan = len(c.plan.Items) > 0
 	c.resumedRun = run
 	c.resumed = true
 	// A pending compaction belongs to the truncated-away transcript.

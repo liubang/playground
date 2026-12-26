@@ -1220,6 +1220,91 @@ func TestControllerStopAndClearOrdersBeforeRelay(t *testing.T) {
 	}
 }
 
+func TestControllerBlockedPlanParksQueuedPrompts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store, err := session.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const blocked = `{"action":"plan","plan":[{"goal":"draft","status":"completed"},{"goal":"verify","status":"blocked","blocker":"Sign in"}]}`
+	const completed = `{"action":"plan","plan":[{"goal":"draft","status":"completed"},{"goal":"verify","status":"completed"}]}`
+	plan := func(args string) fakes.ScriptEntry {
+		return fakes.ScriptEntry{ToolCalls: []domain.ToolCall{{ID: domain.NewToolCallID(), Name: "update_task", Arguments: json.RawMessage(args)}}, StopReason: domain.StopToolUse}
+	}
+	inner := fakes.NewFakeModel(plan(blocked),
+		fakes.ScriptEntry{Text: "Waiting for sign-in", StopReason: domain.StopEndTurn},
+		fakes.ScriptEntry{Text: "Still waiting", StopReason: domain.StopEndTurn},
+		plan(completed), fakes.ScriptEntry{Text: "Done", StopReason: domain.StopEndTurn},
+		fakes.ScriptEntry{Text: "Follow-up", StopReason: domain.StopEndTurn},
+	)
+	model := newGateModel(inner)
+	broker := runtimeevent.NewBroker()
+	defer broker.Close()
+	c := NewController(ControllerConfig{Bootstrap: testBootstrap(store, model), Broker: broker, Approver: NewChannelApprover()})
+	go c.Run(ctx)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := c.Shutdown(shutdownCtx); err != nil {
+			t.Errorf("shutdown: %v", err)
+		}
+	}()
+	if err := c.NewSession(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SubmitPrompt(ctx, "verify the draft"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-model.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := c.SubmitFollowup(ctx, domain.ResumeTaskCommand); err == nil {
+		t.Fatal("a busy turn accepted a queued resume")
+	}
+	steer, err := c.SubmitPrompt(ctx, "queued steer")
+	if err != nil || !steer.Steered {
+		t.Fatalf("steer = %+v, %v", steer, err)
+	}
+	followup, err := c.SubmitFollowup(ctx, "queued follow-up")
+	if err != nil || !followup.Followup {
+		t.Fatalf("follow-up = %+v, %v", followup, err)
+	}
+	model.Open()
+	assertParked := func(turns, calls int) {
+		t.Helper()
+		waitForCalls(t, inner, calls)
+		waitForIdle(t, c)
+		snap, err := c.RequestSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIDs := []domain.MessageID{steer.QueueID, followup.QueueID}
+		if snap.TurnCount != turns || snap.Plan == nil || snap.Plan.FirstBlocked() == nil ||
+			!slices.Equal(queuedPromptIDs(snap.PendingPrompts), wantIDs) || len(inner.Calls()) != calls {
+			t.Fatalf("expected parked prompts and a blocked plan after turn %d, got turns=%d pending=%+v plan=%+v calls=%d", turns, snap.TurnCount, snap.PendingPrompts, snap.Plan, len(inner.Calls()))
+		}
+	}
+	assertParked(1, 2)
+	if _, err := c.SubmitPrompt(ctx, "does the login status prove it worked?"); err != nil {
+		t.Fatal(err)
+	}
+	assertParked(2, 3)
+	if _, err := c.SubmitPrompt(ctx, domain.ResumeTaskCommand); err != nil {
+		t.Fatal(err)
+	}
+	waitForCalls(t, inner, 6)
+	waitForIdle(t, c)
+	calls := inner.Calls()
+	if slices.Contains(userTexts(calls[3].Messages), "queued steer") || !slices.Contains(userTexts(calls[4].Messages), "queued steer") ||
+		!slices.Contains(userTexts(calls[5].Messages), "queued follow-up") {
+		t.Fatal("queued prompts did not resume at their respective boundaries after the blocker cleared")
+	}
+}
+
 // TestControllerFollowupWaitsForTurnBoundary pins next-turn delivery
 // (deepseek-harness followup semantics): a followup queued while busy is
 // NOT injected into the running turn; it relays as its own prompt once

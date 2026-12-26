@@ -603,7 +603,7 @@ func (r *Run) Terminate(outcome domain.Outcome, finalAnswerMessageIDs ...domain.
 		evtType = domain.EventRunCancelled
 	}
 
-	if outcome != domain.OutcomeSucceeded {
+	if !outcome.AllowsFinalAnswer() {
 		finalAnswerMessageIDs = nil
 	}
 	// Take a terminal reading rather than reusing the last budget sample.
@@ -1308,6 +1308,9 @@ type Loop struct {
 	// PlanCell receives update_task plan snapshots; the loop drains it after each
 	// tool batch and replaces the run's plan. Nil disables plan tracking.
 	PlanCell *PlanCell
+	// ResumeBlockedPlan is set only for a direct, explicit user resume.
+	// The model must revise the blocked plan before other tools are enabled.
+	ResumeBlockedPlan bool
 	// ClaimSteers takes queued steers at a transcript-safe boundary. The
 	// controller serializes the claim with queue updates and cancellation;
 	// the loop owns only the resulting user messages. Nil disables steering.
@@ -1708,7 +1711,7 @@ func (l *Loop) prepare(ctx context.Context) error {
 // notice below relies on). Each message becomes a durable
 // EventUserMessageAdded on the next flush.
 func (l *Loop) drainSteer(ctx context.Context) {
-	if l.ClaimSteers == nil {
+	if l.ClaimSteers == nil || l.Run.Plan.FirstBlocked() != nil {
 		return
 	}
 	for _, prompt := range l.ClaimSteers(ctx) {
@@ -2101,6 +2104,9 @@ func (l *Loop) callModel(ctx context.Context) error {
 	}
 	l.reportContextUsage(ctx)
 
+	if err := ctx.Err(); err != nil {
+		return l.cancelRun(ctx, err)
+	}
 	if len(response.ToolCalls()) == 0 {
 		return l.determineCompletion(ctx, stop, response)
 	}
@@ -2239,7 +2245,7 @@ func (l *Loop) reconcilePlanIfUnfinished() bool {
 		return false
 	}
 	plan := l.Run.Plan
-	if len(plan.Items) == 0 || plan.IsComplete() {
+	if len(plan.Items) == 0 || plan.IsComplete() || plan.FirstBlocked() != nil {
 		return false
 	}
 	l.planReconcileUsed = true
@@ -2266,7 +2272,13 @@ func planReconcilePrompt(plan domain.Plan) string {
 
 %s
 
-Before ending your turn, reconcile the plan: if the remaining work is in fact complete (its deliverable is already produced in this conversation), call update_task (action "plan") to mark those steps completed with a brief evidence note — that is closing bookkeeping, not pre-marking. Otherwise keep executing the remaining steps instead of ending.`, strings.TrimRight(remaining.String(), "\n"))
+Before ending your turn, reconcile the plan: if the remaining work is in fact complete (its deliverable is already produced in this conversation), call update_task (action "plan") to mark those steps completed with a brief evidence note. If progress requires an action from the user, mark the affected step blocked with the required action; do not repeat failed work. Otherwise continue the steps that can still be executed.`, strings.TrimRight(remaining.String(), "\n"))
+}
+
+// waitingForUserHandoff keeps blocked turns text-only. An explicit resume
+// can revise an inherited plan, but a new blocker always stops that turn.
+func (l *Loop) waitingForUserHandoff() bool {
+	return l.Run != nil && l.Run.Plan.FirstBlocked() != nil && (!l.ResumeBlockedPlan || l.planRevisedThisRun)
 }
 
 func (l *Loop) determineCompletion(ctx context.Context, stop domain.StopReason, responses ...domain.Message) error {
@@ -2278,33 +2290,19 @@ func (l *Loop) determineCompletion(ctx context.Context, stop domain.StopReason, 
 			l.terminate(ctx, wrapUpOutcome(l.Run.WrapUpPending))
 			return nil
 		}
+		if l.Run.Plan.FirstBlocked() != nil {
+			// Explicit resume without a successful plan revision is still blocked.
+			l.terminate(ctx, domain.OutcomeNeedsUser, l.finalAnswerIDs(responses)...)
+			return nil
+		}
 		if l.reconcilePlanIfUnfinished() {
 			_, err := l.Run.TransitionTo(domain.PhasePreparing)
 			return err
 		}
-		wasWrapUp := l.Run.WrapUpPending != ""
+		finalIDs := l.finalAnswerIDs(responses)
 		if l.continueGoalIfActive() {
 			_, err := l.Run.TransitionTo(domain.PhasePreparing)
 			return err
-		}
-		// Accept only this call's complete visible answer, after continuation
-		// decisions. Never search history for an earlier plausible answer.
-		var finalIDs []domain.MessageID
-		if !wasWrapUp && !l.Run.outputTruncated && l.maxOutputStops == 0 && len(responses) == 1 {
-			response := responses[0]
-			if response.Role == domain.RoleAssistant && response.Status == domain.MessageStatusFinal && !response.ID.IsZero() && len(response.ToolCalls()) == 0 {
-				for _, part := range response.Parts {
-					if part.ModelOnly {
-						continue
-					}
-					if (part.Kind == domain.PartText && strings.TrimSpace(part.Text) != "") ||
-						(part.Kind == domain.PartImage && part.Image != nil && part.Image.Data != "") ||
-						(part.Kind == domain.PartArtifact && part.Artifact != nil && !part.Artifact.ID.IsZero()) {
-						finalIDs = []domain.MessageID{response.ID}
-						break
-					}
-				}
-			}
 		}
 		l.terminate(ctx, domain.OutcomeSucceeded, finalIDs...)
 		return nil
@@ -2353,10 +2351,43 @@ func (l *Loop) determineCompletion(ctx context.Context, stop domain.StopReason, 
 	}
 }
 
+// finalAnswerIDs accepts only this call's complete visible answer. Never
+// search history for an earlier plausible answer.
+func (l *Loop) finalAnswerIDs(responses []domain.Message) []domain.MessageID {
+	if l.Run.WrapUpPending != "" || l.Run.outputTruncated || l.maxOutputStops != 0 || len(responses) != 1 {
+		return nil
+	}
+	response := responses[0]
+	if response.Role != domain.RoleAssistant || response.Status != domain.MessageStatusFinal || response.ID.IsZero() || len(response.ToolCalls()) != 0 {
+		return nil
+	}
+	for _, part := range response.Parts {
+		if part.ModelOnly {
+			continue
+		}
+		if (part.Kind == domain.PartText && strings.TrimSpace(part.Text) != "") ||
+			(part.Kind == domain.PartImage && part.Image != nil && part.Image.Data != "") ||
+			(part.Kind == domain.PartArtifact && part.Artifact != nil && !part.Artifact.ID.IsZero()) {
+			return []domain.MessageID{response.ID}
+		}
+	}
+	return nil
+}
+
 func (l *Loop) routeToolCalls(ctx context.Context) error {
 	l.prepared = make(map[domain.ToolCallID]domain.PreparedCall)
 	l.repairedArgs = nil
 	calls := lastToolCalls(l.Run.Messages)
+	if l.waitingForUserHandoff() && !l.inRunBudgetWrapUp() {
+		// A provider can still emit tool calls even on a text-only handoff.
+		// Pair them in the transcript, but never prepare or execute them.
+		for _, tc := range calls {
+			l.appendEarlyRejectionEvents(tc, rawArgsHash(tc.Arguments))
+			l.recordToolError(ctx, tc, "waiting_for_user", "the plan is blocked on user action; tool calls are disabled until the user explicitly resumes")
+		}
+		l.terminate(ctx, domain.OutcomeNeedsUser)
+		return nil
+	}
 	// Soft-landing guard (docs/CONTEXT_DESIGN.md §4.4.2): during the
 	// budget wrap-up turn every tool call is denied outright — never
 	// routed to approval — so the run terminates with a paired transcript
@@ -2371,7 +2402,22 @@ func (l *Loop) routeToolCalls(ctx context.Context) error {
 	}
 	clear(l.approvals)
 	policy := l.policy()
+	blockingCall := l.blockingPlanCall(ctx, calls)
+	resuming := l.Run.Plan.FirstBlocked() != nil
 	for _, tc := range calls {
+		if resuming && tc.Name != "update_task" {
+			l.appendEarlyRejectionEvents(tc, rawArgsHash(tc.Arguments))
+			l.recordToolError(ctx, tc, "waiting_for_user", "revise the blocked plan with update_task before running other tools")
+			if reason := l.runaway.trackToolCall(l.runawayConfig(), tc.Name, tc.Arguments, &l.notices, l.Run.Clock); reason != "" {
+				return l.terminateRunaway(ctx, reason)
+			}
+			continue
+		}
+		if !blockingCall.IsZero() && tc.ID != blockingCall {
+			l.appendEarlyRejectionEvents(tc, rawArgsHash(tc.Arguments))
+			l.recordToolError(ctx, tc, "waiting_for_user", "not executed: another call in this batch marks the plan as blocked on user action")
+			continue
+		}
 		tool, ok := l.Registry.Lookup(tc.Name)
 		if !ok {
 			l.appendEarlyRejectionEvents(tc, rawArgsHash(tc.Arguments))
@@ -3250,6 +3296,15 @@ const viewImageToolName = "view_image"
 // USER, not the model, so vision support is irrelevant to it.
 func (l *Loop) wireTools() []domain.ToolDefinition {
 	if l.Registry == nil {
+		return nil
+	}
+	if l.Run != nil && l.Run.Plan.FirstBlocked() != nil {
+		if l.waitingForUserHandoff() || l.inRunBudgetWrapUp() {
+			return nil
+		}
+		if tool, ok := l.Registry.Lookup("update_task"); ok {
+			return []domain.ToolDefinition{tool.Definition()}
+		}
 		return nil
 	}
 	return modelTools(l.Registry.List(), l.SupportsImages)

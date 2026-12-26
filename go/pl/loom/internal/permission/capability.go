@@ -24,6 +24,7 @@ package permission
 import (
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -333,14 +334,14 @@ func packageBinds(p Package, d Derivation, allowRequiresAllSteps bool) bool {
 		if d.WritePath != "" && writablePathCovered(bound, d.WritePath) {
 			return true
 		}
-		// A command's extra write grant is a subtree, not a single write
-		// target. An ask/deny on any part of that subtree still applies.
+		// An exec write scope is a subtree, not a single write target.
+		// An ask/deny on any part still applies, even if the sandbox
+		// already covers a path the caller declared explicitly.
 		if p.Decision == domain.DecisionAsk || p.Decision == domain.DecisionDeny {
-			for _, path := range d.Effect.Writes.Paths {
-				if writablePathCovered(bound, path) || writablePathCovered([]string{path}, p.Bind.Path) {
-					return true
-				}
+			overlaps := func(path string) bool {
+				return writablePathCovered(bound, path) || writablePathCovered([]string{path}, p.Bind.Path)
 			}
+			return slices.ContainsFunc(d.Effect.Writes.Paths, overlaps) || slices.ContainsFunc(d.DeclaredWritePaths, overlaps)
 		}
 		return false
 	case BindTool:

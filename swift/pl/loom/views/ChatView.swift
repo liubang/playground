@@ -70,9 +70,6 @@ struct ChatView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if viewMode == .chat {
-                ActivityDock(store: store, gutter: gutter, locate: { locateRequest = .live(callId: $0) })
-            }
             // Keep ComposerView mounted when switching Chat ↔ Trace/Maze so
             // PlanPanel state (expanded/retired/elapsed) survives tab switches.
             if archived || store.readOnly {
@@ -187,54 +184,73 @@ private struct SessionExecutionView: View {
 private enum LocateRequest: Equatable {
     case trace(TraceConversationLocation)
     case tool(runId: String, callId: String)
-    case live(callId: String?)
+    case liveTool(callId: String, processID: String, runId: String?)
 }
 
 // MARK: - Live activity
 
-private struct ActivityDock: View {
-    let store: SessionStore
-    let gutter: CGFloat
-    let locate: (String) -> Void
-
-    var body: some View {
-        if let activity = store.liveActivity {
-            HStack(spacing: 6) {
-                activityContent(activity)
-                Spacer(minLength: 2)
-                if case let .executing(execution, _) = activity {
-                    GhostButton(.inline) {
-                        locate(execution.callId)
-                    } label: {
-                        Image(systemName: "scope")
-                    }
-                    .help("定位正在运行的工具")
-                    .accessibilityLabel("定位正在运行的工具")
-                }
-                let expanded = store.showsLiveProcess
-                GhostButton(.inline) {
-                    store.setLiveProcessVisible(!expanded)
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(LoomCopy.executionProcess)
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 8, weight: .semibold))
-                            .accessibilityHidden(true)
-                    }
-                    .fixedSize()
-                }
-                .help(expanded ? LoomCopy.collapseProcess : LoomCopy.revealProcess)
-                .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
-            }
-            .font(.system(size: Theme.textSm))
-            .padding(.horizontal, Theme.chromeInset)
-            .frame(minHeight: Theme.paneToolbarHeight)
-            .background(Theme.panelSurface, in: .rect(cornerRadius: Theme.radiusMd))
-            .conversationColumn(gutter: gutter)
-        }
+@MainActor
+final class ProgressLayoutObserver {
+    enum Region: Hashable {
+        case shortcut, process(String), liveTool(String)
+        case requestShortcut, latestShortcut
     }
 
-    @ViewBuilder private func activityContent(_ activity: LiveTurnActivity) -> some View {
+    let report: (Region, CGRect) -> Void
+
+    init(_ report: @escaping (Region, CGRect) -> Void) {
+        self.report = report
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var progressLayoutObserver: ProgressLayoutObserver? = nil
+}
+
+private struct ObserveProgressLayout: ViewModifier {
+    let region: ProgressLayoutObserver.Region?
+    @Environment(\.progressLayoutObserver) private var observer
+
+    func body(content: Content) -> some View {
+        if let observer, let region {
+            content.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { observer.report(region, $0) }
+                .onDisappear { observer.report(region, .null) }
+        } else {
+            content
+        }
+    }
+}
+
+private struct TranscriptDockButton<Label: View>: View {
+    var tint: Color = Theme.muted
+    let action: () -> Void
+    @ViewBuilder let label: Label
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            label
+                .font(.system(size: Theme.textSm, weight: .medium))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 30, minHeight: 30)
+                .background(hovered || focused ? Theme.bg2 : Theme.panelSurface, in: Capsule())
+                .controlOutline(in: Capsule(), focused: focused, border: Theme.borderStrong)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
+    }
+}
+
+private struct LiveActivityLabel: View {
+    let activity: LiveTurnActivity
+
+    var body: some View {
         switch activity {
         case .synchronizing:
             status("正在同步执行状态…", icon: "arrow.trianglehead.clockwise")
@@ -252,6 +268,8 @@ private struct ActivityDock: View {
             status(LoomCopy.running, icon: "circle.dotted")
         case .stopping:
             status(LoomCopy.stopping, icon: "stop.circle", tint: Theme.warningText)
+        case .reviewingPermissions:
+            status(LoomCopy.reviewingPermissions, icon: "shield")
         case let .awaitingApproval(_, target):
             status(LoomCopy.awaitingApproval, icon: "shield", detail: target, tint: Theme.warningText)
         case let .awaitingAnswer(_, text):
@@ -506,10 +524,14 @@ struct SessionToolbarItems: View {
     /// In chat the activity dock already explains in-progress states.
     @ViewBuilder private var turnStatus: some View {
         switch store.state {
-        case .running where viewMode != .chat && store.pendingRequestCount == 0:
-            SessionToolbarStatus(tint: Theme.successText, text: LoomCopy.running, symbol: "bolt")
-        case .awaitingApproval where viewMode != .chat && store.pendingRequestCount == 0:
-            SessionToolbarStatus(tint: Theme.warningText, text: LoomCopy.awaitingApproval, symbol: "exclamationmark.bubble")
+        case .running, .awaitingApproval:
+            if viewMode != .chat, store.pendingRequestCount == 0 {
+                if store.liveActivity == .reviewingPermissions {
+                    SessionToolbarStatus(tint: Theme.hint, text: LoomCopy.reviewingPermissions, symbol: "shield")
+                } else {
+                    SessionToolbarStatus(tint: Theme.successText, text: LoomCopy.running, symbol: "bolt")
+                }
+            }
         case .cancelling where viewMode != .chat:
             SessionToolbarStatus(tint: Theme.warningText, text: LoomCopy.stopping, symbol: "stop.circle")
         case .closed where !archived:
@@ -576,13 +598,44 @@ private struct TranscriptView: View {
     var archived: Bool
     var reviewRequest: Int
     var editorFocused: Bool
-
     private var canInteract: Bool {
         !archived && !store.readOnly
     }
 
-    private var pendingApprovalAnchor: ApprovalAnchor? {
-        guard canInteract, let approval = store.pendingApprovals.first else { return nil }
+    private enum PendingAnchor: Equatable {
+        case approval(ApprovalAnchor)
+        case question(String)
+
+        var target: TranscriptScrollTarget.Target {
+            switch self {
+            case let .approval(anchor): .approval(anchor.id)
+            case let .question(id): .question(id)
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .approval: "查看待审批"
+            case .question: "查看待回答"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .approval: "exclamationmark.shield"
+            case .question: "questionmark.circle"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .approval: Theme.warningText
+            case .question: Theme.primaryText
+            }
+        }
+    }
+
+    private func approvalAnchor(_ approval: ApprovalRequestedPayload) -> ApprovalAnchor {
         let placement: ApprovalAnchor.Placement = if let rowId = store.transcript.pendingApprovalRows[approval.approvalId] {
             .message(rowId)
         } else if store.draft?.toolModels[approval.callId]?.approvals.pending.contains(approval) == true {
@@ -593,10 +646,47 @@ private struct TranscriptView: View {
         return ApprovalAnchor(id: approval.scrollId, placement: placement)
     }
 
+    private var pendingAnchors: [PendingAnchor] {
+        guard canInteract else { return [] }
+        return store.pendingApprovals.map { .approval(approvalAnchor($0)) }
+            + store.pendingQuestions.map { .question($0.id) }
+    }
+
+    private enum ProgressShortcut {
+        case tool(String)
+        case process(String)
+
+        var title: String {
+            switch self {
+            case .tool: "定位运行中的工具"
+            case .process: "定位执行过程"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .tool: "scope"
+            case .process: "slider.horizontal.3"
+            }
+        }
+    }
+
+    private var progressShortcut: ProgressShortcut? {
+        guard isReading, store.isBusy, !targetVisibility.hasVisibleLiveTool,
+              let processID = store.currentProcessID else { return nil }
+        if case let .executing(execution, _) = store.liveActivity,
+           store.draft?.toolModels[execution.callId]?.status == .running
+        {
+            return .tool(execution.callId)
+        }
+        return visibleProgressID == processID ? nil : .process(processID)
+    }
+
     private var approvalActions: ToolApprovalActions? {
         guard canInteract else { return nil }
+        let visibleApproval = store.pendingApprovals.first.map { targetVisibility.contains(.approval($0.scrollId)) } == true
         return ToolApprovalActions(
-            shortcutsEnabled: isReading && !editorFocused && store.pendingRequestCount == 1
+            shortcutsEnabled: isReading && visibleApproval && !editorFocused && store.pendingRequestCount == 1
                 && ConfirmCenter.shared.current == nil,
             resolvingIds: store.resolvingApprovalIds,
             resolve: { request, decision in
@@ -619,17 +709,22 @@ private struct TranscriptView: View {
     @State private var draftRevealRequest: ToolRevealRequest?
     @State private var locateSequence: UInt64 = 0
     @State private var locateTask: Task<Void, Never>?
+    @State private var locatingRowID: String?
+    @State private var progressScroll: TranscriptScrollRequest?
+    @State private var visibleProgressID: String?
+    @State private var targetVisibility = TranscriptTargetVisibility()
     @State private var scrollFrame: CGRect = .zero
     @State private var sentinelMinY: CGFloat = 0
     /// Global minY of the sentinel at the content's TOP edge: the
     /// demand signal for growing the history window while the user
     /// reads upward (see the backfill loop).
     @State private var topSentinelMinY: CGFloat = 0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func updateFollowingBottom() {
         if isReading {
-            store.setTranscriptFollowingBottom(requestScroll != nil || (!awayFromBottom && !isJumpingToTurn))
+            store.setTranscriptFollowingBottom(
+                requestScroll != nil || (!awayFromBottom && !isJumpingToTurn && progressScroll == nil),
+            )
         }
     }
 
@@ -673,14 +768,33 @@ private struct TranscriptView: View {
     @State private var backfilling = true
 
     private var visibleRows: ArraySlice<TranscriptModel.Row> {
-        backfilling ? store.projectedRows.suffix(tailWindow) : store.projectedRows[...]
+        let rows = store.projectedRows
+        guard backfilling else { return rows[...] }
+        // A steer can append a row while a jump is waiting for SwiftUI to lay
+        // out its target. Keep the target mounted until the jump settles.
+        let pinnedCount = locatingRowID.flatMap { id in rows.firstIndex { $0.id == id } }.map { rows.count - $0 } ?? 0
+        return rows.suffix(max(tailWindow, pinnedCount))
     }
 
     var body: some View {
         let turns = store.transcript.turnIndex
+        let requests = pendingAnchors
+        let hiddenRequests = requests.filter { !targetVisibility.contains($0.target) }
+        let shortcut = requests.isEmpty ? progressShortcut : nil
         let tailRequest = requestScroll.flatMap { $0.target == .bottom ? $0.revision : nil }
-        let canFollowTail = locateTask == nil && (requestScroll == nil || tailRequest != nil)
-        let preservesReadingPosition = isReading && awayFromBottom && requestScroll == nil && locateTask == nil
+        let locating = locateTask != nil || progressScroll != nil
+        let canFollowTail = !locating && (requestScroll == nil || tailRequest != nil)
+        let preservesReadingPosition = isReading && awayFromBottom && requestScroll == nil && !locating
+        let progressTargetVisible = switch progressScroll?.target {
+        case let .process(id): visibleProgressID == id
+        case let .liveTool(id): targetVisibility.contains(.liveTool(id))
+        default: false
+        }
+        let progressTargetMissing = switch progressScroll?.target {
+        case let .process(id): !store.projectedRows.contains { $0.id == id }
+        case let .liveTool(id): !store.isBusy || !store.showsLiveProcess || store.draft?.toolModels[id]?.status != .running
+        default: false
+        }
         ScrollViewReader { proxy in
             ScrollView {
                 // NOT LazyVStack: a lazy container estimates unmaterialized
@@ -736,7 +850,7 @@ private struct TranscriptView: View {
                                     )
                                 }
                             }
-                            .id("question-\(question.id)")
+                            .modifier(TranscriptScrollTarget(target: .question(question.id)))
                         }
                     }
 
@@ -763,7 +877,8 @@ private struct TranscriptView: View {
                 }
                 .padding(.top, Theme.gridStep)
                 .conversationColumn(gutter: gutter)
-                .environment(\.transcriptScrollRequest, requestScroll)
+                .environment(\.transcriptScrollRequest, progressScroll ?? requestScroll)
+                .environment(\.transcriptTargetVisibility, isReading ? targetVisibility : nil)
                 .backgroundPreferenceValue(TranscriptRowBounds.self) { anchors in
                     GeometryReader { geometry in
                         TranscriptInputObserver(
@@ -772,6 +887,7 @@ private struct TranscriptView: View {
                                 rows: anchors.mapValues { geometry[$0] },
                                 tailWindow: tailWindow,
                                 hasInlineApproval: !store.transcript.pendingApprovalRows.isEmpty,
+                                currentProcessID: store.currentProcessID,
                             ),
                             tailRequest: tailRequest,
                             allowsTailFollowing: canFollowTail,
@@ -790,11 +906,12 @@ private struct TranscriptView: View {
                 if !reading {
                     requestScroll = nil
                     clearTurnSelection()
+                    cancelLocate()
                     store.setTranscriptSelectingText(false)
                 } else {
                     updateAwayFromBottom()
-                    if !awayFromBottom, pendingApprovalAnchor != nil {
-                        revealLatest(proxy: proxy)
+                    if !awayFromBottom, let request = pendingAnchors.first {
+                        revealRequest(request)
                     }
                 }
             }
@@ -866,40 +983,43 @@ private struct TranscriptView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if awayFromBottom {
-                    Button {
-                        revealLatest(proxy: proxy)
-                    } label: {
-                        jumpButtonLabel
-                    }
-                    .buttonStyle(.plain)
-                    .help(pendingCount > 0 ? "跳到待处理请求" : "跳到最新消息")
-                    .accessibilityLabel(pendingCount > 0 ? "跳到待处理请求" : "跳到最新消息")
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .conversationColumn(gutter: gutter)
-                    .padding(.bottom, 12)
-                    .transition(.opacity)
+                if isReading {
+                    // Never let the dock change the viewport it measures.
+                    navigationDock(hiddenRequests: hiddenRequests, progress: shortcut)
+                        .padding(.bottom, 12)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .conversationColumn(gutter: gutter)
                 }
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: awayFromBottom)
-            .onChange(of: pendingApprovalAnchor, initial: true) { _, approval in
+            .onChange(of: requests, initial: true) { previous, requests in
                 guard isReading, canInteract else {
                     stopFollowingRequest()
                     return
                 }
-                // The bottom anchor follows content size, not a card that
-                // appeared higher in the transcript or moved into a saved row.
-                if requestScroll != nil || (approval != nil && !awayFromBottom) {
-                    revealLatest(proxy: proxy)
+                if let target = requestScroll?.target, target.isPendingRequest {
+                    // Keep tracking the selected request across draft → history;
+                    // only choose another when that specific request resolves.
+                    if let request = requests.first(where: { $0.target == target }) ?? requests.first {
+                        if request.target != target || !previous.contains(request) {
+                            revealRequest(request)
+                        }
+                    } else {
+                        revealTail()
+                    }
+                } else if requestScroll == nil, !awayFromBottom, !locating,
+                          let request = hiddenRequests.first
+                {
+                    revealRequest(request)
                 }
             }
             .onChange(of: reviewRequest) { _, _ in
-                guard isReading, pendingCount > 0 else { return }
-                revealLatest(proxy: proxy)
+                guard isReading, let request = hiddenRequests.first ?? requests.first else { return }
+                revealRequest(request)
             }
             .onChange(of: store.promptSubmissionRevision) { _, _ in
                 guard isReading, canInteract else { return }
-                revealLatest(proxy: proxy)
+                clearTurnSelection()
+                revealTail()
             }
             .onChange(of: locateRequest) { _, request in
                 guard let request else { return }
@@ -913,11 +1033,21 @@ private struct TranscriptView: View {
                     clearTurnSelection()
                 }
             }
+            .onChange(of: progressTargetVisible) { _, visible in
+                if visible, let progressScroll {
+                    finishProgressScroll(progressScroll)
+                }
+            }
+            .onChange(of: progressTargetMissing) { _, missing in
+                if missing {
+                    cancelLocate()
+                    updateFollowingBottom()
+                }
+            }
             .onChange(of: store.sessionId) { _, _ in
                 clearTurnSelection()
                 stopFollowingRequest()
-                locateTask?.cancel()
-                locateTask = nil
+                cancelLocate()
                 toolRevealRequest = nil
                 draftRevealRequest = nil
             }
@@ -929,8 +1059,7 @@ private struct TranscriptView: View {
                 requestScroll = nil
                 clearTurnSelection()
                 store.setTranscriptSelectingText(false)
-                locateTask?.cancel()
-                locateTask = nil
+                cancelLocate()
                 toolRevealRequest = nil
                 draftRevealRequest = nil
             }
@@ -939,21 +1068,8 @@ private struct TranscriptView: View {
 
     @ViewBuilder private func transcriptRow(_ row: TranscriptModel.Row, proxy: ScrollViewProxy) -> some View {
         switch row {
-        case let .process(runId, expanded):
-            if let summary = store.transcript.processSummaries[runId] {
-                ProcessDisclosure(
-                    expanded: expanded, summary: summary,
-                    keepsOpenForApproval: store.transcript.pendingApprovalRuns.contains(runId),
-                    toggle: {
-                        let previousCount = store.projectedRows.count
-                        store.setProcessExpanded(runId: runId, expanded: !expanded)
-                        if backfilling {
-                            tailWindow += max(0, store.projectedRows.count - previousCount)
-                        }
-                    },
-                    onLocate: { locate(.tool(runId: runId, callId: $0), proxy: proxy) },
-                )
-            }
+        case let .process(process):
+            processRow(process, proxy: proxy)
         case let .message(model):
             messageRow(model, id: row.id)
         case let .delivery(model):
@@ -976,6 +1092,71 @@ private struct TranscriptView: View {
         case let .turnSummary(summary):
             closingReview(summary)
         }
+    }
+
+    private func processRow(_ process: TranscriptModel.ProcessRowModel, proxy: ScrollViewProxy) -> some View {
+        let summary = process.isLive ? store.currentProcessSummary :
+            (process.runId.flatMap { store.transcript.processSummaries[$0] } ?? ProcessSummary(tools: [], durationMs: nil))
+        return ProcessDisclosure(
+            expanded: process.expanded, summary: summary,
+            activity: process.isLive ? store.liveActivity : nil,
+            toggle: {
+                let previousCount = store.projectedRows.count
+                if process.isLive {
+                    store.setCurrentProcessExpanded(!process.expanded)
+                } else if let run = process.runId {
+                    store.setProcessExpanded(runId: run, expanded: !process.expanded)
+                }
+                if backfilling {
+                    tailWindow += max(0, store.projectedRows.count - previousCount)
+                }
+                if !process.expanded, !awayFromBottom, requestScroll == nil {
+                    // Opening a large group must not pin the viewport past
+                    // the disclosure the user just clicked.
+                    revealProcess(process.id)
+                }
+            },
+            onLocate: { callId in
+                if process.isLive {
+                    locate(.liveTool(callId: callId, processID: process.id, runId: process.runId), proxy: proxy)
+                } else if let run = process.runId {
+                    locate(.tool(runId: run, callId: callId), proxy: proxy)
+                }
+            },
+        )
+        .background {
+            if process.isLive, isReading, store.isBusy, process.id == store.currentProcessID {
+                Color.clear
+                    .onGeometryChange(for: Bool.self) { geometry in
+                        guard let viewport = geometry.bounds(of: .scrollView) else { return false }
+                        let frame = geometry.frame(in: .scrollView)
+                        return frame.intersection(CGRect(origin: .zero, size: viewport.size)).height > 1
+                    } action: { visible in
+                        if visible {
+                            visibleProgressID = process.id
+                        } else if visibleProgressID == process.id {
+                            visibleProgressID = nil
+                        }
+                    }
+                    .onDisappear {
+                        if visibleProgressID == process.id {
+                            visibleProgressID = nil
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .background {
+            if let progressScroll, progressScroll.target == .process(process.id) {
+                TranscriptScrollMarker(target: progressScroll.target) {
+                    finishProgressScroll(progressScroll)
+                }
+                .id(progressScroll.revision)
+            }
+        }
+        .modifier(ObserveProgressLayout(region: .process(process.id)))
+        .id("chat-row-\(process.id)")
     }
 
     private func messageRow(_ model: TranscriptModel.MessageRowModel, id: String) -> some View {
@@ -1069,31 +1250,18 @@ private struct TranscriptView: View {
         }
     }
 
-    private var pendingCount: Int {
-        canInteract ? store.pendingRequestCount : 0
-    }
-
-    private func revealLatest(proxy: ScrollViewProxy) {
+    private func revealRequest(_ request: PendingAnchor) {
         clearTurnSelection()
-        if let approval = pendingApprovalAnchor {
-            locateTask?.cancel()
-            locateTask = nil
-            if case let .message(rowId) = approval.placement {
-                materializeRow(rowId)
-            }
-            requestScroll = TranscriptScrollRequest(target: .approval(approval.id))
-            store.setTranscriptFollowingBottom(true)
-        } else if canInteract, let question = store.pendingQuestions.first {
-            stopFollowingRequest()
-            scrollTo("question-\(question.id)", anchor: .top, proxy: proxy)
-        } else {
-            revealTail()
+        cancelLocate()
+        if case let .approval(approval) = request, case let .message(rowId) = approval.placement {
+            materializeRow(rowId)
         }
+        requestScroll = TranscriptScrollRequest(target: request.target)
+        store.setTranscriptFollowingBottom(true)
     }
 
     private func revealTail() {
-        locateTask?.cancel()
-        locateTask = nil
+        cancelLocate()
         // Sending changes the composer and the viewport. Reveal the
         // laid-out tail rather than scrolling to the previous bounds.
         requestScroll = TranscriptScrollRequest(target: .bottom)
@@ -1108,47 +1276,67 @@ private struct TranscriptView: View {
     private func clearTurnSelection() {
         selectedTurnID = nil
         if isJumpingToTurn {
-            locateTask?.cancel()
-            locateTask = nil
+            cancelLocate()
             isJumpingToTurn = false
             updateFollowingBottom()
         }
     }
 
+    private func cancelLocate() {
+        locateTask?.cancel()
+        locateTask = nil
+        progressScroll = nil
+        locatingRowID = nil
+    }
+
     private func cancelFollowingForManualScroll() {
         clearTurnSelection()
+        cancelLocate()
         stopFollowingRequest()
     }
 
-    /// The jump-to-bottom button: a plain arrow at rest, but a tinted
-    /// "N ↓" capsule while requests are waiting — off-screen
-    /// pending controls are the one thing a scrolled-up
-    /// reader must not miss. A waiting approval escalates the tint to
-    /// warning, mirroring the two cards' accents.
-    @ViewBuilder private var jumpButtonLabel: some View {
-        if pendingCount > 0 {
-            let tint = store.pendingApprovals.isEmpty ? Theme.primaryText : Theme.warningText
-            HStack(spacing: 6) {
-                Image(systemName: store.pendingApprovals.isEmpty ? "questionmark" : "exclamationmark")
-                    .font(.system(size: 10, weight: .bold))
-                Text("\(pendingCount)")
-                    .font(.system(size: Theme.textXs, weight: .semibold))
-                Image(systemName: "arrow.down")
-                    .font(.system(size: 11, weight: .semibold))
+    private func navigationDock(hiddenRequests: [PendingAnchor], progress: ProgressShortcut?) -> some View {
+        HStack(spacing: 8) {
+            if let request = hiddenRequests.first {
+                TranscriptDockButton(tint: request.tint, action: { revealRequest(request) }) {
+                    HStack(spacing: 6) {
+                        Label(request.title, systemImage: request.symbol)
+                        if hiddenRequests.count > 1 {
+                            Text(hiddenRequests.count, format: .number).monospacedDigit()
+                        }
+                    }
+                }
+                .help(request.title)
+                .accessibilityLabel(request.title)
+                .accessibilityValue("\(hiddenRequests.count) 项不在视野内")
+                .accessibilityIdentifier("chat-view-request")
+                .modifier(ObserveProgressLayout(region: .requestShortcut))
+            } else if let progress {
+                TranscriptDockButton(tint: Theme.primaryText) {
+                    switch progress {
+                    case let .tool(callId): revealLiveTool(callId)
+                    case let .process(id): revealProcess(id)
+                    }
+                } label: {
+                    Label(progress.title, systemImage: progress.symbol)
+                }
+                .help(progress.title)
+                .accessibilityIdentifier("chat-view-progress")
+                .modifier(ObserveProgressLayout(region: .shortcut))
             }
-            .foregroundStyle(tint)
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .background(Theme.bg1, in: Capsule())
-            .overlay(Capsule().strokeBorder(tint.opacity(0.6), lineWidth: 1))
-            .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
-        } else {
-            Image(systemName: "arrow.down")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Theme.muted)
-                .frame(width: 28, height: 28)
-                .outlinedSurface(in: Circle())
-                .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
+
+            if awayFromBottom {
+                TranscriptDockButton(action: {
+                    clearTurnSelection()
+                    revealTail()
+                }) {
+                    Image(systemName: "arrow.down")
+                }
+                .help("跳到最新消息")
+                .accessibilityLabel("跳到最新消息")
+                .accessibilityIdentifier("chat-jump-to-latest")
+                .modifier(ObserveProgressLayout(region: .latestShortcut))
+            }
         }
     }
 
@@ -1177,7 +1365,7 @@ private struct TranscriptView: View {
         if backfilling {
             tailWindow = max(tailWindow, store.projectedRows.count - index)
         }
-        scrollTo("chat-turn-\(id)", first: "chat-row-\(id)", anchor: .top, proxy: proxy, turnJump: true)
+        scrollTo("chat-turn-\(id)", first: "chat-row-\(id)", anchor: .top, proxy: proxy, turnJump: true, rowId: id)
     }
 
     /// Trace "Locate in conversation": scroll the tool call's row into
@@ -1211,13 +1399,12 @@ private struct TranscriptView: View {
             (callId, runId, fallbackTurn) = (location.callId, location.runId, location.turn)
         case let .tool(run, tool):
             (callId, runId, fallbackTurn) = (tool, run, nil)
-        case let .live(tool):
-            if let tool, store.draft?.tool(callId: tool) != nil {
+        case let .liveTool(tool, processID, run):
+            if processID == store.currentProcessID, store.draft?.tool(callId: tool) != nil {
                 revealDraftTool(tool, proxy: proxy)
                 return
             }
-            store.setLiveProcessVisible(true)
-            (callId, runId, fallbackTurn) = (tool, store.activeRunId, nil)
+            (callId, runId, fallbackTurn) = (tool, run, nil)
         }
 
         if let callId, let location = store.revealTool(callId: callId, runId: runId) {
@@ -1225,24 +1412,60 @@ private struct TranscriptView: View {
             toolRevealRequest = ToolRevealRequest(callId: callId, sequence: locateSequence, rowId: location.rowId)
             scrollToRow(location.rowId, targetId: location.scrollId, proxy: proxy)
         } else if case let .trace(location) = request, let id = location.messageId,
-                  store.transcript.rows.contains(where: { $0.id == id })
+                  let row = store.transcript.rows.first(where: { $0.id == id })
         {
             if let runId, store.transcript.processes[runId] != nil {
                 store.setProcessExpanded(runId: runId, expanded: true)
             }
-            if runId == store.activeRunId, store.isBusy {
-                store.setLiveProcessVisible(true)
+            if case let .message(message) = row, message.isLiveProcess {
+                store.setCurrentProcessExpanded(true)
             }
             scrollToRow(id, proxy: proxy)
         } else if let fallbackTurn, fallbackTurn > 0, fallbackTurn <= store.transcript.turnIndex.count {
             jumpToTurn(store.transcript.turnIndex[fallbackTurn - 1].id, proxy: proxy)
-        } else if case .live = request {
-            revealTail()
+        } else if case let .liveTool(_, processID, _) = request {
+            scrollToRow(processID, proxy: proxy)
         }
     }
 
+    private func revealProcess(_ rowId: String) {
+        clearTurnSelection()
+        cancelLocate()
+        stopFollowingRequest()
+        materializeRow(rowId)
+        locatingRowID = rowId
+        progressScroll = TranscriptScrollRequest(target: .process(rowId))
+        updateFollowingBottom()
+    }
+
+    private func revealLiveTool(_ callId: String) {
+        guard store.draft?.toolModels[callId]?.status == .running,
+              !targetVisibility.contains(.liveTool(callId)) else { return }
+        clearTurnSelection()
+        cancelLocate()
+        stopFollowingRequest()
+        progressScroll = TranscriptScrollRequest(target: .liveTool(callId))
+        if !store.showsLiveProcess {
+            store.setCurrentProcessExpanded(true)
+        }
+        updateFollowingBottom()
+    }
+
+    private func finishProgressScroll(_ request: TranscriptScrollRequest) {
+        guard progressScroll?.revision == request.revision else { return }
+        if case let .process(rowId) = request.target {
+            // For a live heading wait for viewport evidence in case its row
+            // was only just materialized. Historical headings lack that observer.
+            guard !store.isBusy || store.currentProcessID != rowId || visibleProgressID == rowId else { return }
+            materializeRow(rowId)
+        }
+        progressScroll = nil
+        locatingRowID = nil
+        updateFollowingBottom()
+    }
+
     private func revealDraftTool(_ callId: String, proxy: ScrollViewProxy) {
-        store.setLiveProcessVisible(true)
+        store.setCurrentProcessExpanded(true)
         locateSequence &+= 1
         draftRevealRequest = ToolRevealRequest(callId: callId, sequence: locateSequence, rowId: "")
         scrollTo(ToolRevealRequest.scrollId(callId: callId), proxy: proxy)
@@ -1260,18 +1483,19 @@ private struct TranscriptView: View {
     ) {
         materializeRow(rowId)
         let rowAnchor = "chat-row-\(rowId)"
-        scrollTo(targetId ?? rowAnchor, first: rowAnchor, anchor: anchor, proxy: proxy)
+        scrollTo(targetId ?? rowAnchor, first: rowAnchor, anchor: anchor, proxy: proxy, rowId: rowId)
     }
 
     private func scrollTo(
         _ targetId: String, first: String? = nil, anchor: UnitPoint = .center, proxy: ScrollViewProxy,
-        turnJump: Bool = false,
+        turnJump: Bool = false, rowId: String? = nil,
     ) {
         if !turnJump {
             clearTurnSelection()
         }
-        locateTask?.cancel()
+        cancelLocate()
         isJumpingToTurn = turnJump
+        locatingRowID = rowId
         locateTask = Task { @MainActor in
             await Task.yield()
             guard !Task.isCancelled else { return }
@@ -1283,11 +1507,15 @@ private struct TranscriptView: View {
                 guard !Task.isCancelled else { return }
                 proxy.scrollTo(targetId, anchor: anchor)
             }
+            if let rowId {
+                materializeRow(rowId)
+            }
+            locatingRowID = nil
             locateTask = nil
             if turnJump {
                 isJumpingToTurn = false
-                updateFollowingBottom()
             }
+            updateFollowingBottom()
         }
     }
 
@@ -1577,22 +1805,62 @@ private struct TranscriptScrollRequest: Equatable {
     let revision = UUID()
 }
 
+/// Track mounted instances, not just IDs: an approval can move from a
+/// draft/fallback to a saved row before the old view's disappearance fires.
+@MainActor @Observable
+private final class TranscriptTargetVisibility {
+    private var visible: [UUID: TranscriptScrollTarget.Target] = [:]
+
+    var hasVisibleLiveTool: Bool {
+        visible.values.contains { target in
+            if case .liveTool = target {
+                return true
+            }
+            return false
+        }
+    }
+
+    func contains(_ target: TranscriptScrollTarget.Target) -> Bool {
+        visible.values.contains(target)
+    }
+
+    func update(_ target: TranscriptScrollTarget.Target, source: UUID, isVisible: Bool) {
+        let value = isVisible ? target : nil
+        if visible[source] != value {
+            visible[source] = value
+        }
+    }
+}
+
 private extension EnvironmentValues {
     @Entry var transcriptScrollRequest: TranscriptScrollRequest? = nil
+    @Entry var transcriptTargetVisibility: TranscriptTargetVisibility? = nil
 }
 
 /// Reveals the actual laid-out card (or tail). An approval can be nested
 /// inside a newly materialized history row, where ScrollViewProxy may not
 /// yet resolve its ID or the bottom anchor may overwrite the scroll.
 struct TranscriptScrollTarget: ViewModifier {
-    enum Target: Equatable {
+    enum Target: Hashable {
         case approval(String)
+        case question(String)
+        case liveTool(String)
         case bottom
         case diffPreview
+        case process(String)
+
+        var isPendingRequest: Bool {
+            switch self {
+            case .approval, .question: true
+            default: false
+            }
+        }
     }
 
     let target: Target
     @Environment(\.transcriptScrollRequest) private var request
+    @Environment(\.transcriptTargetVisibility) private var visibility
+    @State private var visibilityID = UUID()
 
     func body(content: Content) -> some View {
         content.background {
@@ -1600,7 +1868,31 @@ struct TranscriptScrollTarget: ViewModifier {
                 TranscriptScrollMarker(target: target)
                     .id(request.revision)
             }
+            if let visibility {
+                Color.clear
+                    .onGeometryChange(for: Bool.self) { geometry in
+                        guard let viewport = geometry.bounds(of: .scrollView), !viewport.isEmpty else { return false }
+                        let card = geometry.frame(in: .scrollView)
+                        guard !card.isEmpty else { return false }
+                        let visibleRect = CGRect(origin: .zero, size: viewport.size)
+                        // Tall cards are navigable once most of the viewport
+                        // is inside them, even if their actions need more scroll.
+                        let requiredHeight = min(card.height, max(1, viewport.height - transcriptEdgeFadeHeight))
+                        return card.intersection(visibleRect).height + 1 >= requiredHeight
+                    } action: { visibility.update(target, source: visibilityID, isVisible: $0) }
+                    .onDisappear { visibility.update(target, source: visibilityID, isVisible: false) }
+                    .modifier(ObserveProgressLayout(region: layoutRegion(for: target)))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
         }
+    }
+
+    private func layoutRegion(for target: Target) -> ProgressLayoutObserver.Region? {
+        if case let .liveTool(id) = target {
+            return .liveTool(id)
+        }
+        return nil
     }
 }
 
@@ -1619,9 +1911,10 @@ extension View {
 
 private struct TranscriptScrollMarker: View {
     let target: TranscriptScrollTarget.Target
+    var didReveal: (() -> Void)?
 
     var body: some View {
-        TranscriptScrollBridge(target: target)
+        TranscriptScrollBridge(target: target, didReveal: didReveal)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -1629,15 +1922,22 @@ private struct TranscriptScrollMarker: View {
 
 private struct TranscriptScrollBridge: NSViewRepresentable {
     let target: TranscriptScrollTarget.Target
+    let didReveal: (() -> Void)?
 
     func makeNSView(context _: Context) -> TranscriptScrollMarkerView {
         let preview = target == .diffPreview
+        let inset: CGFloat = switch target {
+        case .diffPreview, .process, .liveTool: transcriptEdgeFadeHeight
+        default: 0
+        }
         let view = TranscriptScrollMarkerView(
             revealHeight: preview ? 144 : .infinity,
-            viewportInset: preview ? transcriptEdgeFadeHeight : 0,
+            viewportInset: inset, didReveal: didReveal,
         )
-        if case let .approval(id) = target {
-            view.identifier = NSUserInterfaceItemIdentifier(id)
+        switch target {
+        case let .approval(id): view.identifier = NSUserInterfaceItemIdentifier(id)
+        case let .question(id): view.identifier = NSUserInterfaceItemIdentifier("question-\(id)")
+        default: break
         }
         return view
     }
@@ -1652,12 +1952,14 @@ private struct TranscriptScrollBridge: NSViewRepresentable {
 private final class TranscriptScrollMarkerView: NSView {
     private let revealHeight: CGFloat
     private let viewportInset: CGFloat
+    private let didReveal: (() -> Void)?
     private var needsReveal = true
     private var revealTask: Task<Void, Never>?
 
-    init(revealHeight: CGFloat, viewportInset: CGFloat) {
+    init(revealHeight: CGFloat, viewportInset: CGFloat, didReveal: (() -> Void)?) {
         self.revealHeight = revealHeight
         self.viewportInset = viewportInset
+        self.didReveal = didReveal
         super.init(frame: .zero)
     }
 
@@ -1683,7 +1985,7 @@ private final class TranscriptScrollMarkerView: NSView {
 
     private func scheduleReveal() {
         guard needsReveal, window != nil, revealTask == nil else { return }
-        // Run after the layout pass, including the activity dock resizing the viewport.
+        // Run after the target and its enclosing viewport have been laid out.
         revealTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { revealTask = nil }
@@ -1701,6 +2003,7 @@ private final class TranscriptScrollMarkerView: NSView {
             }
             needsReveal = false
             scrollToVisible(target.insetBy(dx: 0, dy: -inset))
+            didReveal?()
         }
     }
 }
@@ -1708,7 +2011,7 @@ private final class TranscriptScrollMarkerView: NSView {
 struct ProcessDisclosure: View {
     let expanded: Bool
     let summary: ProcessSummary
-    let keepsOpenForApproval: Bool
+    var activity: LiveTurnActivity?
     let toggle: () -> Void
     let onLocate: (String) -> Void
 
@@ -1724,41 +2027,29 @@ struct ProcessDisclosure: View {
         HStack(spacing: 8) {
             TranscriptDisclosureButton(
                 title: LoomCopy.executionProcess, icon: "slider.horizontal.3", detail: elapsed,
-                expanded: expanded, toggle: toggle,
+                expanded: expanded, active: activity != nil, toggle: toggle,
             )
-            .disabled(keepsOpenForApproval)
-            .help(keepsOpenForApproval ? "等待审批，暂不能折叠" : (expanded ? LoomCopy.collapseProcess : LoomCopy.revealProcess))
+            .help(expanded ? LoomCopy.collapseProcess : LoomCopy.revealProcess)
             .accessibilityLabel(title)
+            .fixedSize(horizontal: true, vertical: false)
 
-            if let issue = summary.firstIssue {
-                Button { onLocate(issue.id) } label: {
-                    Label(summary.issueLabel, systemImage: "exclamationmark.triangle")
-                        .font(.system(size: Theme.textSm, weight: .medium))
-                        .foregroundStyle(Theme.warningText)
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 26)
-                        .background(Theme.warningText.opacity(0.10), in: .rect(cornerRadius: Theme.radiusSm))
-                }
-                .buttonStyle(.plain)
-                .help("定位第一个失败或取消的工具调用")
-                .accessibilityLabel("\(summary.issueLabel)。定位第一个失败或取消的工具调用")
-                .fixedSize()
+            issueControl
+
+            if let activity {
+                LiveActivityLabel(activity: activity)
+                    .font(.system(size: Theme.textSm))
             }
 
-            if expanded, !summary.tools.isEmpty {
+            if case let .executing(execution, _) = activity {
+                GhostButton(.inline) { onLocate(execution.callId) } label: {
+                    Image(systemName: "scope")
+                }
+                .help("定位正在运行的工具")
+                .accessibilityLabel("定位正在运行的工具")
+            } else if expanded, !summary.tools.isEmpty {
                 Menu {
                     ForEach(summary.tools) { tool in
-                        Button { onLocate(tool.id) } label: {
-                            let name = tool.target.map { "\(tool.name) · \($0)" } ?? tool.name
-                            switch tool.status {
-                            case .failed:
-                                Label("失败：\(name)", systemImage: "exclamationmark.triangle")
-                            case .cancelled:
-                                Label("已取消：\(name)", systemImage: "nosign")
-                            default:
-                                Label(name, systemImage: ToolMeta.icon(for: tool.name))
-                            }
-                        }
+                        Button { onLocate(tool.id) } label: { toolLabel(tool) }
                     }
                 } label: {
                     Image(systemName: "scope")
@@ -1771,6 +2062,58 @@ struct ProcessDisclosure: View {
                 .help("定位本轮的工具调用")
                 .accessibilityLabel("定位工具调用")
             }
+        }
+    }
+
+    @ViewBuilder private var issueControl: some View {
+        if let first = summary.firstIssue {
+            let tint = summary.issues.contains { $0.status == .failed } ? Theme.errorText : Theme.warningText
+            if summary.issues.count == 1 {
+                GhostButton(.inline, hoverColor: tint, hoverBackground: tint.opacity(0.12)) {
+                    onLocate(first.id)
+                } label: {
+                    issueLabel(tint: tint)
+                }
+                .help("查看\(first.status.issueTitle ?? "调用")详情")
+                .accessibilityLabel(summary.issueLabel)
+                .accessibilityHint("跳转到工具调用")
+            } else {
+                Menu {
+                    ForEach(summary.issues) { tool in
+                        Button { onLocate(tool.id) } label: { toolLabel(tool) }
+                    }
+                } label: {
+                    issueLabel(tint: tint)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .help(summary.issueLabel)
+                .accessibilityLabel("查看工具异常：\(summary.issueLabel)")
+            }
+        }
+    }
+
+    private func issueLabel(tint: Color) -> some View {
+        Label(summary.issueLabel, systemImage: summary.firstIssue.map { issueIcon($0.status) } ?? "exclamationmark.circle")
+            .font(.system(size: Theme.textSm, weight: .medium))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+
+    private func toolLabel(_ tool: ProcessSummary.Tool) -> some View {
+        let name = tool.target.map { "\(tool.name) · \($0)" } ?? tool.name
+        let title = tool.status.issueTitle.map { "\($0)：\(name)" } ?? name
+        return Label(title, systemImage: tool.status.issueTitle == nil ? ToolMeta.icon(for: tool.name) : issueIcon(tool.status))
+    }
+
+    private func issueIcon(_ status: ToolRenderModel.Status) -> String {
+        switch status {
+        case .approvalDenied: "xmark.shield"
+        case .permissionBlocked: "shield"
+        case .cancelled: "nosign"
+        case .unknown: "questionmark.circle"
+        default: "exclamationmark.circle"
         }
     }
 }
@@ -1787,6 +2130,7 @@ private struct TranscriptReadingLayout: Equatable {
     var rows: [String: CGRect] = [:]
     var tailWindow = 0
     var hasInlineApproval = false
+    var currentProcessID: String?
 }
 
 /// Follow native user scrolling and transcript text selection without
@@ -1944,8 +2288,7 @@ private final class TranscriptInputEventView: NSView {
     private func scheduleViewportUpdate() {
         guard viewportTask == nil, observedScroll != nil else { return }
         // Coalesce document and clip notifications. SwiftUI can resize both in
-        // one layout (e.g. a new prompt plus the activity dock). A gap produced
-        // by that layout is not a scroll into history.
+        // one layout. A gap produced by layout is not a scroll into history.
         viewportTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
             defer { viewportTask = nil }
@@ -1982,6 +2325,7 @@ private final class TranscriptInputEventView: NSView {
         guard !liveScrolling, let scroll = observedScroll, !layout.rows.isEmpty, !previousReadingLayout.rows.isEmpty,
               layout.tailWindow == previousReadingLayout.tailWindow,
               layout.hasInlineApproval || previousReadingLayout.hasInlineApproval
+              || layout.currentProcessID != nil || previousReadingLayout.currentProcessID != nil
         else {
             resetReadingAnchor()
             return
@@ -1989,8 +2333,8 @@ private final class TranscriptInputEventView: NSView {
         guard readingAdjustment == nil else { return }
         let viewport = convert(scroll.contentView.bounds, from: scroll.contentView)
         let origin = scroll.contentView.bounds.origin
-        // After an inline approval reflows, retain the top stable row and
-        // its offset. Backfill has its own behavior when the reader reaches
+        // When a running turn or inline approval reflows, retain the top stable
+        // row and its offset. Backfill has its own behavior when the reader reaches
         // the top, and an explicit or native scroll takes precedence.
         readingAdjustment = Task { @MainActor [weak self, weak scroll] in
             guard let self, !Task.isCancelled else { return }

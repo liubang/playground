@@ -35,6 +35,21 @@ func TestPlanValidation(t *testing.T) {
 			false,
 		},
 		{
+			"valid blocker",
+			Plan{Items: []PlanItem{{Goal: "verify access", Status: PlanItemBlocked, Blocker: "Sign in via the official client"}}},
+			false,
+		},
+		{
+			"missing blocker",
+			Plan{Items: []PlanItem{{Goal: "verify access", Status: PlanItemBlocked, Blocker: "  "}}},
+			true,
+		},
+		{
+			"stale blocker on resumed step",
+			Plan{Items: []PlanItem{{Goal: "verify access", Status: PlanItemInProgress, Blocker: "Sign in"}}},
+			true,
+		},
+		{
 			"two in_progress",
 			Plan{Items: []PlanItem{
 				{Index: 0, Goal: "step 1", Status: PlanItemInProgress},
@@ -116,6 +131,21 @@ func TestPlanIsNotComplete(t *testing.T) {
 	}
 }
 
+func TestPlanFirstBlocked(t *testing.T) {
+	plan := Plan{Items: []PlanItem{
+		{Goal: "draft", Status: PlanItemCompleted},
+		{Goal: "check", Status: PlanItemBlocked, Blocker: "Sign in"},
+		{Goal: "submit", Status: PlanItemPending},
+	}}
+	if got := plan.FirstBlocked(); got != &plan.Items[1] || plan.IsComplete() {
+		t.Fatalf("FirstBlocked() = %+v, complete = %v", got, plan.IsComplete())
+	}
+	plan.Items[1] = PlanItem{Goal: "check", Status: PlanItemInProgress}
+	if got := plan.FirstBlocked(); got != nil {
+		t.Fatalf("resumed step is still blocked: %+v", got)
+	}
+}
+
 func TestEmptyPlanNotComplete(t *testing.T) {
 	plan := Plan{}
 	if plan.IsComplete() {
@@ -145,6 +175,7 @@ func TestNormalizePlanItemStatus(t *testing.T) {
 		PlanItemPending:    PlanItemPending,
 		PlanItemInProgress: PlanItemInProgress,
 		PlanItemCompleted:  PlanItemCompleted,
+		PlanItemBlocked:    PlanItemBlocked,
 		// Pre-rename loom names.
 		"todo": PlanItemPending,
 		"done": PlanItemCompleted,

@@ -163,6 +163,29 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertNil(missing.durationMs)
         let finish = try decode(TurnFinishedPayload.self, #"{"closure":{"run_id":"r","outcome":"succeeded","final_answer_message_ids":["a"],"duration_ms":126000}}"#)
         XCTAssertEqual(finish.closure?.durationMs, 126_000)
+
+        let needsUser = try decode(TurnFinishedPayload.self, #"{"closure":{"run_id":"r","outcome":"needs_user","final_answer_message_ids":["b","c"]}}"#)
+        XCTAssertEqual(needsUser.closure, TurnClosure(runId: "r", outcome: "needs_user", finalAnswerMessageIds: ["b", "c"]))
+    }
+
+    func testBlockedPlanDecodesFromEventAndSnapshot() throws {
+        let planJSON = #"""
+        {"title":"Deploy","items":[
+          {"index":1,"goal":"Prepare","status":"completed","evidence":["Ready"]},
+          {"index":2,"goal":"Sign in","status":"blocked","blocker":"Sign in before continuing."},
+          {"index":3,"goal":"Verify","status":"blocked"},
+          {"index":4,"goal":"Publish","status":"future_status"}
+        ]}
+        """#
+        let snapshot = try decode(Snapshot.self, #"{"state":"idle","session_id":"s","model_name":"m","turn_count":1,"event_seq":2,"plan":\#(planJSON)}"#)
+        let event = try decode(RuntimeEvent.self, #"{"version":1,"sequence":2,"session_id":"s","kind":"plan.updated","durable":true,"payload":\#(planJSON)}"#)
+        XCTAssertEqual(event.kind, .planUpdated)
+        let update = try XCTUnwrap(try event.payload?.decoded(as: PlanPayload.self, using: LoomJSON.decoder))
+        for plan in try [XCTUnwrap(snapshot.plan), update] {
+            XCTAssertEqual(plan.items.map(\.status), ["completed", "blocked", "blocked", "future_status"])
+            XCTAssertEqual(plan.items.map(\.blocker), [nil, "Sign in before continuing.", nil, nil])
+            XCTAssertEqual(plan.items.first?.evidence, ["Ready"])
+        }
     }
 
     func testSnapshotAuthoritativeRunIdentityIsOptional() throws {
@@ -454,6 +477,13 @@ final class ProtocolDecodingTests: XCTestCase {
         {"call_id": "c2", "tool_name": "run_cmd", "status": "success"}
         """)
         XCTAssertNil(bare.artifacts)
+        XCTAssertNil(bare.errorCode)
+
+        let denied = try decode(ToolCompletedPayload.self, #"""
+        {"call_id":"c3","tool_name":"run_cmd","status":"error","error":"permission_denied","error_message":"Not approved"}
+        """#)
+        XCTAssertEqual(denied.errorCode, "permission_denied")
+        XCTAssertEqual(denied.errorMessage, "Not approved")
     }
 
     func testSessionSummaryList() throws {
@@ -1859,6 +1889,9 @@ final class ProtocolDecodingTests: XCTestCase {
         let approval = try tool("awaiting_approval")
         XCTAssertEqual(approval.phase, .awaitingApproval)
         XCTAssertNil(approval.executionSpan(asOf: 10))
+        let automatic = try tool("auto_reviewing")
+        XCTAssertEqual(automatic.phase, .autoReviewing)
+        XCTAssertNil(automatic.executionSpan(asOf: 10))
         let running = try tool("running")
         XCTAssertEqual(running.executionSpan(asOf: 10), 2 ... 10)
         let awaitingResult = try tool("awaiting_result", end: 4)

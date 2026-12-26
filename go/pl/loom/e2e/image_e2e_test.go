@@ -23,6 +23,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"image"
 	"image/color"
@@ -730,6 +731,121 @@ func patchConfigModalities(t *testing.T, raw []byte, ref string) []byte {
 		t.Fatalf("re-marshal config: %v", err)
 	}
 	return out
+}
+
+// TestServeRealChatImageToolUsageE2E measures a large synthetic tool image
+// against the selected live Chat Completions route. Only that provider and
+// model are copied from the user's config; all session state stays isolated.
+func TestServeRealChatImageToolUsageE2E(t *testing.T) {
+	harness.SkipUnlessRealModel(t)
+	const compactAt = 171_000
+	ref := os.Getenv("LOOM_E2E_VISION_MODEL")
+	providerName, modelName, ok := strings.Cut(ref, "/")
+	if !ok || providerName == "" || modelName == "" {
+		t.Skip("set LOOM_E2E_VISION_MODEL to a Chat Completions provider/model with image input")
+	}
+	var catalog struct {
+		Providers []config.Provider `yaml:"providers"`
+	}
+	if err := yaml.Unmarshal(harness.ReadRealUserConfig(t), &catalog); err != nil {
+		t.Fatal("cannot read provider catalog from Loom config")
+	}
+	index := slices.IndexFunc(catalog.Providers, func(p config.Provider) bool { return p.Name == providerName })
+	if index < 0 {
+		t.Fatalf("provider %q is not configured", providerName)
+	}
+	provider := catalog.Providers[index]
+	index = slices.IndexFunc(provider.Models, func(m config.Model) bool { return m.Name == modelName })
+	if index < 0 {
+		t.Fatalf("model %q is not configured", ref)
+	}
+	model := provider.Models[index]
+	if !model.SupportsImages() {
+		t.Fatalf("model %q must declare image input", ref)
+	}
+	// Hold the incident's budget fixed: neither a larger window nor an
+	// artificially high trigger can hide a regression.
+	model.ContextWindow = 0
+	model.WindowUtilization = nil
+	provider.Models = []config.Model{model}
+	raw, err := yaml.Marshal(config.File{
+		Default:   ref,
+		Providers: []config.Provider{provider},
+		Limits:    config.Limits{MaxInputTokens: new(int64(200_000)), MaxOutputTokens: new(int64(1024))},
+		Context:   config.Context{Utilization: new(0.95), CompactTriggerRatio: new(0.90)},
+		Memory:    config.Memory{Enabled: new(false)},
+		Skills:    config.Skills{Enabled: new(false)},
+		Browser:   config.Browser{Enabled: new(false)},
+		Subagent:  config.Subagent{Enabled: new(false)},
+	})
+	if err != nil {
+		t.Fatal("cannot build isolated provider config")
+	}
+	env := harness.NewEnv(t, harness.WithConfigRaw(raw))
+	if env.Resolved.Providers[0].WireAPIFor(modelName) != "chat" {
+		t.Skipf("model %q must use Chat Completions", ref)
+	}
+	if err := os.WriteFile(filepath.Join(env.Workspace, "swatch.png"), largeRedPNG(t, image.Pt(1536, 1024)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	baseURL, token := startImageShareServer(t, env.Svc)
+	c := client.NewHTTP(baseURL, token)
+	if err := c.NewSession(ctx); err != nil {
+		t.Fatal(err)
+	}
+	collector := harness.NewCollector(ctx, c, env.Subscribe(t, c))
+	go collector.Run()
+	for i, prompt := range []string{
+		"只调用一次 view_image，参数 path 为 swatch.png。观察图像下半部分的大色块，只回答一个中文颜色词。不要调用其他工具。",
+		"不用再调用工具，只用一个中文颜色词复述上一轮图像下半部分的颜色。",
+	} {
+		if _, err := c.SubmitPrompt(ctx, prompt, nil); err != nil {
+			t.Fatal(err)
+		}
+		collector.WaitTurn(t, i+1, 90*time.Second)
+		snap, err := c.RequestSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.LastError != nil || !strings.Contains(lastAssistantText(snap.Messages), "红") {
+			dumpImageTurnFailure(t, snap, collector)
+			t.Fatalf("turn %d did not identify the image color", i+1)
+		}
+		if snap.Window == nil || snap.Window.CompactTrigger != compactAt {
+			t.Fatalf("window = %+v, want the incident's %d-token trigger", snap.Window, compactAt)
+		}
+		assertNoInlineImages(t, snap.Messages)
+		assertToolResultImageArtifact(t, snap.Messages)
+	}
+	collector.AssertClean(t)
+
+	events, err := env.OpenStoreReadOnly(t).LoadEvents(ctx, c.SessionID(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var input []int64
+	for _, event := range events {
+		switch event.Type {
+		case domain.EventModelResponseCompleted:
+			var response domain.ResponseCompletedPayload
+			if err := jsonv2.Unmarshal(event.Payload, &response); err != nil || response.Usage == nil || response.Usage.ContextTokens <= 0 {
+				t.Fatalf("missing provider occupancy for event %d: %v", event.Sequence, err)
+			}
+			input = append(input, response.Usage.ContextTokens)
+		case domain.EventContextCompacted, domain.EventModelRequestRetrying:
+			t.Errorf("unexpected %s at event %d", event.Type, event.Sequence)
+		}
+	}
+	t.Logf("%s input context tokens (initial, tool continuation, follow-up): %v", ref, input)
+	if len(input) != 3 {
+		t.Fatalf("got %d model responses, want exactly three", len(input))
+	}
+	for i, got := range input {
+		if got >= compactAt || got-input[0] > 16_000 {
+			t.Errorf("request %d occupied %d tokens (baseline %d); the synthetic image must not add text-sized base64 usage", i+1, got, input[0])
+		}
+	}
 }
 
 // solidRedPNG renders a 128x128 pure-red PNG: a vision question with one

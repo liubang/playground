@@ -112,6 +112,24 @@ func TestBuildDistinguishesApprovalDenialFromSandboxFailure(t *testing.T) {
 	assert.Contains(t, text, "Do not retry the denied operation with the same or broader permissions")
 }
 
+func TestBuildPreservesQueryExitStatusAndSeparatesInteractiveSignIn(t *testing.T) {
+	b := NewBuilder("/ws", WithEnvProvider(staticEnvProvider{env: testEnvironment()}), noRules)
+	text, _, err := b.Build(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, text, "run_cmd's max_output_tokens")
+	assert.Contains(t, text, "and check exit_code; piping them through head/tail/grep or appending echo can hide a failure")
+	assert.Contains(t, text, "Use a noninteractive readiness check before loading execution instructions or submitting the query")
+	assert.Contains(t, text, "Cached login status (even 'valid') is not proof")
+	assert.Contains(t, text, "Do not submit after a failed preflight")
+	assert.Contains(t, text, "interactive sign-in separate from the lookup")
+	assert.Contains(t, text, "resume from the failed preflight only after the user confirms")
+	assert.Contains(t, text, "a question about the failure or a correction is not permission to retry")
+	assert.Contains(t, text, "send /resume-task by itself")
+	assert.Contains(t, text, "A listener conflict (address already in use) is not a sandbox denial")
+	assert.Contains(t, text, "do not retry while the port is occupied")
+	assert.Contains(t, text, "A timeout alone is not evidence of a sandbox denial")
+}
+
 func TestBuildDeclaresWorkflowAndConciseRules(t *testing.T) {
 	b := NewBuilder("/ws", WithEnvProvider(staticEnvProvider{env: testEnvironment()}), noRules)
 	text, _, err := b.Build(context.Background())

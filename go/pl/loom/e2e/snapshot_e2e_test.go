@@ -221,13 +221,13 @@ func assertSnapshotClosureSources(t *testing.T, events []runtimeevent.RuntimeEve
 					t.Fatalf("terminal %s has no committed run identity: %+v", evt.ID, terminal)
 				}
 				terminals[runKey{insp.Session.ID, terminal.RunID}] = terminal
-				if terminal.Outcome != domain.OutcomeSucceeded {
+				if !terminal.Outcome.AllowsFinalAnswer() {
 					if len(terminal.FinalAnswerMessageIDs) != 0 {
-						t.Fatalf("non-successful run %s references final answers", terminal.RunID)
+						t.Fatalf("run %s with outcome %s references final answers", terminal.RunID, terminal.Outcome)
 					}
 					continue
 				}
-				if len(terminal.FinalAnswerMessageIDs) == 0 {
+				if terminal.Outcome == domain.OutcomeSucceeded && len(terminal.FinalAnswerMessageIDs) == 0 {
 					t.Fatalf("successful snapshot run %s has no final answer references", terminal.RunID)
 				}
 				for _, id := range terminal.FinalAnswerMessageIDs {

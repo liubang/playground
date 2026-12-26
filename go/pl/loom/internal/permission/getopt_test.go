@@ -26,11 +26,12 @@ var gitPushTestOpts = gitPushOpts // alias for readability
 
 func TestParseOpts(t *testing.T) {
 	tests := []struct {
-		name      string
-		args      []string
-		wantFlags []string
-		wantPos   []string
-		wantOK    bool
+		name       string
+		args       []string
+		wantFlags  []string
+		wantValues map[string][]string
+		wantPos    []string
+		wantOK     bool
 	}{
 		{name: "empty", args: nil, wantFlags: nil, wantPos: nil, wantOK: true},
 		{
@@ -46,17 +47,26 @@ func TestParseOpts(t *testing.T) {
 		{
 			name:      "long flag with equals",
 			args:      []string{"--force-with-lease", "--repo=upstream", "main"},
-			wantFlags: []string{"--force-with-lease", "--repo"}, wantPos: []string{"main"}, wantOK: true,
+			wantFlags: []string{"--force-with-lease", "--repo"}, wantValues: map[string][]string{"--repo": {"upstream"}},
+			wantPos: []string{"main"}, wantOK: true,
+		},
+		{
+			name:       "repeated long values including an explicit empty value",
+			args:       []string{"--repo=upstream", "--repo", "mirror", "--repo="},
+			wantFlags:  []string{"--repo", "--repo", "--repo"},
+			wantValues: map[string][]string{"--repo": {"upstream", "mirror", ""}}, wantOK: true,
 		},
 		{
 			name:      "value flag consumes next token",
 			args:      []string{"-o", "ci.skip", "origin"},
-			wantFlags: []string{"-o"}, wantPos: []string{"origin"}, wantOK: true,
+			wantFlags: []string{"-o"}, wantValues: map[string][]string{"-o": {"ci.skip"}},
+			wantPos: []string{"origin"}, wantOK: true,
 		},
 		{
 			name:      "attached short value",
 			args:      []string{"-oci.skip", "origin"},
-			wantFlags: []string{"-o"}, wantPos: []string{"origin"}, wantOK: true,
+			wantFlags: []string{"-o"}, wantValues: map[string][]string{"-o": {"ci.skip"}},
+			wantPos: []string{"origin"}, wantOK: true,
 		},
 		{
 			name:      "terminator",
@@ -97,6 +107,9 @@ func TestParseOpts(t *testing.T) {
 			if !reflect.DeepEqual(opts.Flags, tt.wantFlags) {
 				t.Errorf("flags = %v, want %v", opts.Flags, tt.wantFlags)
 			}
+			if !reflect.DeepEqual(opts.Values, tt.wantValues) {
+				t.Errorf("values = %v, want %v", opts.Values, tt.wantValues)
+			}
 			if !reflect.DeepEqual(opts.Positional, tt.wantPos) {
 				t.Errorf("positional = %v, want %v", opts.Positional, tt.wantPos)
 			}
@@ -114,6 +127,10 @@ func TestParseOptsAbbreviation(t *testing.T) {
 	opts, ok := ParseOpts([]string{"--recur", "x"}, table)
 	if !ok || !opts.Has("--recursive") {
 		t.Fatalf("--recur must resolve to --recursive, got %+v ok=%v", opts, ok)
+	}
+	opts, ok = ParseOpts([]string{"--reco=x"}, table)
+	if !ok || !reflect.DeepEqual(opts.Values["--recover"], []string{"x"}) {
+		t.Fatalf("abbreviated flag value must use the canonical key, got %+v ok=%v", opts, ok)
 	}
 }
 

@@ -1275,6 +1275,56 @@ func TestToolResultImageMessageRehomesImages(t *testing.T) {
 	}
 }
 
+func TestChatToolResultImagesFollowAllPairedResults(t *testing.T) {
+	t.Parallel()
+
+	view := domain.ToolCall{ID: domain.NewToolCallID(), Name: "view_image", Arguments: json.RawMessage(`{"path":"view.png"}`)}
+	other := domain.ToolCall{ID: domain.NewToolCallID(), Name: "read_file", Arguments: json.RawMessage(`{"path":"notes.txt"}`)}
+	img := domain.ImageContent{MediaType: "image/png", Data: "c3ludGhldGljIHBpeGVscw=="}
+	viewed := domain.ToolResult{CallID: view.ID, Status: domain.ToolStatusSuccess, Content: []domain.ContentPart{
+		{Kind: domain.PartText, Text: "view.png is available"},
+		{Kind: domain.PartImage, Image: &img},
+	}}
+	notes := domain.ToolResult{CallID: other.ID, Status: domain.ToolStatusSuccess, Content: []domain.ContentPart{
+		{Kind: domain.PartText, Text: "notes are available"},
+	}}
+	messages := []domain.Message{
+		{Role: domain.RoleAssistant, Parts: []domain.ContentPart{
+			{Kind: domain.PartToolCall, ToolCall: &view},
+			{Kind: domain.PartToolCall, ToolCall: &other},
+		}},
+		{Role: domain.RoleAssistant, Parts: []domain.ContentPart{{Kind: domain.PartToolResult, ToolResult: &viewed}}},
+		{Role: domain.RoleAssistant, Parts: []domain.ContentPart{{Kind: domain.PartToolResult, ToolResult: &notes}}},
+		{Role: domain.RoleUser, Parts: []domain.ContentPart{{Kind: domain.PartText, Text: "Continue."}}},
+	}
+	wire, err := toOpenAIMessages(messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRoles := []string{"assistant", "tool", "tool", "user", "user"}
+	if len(wire) != len(wantRoles) {
+		t.Fatalf("got %d messages, want %d", len(wire), len(wantRoles))
+	}
+	for i, role := range wantRoles {
+		if got := wire[i]["role"]; got != role {
+			t.Errorf("message %d role = %v, want %s", i, got, role)
+		}
+	}
+	for i, result := range []domain.ToolResult{viewed, notes} {
+		msg := wire[i+1]
+		if msg["tool_call_id"] != result.CallID.String() || msg["content"] != result.Content[0].Text {
+			t.Errorf("tool result %d does not contain just the matching call ID and original text", i)
+		}
+	}
+	body, err := marshalChatCompletionsRequest(domain.ModelRequest{Messages: messages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(body), img.Data); got != 1 || !strings.Contains(string(body), "data:image/png;base64,"+img.Data) {
+		t.Errorf("image payload occurs %d times, want one image URL and no copy in text", got)
+	}
+}
+
 func TestResponseFunctionCallOutputWithImage(t *testing.T) {
 	result := domain.ToolResult{Content: []domain.ContentPart{
 		{Kind: domain.PartText, Text: "image: shot.png"},
@@ -1295,6 +1345,13 @@ func TestResponseFunctionCallOutputWithImage(t *testing.T) {
 	textOnly := responseFunctionCallOutput(domain.ToolResult{Content: []domain.ContentPart{{Kind: domain.PartText, Text: "ok"}}})
 	if s, ok := textOnly.(string); !ok || s != "ok" {
 		t.Fatalf("text-only output = %v (%T), want string", textOnly, textOnly)
+	}
+
+	result.Status = domain.ToolStatusError
+	result.Error = &domain.ToolError{Code: "unavailable", Message: "image could not be loaded"}
+	failed := responseFunctionCallOutput(result)
+	if s, ok := failed.(string); !ok || !strings.Contains(s, result.Error.Message) || strings.Contains(s, "cG5n") {
+		t.Error("failed image result must preserve the error envelope, not emit a successful-looking image output")
 	}
 }
 

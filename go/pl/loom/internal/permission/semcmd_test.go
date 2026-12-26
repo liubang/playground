@@ -287,6 +287,10 @@ func TestSemInterpreters(t *testing.T) {
 	if e.Proven {
 		t.Fatal("python3 -c must be unprovable")
 	}
+	e = deriveArgv("python3", "-v", "-m", "json.tool")
+	if e.Proven {
+		t.Fatal("python3 -v enables verbosity and still executes the module")
+	}
 	e = deriveArgv("node", "server.js")
 	if e.Proven {
 		t.Fatal("node <script> must be unprovable (content not analyzed)")

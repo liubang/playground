@@ -66,8 +66,9 @@ func NewUpdateTaskTool(goalCell *GoalCell, planCell *PlanCell) (*UpdateTaskTool,
 			"with a status, 'objective' may carry the final summary recorded on the goal. " +
 			"action='plan' updates the task plan: the checklist you maintain for the current multi-step task. " +
 			"Submit the COMPLETE plan snapshot on every call — each call fully replaces the previous plan (not a diff). " +
-			"'plan' lists the steps (at least 2); each step carries a goal, a status ('pending' | 'in_progress' | 'completed'), " +
-			"and optional evidence notes (one-line verifications, a list of strings) for a completed step. " +
+			"'plan' lists the steps (at least 2); each step carries a goal, a status ('pending' | 'in_progress' | 'completed' | 'blocked'), " +
+			"and optional evidence notes for a completed step. Use 'blocked' when user action is required; include a 'blocker' " +
+			"describing that action without any secret values. A blocked revision must be the only call in its batch and is followed by a text-only handoff. " +
 			"'title' is a few words naming the overall objective — required when you first create the plan, omittable on later revisions. " +
 			"The plan's latest state is automatically shown to you before every model call and persists across turns and compaction; " +
 			"when to plan, step granularity, and in_progress discipline follow the Task Planning guidance.",
@@ -77,7 +78,7 @@ func NewUpdateTaskTool(goalCell *GoalCell, planCell *PlanCell) (*UpdateTaskTool,
 			`"token_budget":{"type":"integer","minimum":1,"description":"goal action: cumulative input+output token budget for the goal."},` +
 			`"status":{"type":"string","enum":["complete","blocked"],"description":"goal action: close the goal with this outcome."},` +
 			`"title":{"type":"string","maxLength":120,"description":"plan action: short plan title (required on creation, omittable on revisions)."},` +
-			`"plan":{"type":"array","minItems":2,"description":"plan action: the complete step snapshot.","items":{"type":"object","additionalProperties":false,"properties":{"goal":{"type":"string","minLength":1,"maxLength":1024},"status":{"type":"string","enum":["pending","in_progress","completed"]},"evidence":{"type":"array","items":{"type":"string","maxLength":1024}}},"required":["goal","status"]}}` +
+			`"plan":{"type":"array","minItems":2,"description":"plan action: the complete step snapshot.","items":{"type":"object","additionalProperties":false,"properties":{"goal":{"type":"string","minLength":1,"maxLength":1024},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"evidence":{"type":"array","items":{"type":"string","maxLength":1024}},"blocker":{"type":"string","minLength":1,"maxLength":1024,"description":"Required for a blocked step: the user action needed to resume, without secrets."}},"required":["goal","status"]}}` +
 			`},"required":["action"]}`),
 		Source: domain.ToolSourceBuiltin,
 	}
@@ -146,7 +147,7 @@ var crossActionFields = map[string][]string{
 // dropped it). Unlike the cross-action fields they carry no
 // action-discriminating signal, so they join the strip set of BOTH
 // actions but never the inference set in crossActionFields.
-var itemLevelFields = []string{"evidence"}
+var itemLevelFields = []string{"evidence", "blocker"}
 
 // stripCrossActionFields removes fields owned by the other action — plus
 // item-level properties hoisted to the top level — before the strict
@@ -283,6 +284,9 @@ func goalApprovalDesc(args updateGoalArgs) string {
 // planApprovalDesc renders the one-line approval/audit summary for a plan
 // snapshot.
 func planApprovalDesc(plan domain.Plan) string {
+	if blocked := plan.FirstBlocked(); blocked != nil {
+		return fmt.Sprintf("Mark plan blocked (%d steps): %s", len(plan.Items), blocked.Goal)
+	}
 	if current := plan.CurrentInProgress(); current != nil {
 		return fmt.Sprintf("Update plan (%d steps): %s", len(plan.Items), current.Goal)
 	}
@@ -334,6 +338,9 @@ func (t *UpdateTaskTool) Execute(_ context.Context, prepared domain.PreparedCall
 			"applied": true,
 			"items":   len(plan.Items),
 			"note":    "plan update accepted; it takes effect after this tool batch",
+		}
+		if plan.FirstBlocked() != nil {
+			payload["note"] = "blocked plan accepted; finish with one text reply explaining what is needed from the user. Do not call more tools."
 		}
 		if len(prepared.IgnoredFields) > 0 {
 			payload["ignored_fields"] = prepared.IgnoredFields

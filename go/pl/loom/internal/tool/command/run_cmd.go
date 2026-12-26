@@ -190,12 +190,14 @@ func NewRunCmdToolWithArtifacts(
 			"Runs via 'sh -c' — pipes, redirection, '&&' chaining, globs and quoting all work " +
 			"(e.g. {\"command\":\"go test ./...\"}). " +
 			"Set working_dir instead of prefixing the command with 'cd ... &&'. " +
-			"Output beyond max_output_tokens is stored as a readable artifact with a head/tail preview. " +
+			"Use max_output_tokens to limit the preview instead of piping a command whose exit code matters. Excess output is stored as a readable artifact. " +
+			"Nonzero exit is reported as process_exit with stdout, stderr, and exit_code preserved. " +
+			"exit_code is the shell's final status; run a gating command by itself, since a later command or pipe can mask its failure. " +
 			"env entries are filtered by a security allowlist; dropped keys are reported in the result's note field. " +
 			"Use the default sandbox first and request only the capability the command needs: needs_network, needs_gui_open or writable_paths. " +
 			"Use sandbox_permissions='require_escalated' only for an explicit user request or an observed sandbox failure that scoped permissions cannot address. " +
 			"A denied approval is not a sandbox failure; do not escalate a denied call.",
-		InputSchema:  json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"command":{"type":"string","minLength":1,"maxLength":32768,"description":"The shell command, exactly as typed in a terminal."},"working_dir":{"type":"string","minLength":1,"maxLength":4096,"default":".","description":"Run directory, relative to the workspace root."},"env":{"type":"object","maxProperties":64,"additionalProperties":{"type":"string","maxLength":8192},"description":"Extra environment variables."},"timeout_ms":{"type":"integer","minimum":1,"maximum":600000,"default":120000,"description":"Kill the command after this many milliseconds."},"max_output_tokens":{"type":"integer","minimum":1,"maximum":262144,"default":8192,"description":"Maximum stdout/stderr tokens returned inline (1 token is roughly 4 bytes). Prefer source-side filtering (head/grep/--filter) over raising this: inline output re-enters the model context on every subsequent call."},"sandbox_permissions":{"type":"string","enum":["use_default","require_escalated"],"default":"use_default","description":"'require_escalated' runs OUTSIDE the sandbox after explicit approval; requires justification; do not set needs_network/needs_gui_open/writable_paths on the same call — escalated runs already have full network, GUI and write access."},"needs_network":{"type":"boolean","description":"Request outbound network/DNS inside the sandbox. Has no effect when outbound access is already configured, including proxy mode."},"needs_gui_open":{"type":"boolean","description":"Allow opening URLs/apps (macOS 'open', Apple Events) inside the sandbox after a lightweight approval."},"writable_paths":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":4096},"description":"Request specific extra writable directories inside the sandbox ('~/' expands). Use for paths not apparent from the command, such as a script's log directory; never credential locations."},"justification":{"type":"string","minLength":1,"maxLength":240,"description":"Short note shown at approval time; required with require_escalated, informational otherwise."},"read_only":{"type":"boolean","description":"Declare the command performs NO writes or mutations, local or remote (queries/inspection only). Statically validated; passing calls may execute concurrently with other read-only calls. Set it on independent queries — never on commands with side effects."}},"required":["command"]}`),
+		InputSchema:  json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"command":{"type":"string","minLength":1,"maxLength":32768,"description":"The shell command, exactly as typed in a terminal."},"working_dir":{"type":"string","minLength":1,"maxLength":4096,"default":".","description":"Run directory, relative to the workspace root."},"env":{"type":"object","maxProperties":64,"additionalProperties":{"type":"string","maxLength":8192},"description":"Extra environment variables."},"timeout_ms":{"type":"integer","minimum":1,"maximum":600000,"default":120000,"description":"Kill the command after this many milliseconds."},"max_output_tokens":{"type":"integer","minimum":1,"maximum":262144,"default":8192,"description":"Maximum stdout/stderr tokens returned inline (1 token is roughly 4 bytes). Prefer the program's own filters or this budget to preserve its exit status; a shell pipe may hide the failure."},"sandbox_permissions":{"type":"string","enum":["use_default","require_escalated"],"default":"use_default","description":"'require_escalated' runs OUTSIDE the sandbox after explicit approval; requires justification; do not set needs_network/needs_gui_open/writable_paths on the same call — escalated runs already have full network, GUI and write access."},"needs_network":{"type":"boolean","description":"Request outbound network/DNS inside the sandbox. Has no effect when outbound access is already configured, including proxy mode."},"needs_gui_open":{"type":"boolean","description":"Allow opening URLs/apps (macOS 'open', Apple Events) inside the sandbox after a lightweight approval."},"writable_paths":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":4096},"description":"Request specific extra writable directories inside the sandbox ('~/' expands). Use for paths not apparent from the command, such as a script's log directory; never credential locations."},"justification":{"type":"string","minLength":1,"maxLength":240,"description":"Short note shown at approval time; required with require_escalated, informational otherwise."},"read_only":{"type":"boolean","description":"Declare the command performs NO writes or mutations, local or remote (queries/inspection only). Statically validated; passing calls may execute concurrently with other read-only calls. Set it on independent queries — never on commands with side effects."}},"required":["command"]}`),
 		Capabilities: []domain.Capability{domain.CapProcessExec},
 		Source:       domain.ToolSourceBuiltin,
 	}
@@ -424,12 +426,7 @@ func (t *RunCmdTool) Execute(ctx context.Context, prepared domain.PreparedCall) 
 				args.SandboxPermissions == toolkit.SandboxRequireEscalated,
 				args.Env,
 			),
-			sandboxGuidanceNote(
-				string(runnerResult.Stderr),
-				runnerResult.TimedOut,
-				args.SandboxPermissions == toolkit.SandboxRequireEscalated,
-				t.egressProxy,
-			),
+			sandboxGuidanceNote(runnerResult, t.egressProxy, prepared.Grant),
 			droppedEnvNote(runnerResult.DroppedEnvKeys),
 		),
 	}
@@ -442,7 +439,8 @@ func (t *RunCmdTool) Execute(ctx context.Context, prepared domain.PreparedCall) 
 	} else if runnerResult.Cancelled {
 		status = domain.ToolStatusCancelled
 	}
-	return contentResultWithArtifacts(prepared.Call.ID, status, startedAt, payload, stdoutRef, stderrRef)
+	result := contentResultWithArtifacts(prepared.Call.ID, status, startedAt, payload, stdoutRef, stderrRef)
+	return toolkit.WithProcessExit(result, runnerResult.ExitCode, runnerResult.Signal)
 }
 
 // Default values applied when the model omits optional parameters, keeping
@@ -609,7 +607,10 @@ func validateWritablePaths(raw []string) ([]string, error) {
 			return nil, domain.NewError(domain.ErrSecurity, "writable_paths cannot name the filesystem root")
 		}
 		if workspacepkg.CoversSensitiveLocation(canonical) {
-			return nil, domain.NewError(domain.ErrSecurity, fmt.Sprintf("writable_paths entry %q is or covers a credential location; such paths can never be granted — use sandbox_permissions='require_escalated' with a justification instead", domain.TruncateForErrorEcho(p)))
+			return nil, domain.NewError(domain.ErrSecurity, fmt.Sprintf(
+				"writable_paths entry %q is or covers a credential location and cannot be granted; "+
+					"use the default sandbox for workspace or scratch writes, or request only the specific non-sensitive path needed for an external write",
+				domain.TruncateForErrorEcho(p)))
 		}
 		if _, dup := seen[canonical]; dup {
 			continue
@@ -621,14 +622,6 @@ func validateWritablePaths(raw []string) ([]string, error) {
 	return out, nil
 }
 
-// sandboxGuidanceNote detects the fingerprints of sandbox denials — network
-// and DNS failures, socket and write denials, and timeouts that look like
-// network hangs — and returns an actionable note for the model, so the
-// constraint is learned from the first failure instead of inferred over
-// several attempts. The note points at the require_escalated retry the tool
-// description documents: loom can still run the command, just outside the
-// sandbox with explicit approval. Escalated runs get no note (nothing
-// sandbox-related to learn), and "" is returned when nothing matches.
 // droppedEnvNote surfaces env override keys the sandbox allowlist filtered
 // out, so the model learns the constraint from the first run instead of
 // retrying against an environment it believes exists.
@@ -713,133 +706,73 @@ func combineNotes(notes ...string) string {
 	return strings.Join(parts, "; ")
 }
 
-func sandboxGuidanceNote(stderr string, timedOut, escalated, egressProxy bool) string {
-	if escalated {
+// sandboxGuidanceNote treats command output as a diagnostic hint, not proof
+// of a sandbox denial or authority to change execution permissions.
+func sandboxGuidanceNote(result process.Result, egressProxy bool, grant domain.ExecGrant) string {
+	if result.Cancelled {
 		return ""
 	}
-	const networkAdvice = "If this failure is caused by missing OUTBOUND NETWORK or DNS (SSO/OAuth, HTTP APIs, package downloads), " +
-		"PREFER retrying the SAME command with needs_network=true — after a lightweight approval it runs INSIDE the sandbox with network granted. " +
-		"If it is caused by a denied WRITE OUTSIDE the workspace/temp dir (a tool dropping logs, config or state in its own directory), " +
-		"PREFER retrying the SAME command with writable_paths=[that directory] — after a lightweight approval it runs INSIDE the sandbox with exactly those directories writable. " +
-		"Only when neither scoped flag explains the failure (TTY, credential files like SSO tokens the sandbox hides), " +
-		"retry with sandbox_permissions='require_escalated' and a short justification — after approval it runs OUTSIDE the sandbox with the full user environment. " +
-		"If approval is denied, the retry did not run; do not request broader access for it."
-	// proxyAdvice replaces networkAdvice under sandbox.network=proxy:
-	// needs_network is a no-op in that posture (the proxy IS the network
-	// answer), and escalation must be flagged as bypassing both the
-	// egress filter and its log.
-	const proxyAdvice = "Outbound traffic in this posture rides the injected loom egress proxy " +
-		"(HTTP_PROXY/HTTPS_PROXY/ALL_PROXY are already set), which filters every connection by domain rules and logs it — needs_network is a no-op here. " +
-		"If this failure is caused by a denied WRITE OUTSIDE the workspace/temp dir (a tool dropping logs, config or state in its own directory), " +
-		"PREFER retrying the SAME command with writable_paths=[that directory] — after a lightweight approval it runs INSIDE the sandbox with exactly those directories writable. " +
-		"Only when neither that nor a proxy-env explanation covers the failure (TTY, credential files like SSO tokens the sandbox hides), " +
-		"retry with sandbox_permissions='require_escalated' and a short justification — after approval it runs OUTSIDE the sandbox with the full user environment, bypassing the egress filter AND its connection log. " +
-		"If approval is denied, the retry did not run; do not request broader access for it."
-	advice := networkAdvice
-	if egressProxy {
-		advice = proxyAdvice
-	}
-	lower := strings.ToLower(stderr)
-	// GUI-denial signatures must be checked FIRST: Apple Event rejections
-	// typically surface as "operation not permitted", which the generic
-	// otherPatterns below would misclassify as network/write guidance
-	// (docs/BROWSER_DESIGN.md §4.2).
-	guiPatterns := []string{
-		"_lsline", "nsosstatuserrordomain", // LaunchServices error payloads
-		"appleevent", "erraevent", "procnotfound", // Apple Event delivery
-		"lsopenurlswithrole", "kls", // LSOpenURLsWithRole / kLS* codes
-	}
-	for _, p := range guiPatterns {
-		if strings.Contains(lower, p) {
-			return "the sandbox denies driving GUI applications (macOS 'open', Apple Events). " +
-				"If this command tried to open a URL or application, retry the SAME command with needs_gui_open=true — " +
-				"after a lightweight approval it runs INSIDE the sandbox with GUI-open granted, and the user can remember it as a scoped rule. " +
-				"Only when the failure is NOT GUI-related, fall back to the network/escalated guidance below."
+	stderr := strings.ToLower(string(result.Stderr))
+	proxied := egressProxy && !grant.Unsandboxed
+	failed := result.ExitCode != 0 || result.TimedOut
+	switch {
+	case proxied && containsDiagnostic(stderr, "blocked by loom egress policy", "received http code 403 from proxy"):
+		return "the loom egress proxy denied this destination by domain policy. If the destination is legitimate, ask the user to review the domain rule. " +
+			"Do not bypass the egress filter or its connection log by retrying outside the sandbox."
+	case proxied && strings.Contains(stderr, "received http code 407 from proxy"):
+		return "the loom egress proxy requires the credentials embedded in the injected proxy URL. " +
+			"Use the process's HTTP_PROXY/HTTPS_PROXY environment instead of constructing the proxy URL manually."
+	case reportsListenerConflict(stderr) || (failed && reportsListenerConflict(strings.ToLower(string(result.Stdout)))):
+		// Preserve the specific hint when a later shell step masks the
+		// failure. Do not infer failure from successful stdout (e.g. log reads).
+		return "The output reports a local listener conflict (address already in use), not a permission denial. " +
+			"Do not repeat the command or request more permissions while the port is occupied. " +
+			"Report the conflict and check the existing listener before retrying; if this is an interactive login callback, ask the user to resolve it or complete the official login."
+	case !failed || grant.Unsandboxed:
+		return ""
+	case containsDiagnostic(stderr, "_lsline", "nsosstatuserrordomain", "appleevent", "erraevent", "procnotfound", "lsopenurlswithrole"):
+		if !grant.GUIOpen {
+			return "if this was a sandbox denial while opening a URL or application, request only needs_gui_open=true. " +
+				"Check that the application and arguments are valid first."
 		}
-	}
-	// macOS Security framework TLS fingerprints: runtimes that verify TLS
-	// roots through the macOS Security framework (Go's crypto/x509 via
-	// trustd; pip's vendored truststore) fail with this signature when the
-	// sandbox profile lacks the trustd mach-lookup grant. Current profiles
-	// grant it for every networked posture (proxy and allowNetwork alike),
-	// so a hit on a current build means a genuine trust problem
-	// (self-signed/enterprise CA, MITM proxy) or a runtime needing
-	// keychain items the sandbox hides — curl/python-urllib/node/cargo/
-	// maven read file-based CA stores (/etc/ssl/cert.pem, JDK cacerts)
-	// and are NOT affected either way. The practical escapes stay: use
-	// curl for the fetch, or escalate the Go/Python command.
-	securityFrameworkTLSPatterns := []string{
-		"x509: osstatus", "x509: certificate signed by unknown authority",
-		"certificate verification failed", "unable to get local issuer certificate",
-		"osstatus", // pip/truststore surfaces bare OSStatus -26276 without the x509: prefix
-	}
-	for _, p := range securityFrameworkTLSPatterns {
-		if strings.Contains(lower, p) {
-			return "TLS certificate verification failed inside the macOS sandbox for a Security-framework-based runtime " +
-				"(Go programs, pip with vendored truststore): these evaluate trust through macOS trustd/keychain. " +
-				"Current sandbox profiles grant trustd to networked commands, so this is usually a genuine trust problem " +
-				"(self-signed/enterprise CA, MITM proxy) or keychain material the sandbox hides — not a network grant issue " +
-				"(curl/python-urllib/node/cargo/maven read file-based CA stores and are NOT affected). " +
-				"PREFER replacing the fetch with curl (e.g. 'curl -sSL <url>') which works sandboxed, or if the Go/Python program itself must run, " +
-				"retry the SAME command with sandbox_permissions='require_escalated' and a short justification — after approval it runs OUTSIDE the sandbox with full user privileges. " +
-				"Alternatively, for trusted high-frequency commands (go mod download, pip install, gh api), the user can enable the matching rule pack in Settings → 权限与审批 → 规则包, which pre-authorizes them without per-run approval."
-		}
-	}
-	// Egress-proxy refusal fingerprints (proxy posture only): a 403 from
-	// the proxy is a POLICY answer, not a network failure — recommending
-	// needs_network would be wrong twice over (it is a no-op here, and
-	// the denial is by rule, not by sandbox).
-	if egressProxy {
-		proxyDenyPatterns := []string{
-			"blocked by loom egress policy",     // the proxy's own 403 body, echoed to the client
-			"received http code 403 from proxy", // curl's CONNECT-refusal rendering
-		}
-		for _, p := range proxyDenyPatterns {
-			if strings.Contains(lower, p) {
-				return "the loom egress proxy denied this destination by domain policy (a deny rule, or the address-class guard: " +
-					"loopback/link-local/cloud-metadata targets are refused unless an explicit allow rule names the IP literal); the attempt is logged. " +
-					"If the destination is legitimate, explain the denial and ask the user to review the domain rule. " +
-					"Do not bypass the egress filter or its connection log by retrying outside the sandbox."
-			}
-		}
-		if strings.Contains(lower, "received http code 407 from proxy") {
-			return "the loom egress proxy requires the credentials embedded in the injected proxy URL; this tool hand-built its proxy request without them. " +
-				"PREFER re-issuing through the process's HTTP_PROXY/HTTPS_PROXY environment (curl and most HTTP libraries honor it) instead of constructing the proxy URL manually."
-		}
-	}
-	networkPatterns := []string{
-		"no such host", "nodename nor servname", "name or service not known", // DNS resolution
-		"could not resolve", "temporary failure in name resolution",
-		"network is unreachable", "can't assign requested address",
-	}
-	for _, p := range networkPatterns {
-		if strings.Contains(lower, p) {
-			if egressProxy {
-				return "direct outbound network/DNS stays denied in this posture: connections must ride the injected loom egress proxy " +
-					"(HTTP_PROXY/HTTPS_PROXY/ALL_PROXY are already set), which filters per domain and logs every attempt. " +
-					"This failure means the tool bypassed the proxy environment or resolved DNS itself — PREFER a proxy-aware invocation (curl honors the env). " + advice
-			}
-			return "outbound network and DNS are denied by the sandbox (loopback networking on localhost is allowed). " + advice
-		}
-	}
-	otherPatterns := []string{
-		"address family not supported", "operation not permitted", // socket/bind/listen denials
-		"read-only file system", "permission denied", // write outside workspace/temp dir
-	}
-	for _, p := range otherPatterns {
-		if strings.Contains(lower, p) {
-			return "the sandbox restricts networking to loopback and writes to the workspace and temp dir. " + advice
-		}
-	}
-	if timedOut {
+	case containsDiagnostic(stderr, "x509: osstatus", "x509: certificate signed by unknown authority",
+		"certificate verification failed", "unable to get local issuer certificate", "sslcertverificationerror"):
+		return "TLS certificate verification failed. Check the certificate chain and the runtime's trust store; " +
+			"this error alone does not identify a sandbox denial."
+	case containsDiagnostic(stderr, "no such host", "nodename nor servname", "name or service not known", "could not resolve host",
+		"temporary failure in name resolution", "network is unreachable", "can't assign requested address"):
+		const checkNetwork = "A network error alone does not identify a sandbox denial. Check the hostname and connection settings. "
 		if egressProxy {
-			return "the command was killed by the timeout while running inside the sandbox. Network access rides the injected loom egress proxy, " +
-				"so a network-dependent command that bypasses the proxy environment usually hangs on its denied direct connection until the timeout instead of failing fast. " + advice
+			return checkNetwork + "Use the configured egress proxy for outbound connections; the client must honor HTTP_PROXY/HTTPS_PROXY."
 		}
-		return "the command was killed by the timeout while running inside the sandbox. Sandboxed commands have no outbound network or DNS (loopback only), " +
-			"so network-dependent commands (SSO/OAuth, HTTP APIs, package downloads) usually hang until the timeout instead of failing fast. " + advice
+		if !grant.NetworkFull {
+			return checkNetwork + "Only if the command needs outbound access and the current sandbox blocks it, request needs_network=true."
+		}
+		return checkNetwork
+	case strings.Contains(stderr, "read-only file system"):
+		return "check the reported write target and filesystem. If the sandbox blocked a necessary write outside its writable roots, " +
+			"prefer a workspace or scratch path, or request only the specific extra path via writable_paths."
+	case containsDiagnostic(stderr, "permission denied", "operation not permitted"):
+		return "this error alone does not identify a sandbox denial. Check the operation, path, and permissions before requesting any additional access."
 	}
 	return ""
+}
+
+// A diagnostic must describe a bind/listen operation, not just mention
+// an address in use. Match within one line so unrelated warnings don't combine.
+func reportsListenerConflict(lower string) bool {
+	for line := range strings.SplitSeq(lower, "\n") {
+		if containsDiagnostic(line, "listen eaddrinuse:", "bind eaddrinuse:") ||
+			(strings.Contains(line, "address already in use") &&
+				containsDiagnostic(line, "bind:", "bind()", "bind ", "binding ", "listen:", "listen ", "listening ")) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsDiagnostic(text string, patterns ...string) bool {
+	return slices.ContainsFunc(patterns, func(pattern string) bool { return strings.Contains(text, pattern) })
 }
 
 func classifyRunError(err error) error {

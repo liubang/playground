@@ -54,6 +54,13 @@ const (
 	OutcomeCancelled           Outcome = "cancelled"
 )
 
+// AllowsFinalAnswer reports whether the outcome can carry explicit final
+// reply references. A user handoff may have a definitive reply without
+// implying that the task itself succeeded.
+func (o Outcome) AllowsFinalAnswer() bool {
+	return o == OutcomeSucceeded || o == OutcomeNeedsUser
+}
+
 // SuspensionReason represents why a Run is suspended.
 type SuspensionReason string
 

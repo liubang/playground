@@ -1141,9 +1141,15 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	c.mu.Lock()
 	state := c.state
 	delegated := c.delegated
+	blocked := c.hasPlan && c.plan.FirstBlocked() != nil
 	c.mu.Unlock()
 	if delegated {
 		cmd.ResultCh <- controllerResult{Err: domain.NewError(domain.ErrInvalidInput, "session is a delegated sub-agent session (read-only): prompts are not accepted")}
+		return
+	}
+	resumeTask := strings.TrimSpace(cmd.Prompt) == domain.ResumeTaskCommand
+	if resumeTask && (state != ControllerStateIdle || !blocked || len(cmd.Images) > 0) {
+		cmd.ResultCh <- controllerResult{Err: domain.NewError(domain.ErrInvalidInput, "send /resume-task by itself after resolving the blocker in an idle session")}
 		return
 	}
 	switch state {
@@ -1240,7 +1246,9 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	// matches what the model saw. The title sidecar keeps the raw text:
 	// injected file contents only dilute the summary input.
 	rawPrompt := cmd.Prompt
-	cmd.Prompt = enrichPromptWithReferences(c.bootstrap, cmd.Prompt, c.logger)
+	if !resumeTask {
+		cmd.Prompt = enrichPromptWithReferences(c.bootstrap, cmd.Prompt, c.logger)
+	}
 
 	// Publish turn started event
 	// Note: the envelope runID here is the PREVIOUS turn's (zero on the
@@ -1259,7 +1267,7 @@ func (c *Controller) handleSubmitPrompt(cmd controllerCommand) {
 	go func() {
 		defer cancelTurn()
 		defer close(turnDone)
-		err := c.runTurn(turnCtx, cmd.Prompt, cmd.ImageRefs, turnCounter, rawPrompt, hadHistory, selection)
+		err := c.runTurn(turnCtx, cmd.Prompt, cmd.ImageRefs, turnCounter, rawPrompt, hadHistory, resumeTask, selection)
 		// Retry the title trigger if its early attempt lost the race with
 		// session creation. Do this before handing off the turn identity.
 		c.maybeGenerateSessionTitle(turnCounter, rawPrompt, hadHistory)
@@ -1441,7 +1449,7 @@ type turnModelSelection struct {
 	reasoning domain.ReasoningSpec
 }
 
-func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []domain.ArtifactRef, turnCounter int, titlePrompt string, hadHistory bool, selection turnModelSelection) error {
+func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []domain.ArtifactRef, turnCounter int, titlePrompt string, hadHistory, resumeTask bool, selection turnModelSelection) error {
 	store := c.bootstrap.Store
 	clock := c.clock
 	resolved, current, modelMeta, reasoning := selection.resolved, selection.ref, selection.meta, selection.reasoning
@@ -1576,30 +1584,31 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 	}
 	// Build the loop.
 	loop := &agent.Loop{
-		Run:            run,
-		Model:          provider.ModelFor(current.Model),
-		ModelName:      current.Model,
-		Store:          &publishingStore{inner: store, broker: c.broker, sessionID: c.sessionID, runID: run.ID, clock: clock, controller: c, toolDisplays: make(map[domain.ToolCallID]toolResultDisplay), pendingArgs: make(map[domain.ToolCallID]json.RawMessage)},
-		Approver:       approver,
-		ApprovalActor:  c.approvalActor,
-		Reviewer:       reviewer,
-		ReviewPrompt:   titlePrompt,
-		Policy:         c.bootstrap.PolicyFor(mode, resolved),
-		Registry:       c.runtime.Registry,
-		Logger:         c.logger,
-		SystemPrompt:   c.bootstrap.CurrentPrompt(),
-		Artifacts:      c.bootstrap.Artifact,
-		Recorder:       c.bootstrap.Recorder,
-		Prompt:         prompt,
-		Workspace:      c.bootstrap.WorkspaceRoot,
-		Window:         window,
-		Runaway:        c.bootstrap.Resolved().Runaway,
-		Reasoning:      reasoning,
-		SupportsImages: supportsImages,
-		Compaction:     agent.CompactionControl{Force: forceCompact, TriggerHint: triggerHint},
-		GoalCell:       c.runtime.GoalCell,
-		PlanCell:       c.runtime.PlanCell,
-		ClaimSteers:    c.claimSteers,
+		Run:               run,
+		Model:             provider.ModelFor(current.Model),
+		ModelName:         current.Model,
+		Store:             &publishingStore{inner: store, broker: c.broker, sessionID: c.sessionID, runID: run.ID, clock: clock, controller: c, toolDisplays: make(map[domain.ToolCallID]toolResultDisplay), pendingArgs: make(map[domain.ToolCallID]json.RawMessage)},
+		Approver:          approver,
+		ApprovalActor:     c.approvalActor,
+		Reviewer:          reviewer,
+		ReviewPrompt:      titlePrompt,
+		Policy:            c.bootstrap.PolicyFor(mode, resolved),
+		Registry:          c.runtime.Registry,
+		Logger:            c.logger,
+		SystemPrompt:      c.bootstrap.CurrentPrompt(),
+		Artifacts:         c.bootstrap.Artifact,
+		Recorder:          c.bootstrap.Recorder,
+		Prompt:            prompt,
+		Workspace:         c.bootstrap.WorkspaceRoot,
+		Window:            window,
+		Runaway:           c.bootstrap.Resolved().Runaway,
+		Reasoning:         reasoning,
+		SupportsImages:    supportsImages,
+		Compaction:        agent.CompactionControl{Force: forceCompact, TriggerHint: triggerHint},
+		GoalCell:          c.runtime.GoalCell,
+		PlanCell:          c.runtime.PlanCell,
+		ResumeBlockedPlan: resumeTask,
+		ClaimSteers:       c.claimSteers,
 		// Reuse the tracing cost rates for the cost budget; zero when the
 		// user never configured pricing, which disables cost accounting.
 		// The cache rates price the prompt-cache split; zero derives the
@@ -1773,11 +1782,13 @@ func (c *Controller) onTurnFinished(turnID domain.TurnID, turn int, err error) {
 
 // relayPendingSteers claims a queue only when the controller can start its
 // next turn in the same dispatch. Leftover steers are merged first, then
-// followups run one per turn. Plain Stop intentionally retains this behavior.
+// followups run one per turn. A blocked plan parks both queues until the
+// user explicitly resumes the task and the blocker clears.
 func (c *Controller) relayPendingSteers() {
 	c.mu.Lock()
 	cell := c.steerCell()
-	if cell == nil || c.state != ControllerStateIdle || c.sessionID.IsZero() || c.delegated {
+	if cell == nil || c.state != ControllerStateIdle || c.sessionID.IsZero() || c.delegated ||
+		(c.hasPlan && c.plan.FirstBlocked() != nil) {
 		c.mu.Unlock()
 		return
 	}
@@ -2212,12 +2223,8 @@ func (c *Controller) handleResumeSession(cmd controllerCommand) {
 	// Seed the plan projection from the checkpoint: the plan survives prompt
 	// boundaries like the goal does, and no EventPlanRevised is re-emitted
 	// for recovered state.
-	c.plan = domain.Plan{}
-	c.hasPlan = false
-	if inspection.Checkpoint != nil && len(inspection.Checkpoint.Plan.Items) > 0 {
-		c.plan = inspection.Checkpoint.Plan
-		c.hasPlan = true
-	}
+	c.plan = run.Plan
+	c.hasPlan = len(c.plan.Items) > 0
 	// Detect the delegation edge: a sub-agent child's first run.created
 	// event carries delegated=true and the parent session.
 	c.delegated = false

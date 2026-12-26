@@ -25,20 +25,28 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/liubang/playground/go/pl/loom/e2e/harness"
 	"github.com/liubang/playground/go/pl/loom/internal/agent"
 	"github.com/liubang/playground/go/pl/loom/internal/app"
+	"github.com/liubang/playground/go/pl/loom/internal/client"
 	"github.com/liubang/playground/go/pl/loom/internal/config"
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 	"github.com/liubang/playground/go/pl/loom/internal/fakes"
+	"github.com/liubang/playground/go/pl/loom/internal/permission"
 	"github.com/liubang/playground/go/pl/loom/internal/process"
 	"github.com/liubang/playground/go/pl/loom/internal/prompt"
+	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
+	"github.com/liubang/playground/go/pl/loom/internal/server"
 	"github.com/liubang/playground/go/pl/loom/internal/skill"
 	"github.com/liubang/playground/go/pl/loom/internal/tool/command"
 	workspacepkg "github.com/liubang/playground/go/pl/loom/internal/workspace"
@@ -303,6 +311,290 @@ func TestSkillUserSkillScriptExecution(t *testing.T) {
 	// Exactly one approval: run_cmd (R2). read_skill (R1) never prompts.
 	if got := len(approver.Requests()); got != 1 {
 		t.Fatalf("approver requests = %d, want 1 (run_cmd R2 only)", got)
+	}
+}
+
+// The provider is scripted and Talos is a local fixture. The HTTP/SSE
+// transport, skill discovery, command execution, policy and persistence are
+// real. The fixture runs in a test process group inside Bazel's sandbox.
+func TestSkillQueryAuthHandoffE2E(t *testing.T) {
+	const (
+		blocker      = "Sign in via the official Talos client, then confirm here."
+		waiting      = "预检需要登录。SQL 已保留，查询未提交。请通过 Talos 登录后发送 /resume-task。"
+		statusReply  = "登录状态显示 valid 不代表预检成功。没有重试，也没有提交查询。"
+		statusPrompt = "--status 显示 valid，这只能说明缓存吗？"
+		answer       = "查询结果：历史分区共 42 条。"
+		preflight    = "./talos-fixture preflight"
+		submit       = "./talos-fixture submit"
+		result       = "./talos-fixture result"
+	)
+	for _, expired := range []bool{false, true} {
+		name := "valid_ticket"
+		if expired {
+			name = "expired_ticket_then_resume"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			call := func(name string, args map[string]any) fakes.ScriptEntry {
+				return fakes.ScriptEntry{ToolCalls: []domain.ToolCall{toolCall(t, name, args)}, StopReason: domain.StopToolUse}
+			}
+			cmd := func(cmd string) fakes.ScriptEntry { return call("run_cmd", map[string]any{"command": cmd}) }
+			reply := func(text string) fakes.ScriptEntry {
+				return fakes.ScriptEntry{Text: text, StopReason: domain.StopEndTurn}
+			}
+			plan := func(check, query domain.PlanItemStatus, reason string) fakes.ScriptEntry {
+				return call("update_task", map[string]any{"action": "plan", "title": "BI query", "plan": []map[string]any{
+					{"goal": "Draft SQL", "status": "completed", "evidence": []string{"query.sql"}},
+					{"goal": "Verify authentication and preflight", "status": check, "blocker": reason},
+					{"goal": "Submit once and read the result", "status": query},
+				}})
+			}
+			read := call("read_skill", map[string]any{"name": "bi-query-fixture"})
+			active := plan(domain.PlanItemInProgress, domain.PlanItemPending, "")
+			check := cmd(preflight)
+			script := []fakes.ScriptEntry{read, active, check}
+			var premature, unsolicited, earlyResume domain.ToolCall
+			if expired {
+				block := plan(domain.PlanItemBlocked, domain.PlanItemPending, blocker)
+				// Even a misbehaving model cannot sneak a submit into the
+				// batch that explicitly records the blocker.
+				premature = cmd(submit).ToolCalls[0]
+				block.ToolCalls = append([]domain.ToolCall{premature}, block.ToolCalls...)
+				// Ordinary questions remain text-only even if a provider emits a
+				// call alongside its text. A resume cannot use other tools in the
+				// same batch as the revision that clears the blocker.
+				status := reply(statusReply)
+				unsolicited = cmd(preflight).ToolCalls[0]
+				status.ToolCalls = []domain.ToolCall{unsolicited}
+				resume := plan(domain.PlanItemInProgress, domain.PlanItemPending, "")
+				earlyResume = cmd(submit).ToolCalls[0]
+				resume.ToolCalls = append(resume.ToolCalls, earlyResume)
+				script = append(script, block, reply(waiting), status, resume, cmd(preflight))
+			}
+			script = append(script, plan(domain.PlanItemCompleted, domain.PlanItemInProgress, ""), cmd(submit), cmd(result),
+				plan(domain.PlanItemCompleted, domain.PlanItemCompleted, ""), reply(answer))
+
+			stack := newFakeApprovalStackAt(t, t.TempDir(), permission.ModeRequestApproval, false, script, nil,
+				func(cfg *config.ResolvedConfig) { cfg.Skills.Enabled = true })
+			writeSkill(t, filepath.Join(stack.workspace, ".loom", "skills", "bi-query-fixture"),
+				"bi-query-fixture", "Read-only test query", "Run preflight before submit. If it requires sign-in, wait for the user.")
+			fixture := `#!/bin/sh
+set -eu
+printf '%s\n' "$1" >> calls.log
+case "$1" in
+  preflight)
+    test -s query.sql
+    if [ ! -f signed-in ]; then
+      printf 'official sign-in required\n' >&2
+      exit 7
+    fi
+    printf 'Preflight OK\n';;
+  submit)
+    test -f signed-in
+    test -s query.sql
+    printf 'job-42\n';;
+  result) printf 'job-42 rows=42\n';;
+  *) exit 2;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(stack.workspace, "talos-fixture"), []byte(fixture), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const sql = "SELECT count(*) FROM test_partition;\n"
+			sqlFile := filepath.Join(stack.workspace, "query.sql")
+			if err := os.WriteFile(sqlFile, []byte(sql), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			signIn := func() {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(stack.workspace, "signed-in"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !expired {
+				signIn()
+			}
+			// Only fixture input is given a process-group runner. The policy
+			// still handles all of the real RunCmdTool's preparations.
+			r := stack.bootstrap.Registry
+			validator, err := workspacepkg.NewPathValidator(stack.workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runner, err := process.NewRunner(validator, process.RunnerOptions{Sandbox: process.ExplicitTestSandbox{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixtureCmd, err := command.NewRunCmdTool(validator, runner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Replace(fixtureCmd); err != nil {
+				t.Fatal(err)
+			}
+			newHTTPClient := func(svc *app.SessionService) client.Client {
+				t.Helper()
+				const token = "test-query-token"
+				srv, err := server.New(server.Config{Service: svc, Token: token, NoWeb: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ts := httptest.NewServer(srv.Handler())
+				t.Cleanup(ts.Close)
+				return client.NewHTTP(ts.URL, token)
+			}
+			c := newHTTPClient(stack.svc)
+			if err := c.NewSession(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.SubmitPrompt(ctx, domain.ResumeTaskCommand, nil); err == nil {
+				t.Fatal("resume started a session without a blocked task")
+			}
+			collectorFor := func(c client.Client, after uint64) *harness.Collector {
+				t.Helper()
+				streamCtx, cancel := context.WithCancel(ctx)
+				t.Cleanup(cancel)
+				ch, err := c.SubscribeEvents(streamCtx, after)
+				if err != nil {
+					t.Fatal(err)
+				}
+				collector := harness.NewCollector(streamCtx, c, ch)
+				go collector.Run()
+				return collector
+			}
+			collector := collectorFor(c, 0)
+			turn := func(c client.Client, collector *harness.Collector, prompt string, wantOutcome domain.Outcome, text string) app.Snapshot {
+				t.Helper()
+				next := collector.TurnsDone() + 1
+				if _, err := c.SubmitPrompt(ctx, prompt, nil); err != nil {
+					t.Fatal(err)
+				}
+				collector.WaitTurn(t, next, 10*time.Second)
+				collector.AssertClean(t)
+				snap, err := c.RequestSnapshot(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if snap.State != app.ControllerStateIdle || snap.LastError != nil || len(snap.PendingRequests) != 0 || len(snap.TurnClosures) == 0 {
+					t.Fatalf("turn did not close cleanly: state=%s lastError=%+v pending=%d closures=%d", snap.State, snap.LastError, len(snap.PendingRequests), len(snap.TurnClosures))
+				}
+				closure := snap.TurnClosures[len(snap.TurnClosures)-1]
+				// A mixed response is followed by paired error results whose stored
+				// role is also assistant; select the model response from this run.
+				responseIndex := slices.IndexFunc(snap.Messages, func(msg domain.Message) bool {
+					return msg.Role == domain.RoleAssistant && msg.Metadata["run_id"] == closure.RunID.String() && strings.Join(msg.TextParts(), "") == text
+				})
+				if closure.Outcome != wantOutcome || responseIndex < 0 {
+					t.Fatalf("closure = %+v, want %s and a response with %q", closure, wantOutcome, text)
+				}
+				response := snap.Messages[responseIndex]
+				if prompt == statusPrompt {
+					if len(closure.FinalAnswerMessageIDs) != 0 {
+						t.Fatal("response containing a rejected tool call was incorrectly accepted as final")
+					}
+				} else if len(closure.FinalAnswerMessageIDs) != 1 || closure.FinalAnswerMessageIDs[0] != response.ID {
+					t.Fatal("terminal closure did not reference this turn's final reply")
+				}
+				for _, message := range snap.Messages {
+					if message.Metadata["kind"] == "plan_reconcile" || message.Metadata["kind"] == "goal_continue" {
+						t.Fatalf("unexpected autonomous continuation: %q", message.Metadata["kind"])
+					}
+				}
+				return snap
+			}
+			assertCommands := func(want string) {
+				t.Helper()
+				log, err := os.ReadFile(filepath.Join(stack.workspace, "calls.log"))
+				if err != nil || string(log) != want {
+					t.Fatalf("executed commands = %q (err=%v), want %q", log, err, want)
+				}
+			}
+			const queryPrompt = "用 bi-query-fixture 取历史分区数据。"
+			if !expired {
+				snap := turn(c, collector, queryPrompt, domain.OutcomeSucceeded, answer)
+				assertCommands("preflight\nsubmit\nresult\n")
+				if !toolResultContains(snap.Messages, "job-42 rows=42") {
+					t.Fatal("final answer lacked a corresponding real tool result")
+				}
+				return
+			}
+
+			assertToolError := func(snap app.Snapshot, id domain.ToolCallID, code string) {
+				t.Helper()
+				for _, msg := range snap.Messages {
+					for _, part := range msg.Parts {
+						if r := part.ToolResult; r != nil && r.CallID == id {
+							if r.Status != domain.ToolStatusError || r.Error == nil || r.Error.Code != code || r.Error.Retryable {
+								t.Fatalf("call %s result = %+v, want non-retryable %s", id, r, code)
+							}
+							return
+						}
+					}
+				}
+				t.Fatalf("no paired result for call %s", id)
+			}
+			snap := turn(c, collector, queryPrompt, domain.OutcomeNeedsUser, waiting)
+			assertCommands("preflight\n")
+			if snap.Plan == nil || snap.Plan.FirstBlocked() == nil || snap.Plan.FirstBlocked().Blocker != blocker || snap.Plan.Items[0].Status != domain.PlanItemCompleted {
+				t.Fatalf("snapshot lost the checkpoint or the blocker: %+v", snap.Plan)
+			}
+			assertToolError(snap, check.ToolCalls[0].ID, domain.ToolErrorProcessExit)
+			assertToolError(snap, premature.ID, "waiting_for_user")
+			if !toolResultContains(snap.Messages, "official sign-in required") {
+				t.Fatal("failed preflight lost its diagnostics")
+			}
+			inspection, err := stack.svc.Inspect(ctx, c.SessionID())
+			if err != nil || inspection.Checkpoint == nil || inspection.Checkpoint.State.Outcome != domain.OutcomeNeedsUser || inspection.Checkpoint.Plan.FirstBlocked() == nil {
+				t.Fatalf("checkpoint did not persist needs_user with blocked plan (err=%v)", err)
+			}
+			if got := stack.mainModel.Calls(); len(got) != 5 || len(got[4].Tools) != 0 {
+				t.Fatalf("expected one text-only handoff after the blocked revision, got %d model requests", len(got))
+			}
+
+			// Read the blocked checkpoint with a fresh service/controller, not
+			// just by inspecting in-memory state from the first client.
+			if err := stack.svc.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+			broker := runtimeevent.NewBroker(runtimeevent.WithDurableQueue(4096))
+			t.Cleanup(broker.Close)
+			resumedSvc := app.NewSingletonWorkspaceService(stack.bootstrap, broker, app.SessionServiceConfig{DisableApprovalNotify: true})
+			t.Cleanup(func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = resumedSvc.Shutdown(cleanupCtx)
+			})
+			resumed := newHTTPClient(resumedSvc)
+			if err := resumed.ResumeSession(ctx, c.SessionID()); err != nil {
+				t.Fatal(err)
+			}
+			restored, err := resumed.RequestSnapshot(ctx)
+			if err != nil || restored.Plan == nil || restored.Plan.FirstBlocked() == nil || restored.Plan.FirstBlocked().Blocker != blocker || !slices.EqualFunc(restored.TurnClosures, snap.TurnClosures, func(a, b runtimeevent.TurnClosure) bool {
+				return a.RunID == b.RunID && a.Outcome == b.Outcome && slices.Equal(a.FinalAnswerMessageIDs, b.FinalAnswerMessageIDs)
+			}) {
+				t.Fatalf("resuming did not restore the blocker and closure (err=%v)", err)
+			}
+			collector = collectorFor(resumed, restored.EventSeq)
+			info := turn(resumed, collector, statusPrompt, domain.OutcomeNeedsUser, statusReply)
+			assertToolError(info, unsolicited.ID, "waiting_for_user")
+			assertCommands("preflight\n")
+			if got := stack.mainModel.Calls(); len(got) != 6 || len(got[5].Tools) != 0 {
+				t.Fatalf("asking about status was not text-only: %d model requests", len(got))
+			}
+			signIn()
+			final := turn(resumed, collector, domain.ResumeTaskCommand, domain.OutcomeSucceeded, answer)
+			assertToolError(final, earlyResume.ID, "waiting_for_user")
+			assertCommands("preflight\npreflight\nsubmit\nresult\n")
+			if contents, err := os.ReadFile(sqlFile); err != nil || string(contents) != sql || !toolResultContains(final.Messages, "job-42 rows=42") {
+				t.Fatalf("resume did not preserve the draft and retrieve its result (err=%v)", err)
+			}
+			calls := stack.mainModel.Calls()
+			if len(calls) != 13 || len(calls[6].Tools) != 1 || calls[6].Tools[0].Name != "update_task" || !slices.ContainsFunc(calls[6].Messages, func(msg domain.Message) bool {
+				return strings.Contains(strings.Join(msg.TextParts(), ""), "[blocked]") && strings.Contains(strings.Join(msg.TextParts(), ""), blocker)
+			}) {
+				t.Fatalf("resumed model did not receive the persisted blocker (requests=%d)", len(calls))
+			}
+		})
 	}
 }
 
