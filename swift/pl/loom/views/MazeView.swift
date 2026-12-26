@@ -1469,8 +1469,7 @@ private struct MazeToolCard: View {
         .overlay(alignment: .leading) {
             Rectangle().fill(tool.v.color).frame(width: 3).allowsHitTesting(false)
         }
-        .clipShape(.rect(cornerRadius: Theme.radiusSm))
-        .outlinedSurface(Theme.bg0, radius: Theme.radiusSm)
+        .outlinedSurface(Theme.bg0, radius: Theme.radiusSm, clipped: true)
     }
 }
 

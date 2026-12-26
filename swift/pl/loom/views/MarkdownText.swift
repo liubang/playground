@@ -1335,8 +1335,7 @@ struct CodeBlockView: View {
                     .padding(.vertical, 14)
             }
         }
-        .clipShape(.rect(cornerRadius: Theme.radiusLg))
-        .outlinedSurface(Theme.codeSurface, radius: Theme.radiusLg)
+        .outlinedSurface(Theme.codeSurface, radius: Theme.radiusLg, clipped: true)
         .task(id: copyFeedbackID) {
             guard let feedbackID = copyFeedbackID else { return }
             try? await Task.sleep(for: .seconds(1.5))

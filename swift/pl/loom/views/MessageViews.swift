@@ -2064,10 +2064,6 @@ private struct TurnSummaryInlineDiff: View {
                     .padding(.vertical, 5)
             }
         }
-        .background(Theme.codeSurface)
-        .clipShape(.rect(cornerRadius: Theme.radiusMd))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.radiusMd).strokeBorder(Theme.borderSubtle).allowsHitTesting(false)
-        }
+        .outlinedSurface(Theme.codeSurface, radius: Theme.radiusMd, clipped: true)
     }
 }

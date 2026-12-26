@@ -177,6 +177,40 @@ final class MarkdownBlocksTests: XCTestCase {
     }
 
     @MainActor
+    func testCodeBlockHeaderFillsBottomCornersFlushWithDivider() throws {
+        let size = CGSize(width: 480, height: 180)
+        let source = "```cpp\n#pragma once\n\nint main() { return 0; }\n```"
+        for scheme in [ColorScheme.dark, .light] {
+            try withHostedTable(source, size: size, scheme: scheme) { host in
+                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let scale = CGFloat(bitmap.pixelsWide) / size.width
+                func px(_ pt: CGFloat) -> Int {
+                    Int((pt * scale).rounded())
+                }
+                let canvas = try XCTUnwrap(bitmap.colorAt(x: px(1), y: px(1)))
+                let headerFill = try XCTUnwrap(bitmap.colorAt(x: px(240), y: px(18)))
+                let codeFill = try XCTUnwrap(bitmap.colorAt(x: px(240), y: px(42)))
+                XCTAssertNotEqual(canvas, headerFill, "\(scheme): top-left outer corner should stay clipped to canvas")
+                XCTAssertEqual(try XCTUnwrap(bitmap.colorAt(x: px(size.width - 1) - 1, y: px(1))), canvas,
+                               "\(scheme): top-right outer corner should stay clipped to canvas")
+                XCTAssertNotEqual(headerFill, codeFill, "\(scheme): header and code body should remain distinct")
+                // 2pt inset from left/right border, right above the 1pt divider at y = 36pt:
+                // the header's bottom corners must be crisp 90-degree corners, not rounded inward.
+                for y: CGFloat in [33, 35] {
+                    let bottomLeft = try XCTUnwrap(bitmap.colorAt(x: px(2), y: px(y)))
+                    let bottomRight = try XCTUnwrap(bitmap.colorAt(x: px(size.width - 2), y: px(y)))
+                    XCTAssertEqual(bottomLeft, headerFill, "\(scheme): header bottom-left corner clipped at y=\(y)")
+                    XCTAssertEqual(bottomRight, headerFill, "\(scheme): header bottom-right corner clipped at y=\(y)")
+                }
+                // Immediately below the divider (y = 36..37pt) sits the code surface.
+                XCTAssertEqual(try XCTUnwrap(bitmap.colorAt(x: px(2), y: px(42))), codeFill)
+                XCTAssertEqual(try XCTUnwrap(bitmap.colorAt(x: px(size.width - 2), y: px(42))), codeFill)
+            }
+        }
+    }
+
+    @MainActor
     private func withHostedTable(_ source: String, size: CGSize, scheme: ColorScheme, check: (NSView) throws -> Void) rethrows {
         _ = NSApplication.shared
         let window = NSWindow(

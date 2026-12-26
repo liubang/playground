@@ -124,17 +124,28 @@ extension View {
         _ fill: Color = Theme.cardSurface,
         radius: CGFloat = Theme.radiusMd,
         border: Color = Theme.borderSubtle,
+        clipped: Bool = false,
     ) -> some View {
-        outlinedSurface(fill, in: .rect(cornerRadius: radius), border: border)
+        outlinedSurface(fill, in: .rect(cornerRadius: radius), border: border, clipped: clipped)
     }
 
+    @ViewBuilder
     func outlinedSurface(
         _ fill: Color = Theme.cardSurface,
         in shape: some InsettableShape,
         border: Color = Theme.borderSubtle,
+        clipped: Bool = false,
     ) -> some View {
-        background(fill, in: shape).overlay {
-            shape.strokeBorder(border).allowsHitTesting(false)
+        if clipped {
+            background(fill)
+                .clipShape(shape)
+                .overlay {
+                    shape.strokeBorder(border).allowsHitTesting(false)
+                }
+        } else {
+            background(fill, in: shape).overlay {
+                shape.strokeBorder(border).allowsHitTesting(false)
+            }
         }
     }
 
