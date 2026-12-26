@@ -15,21 +15,14 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/09/14 13:44
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/prism:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "printer",
     srcs = ["sql_printer.cpp"],
     hdrs = ["sql_printer.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/prism/dialect",
         "//cpp/pl/prism/syntax",

@@ -15,30 +15,21 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/12/24 00:10
 
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
-cc_test(
+pl_cc_test(
     name = "time",
     srcs = [
         "time.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "@boost.date_time",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "test_named_parameters",
     srcs = ["test_named_parameters.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "@boost.mpl",
         "@boost.parameter",
@@ -46,11 +37,9 @@ cc_test(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "test_scope_exit",
     srcs = ["test_scope_exit.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "@boost.scope",
     ],

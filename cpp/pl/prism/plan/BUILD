@@ -15,16 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/09/14 15:20
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/prism:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "plan",
     srcs = [
         "ast_to_plan.cpp",
@@ -35,8 +30,6 @@ cc_library(
         "plan.h",
         "plan_dump.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/arena",
         "//cpp/pl/prism/dialect",

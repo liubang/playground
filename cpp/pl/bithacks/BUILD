@@ -15,31 +15,22 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/10/25 20:30
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "bithacks",
     hdrs = ["all.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
 )
 
-cc_test(
+pl_cc_test(
     name = "test_bithacks",
     srcs = [
         "all.h",
         "test.cpp",
     ],
     copts = [
-    ] + TEST_COPTS,
-    linkopts = LINKOPTS,
+    ],
     deps = [
         "@googletest//:gtest_main",
     ],

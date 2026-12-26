@@ -15,41 +15,30 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/09/13 13:24
 
-load("@rules_cc//cc:defs.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
-cc_test(
+pl_cc_test(
     name = "lexer_test",
     srcs = ["lexer_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/prism/syntax",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "parser_test",
     srcs = ["parser_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/prism/syntax",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "corpus_test",
     srcs = ["corpus_test.cpp"],
-    copts = TEST_COPTS,
     data = ["//cpp/pl/prism/testdata:golden"],
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/prism/printer",
         "//cpp/pl/prism/syntax",
@@ -58,11 +47,9 @@ cc_test(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "printer_test",
     srcs = ["printer_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/prism/dialect",
         "//cpp/pl/prism/printer",

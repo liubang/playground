@@ -15,8 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/07/22 21:10
 
-load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+load("@rules_go//go:def.bzl", "go_binary", "go_cross_binary", "go_library", "go_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("//bazel:go_transition.bzl", "go_configured_binary")
 
 go_library(
     name = "loom_lib",
@@ -54,13 +55,54 @@ go_binary(
     embed = [":loom_lib"],
     visibility = ["//visibility:public"],
     # Version stamping: {STABLE_LOOM_VERSION} = "<yyyymmdd>.<git-short-hash>"
-    # from tools/workspace_status.sh, substituted under --stamp (the
-    # desktop config sets it; release binaries are stamped via ldflags in
-    # package_release.sh instead).
+    # from tools/workspace_status.sh, substituted under --stamp (enabled by
+    # --config=release, --config=desktop, or the //swift/pl/loom transition).
     x_defs = {
         "github.com/liubang/playground/go/pl/loom/internal/version.Version": "{STABLE_LOOM_VERSION}",
     },
 )
+
+# Stripped pure-Go release binary base for cross-platform CLI packaging.
+go_binary(
+    name = "loom_release",
+    embed = [":loom_lib"],
+    gc_linkopts = [
+        "-s",
+        "-w",
+    ],
+    pure = "on",
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+    x_defs = {
+        "github.com/liubang/playground/go/pl/loom/internal/version.Version": "{STABLE_LOOM_VERSION}",
+    },
+)
+
+[
+    (
+        go_cross_binary(
+            name = "loom_%s_%s_raw" % (goos, goarch),
+            platform = "@rules_go//go/toolchain:%s_%s" % (goos, goarch),
+            tags = ["manual"],
+            target = ":loom_release",
+            visibility = ["//visibility:private"],
+        ),
+        go_configured_binary(
+            name = "loom_%s_%s" % (goos, goarch),
+            output_name = "loom_%s_%s" % (goos, goarch),
+            stamp = True,
+            tags = ["manual"],
+            target = ":loom_%s_%s_raw" % (goos, goarch),
+            visibility = ["//visibility:public"],
+        ),
+    )
+    for goos, goarch in [
+        ("darwin", "arm64"),
+        ("darwin", "amd64"),
+        ("linux", "arm64"),
+        ("linux", "amd64"),
+    ]
+]
 
 # Installs the built loom binary into GOBIN (default: $(go env GOPATH)/bin).
 # Usage: bazel run //go/pl/loom/cmd/loom:install

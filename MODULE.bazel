@@ -21,7 +21,6 @@ module(
 
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
-bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "rules_shell", version = "0.10.0")
 bazel_dep(name = "rules_pkg", version = "1.4.0")
 
@@ -149,7 +148,6 @@ bazel_dep(name = "simdjson", version = "5.4.0")
 bazel_dep(name = "simdutf", version = "9.4.0")
 bazel_dep(name = "pcre2", version = "10.49")
 bazel_dep(name = "duckdb", version = "2.0.1")
-bazel_dep(name = "spdlog", version = "1.17.0")
 bazel_dep(name = "gflags", version = "2.3.1.bcr.1")
 bazel_dep(name = "glog", version = "0.7.1.bcr.2")
 
@@ -200,7 +198,6 @@ archive_override(
 
 bazel_dep(name = "isa-l", version = "2.32.1")
 bazel_dep(name = "xxhash", version = "0.8.3.bcr.1")
-bazel_dep(name = "magic_enum", version = "0.9.8")
 
 # Roaring bitmaps (C library + C++ headers). Upstream ships no Bazel support,
 # so the local registry provides the module plus a BUILD file patch — see
@@ -211,9 +208,7 @@ bazel_dep(name = "croaring", version = "5.2.2")
 # the original yanyiwu/cpp-jieba repository was deleted — cpp/pl/minisearch/DESIGN.md §15-4).
 # Served by the local registry together with its darts-clone dependency.
 bazel_dep(name = "jieba_cpp", version = "0.1.0")
-bazel_dep(name = "proxygen", version = "2026.08.31.00")
 bazel_dep(name = "folly", version = "2026.08.31.00")
-bazel_dep(name = "double-conversion", version = "3.4.0")
 bazel_dep(name = "fast_float", version = "8.2.4")
 
 # folly's MODULE.bazel pins libaio@0.3.113.bcr.0 — every published folly
@@ -226,33 +221,33 @@ single_version_override(
 
 bazel_dep(name = "pybind11_bazel", version = "3.0.3")
 
-# boost
-
+# boost — direct dependencies used by //cpp/...
+bazel_dep(name = "boost.asio", version = "1.92.0")
 bazel_dep(name = "boost.crc", version = "1.92.0")
-bazel_dep(name = "boost.scope", version = "1.92.0")
 bazel_dep(name = "boost.date_time", version = "1.92.0")
 bazel_dep(name = "boost.mpl", version = "1.92.0")
+bazel_dep(name = "boost.mysql", version = "1.92.0")
 bazel_dep(name = "boost.parameter", version = "1.92.0")
+bazel_dep(name = "boost.scope", version = "1.92.0")
 bazel_dep(name = "boost.utility", version = "1.92.0")
+
+# boost — MVS version alignment pins for transitive consumers (e.g. folly)
 bazel_dep(name = "boost.algorithm", version = "1.92.0")
+bazel_dep(name = "boost.assert", version = "1.92.0")
+bazel_dep(name = "boost.bind", version = "1.92.0")
+bazel_dep(name = "boost.config", version = "1.92.0")
 bazel_dep(name = "boost.container", version = "1.92.0.bcr.1")
 bazel_dep(name = "boost.conversion", version = "1.92.0")
-bazel_dep(name = "boost.filesystem", version = "1.92.0")
-bazel_dep(name = "boost.thread", version = "1.92.0")
-bazel_dep(name = "boost.variant", version = "1.92.0")
-bazel_dep(name = "boost.lexical_cast", version = "1.92.0")
-bazel_dep(name = "boost.optional", version = "1.92.0")
-bazel_dep(name = "boost.bind", version = "1.92.0")
-bazel_dep(name = "boost.assert", version = "1.92.0")
-bazel_dep(name = "boost.config", version = "1.92.0")
 bazel_dep(name = "boost.core", version = "1.92.0")
 bazel_dep(name = "boost.detail", version = "1.92.0")
+bazel_dep(name = "boost.filesystem", version = "1.92.0")
 bazel_dep(name = "boost.function", version = "1.92.0")
 bazel_dep(name = "boost.integer", version = "1.92.0")
 bazel_dep(name = "boost.iterator", version = "1.92.0")
-bazel_dep(name = "boost.iostreams", version = "1.92.0")
-bazel_dep(name = "boost.asio", version = "1.92.0")
-bazel_dep(name = "boost.mysql", version = "1.92.0")
+bazel_dep(name = "boost.lexical_cast", version = "1.92.0")
+bazel_dep(name = "boost.optional", version = "1.92.0")
+bazel_dep(name = "boost.thread", version = "1.92.0")
+bazel_dep(name = "boost.variant", version = "1.92.0")
 
 # for test
 bazel_dep(name = "catch2", version = "3.16.1", dev_dependency = True)

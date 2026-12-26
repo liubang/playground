@@ -15,19 +15,12 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/09/14 15:20
 
-load("@rules_cc//cc:defs.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
-cc_test(
+pl_cc_test(
     name = "plan_test",
     srcs = ["plan_test.cpp"],
-    copts = TEST_COPTS,
     data = ["//cpp/pl/prism/testdata:golden"],
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/prism/plan",
         "//cpp/pl/prism/syntax",

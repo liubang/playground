@@ -15,26 +15,24 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/29 22:15
 
-load("@rules_cc//cc:defs.bzl", "cc_test")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("//cpp:copts/configure_copts.bzl", "TEST_COPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/mllm:__subpackages__"])
 
-cc_test(
+pl_cc_test(
     name = "core_test",
     srcs = ["ut/core/core_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         "//cpp/pl/mllm/core",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "gguf_loader_test",
     srcs = ["ut/loader/gguf_loader_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         "//cpp/pl/mllm/core",
         "//cpp/pl/mllm/loader",
@@ -43,10 +41,9 @@ cc_test(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "cpu_backend_test",
     srcs = ["ut/backend/cpu_backend_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         "//cpp/pl/mllm/backend",
         "//cpp/pl/mllm/backend/cpu:cpu_backend",
@@ -90,16 +87,15 @@ objc_library(
     alwayslink = True,
 )
 
-cc_test(
+pl_cc_test(
     name = "metal_backend_test",
     target_compatible_with = ["@platforms//os:macos"],
     deps = [":metal_backend_test_lib"],
 )
 
-cc_test(
+pl_cc_test(
     name = "kv_cache_test",
     srcs = ["ut/kv_cache/kv_cache_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         "//cpp/pl/mllm/core",
         "//cpp/pl/mllm/kv_cache",
@@ -108,10 +104,9 @@ cc_test(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "model_test",
     srcs = ["ut/model/model_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         "//cpp/pl/mllm/backend",
         "//cpp/pl/mllm/backend/cpu:cpu_backend",
@@ -126,40 +121,36 @@ cc_test(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "sampler_test",
     srcs = ["ut/sampler/sampler_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         "//cpp/pl/mllm/sampler",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "image_test",
     srcs = ["ut/media/image_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         "//cpp/pl/mllm/media",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "mrope_test",
     srcs = ["ut/engine/mrope_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         "//cpp/pl/mllm/engine",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "vision_tower_test",
     srcs = ["ut/vision/vision_tower_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         "//cpp/pl/mllm/backend",
         "//cpp/pl/mllm/backend/cpu:cpu_backend",
@@ -175,10 +166,9 @@ cc_test(
     }),
 )
 
-cc_test(
+pl_cc_test(
     name = "engine_test",
     srcs = ["ut/engine/engine_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         "//cpp/pl/mllm/engine",
         "//cpp/pl/mllm/ut/testdata:gguf_writer",

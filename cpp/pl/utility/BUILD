@@ -15,14 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/12/07 23:42
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "utility",
     hdrs = glob(["*.h"]),
     visibility = ["//visibility:public"],
@@ -31,13 +26,11 @@ cc_library(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "construct_log_test",
     srcs = [
         "construct_log_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":utility",
     ],

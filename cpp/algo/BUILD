@@ -15,18 +15,12 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2021/04/08 20:54
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
-cc_binary(
+pl_cc_binary(
     name = "print_heart",
     srcs = ["print_heart.cpp"],
     copts = [
-    ] + COPTS,
-    linkopts = LINKOPTS,
+    ],
     visibility = ["//visibility:public"],
 )

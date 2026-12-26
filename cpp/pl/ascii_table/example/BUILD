@@ -15,18 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2025/07/27 22:22
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
-cc_binary(
+pl_cc_binary(
     name = "main",
     srcs = ["main.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/ascii_table:pretty",
     ],

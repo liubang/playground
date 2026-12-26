@@ -15,22 +15,17 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/10/16 00:02
 
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
 [
-    cc_test(
+    pl_cc_test(
         name = "%s" % f[:f.rfind(".")],
         srcs = [
             "%s" % f,
         ],
         copts = [
             "-ffast-math",
-        ] + TEST_COPTS + select({
+        ] + select({
             "//:linux_x86_64": [
                 "-fopenmp",
                 "-march=native",
@@ -38,7 +33,7 @@ load(
             "//:darwin": ["-mcpu=apple-m1"],
             "//conditions:default": [],
         }),
-        linkopts = LINKOPTS + select({
+        linkopts = select({
             "//:linux_x86_64": ["-fopenmp"],
             "//conditions:default": [],
         }),

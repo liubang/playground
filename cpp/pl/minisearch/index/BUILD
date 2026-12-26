@@ -15,30 +15,20 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/17
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/minisearch:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "inverted",
     srcs = ["inverted_index.cpp"],
     hdrs = ["inverted_index.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = ["//cpp/pl/minisearch/analysis:analyzer"],
 )
 
-cc_test(
+pl_cc_test(
     name = "inverted_index_test",
     srcs = ["ut/inverted_index_test.cc"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":inverted",
         "@googletest//:gtest_main",

@@ -15,15 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/09/18 00:27
 
-load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary", "pl_cc_library")
 
-cc_library(
+pl_cc_library(
     name = "kaleidoscope_lib",
     srcs = [
         "ast.cpp",
@@ -33,16 +27,12 @@ cc_library(
         "ast.h",
         "laxer.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "kaleidoscope",
     srcs = ["main.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
     deps = [
         ":kaleidoscope_lib",

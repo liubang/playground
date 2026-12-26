@@ -15,14 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/05/21 22:57
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "bloom_filter",
     hdrs = ["bloom.h"],
     visibility = ["//visibility:public"],
@@ -32,14 +27,13 @@ cc_library(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "bloom_filter_test",
     srcs = [
         "bloom_test.cpp",
     ],
     copts = [
-    ] + TEST_COPTS,
-    linkopts = LINKOPTS,
+    ],
     deps = [
         "//cpp/pl/bloom:bloom_filter",
         "@googletest//:gtest_main",

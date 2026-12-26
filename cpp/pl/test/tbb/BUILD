@@ -15,28 +15,19 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/06/18 01:27
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "tbb_common",
     hdrs = glob(["*.h"]),
 )
 
 [
-    cc_test(
+    pl_cc_test(
         name = "%s" % f[:f.rfind(".")],
         srcs = [
             "%s" % f,
         ],
-        copts = [
-        ] + TEST_COPTS,
-        linkopts = LINKOPTS,
         deps = [
             ":tbb_common",
             "@nanobench",

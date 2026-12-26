@@ -15,18 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/05/12 23:04
 
-load("@rules_cc//cc:defs.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
-cc_test(
+pl_cc_test(
     name = "test",
     srcs = ["test.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "@s2geometry//:s2",
         "@s2geometry//:s2_testing_headers",

@@ -15,26 +15,17 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/06/16 01:30
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
-cc_binary(
+pl_cc_binary(
     name = "setjmp_impl",
     srcs = ["setjmp_impl.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/lang",
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "context_impl",
     srcs = ["context_impl.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
 )

@@ -16,18 +16,12 @@
 # Created: 2026/09/23 23:05
 
 # CRoaring 用法示例：bazel run //cpp/pl/croaring:demo
-load("@rules_cc//cc:defs.bzl", "cc_binary")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
 
-cc_binary(
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
+
+pl_cc_binary(
     name = "demo",
     srcs = ["demo.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "@croaring",
     ],

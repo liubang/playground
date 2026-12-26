@@ -19,7 +19,6 @@ common --enable_platform_specific_config
 common --registry=file://%workspace%/registry
 common --registry=https://bcr.bazel.build
 common --verbose_failures
-common --noincompatible_disallow_empty_glob
 common --color=yes
 common --experimental_ui_max_stdouterr_bytes=1073741819
 
@@ -32,7 +31,6 @@ build --@boost.asio//:ssl=openssl
 build --@boost.mysql//:ssl=openssl
 
 # for java
-build --nojava_header_compilation
 build --java_runtime_version=21
 build --java_language_version=21
 build --tool_java_language_version=21
@@ -43,6 +41,7 @@ build --//cpp:asan=True
 
 build:release --compilation_mode=opt
 build:release --//cpp:asan=False
+build:release --stamp
 
 # brpc profiling (/pprof/profile, /pprof/heap): links gperftools tcmalloc +
 # cpu profiler. Mutually exclusive with ASan, so opt builds with asan off.
@@ -64,7 +63,19 @@ build:llvm --cxxopt=-stdlib=libc++
 build:llvm --cxxopt=-Wno-error=unused-but-set-variable
 build:llvm --cxxopt=-Wno-error=unused-but-set-parameter
 
-# default linux: auto-detected toolchain (gcc + lld)
+# Linux toolchain presets (used by CI and local Linux builds)
+build:linux-clang --repo_env=CC=clang-18
+build:linux-clang --repo_env=CXX=clang++-18
+build:linux-clang --cxxopt=-stdlib=libstdc++
+build:linux-clang --cxxopt=-fsized-deallocation
+build:linux-clang --cxxopt=-Wno-error=unused-but-set-variable
+build:linux-clang --cxxopt=-Wno-error=unused-but-set-parameter
+build:linux-clang --linkopt=-stdlib=libstdc++
+
+build:linux-gcc --repo_env=CC=gcc-14
+build:linux-gcc --repo_env=CXX=g++-14
+build:linux-gcc --linkopt=-fuse-ld=gold
+build:gcc --config=linux-gcc
 
 # Swift/macOS apps (swift/pl/{aurabar,aurashot,loom}) are macOS-only. rules_apple
 # attaches apple_rule_transition to the bundling rules themselves, so the target
@@ -74,43 +85,31 @@ build:llvm --cxxopt=-Wno-error=unused-but-set-parameter
 # resolution ("No matching toolchains found for types:
 # @@bazel_tools//tools/cpp:toolchain_type"). Mark those packages non-existent on
 # Linux so `bazel build/test //...` works there; macOS is unaffected.
+# (`test` automatically inherits `build` flags, so only `build:linux` is needed.)
 build:linux --deleted_packages=swift/pl/aurabar,swift/pl/aurabar/ut,swift/pl/aurashot,swift/pl/aurashot/ut,swift/pl/loom,swift/pl/loom/ut
-test:linux --deleted_packages=swift/pl/aurabar,swift/pl/aurabar/ut,swift/pl/aurashot,swift/pl/aurashot/ut,swift/pl/loom,swift/pl/loom/ut
 
-# default macos
+# default macos (auto-detected toolchain uses --repo_env; avoid polluting --action_env)
 build:macos --repo_env=CC=/opt/homebrew/opt/llvm/bin/clang
 build:macos --repo_env=CXX=/opt/homebrew/opt/llvm/bin/clang++
-build:macos --action_env=CC=/opt/homebrew/opt/llvm/bin/clang
-build:macos --action_env=CXX=/opt/homebrew/opt/llvm/bin/clang++
 build:macos --cxxopt=-stdlib=libc++
 build:macos --linkopt=-stdlib=libc++
 build:macos --macos_minimum_os=14.0
 build:macos --cxxopt=-Wno-error=unused-but-set-variable
 build:macos --cxxopt=-Wno-error=unused-but-set-parameter
 
-# for //go/pl/loom/cmd/loom-desktop (wails v2 requires the `production` build
-# tag; rules_go's per-target gotags attr does not propagate to external dep
-# compiles, so it has to be set globally — rules_go compiles only ever read
-# this one flag). Applied unconditionally: verified only wails keys off the
-# `production` tag in the whole Go dependency graph (go module cache scan,
-# 2026-09), so plain `bazel build //go/...` is unaffected; stamping only
-# touches targets that consume workspace status (loom binaries' x_defs,
-# loom-desktop's info_plist), which is always desired.
-build --@rules_go//go/config:tags=production
-build --stamp
 # Require explicit __init__.py files for every module, including external
 # dependency targets such as rules_apple's Python tools. The module extension
 # in MODULE.bazel only covers targets owned by this module.
 build --incompatible_default_to_explicit_init_py=true
 
-# Legacy alias for CI/scripts written against the old flag layout — the
-# two settings above are already global; this config is a no-op keepalive
-# so `--config=desktop` invocations don't break.
+# Desktop build config: sets the wails v2 `production` build tag (for direct
+# builds/tests such as `loom_desktop_test`) and enables version stamping.
+# Packaging targets (loom_desktop_app, //swift/pl/loom:Loom) also apply these
+# settings via an outgoing Starlark transition (bazel/go_transition.bzl), so
+# regular `bazel build/test //go/...` stays clean and cache-friendly.
 build:desktop --@rules_go//go/config:tags=production
 build:desktop --stamp
 
-# test in Release mode
-test -c opt
 # gtest
 test --test_output=all
 test --action_env="GTEST_COLOR=1"

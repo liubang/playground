@@ -12,22 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
 package(default_visibility = ["//cpp/pl/flux:__subpackages__"])
 
-cc_binary(
+pl_cc_binary(
     name = "sqlite_scan_benchmark",
     srcs = [
         "sqlite_scan_benchmark.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/flux/execution",
         "//cpp/pl/flux/plan",
@@ -36,13 +29,11 @@ cc_binary(
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "mysql_scan_benchmark",
     srcs = [
         "mysql_scan_benchmark.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/flux/execution",
         "//cpp/pl/flux/plan",

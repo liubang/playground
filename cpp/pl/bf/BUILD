@@ -15,15 +15,15 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/05/21 23:26
 
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+load("//cpp:copts/defs.bzl", "pl_cc_binary", "pl_cc_library")
 
-cc_library(
+pl_cc_library(
     name = "yabf",
     hdrs = ["yabf.h"],
     visibility = ["//visibility:public"],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "bf",
     srcs = ["bf.cpp"],
     visibility = ["//visibility:public"],

@@ -15,20 +15,13 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/05/10 23:13
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
 package(default_visibility = ["//cpp/pl/flux:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "common",
     hdrs = [
         "compat.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
 )

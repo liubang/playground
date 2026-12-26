@@ -15,16 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/03/24 19:51
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
-cc_binary(
+pl_cc_binary(
     name = "demo",
     srcs = ["demo.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
 )

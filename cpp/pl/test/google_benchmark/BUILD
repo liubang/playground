@@ -15,22 +15,15 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/08/14 00:46
 
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
 [
-    cc_test(
+    pl_cc_test(
         name = "%s" % f[:f.rfind(".")],
         srcs = [
             "%s" % f,
         ],
-        copts = [
-        ] + TEST_COPTS,
-        linkopts = LINKOPTS + ["-pthread"],
+        linkopts = ["-pthread"],
         deps = [
             "//cpp/pl/lang",
             "@google_benchmark//:benchmark_main",

@@ -15,21 +15,15 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/05/21 23:50
 
-load("@rules_cc//cc:defs.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
 [
-    cc_test(
+    pl_cc_test(
         name = "%s" % f[:f.rfind(".")],
         srcs = [
             "%s" % f,
         ],
-        copts = COPTS,
-        linkopts = LINKOPTS + ["-pthread"],
+        linkopts = ["-pthread"],
         deps = [
             "@curl",
         ],
@@ -38,13 +32,13 @@ load(
 ]
 
 [
-    cc_test(
+    pl_cc_test(
         name = "%s" % f[:f.rfind(".")],
         srcs = [
             "%s" % f,
         ],
-        copts = ["-std=c11"] + COPTS,
-        linkopts = LINKOPTS + ["-pthread"],
+        copts = ["-std=c11"],
+        linkopts = ["-pthread"],
         deps = [
         ],
     )

@@ -15,28 +15,23 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/29 22:15
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/mllm:__subpackages__"])
 
 # Generates a tiny deterministic LLaMA GGUF for end-to-end smoke runs:
 #   bazel run //cpp/pl/mllm/tools:make_tiny_model -- -o /tmp/tiny.gguf
-cc_binary(
+pl_cc_binary(
     name = "make_tiny_model",
     srcs = ["make_tiny_model.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = ["//cpp/pl/mllm/ut/testdata:gguf_writer"],
 )
 
 # Diagnostic tool: dump config / tensor shapes / logit stats for a real GGUF.
 #   bazel run //cpp/pl/mllm/tools:dump_logits -- -m <model.gguf> -p <prompt>
-cc_binary(
+pl_cc_binary(
     name = "dump_logits",
     srcs = ["dump_logits.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/backend/cpu:cpu_backend",
         "//cpp/pl/mllm/core",

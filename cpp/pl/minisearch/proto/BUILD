@@ -15,17 +15,17 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/05/14 10:44
 
+load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
 load("@protobuf//bazel:proto_library.bzl", "proto_library")
-load("@rules_proto_grpc_cpp//:defs.bzl", "cpp_proto_library")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/minisearch:__subpackages__"])
 
 proto_library(
     name = "minisearch_proto",
     srcs = ["minisearch.proto"],
 )
 
-cpp_proto_library(
+cc_proto_library(
     name = "minisearch_cc_proto",
-    protos = [":minisearch_proto"],
+    deps = [":minisearch_proto"],
 )

@@ -15,34 +15,25 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/05/21 02:32
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "thread_pool",
     hdrs = ["thread_pool.h"],
     visibility = ["//visibility:public"],
 )
 
-cc_library(
+pl_cc_library(
     name = "thread",
     srcs = ["thread.cpp"],
     hdrs = ["thread.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS + ["-pthread"],
+    linkopts = ["-pthread"],
     visibility = ["//visibility:public"],
 )
 
-cc_test(
+pl_cc_test(
     name = "thread_pool_test",
     srcs = ["thread_pool_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":thread_pool",
         "@googletest//:gtest_main",

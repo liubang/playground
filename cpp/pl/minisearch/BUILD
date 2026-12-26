@@ -15,53 +15,42 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/05/14 10:44
 
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary", "pl_cc_library")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/minisearch:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "faiss_index",
     srcs = ["faiss_index.cpp"],
     hdrs = ["faiss_index.h"],
-    copts = COPTS,
     deps = [
         "@faiss",
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "embedding_client",
     srcs = ["embedding_client.cpp"],
     hdrs = ["embedding_client.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "@brpc",
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "rerank_client",
     srcs = ["rerank_client.cpp"],
     hdrs = ["rerank_client.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "@brpc",
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "minisearch_server",
     srcs = ["minisearch_server.cpp"],
-    copts = COPTS,
     data = glob(["web/**"]),
-    linkopts = LINKOPTS,
+    visibility = ["//visibility:public"],
     deps = [
         ":rerank_client",
         "//cpp/pl/minisearch/server",
@@ -70,11 +59,10 @@ cc_binary(
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "minisearch_client",
     srcs = ["minisearch_client.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
+    visibility = ["//visibility:public"],
     deps = [
         "@brpc",
         "@gflags",

@@ -15,12 +15,7 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/06/12 22:11
 
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
 _abseil_deps = [
     "@abseil-cpp//absl/log:check",
@@ -31,14 +26,11 @@ _abseil_deps = [
 ]
 
 [
-    cc_test(
+    pl_cc_test(
         name = "%s" % f[:f.rfind(".")],
         srcs = [
             "%s" % f,
         ],
-        copts = [
-        ] + TEST_COPTS,
-        linkopts = LINKOPTS,
         deps = _abseil_deps + [
             "@googletest//:gtest_main",
         ],

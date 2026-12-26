@@ -15,18 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/05/07 13:46
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
-cc_binary(
+pl_cc_binary(
     name = "counter_server",
     srcs = ["counter_server.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/braft/proto:counter_cc_proto",
         "@braft",
@@ -34,11 +27,9 @@ cc_binary(
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "counter_client",
     srcs = ["counter_client.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/braft/proto:counter_cc_proto",
         "@braft",

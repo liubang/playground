@@ -15,9 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/12/08 17:57
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
-cc_binary(
+pl_cc_binary(
     name = "duckdb_smoke",
     srcs = ["main.cpp"],
     deps = ["@duckdb"],

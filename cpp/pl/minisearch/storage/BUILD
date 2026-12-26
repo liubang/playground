@@ -15,22 +15,14 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/17
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/minisearch:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "checkpoint",
     srcs = ["checkpoint.cpp"],
     hdrs = ["checkpoint.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/minisearch:faiss_index",
         "//cpp/pl/minisearch/core",
@@ -40,12 +32,10 @@ cc_library(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "checkpoint_test",
     srcs = ["ut/checkpoint_test.cc"],
-    copts = TEST_COPTS,
     env = {"ASAN_OPTIONS": "detect_container_overflow=0"},
-    linkopts = LINKOPTS,
     deps = [
         ":checkpoint",
         "//cpp/pl/minisearch:faiss_index",

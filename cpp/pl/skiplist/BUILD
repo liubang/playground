@@ -15,14 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/08/14 13:02
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "skiplist",
     hdrs = [
         "skiplist.h",
@@ -33,13 +28,11 @@ cc_library(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "skiplist_test",
     srcs = [
         "skiplist_test.cpp",
     ],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":skiplist",
         "//cpp/pl/random",

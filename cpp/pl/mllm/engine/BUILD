@@ -15,10 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/29 22:15
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-cc_library(
+pl_cc_library(
     name = "engine",
     srcs = [
         "engine.cpp",
@@ -28,8 +27,6 @@ cc_library(
         "engine.h",
         "mrope.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
     deps = [
         "//cpp/pl/mllm/backend",

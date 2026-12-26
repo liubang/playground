@@ -15,15 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/05/26 18:23
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "fs",
     srcs = [
         "posix_fs.cpp",
@@ -32,8 +26,6 @@ cc_library(
         "fs.h",
         "posix_fs.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
     deps = [
         "//cpp/pl/status",
@@ -42,35 +34,33 @@ cc_library(
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "fslock",
     hdrs = [
         "fslock.h",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "fs_test",
     srcs = [
         "fs_test.cpp",
     ],
     copts = [
-    ] + TEST_COPTS,
-    linkopts = LINKOPTS,
+    ],
     deps = [
         ":fs",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "fslock_test",
     srcs = [
         "fslock_test.cpp",
     ],
     copts = [
-    ] + TEST_COPTS,
-    linkopts = LINKOPTS,
+    ],
     deps = [
         ":fslock",
         "@googletest//:gtest_main",

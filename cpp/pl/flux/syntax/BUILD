@@ -15,13 +15,8 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/05/10 23:13
 
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("//bazel:ragel.bzl", "ragel")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//cpp/pl/flux:__subpackages__"])
 
@@ -36,7 +31,7 @@ ragel(
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "scanner",
     srcs = [
         "scanner.cpp",
@@ -46,12 +41,9 @@ cc_library(
         "scanner.h",
         "token.h",
     ],
-    copts = COPTS,
-    includes = ["."],
-    linkopts = LINKOPTS,
 )
 
-cc_library(
+pl_cc_library(
     name = "parser",
     srcs = [
         "ast.cpp",
@@ -65,9 +57,6 @@ cc_library(
         "parser.h",
         "strconv.h",
     ],
-    copts = COPTS,
-    includes = ["."],
-    linkopts = LINKOPTS,
     deps = [
         ":scanner",
         "//cpp/pl/flux/common",
@@ -78,63 +67,53 @@ cc_library(
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "scanner_test",
     srcs = [
         "tests/scanner_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":scanner",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "scanner_unit_test",
     srcs = [
         "tests/scanner_unit_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":scanner",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "parser_test",
     srcs = [
         "tests/parser_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":parser",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "parser_unit_test",
     srcs = [
         "tests/parser_unit_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":parser",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "strconv_unit_test",
     srcs = [
         "tests/strconv_unit_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":parser",
         "@googletest//:gtest_main",

@@ -15,22 +15,16 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2025/06/21 20:10
 
-load("@rules_cc//cc:defs.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
-cc_test(
+pl_cc_test(
     name = "test_simd",
     srcs = [
         "print.h",
         "test.cpp",
     ],
     copts = [
-    ] + TEST_COPTS,
-    linkopts = LINKOPTS,
+    ],
     deps = [
         "@fmt",
     ],

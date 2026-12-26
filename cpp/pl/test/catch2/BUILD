@@ -15,18 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/07/29 22:43
 
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
-cc_test(
+pl_cc_test(
     name = "test_fibonacci",
     srcs = ["fibonacci.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "@catch2//:catch2_main",
     ],

@@ -2,7 +2,7 @@ diff --git a/BUILD.bazel b/BUILD.bazel
 new file mode 100644
 --- /dev/null
 +++ b/BUILD.bazel
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,331 @@
 +load("@rules_cc//cc:defs.bzl", "cc_library")
 +load(":bazel/duckdb.bzl", "duckdb_library", "duckdb_unity_sources")
 +
@@ -32,11 +32,14 @@ new file mode 100644
 +
 +cc_library(
 +    name = "duckdb_headers",
-+    hdrs = glob([
-+        "src/include/**/*.h",
-+        "src/include/**/*.hpp",
-+        "src/include/**/*.ipp",
-+    ]),
++    hdrs = glob(
++        [
++            "src/include/**/*.h",
++            "src/include/**/*.hpp",
++            "src/include/**/*.ipp",
++        ],
++        allow_empty = True,
++    ),
 +    includes = ["src/include"],
 +)
 +
@@ -148,12 +151,15 @@ new file mode 100644
 +        "third_party/mbedtls/mbedtls_wrapper.cpp",
 +        DUCKDB_MD5_SRC,
 +    ],
-+    hdrs = glob([
-+        "third_party/mbedtls/include/**/*.h",
-+        "third_party/mbedtls/include/**/*.hpp",
-+        "third_party/mbedtls/library/*.h",
-+        "third_party/mbedtls/*.hpp",
-+    ]),
++    hdrs = glob(
++        [
++            "third_party/mbedtls/include/**/*.h",
++            "third_party/mbedtls/include/**/*.hpp",
++            "third_party/mbedtls/library/*.h",
++            "third_party/mbedtls/*.hpp",
++        ],
++        allow_empty = True,
++    ),
 +    includes = [
 +        "third_party/mbedtls",
 +        "third_party/mbedtls/include",
@@ -177,10 +183,13 @@ new file mode 100644
 +        "third_party/zstd/deprecated/*.cpp",
 +        "third_party/zstd/dict/*.cpp",
 +    ]),
-+    hdrs = glob([
-+        "third_party/zstd/**/*.h",
-+        "third_party/zstd/**/*.hpp",
-+    ]),
++    hdrs = glob(
++        [
++            "third_party/zstd/**/*.h",
++            "third_party/zstd/**/*.hpp",
++        ],
++        allow_empty = True,
++    ),
 +    includes = ["third_party/zstd/include"],
 +)
 +

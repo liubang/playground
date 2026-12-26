@@ -15,18 +15,15 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/06/21 00:00
 
-load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
-cc_binary(
+pl_cc_binary(
     name = "echo_server",
     srcs = [
         "echo_server.cpp",
         "echo_service_impl.cpp",
         "echo_service_impl.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//proto/echo:echo_cc_grpc",
         "//proto/echo:stream_cc_grpc",
@@ -37,14 +34,12 @@ cc_binary(
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "echo_client",
     srcs = [
         "echo_client.cpp",
         "echo_client.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//proto/echo:echo_cc_grpc",
         "//proto/echo:stream_cc_grpc",

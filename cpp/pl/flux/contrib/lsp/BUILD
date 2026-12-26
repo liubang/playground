@@ -15,25 +15,18 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/05/18 00:33
 
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//cpp/pl/flux:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "json_util",
     hdrs = [
         "json_util.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
 )
 
-cc_library(
+pl_cc_library(
     name = "jsonrpc",
     srcs = [
         "jsonrpc.cpp",
@@ -41,15 +34,13 @@ cc_library(
     hdrs = [
         "jsonrpc.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":json_util",
         "@simdjson",
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "transport",
     srcs = [
         "transport.cpp",
@@ -57,11 +48,9 @@ cc_library(
     hdrs = [
         "transport.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
 )
 
-cc_library(
+pl_cc_library(
     name = "formatter",
     srcs = [
         "formatter.cpp",
@@ -69,14 +58,12 @@ cc_library(
     hdrs = [
         "formatter.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/flux/syntax:parser",
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "server",
     srcs = [
         "server.cpp",
@@ -84,8 +71,6 @@ cc_library(
     hdrs = [
         "server.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":formatter",
         ":json_util",
@@ -98,13 +83,11 @@ cc_library(
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "flux-ls",
     srcs = [
         "main.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":server",
     ],
@@ -112,52 +95,44 @@ cc_binary(
 
 # ==================== Tests ====================
 
-cc_test(
+pl_cc_test(
     name = "json_util_unit_test",
     srcs = [
         "tests/json_util_unit_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":json_util",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "jsonrpc_unit_test",
     srcs = [
         "tests/jsonrpc_unit_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":jsonrpc",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "transport_unit_test",
     srcs = [
         "tests/transport_unit_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":transport",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "formatter_unit_test",
     srcs = [
         "tests/formatter_unit_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":formatter",
         "//cpp/pl/flux/syntax:parser",
@@ -165,13 +140,11 @@ cc_test(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "server_unit_test",
     srcs = [
         "tests/server_unit_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":server",
         "@googletest//:gtest_main",

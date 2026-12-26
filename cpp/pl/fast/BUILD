@@ -15,27 +15,17 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2025/01/13 23:02
 
-load("@rules_cc//cc:defs.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
 [
-    cc_test(
+    pl_cc_test(
         name = "%s" % f[:f.rfind(".")],
         srcs = [
             "%s" % f,
         ] + glob(["*.h"]),
-        copts = TEST_COPTS,
-        linkopts = LINKOPTS,
         deps = [
             "@google_benchmark//:benchmark_main",
-        ] + select({
-            "//:linux_x86_64": [],
-            "//conditions:default": [],
-        }),
+        ],
     )
     for f in glob(["*_benchmark.cpp"])
 ]

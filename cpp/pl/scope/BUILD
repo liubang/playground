@@ -15,14 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/06/22 00:01
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "scope",
     hdrs = [
         "preprocessor.h",
@@ -31,11 +26,9 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
-cc_test(
+pl_cc_test(
     name = "scope_test",
     srcs = ["scope_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":scope",
         "@googletest//:gtest_main",

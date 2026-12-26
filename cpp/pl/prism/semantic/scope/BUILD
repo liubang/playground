@@ -1,1 +1,1 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/prism:__subpackages__"])

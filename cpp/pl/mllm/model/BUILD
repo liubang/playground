@@ -15,25 +15,20 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/29 22:15
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/mllm:__subpackages__"])
 
 # Architecture registry: supported families and their feature flags.
-cc_library(
+pl_cc_library(
     name = "architecture",
     hdrs = ["architecture.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
 )
 
 # Header-only hyperparameter set shared by loader and model runtime.
-cc_library(
+pl_cc_library(
     name = "config",
     hdrs = ["config.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/core",
         "//cpp/pl/mllm/model:architecture",
@@ -41,21 +36,17 @@ cc_library(
 )
 
 # Weight name patterns for dense decoder GGUF models.
-cc_library(
+pl_cc_library(
     name = "weight_names",
     hdrs = ["weight_names.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = ["//cpp/pl/mllm/core"],
 )
 
 # One transformer decoder layer.
-cc_library(
+pl_cc_library(
     name = "transformer_layer",
     srcs = ["transformer_layer.cpp"],
     hdrs = ["transformer_layer.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/backend",
         "//cpp/pl/mllm/core",
@@ -66,11 +57,9 @@ cc_library(
 
 # Abstract Model interface (header-only; split out so concrete
 # implementations can depend on it without a factory cycle).
-cc_library(
+pl_cc_library(
     name = "model_interface",
     hdrs = ["model.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/backend",
         "//cpp/pl/mllm/core",
@@ -80,11 +69,9 @@ cc_library(
 )
 
 # Model factory (CreateModel dispatches on architecture).
-cc_library(
+pl_cc_library(
     name = "model",
     srcs = ["model_factory.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/model:architecture",
         "//cpp/pl/mllm/model:dense_decoder",
@@ -93,12 +80,10 @@ cc_library(
 )
 
 # Dense decoder-only implementation shared by llama/qwen2/qwen3-style families.
-cc_library(
+pl_cc_library(
     name = "dense_decoder",
     srcs = ["dense_decoder.cpp"],
     hdrs = ["dense_decoder.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/backend",
         "//cpp/pl/mllm/core",

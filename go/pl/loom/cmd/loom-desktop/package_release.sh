@@ -43,20 +43,44 @@ set -euo pipefail
 PKG="go/pl/loom/cmd/loom-desktop"
 ZIP_REL="${PKG}/loom_desktop_app.zip"
 
-# Locate the bundle zip BEFORE changing directory: under `bazel run` the
+# Locate runfiles BEFORE changing directory: under `bazel run` the
 # working directory is the runfiles root (the main repo appears as _main
 # on Bazel 7+), and cd-ing away would break that fallback.
-ZIP=""
-for base in "${RUNFILES_DIR:-$PWD}/_main" "${RUNFILES_DIR:-$PWD}" "${BUILD_WORKSPACE_DIRECTORY:-$PWD}/bazel-bin"; do
-    if [[ -f "${base}/${ZIP_REL}" ]]; then
-        ZIP="${base}/${ZIP_REL}"
-        break
-    fi
-done
-if [[ -z "${ZIP}" ]]; then
+locate_runfile() {
+    local rel="$1"
+    for base in "${RUNFILES_DIR:-$PWD}/_main" "${RUNFILES_DIR:-$PWD}" "${BUILD_WORKSPACE_DIRECTORY:-$PWD}/bazel-bin"; do
+        if [[ -f "${base}/${rel}" ]]; then
+            printf '%s\n' "${base}/${rel}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ZIP="$(locate_runfile "${ZIP_REL}")" || {
     echo "package_release: cannot locate ${ZIP_REL} (build :loom_desktop_app first)" >&2
     exit 1
-fi
+}
+
+# Pre-locate Bazel-built cross-compiled CLI binaries (built by rules_go's
+# go_cross_binary using the locked Go toolchain in MODULE.bazel).
+# Paths are injected by the sh_binary `env` via $(rootpath ...).
+CLI_DARWIN_ARM64="$(locate_runfile "${LOOM_CLI_DARWIN_ARM64:?LOOM_CLI_DARWIN_ARM64 not set}")" || {
+    echo "package_release: missing Bazel-built ${LOOM_CLI_DARWIN_ARM64}" >&2
+    exit 1
+}
+CLI_DARWIN_AMD64="$(locate_runfile "${LOOM_CLI_DARWIN_AMD64:?LOOM_CLI_DARWIN_AMD64 not set}")" || {
+    echo "package_release: missing Bazel-built ${LOOM_CLI_DARWIN_AMD64}" >&2
+    exit 1
+}
+CLI_LINUX_ARM64="$(locate_runfile "${LOOM_CLI_LINUX_ARM64:?LOOM_CLI_LINUX_ARM64 not set}")" || {
+    echo "package_release: missing Bazel-built ${LOOM_CLI_LINUX_ARM64}" >&2
+    exit 1
+}
+CLI_LINUX_AMD64="$(locate_runfile "${LOOM_CLI_LINUX_AMD64:?LOOM_CLI_LINUX_AMD64 not set}")" || {
+    echo "package_release: missing Bazel-built ${LOOM_CLI_LINUX_AMD64}" >&2
+    exit 1
+}
 
 WS="${BUILD_WORKSPACE_DIRECTORY:-$PWD}"
 cd "${WS}"
@@ -78,13 +102,18 @@ VERSION_PKG="github.com/liubang/playground/go/pl/loom/internal/version"
 TMP="$(mktemp -d /tmp/loom_release_XXXXXX)"
 trap 'rm -rf "${TMP}"' EXIT
 
-# go_build <output> <goos> <goarch> <package> [extra build args...]
-go_build() {
-    local out="$1" goos="$2" goarch="$3" pkg="$4"
-    shift 4
-    (cd "${WS}/go" && GOOS="${goos}" GOARCH="${goarch}" CGO_ENABLED=0 go build \
-        -ldflags="-s -w -X ${VERSION_PKG}.Version=${LOOM_VERSION}" \
-        -o "${out}" "$@" "${pkg}") 1>&2
+# Resolve prebuilt CLI binary path for a given <goos> <goarch>.
+cli_bin() {
+    case "$1/$2" in
+    darwin/arm64) printf '%s\n' "${CLI_DARWIN_ARM64}" ;;
+    darwin/amd64) printf '%s\n' "${CLI_DARWIN_AMD64}" ;;
+    linux/arm64) printf '%s\n' "${CLI_LINUX_ARM64}" ;;
+    linux/amd64) printf '%s\n' "${CLI_LINUX_AMD64}" ;;
+    *)
+        echo "package_release: unsupported CLI target $1/$2" >&2
+        exit 1
+        ;;
+    esac
 }
 
 # --- macOS desktop (per-arch .app + DMG) ---
@@ -164,11 +193,12 @@ EOF
 }
 
 for arch in amd64 arm64; do
-    echo "package_release: building CLI linux_${arch} ..." 1>&2
-    go_build "${TMP}/loom-linux-${arch}" linux "${arch}" ./pl/loom/cmd/loom
-    make_deb "${arch}" "${TMP}/loom-linux-${arch}"
+    bin="$(cli_bin linux "${arch}")"
+    echo "package_release: packaging CLI linux_${arch} from ${bin} ..." 1>&2
+    make_deb "${arch}" "${bin}"
     mkdir -p "${TMP}/tgz-linux-${arch}"
-    cp "${TMP}/loom-linux-${arch}" "${TMP}/tgz-linux-${arch}/loom"
+    cp "${bin}" "${TMP}/tgz-linux-${arch}/loom"
+    chmod 755 "${TMP}/tgz-linux-${arch}/loom"
     tar -czf "${DEST}/loom-linux-${arch}.tar.gz" -C "${TMP}/tgz-linux-${arch}" loom
     echo "packaged: ${DEST}/loom-linux-${arch}.tar.gz"
 done
@@ -177,10 +207,11 @@ done
 # The Homebrew formula downloads loom-darwin-{arm64,amd64}.tar.gz; package
 # the same single-binary layout as the Linux tarballs.
 for arch in arm64 amd64; do
-    echo "package_release: building CLI darwin_${arch} ..." 1>&2
-    go_build "${TMP}/loom-darwin-${arch}" darwin "${arch}" ./pl/loom/cmd/loom
+    bin="$(cli_bin darwin "${arch}")"
+    echo "package_release: packaging CLI darwin_${arch} from ${bin} ..." 1>&2
     mkdir -p "${TMP}/tgz-darwin-${arch}"
-    cp "${TMP}/loom-darwin-${arch}" "${TMP}/tgz-darwin-${arch}/loom"
+    cp "${bin}" "${TMP}/tgz-darwin-${arch}/loom"
+    chmod 755 "${TMP}/tgz-darwin-${arch}/loom"
     tar -czf "${DEST}/loom-darwin-${arch}.tar.gz" -C "${TMP}/tgz-darwin-${arch}" loom
     echo "packaged: ${DEST}/loom-darwin-${arch}.tar.gz"
 done

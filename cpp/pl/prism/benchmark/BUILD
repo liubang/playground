@@ -15,20 +15,13 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/09/14 17:05
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
-
 # Run with optimizations and without sanitizers:
 #   bazel run //cpp/pl/prism/benchmark:parser_benchmark --config=release
-cc_binary(
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
+
+pl_cc_binary(
     name = "parser_benchmark",
     srcs = ["parser_benchmark.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/prism/plan",
         "//cpp/pl/prism/printer",

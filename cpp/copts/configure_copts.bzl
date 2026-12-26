@@ -43,6 +43,9 @@ TEST_COPTS = select({
     "//cpp:clang_compiler": LLVM_TEST_FLAGS,
     "//cpp:gcc_compiler": GCC_TEST_FLAGS,
     "//conditions:default": GCC_TEST_FLAGS,
+}) + select({
+    "//cpp:asan_enabled": ASAN_FLAGS,
+    "//conditions:default": [],
 })
 
 # brpc CPU/heap profiler support (enabled by `--config=profiler`, which also

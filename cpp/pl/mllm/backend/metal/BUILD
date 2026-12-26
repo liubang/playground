@@ -18,7 +18,7 @@
 load("@rules_cc//cc:defs.bzl", "objc_library")
 load("//cpp:copts/configure_copts.bzl", "COPTS")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/mllm:__subpackages__"])
 
 # Metal backend: Objective-C++ implementation. Metal/Objective-C types are
 # confined to the .mm translation unit (SPEC §2.2); metal_backend.h stays pure

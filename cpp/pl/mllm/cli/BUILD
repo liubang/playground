@@ -15,14 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/29 22:15
 
-load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
-cc_binary(
+pl_cc_binary(
     name = "mllm_cli",
     srcs = ["cli.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
     deps = [
         "//cpp/pl/mllm/engine",

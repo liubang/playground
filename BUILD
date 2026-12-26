@@ -17,12 +17,9 @@
 
 load("@hedron_compile_commands//:refresh_compile_commands.bzl", "refresh_compile_commands")
 
-licenses(["notice"])
-
 exports_files([
     "LICENSE",
     "MODULE.bazel",
-    "WORKSPACE",
     # //tools/format:prettier 的运行时配置
     ".prettierrc",
 ])
@@ -108,4 +105,9 @@ alias(
 alias(
     name = "format.check",
     actual = "//tools/format:format.check",
+)
+
+alias(
+    name = "gazelle",
+    actual = "//go:gazelle",
 )

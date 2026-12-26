@@ -15,6 +15,7 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/07/15 13:28
 
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@contrib_rules_jvm//java:defs.bzl", "java_junit5_test")
 load("@rules_java//java:defs.bzl", "java_library")
 
@@ -51,10 +52,9 @@ java_junit5_test(
     ],
 )
 
-genrule(
+copy_file(
     name = "spark_extension_jar",
-    srcs = [":spark_extensions"],
-    outs = ["spark-extensions.jar"],
-    cmd = "cp $(location :spark_extensions) $@",
+    src = ":spark_extensions",
+    out = "spark-extensions.jar",
     visibility = ["//visibility:public"],
 )

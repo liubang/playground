@@ -16,11 +16,10 @@
 # Created: 2026/08/29 22:15
 
 load("@pip//:requirements.bzl", "requirement")
-load("@rules_cc//cc:defs.bzl", "cc_binary")
 load("@rules_python//python:defs.bzl", "py_binary")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_binary")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/mllm:__subpackages__"])
 
 # Deterministic OCR test-image generator, consumed by the e2e golden
 # regression (//cpp/pl/mllm/e2e:e2e_golden_ocr). Ship Pillow in runfiles:
@@ -37,14 +36,12 @@ py_binary(
 
 # End-to-end decode benchmark (SPEC §13.1): prefill/decode throughput, tok/s,
 # peak RSS, backend, git commit.
-cc_binary(
+pl_cc_binary(
     name = "bench_decode",
     srcs = [
         "bench_common.h",
         "bench_decode.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/core",
         "//cpp/pl/mllm/engine",
@@ -54,14 +51,12 @@ cc_binary(
 
 # Per-kernel operator benchmark (SPEC §13.2): RMSNorm / GEMV / Attention across
 # representative shapes. Run with `--backend cpu|metal`.
-cc_binary(
+pl_cc_binary(
     name = "bench_ops",
     srcs = [
         "bench_common.h",
         "bench_ops.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/backend",
         "//cpp/pl/mllm/backend/cpu:cpu_backend",

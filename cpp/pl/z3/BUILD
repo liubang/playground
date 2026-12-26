@@ -15,14 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/05/14 21:00
 
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary", "pl_cc_library")
 
-cc_library(
+pl_cc_library(
     name = "z3",
     hdrs = [
         "binned_time.h",
@@ -36,13 +31,11 @@ cc_library(
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "z3_test",
     srcs = [
         "test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":z3",
     ],

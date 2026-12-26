@@ -15,16 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/05/10 23:13
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//cpp/pl/flux:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "optimizer",
     srcs = [
         "cbo.cpp",
@@ -36,8 +31,6 @@ cc_library(
         "explain.h",
         "rbo.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/flux/connector",
         "//cpp/pl/flux/plan",
@@ -48,16 +41,14 @@ cc_library(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "cbo_unit_test",
     srcs = [
         "tests/cbo_unit_test.cpp",
     ],
-    copts = COPTS,
     data = [
         "//cpp/pl/flux/examples:cross_source_data",
     ],
-    linkopts = LINKOPTS,
     deps = [
         ":optimizer",
         "@googletest//:gtest_main",
@@ -65,16 +56,14 @@ cc_test(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "rbo_unit_test",
     srcs = [
         "tests/rbo_unit_test.cpp",
     ],
-    copts = COPTS,
     data = [
         "//cpp/pl/flux/examples:cross_source_data",
     ],
-    linkopts = LINKOPTS,
     deps = [
         ":optimizer",
         "@googletest//:gtest_main",

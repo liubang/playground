@@ -15,59 +15,46 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/05/21 02:32
 
-load("@rules_cc//cc:defs.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
-cc_test(
+pl_cc_test(
     name = "expression_test",
     srcs = [
         "expression_test.cpp",
     ],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/meta",
         "@catch2//:catch2_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "traits_test",
     srcs = [
         "traits_test.cpp",
         "traits_test.h",
     ],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/meta",
         "@catch2//:catch2_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "utils_test",
     srcs = [
         "utils_test.cpp",
         "utils_test.h",
     ],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/meta",
         "@catch2//:catch2_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "tuple_iteration_apply_test",
     srcs = ["tuple_iteration_apply_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/meta",
         "@catch2//:catch2_main",
@@ -85,55 +72,45 @@ cc_test(
 #     ],
 # )
 
-cc_test(
+pl_cc_test(
     name = "type_list_test",
     srcs = ["type_list_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/meta",
         "@catch2//:catch2_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "function_test",
     srcs = ["function_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/meta",
         "@catch2//:catch2_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "unique_ptr_test",
     srcs = ["unique_ptr_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/meta",
         "@catch2//:catch2_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "optional_test",
     srcs = ["optional_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/meta",
         "@catch2//:catch2_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "match_test",
     srcs = ["match_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/meta",
         "@catch2//:catch2_main",

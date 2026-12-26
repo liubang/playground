@@ -15,14 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/06/22 00:42
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "status",
     srcs = [
         "status_code.cpp",
@@ -40,11 +35,9 @@ cc_library(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "status_test",
     srcs = ["status_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":status",
         "@googletest//:gtest_main",

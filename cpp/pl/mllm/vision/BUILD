@@ -15,13 +15,12 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/09/11
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/mllm:__subpackages__"])
 
 # Vision tower abstraction: image -> LM-space token embeddings.
-cc_library(
+pl_cc_library(
     name = "vision",
     srcs = [
         "paddleocr_tower.cpp",
@@ -32,8 +31,6 @@ cc_library(
         "paddleocr_tower.h",
         "vision_tower.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/backend",
         "//cpp/pl/mllm/core",

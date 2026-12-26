@@ -15,16 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/05/10 23:13
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//cpp/pl/flux:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "execution",
     srcs = [
         "accumulator.cpp",
@@ -44,8 +39,6 @@ cc_library(
         "physical_executor_internal.h",
         "task_executor.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/flux/connector",
         "//cpp/pl/flux/optimizer",
@@ -58,11 +51,9 @@ cc_library(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "execution_unit_test",
     srcs = ["tests/execution_unit_test.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":execution",
         "//cpp/pl/flux/connector",

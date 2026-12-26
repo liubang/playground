@@ -15,22 +15,14 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/17
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/minisearch:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "keystore",
     srcs = ["keystore.cpp"],
     hdrs = ["keystore.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/minisearch/core",
         "@brpc",
@@ -38,12 +30,10 @@ cc_library(
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "console_auth",
     srcs = ["console_auth.cpp"],
     hdrs = ["console_auth.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":keystore",
         "@brpc",
@@ -51,22 +41,18 @@ cc_library(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "keystore_test",
     srcs = ["ut/keystore_test.cc"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":keystore",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "console_auth_test",
     srcs = ["ut/console_auth_test.cc"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":console_auth",
         "@googletest//:gtest_main",

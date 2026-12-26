@@ -22,6 +22,7 @@
 load("@rules_apple//apple:macos.bzl", "macos_application")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_swift//swift:swift.bzl", "swift_library")
+load("//bazel:go_transition.bzl", "go_configured_binary")
 
 swift_library(
     name = "loom_lib",
@@ -49,6 +50,14 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+go_configured_binary(
+    name = "loom_cli_bundled",
+    output_name = "loom",
+    stamp = True,
+    target = "//go/pl/loom/cmd/loom",
+    target_compatible_with = ["@platforms//os:macos"],
+)
+
 macos_application(
     name = "Loom",
     # Reuses the retired Wails build's bundle id: this app is its
@@ -63,7 +72,7 @@ macos_application(
     # (JavaScriptCore bridge in views/SyntaxHighlighter.swift).
     resources = [
         "resources/AppIcon.icns",
-        "//go/pl/loom/cmd/loom",
+        ":loom_cli_bundled",
         "@highlight_js//file:highlight.min.js",
     ],
     target_compatible_with = ["@platforms//os:macos"],

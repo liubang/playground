@@ -1,3 +1,8 @@
-./python/.venv/
+python/.venv
 # Hermes 容器运行时数据目录（docker volume，属主为容器内 uid，宿主不可读）
-./docker/hermes/data/
+docker/hermes/data
+# 构建发布产物与本地工具缓存目录（非 Bazel 包）
+dist
+.cache
+.codegraph
+.ruff_cache

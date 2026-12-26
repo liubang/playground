@@ -15,41 +15,30 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/04/10 20:38
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "geohash",
     srcs = ["geohash.cpp"],
     hdrs = ["geohash.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
 )
 
-cc_library(
+pl_cc_library(
     name = "geo",
     srcs = ["geo.cpp"],
     hdrs = ["geo.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
     deps = [":geohash"],
 )
 
-cc_test(
+pl_cc_test(
     name = "geohash_test",
     srcs = [
         "geohash_test.cpp",
     ],
     copts = [
-    ] + TEST_COPTS,
-    linkopts = LINKOPTS,
+    ],
     deps = [
         "//cpp/pl/geohash:geo",
         "@googletest//:gtest_main",

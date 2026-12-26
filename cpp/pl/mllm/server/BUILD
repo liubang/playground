@@ -15,42 +15,32 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/09/12
 
+load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
 load("@protobuf//bazel:proto_library.bzl", "proto_library")
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
-load("@rules_proto_grpc_cpp//:defs.bzl", "cpp_proto_library")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "PROFILER_COPTS",
-    "PROFILER_DEFINES",
-    "PROFILER_DEPS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/configure_copts.bzl", "PROFILER_COPTS", "PROFILER_DEFINES", "PROFILER_DEPS")
+load("//cpp:copts/defs.bzl", "pl_cc_binary", "pl_cc_library", "pl_cc_test")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/mllm:__subpackages__"])
 
 proto_library(
     name = "mllm_proto",
     srcs = ["mllm.proto"],
 )
 
-cpp_proto_library(
+cc_proto_library(
     name = "mllm_cc_proto",
-    protos = [":mllm_proto"],
+    deps = [":mllm_proto"],
 )
 
-cc_library(
+pl_cc_library(
     name = "server_config",
     hdrs = ["server_config.h"],
-    copts = COPTS,
 )
 
-cc_library(
+pl_cc_library(
     name = "http_util",
     srcs = ["http_util.cpp"],
     hdrs = ["http_util.h"],
-    copts = COPTS,
     deps = [
         ":server_config",
         "//cpp/pl/mllm/core",
@@ -59,12 +49,10 @@ cc_library(
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "http_service",
     srcs = ["http_service.cpp"],
     hdrs = ["http_service.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":http_util",
         ":mllm_cc_proto",
@@ -76,23 +64,21 @@ cc_library(
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "log_sink",
     srcs = ["log_sink.cpp"],
     hdrs = ["log_sink.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "@brpc",
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "mllm_server",
     srcs = ["server_main.cpp"],
-    copts = COPTS + PROFILER_COPTS,
+    copts = PROFILER_COPTS,
     defines = PROFILER_DEFINES,
-    linkopts = LINKOPTS,
+    visibility = ["//visibility:public"],
     deps = [
         ":http_service",
         ":log_sink",
@@ -102,10 +88,9 @@ cc_binary(
     ] + PROFILER_DEPS,
 )
 
-cc_test(
+pl_cc_test(
     name = "http_util_test",
     srcs = ["ut/http_util_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         ":http_util",
         "//cpp/pl/mllm/core",
@@ -114,10 +99,9 @@ cc_test(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "log_sink_test",
     srcs = ["ut/log_sink_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         ":log_sink",
         "@googletest//:gtest_main",
@@ -125,10 +109,9 @@ cc_test(
 )
 
 # End-to-end: tiny hermetic GGUF model + real brpc server + HTTP channel.
-cc_test(
+pl_cc_test(
     name = "http_service_test",
     srcs = ["ut/http_service_test.cpp"],
-    copts = TEST_COPTS,
     deps = [
         ":http_service",
         ":http_util",

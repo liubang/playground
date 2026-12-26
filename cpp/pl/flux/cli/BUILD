@@ -15,17 +15,12 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/05/10 23:13
 
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//cpp/pl/flux:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "flux_cli",
     srcs = [
         "flux_cli.cpp",
@@ -33,8 +28,6 @@ cc_library(
     hdrs = [
         "flux_cli.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/ascii_table:pretty",
         "//cpp/pl/flux/analysis:builtin_metadata",
@@ -51,28 +44,24 @@ cc_library(
     ],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "flux",
     srcs = [
         "flux.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":flux_cli",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "flux_cli_unit_test",
     srcs = [
         "tests/flux_cli_unit_test.cpp",
     ],
-    copts = COPTS,
     data = [
         "//cpp/pl/flux/examples:all_examples",
     ],
-    linkopts = LINKOPTS,
     deps = [
         ":flux_cli",
         "@googletest//:gtest_main",

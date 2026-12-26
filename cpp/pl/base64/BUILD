@@ -12,40 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "base64",
     srcs = ["base64.cpp"],
     hdrs = ["base64.h"],
-    copts = COPTS + [
+    copts = [
         "-Wno-sign-conversion",
         "-Wno-undef",
     ],
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
     deps = ["@simdutf"],
 )
 
-cc_binary(
+pl_cc_binary(
     name = "demo",
     srcs = ["demo.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [":base64"],
 )
 
-cc_test(
+pl_cc_test(
     name = "base64_test",
     srcs = ["base64_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":base64",
         "@googletest//:gtest_main",

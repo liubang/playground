@@ -15,27 +15,20 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/09/13 13:24
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
 load("//bazel:ragel.bzl", "ragel")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/prism:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "token",
     hdrs = ["token.h"],
 )
 
-cc_library(
+pl_cc_library(
     name = "keywords",
     srcs = ["keywords.cpp"],
     hdrs = ["keywords.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [":token"],
 )
 
@@ -46,7 +39,7 @@ ragel(
     ragel_options = ["-G2"],
 )
 
-cc_library(
+pl_cc_library(
     name = "syntax",
     srcs = [
         "ast_dump.cpp",
@@ -67,8 +60,6 @@ cc_library(
         "lexer.h",
         "parser.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":keywords",
         ":token",

@@ -15,17 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/17
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/minisearch:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "core",
     srcs = [
         "collection.cpp",
@@ -38,34 +32,29 @@ cc_library(
         "id_mapper.h",
         "schema.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
 )
 
-cc_test(
+pl_cc_test(
     name = "schema_test",
     srcs = ["ut/schema_test.cc"],
-    copts = TEST_COPTS,
     deps = [
         ":core",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "id_mapper_test",
     srcs = ["ut/id_mapper_test.cc"],
-    copts = TEST_COPTS,
     deps = [
         ":core",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "collection_test",
     srcs = ["ut/collection_test.cc"],
-    copts = TEST_COPTS,
     deps = [
         ":core",
         "@googletest//:gtest_main",

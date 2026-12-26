@@ -38,9 +38,12 @@ REPIN=1 bazel run @maven//:pin
 # Format all code (C++/Go/Java/Python/JS/CSS/HTML/Shell/Starlark/YAML)
 bazel run //:format              # fix in place; pass paths to limit scope
 bazel run //:format.check        # check only (CI gate: .github/workflows/format.yml)
+
+# Sync Go BUILD files with go.mod
+bazel run //:gazelle
 ```
 
-Tests always run with `-c opt` (see `.bazelrc`). Locally, tests re-run every time (`--nocache_test_results`); CI caches test results (`--config=ci`).
+`bazel build` and `bazel test` share `-c fastbuild` with ASan enabled by default (so local build and test reuse the same output tree); use `--config=release` for `-c opt`, ASan off, and `--stamp`. Locally, tests re-run every time (`--nocache_test_results`); CI caches test results (`--config=ci`).
 
 ## macOS App Discipline (swift/pl/*)
 
@@ -72,9 +75,9 @@ bazel/           Build patches for third-party deps (brpc, braft, faiss)
 
 ### C++ conventions
 - **Standard:** C++20
-- **Build macros:** Every C++ target uses `COPTS`/`LINKOPTS`/`TEST_COPTS` from `//cpp:copts/configure_copts.bzl`, which selects compiler-specific warning flags and conditionally adds ASan flags based on the `//cpp:asan` bool flag (default: True).
-- **Headers-only libs:** Libraries like `cpp/meta` expose `hdrs` only via `cc_library(name = "meta", hdrs = glob(["*.h"]), ...)`.
-- **Test libs:** Tests use `cc_test` with `TEST_COPTS`, deps on `@googletest//:gtest_main`. Tests live alongside sources or under `ut/` subdirs.
+- **Build macros:** C++ targets use `pl_cc_library` / `pl_cc_binary` / `pl_cc_test` from `//cpp:copts/defs.bzl`, which wrap `@rules_cc` and automatically inject compiler-specific warning flags (`COPTS`/`TEST_COPTS`) and ASan flags (`//cpp:asan`, default: True) from `//cpp:copts/configure_copts.bzl`.
+- **Headers-only libs:** Libraries like `cpp/meta` expose `hdrs` only via `pl_cc_library(name = "meta", hdrs = glob(["*.h"]), ...)`.
+- **Test libs:** Tests use `pl_cc_test` with deps on `@googletest//:gtest_main`. Tests live alongside sources or under `ut/` subdirs.
 - **Format:** clang-format via `.clang-format` (4-space indent, 100-char column limit, C++20).
 - **clangd:** Configured in `.clangd` — strict unused includes, modernize+performance clang-tidy checks. Run `bazel run :refresh_compile_commands` to regenerate `compile_commands.json`. If the editor shows nonsense diagnostics on correct code (`unknown type name 'size_t'` / `std::string_view (aka 'int')`), run `tools/clangd_doctor.sh [源文件]` (or `bazel run //tools:clangd_doctor`) to check the CDB, the SDK/bazel-out paths clangd actually resolves, and the clangd configs. Never hard-code versioned paths (`-resource-dir=…/lib/clang/<N>`, `-isysroot`, `Compiler:`) in clangd configs — a `brew upgrade llvm` silently invalidates them.
 
@@ -92,8 +95,8 @@ All deps declared in `MODULE.bazel` via bzlmod. Key deps: Abseil, brpc/braft, pr
 
 ### CI
 GitHub Actions in `.github/workflows/`:
-- `build_cpp.yml` — macOS (Homebrew LLVM) + Linux (Clang-18, GCC-14), ASan on
-- `build_java.yml`, `build_go.yml`, `build_python.yml` — per-language
+- `build_cpp.yml` — macOS (Homebrew LLVM) + Linux (`--config=linux-clang`, `--config=linux-gcc`), `--config=release`
+- `build_java.yml`, `build_go.yml`, `build_python.yml`, `build_swift.yml` — per-language
 
 ### Bazel registry
-`registry/` holds `MODULE.bazel` stubs for modules not in BCR: `colm`, `darts_clone`, `isa-l`, `jieba_cpp`, `lemon`, `leveldb`, `nanobench`, `openblas`, `ragel`. Referenced via `--registry=file://%workspace%/registry` in `.bazelrc`.
+`registry/` holds `MODULE.bazel` stubs for modules not in BCR: `colm`, `croaring`, `darts_clone`, `duckdb`, `isa-l`, `jieba_cpp`, `lemon`, `leveldb`, `nanobench`, `openblas`, `ragel`. Referenced via `--registry=file://%workspace%/registry` in `.bazelrc`.

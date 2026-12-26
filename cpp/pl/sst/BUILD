@@ -15,21 +15,14 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/05/26 18:23
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
-cc_library(
+pl_cc_library(
     name = "sstable",
     srcs = glob(["*.cpp"]),
     hdrs = glob(["*.h"]),
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/arena",
         "//cpp/pl/bits",

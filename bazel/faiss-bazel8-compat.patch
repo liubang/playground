@@ -80,7 +80,7 @@ diff --git a/faiss/BUILD.bazel b/faiss/BUILD.bazel
 new file mode 100644
 --- /dev/null
 +++ b/faiss/BUILD.bazel
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,258 @@
 +load("@rules_cc//cc:defs.bzl", "cc_library")
 +
 +package(default_visibility = ["//visibility:public"])
@@ -105,6 +105,7 @@ new file mode 100644
 +        "invlists/*.cpp",
 +        "utils/**/*.cpp",
 +    ],
++    allow_empty = True,
 +    exclude = FAISS_ARCH_EXCLUDES + [
 +        "gpu/**",
 +        "gpu_metal/**",
@@ -118,36 +119,49 @@ new file mode 100644
 +    ],
 +)
 +
-+FAISS_AVX2_SRCS = glob([
-+    "impl/**/*avx2*.cpp",
-+    "utils/**/*avx2*.cpp",
-+])
++FAISS_AVX2_SRCS = glob(
++    [
++        "impl/**/*avx2*.cpp",
++        "utils/**/*avx2*.cpp",
++    ],
++    allow_empty = True,
++)
 +
 +FAISS_AVX512_SRCS = glob(
 +    [
 +        "impl/**/*avx512*.cpp",
 +        "utils/**/*avx512*.cpp",
 +    ],
++    allow_empty = True,
 +    exclude = [
 +        "**/*vpopcnt*.cpp",
 +        "**/*spr*.cpp",
 +    ],
 +)
-+FAISS_AVX512_VPOPCNT_SRCS = glob(["**/*avx512*vpopcnt*.cpp"])
-+FAISS_AVX512_SPR_SRCS = glob(["**/*avx512*spr*.cpp"])
-+FAISS_NEON_SRCS = glob([
-+    "impl/**/*neon*.cpp",
-+    "utils/**/*neon*.cpp",
-+]) + ["utils/simd_impl/distances_aarch64.cpp"]
-+FAISS_SVE_SRCS = glob([
-+    "impl/**/*sve*.cpp",
-+    "utils/**/*sve*.cpp",
-+])
-+FAISS_RVV_SRCS = glob([
-+    "impl/**/*rvv*.cpp",
-+    "impl/fast_scan/impl-riscv.cpp",
-+    "utils/**/*rvv*.cpp",
-+])
++FAISS_AVX512_VPOPCNT_SRCS = glob(["**/*avx512*vpopcnt*.cpp"], allow_empty = True)
++FAISS_AVX512_SPR_SRCS = glob(["**/*avx512*spr*.cpp"], allow_empty = True)
++FAISS_NEON_SRCS = glob(
++    [
++        "impl/**/*neon*.cpp",
++        "utils/**/*neon*.cpp",
++    ],
++    allow_empty = True,
++) + ["utils/simd_impl/distances_aarch64.cpp"]
++FAISS_SVE_SRCS = glob(
++    [
++        "impl/**/*sve*.cpp",
++        "utils/**/*sve*.cpp",
++    ],
++    allow_empty = True,
++)
++FAISS_RVV_SRCS = glob(
++    [
++        "impl/**/*rvv*.cpp",
++        "impl/fast_scan/impl-riscv.cpp",
++        "utils/**/*rvv*.cpp",
++    ],
++    allow_empty = True,
++)
 +
 +FAISS_HEADERS = glob(
 +    ["**/*.h"],

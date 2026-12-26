@@ -15,16 +15,13 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/29 22:15
 
-load("@rules_cc//cc:defs.bzl", "cc_test")
-load("//cpp:copts/configure_copts.bzl", "LINKOPTS", "TEST_COPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/mllm:__subpackages__"])
 
-cc_test(
+pl_cc_test(
     name = "tokenizer_test",
     srcs = ["tokenizer_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/loader",
         "//cpp/pl/mllm/tokenizer",

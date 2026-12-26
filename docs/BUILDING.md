@@ -41,14 +41,17 @@ sudo chmod +x /usr/local/bin/bazel
 
 项目通过 .bazelrc 提供以下预设配置：
 
-| 配置             | 说明                                           |
-| ---------------- | ---------------------------------------------- |
-| 默认             | C++20，开启 AddressSanitizer                   |
-| --config=release | 优化构建（-c opt），关闭 ASan                  |
-| --config=llvm    | 使用 /opt/app/llvm 下的 Clang + libc++ + lld   |
-| --config=gcc     | 使用 GCC + gold 链接器                         |
-| --config=macos   | macOS 默认，Homebrew LLVM + libc++             |
-| --config=linux   | Linux 默认，等同于 --config=gcc                |
+| 配置                 | 说明                                                   |
+| -------------------- | ------------------------------------------------------ |
+| 默认                 | C++20，fastbuild + AddressSanitizer（`build`/`test` 共享缓存） |
+| --config=release     | 优化构建（`-c opt`），关闭 ASan，启用 `--stamp`        |
+| --config=profiler    | 优化构建（`-c opt`），开启 gperftools profiler，关闭 ASan |
+| --config=desktop     | Go wails `production` build tag + `--stamp`            |
+| --config=linux-clang | Linux Clang-18 + libstdc++                             |
+| --config=linux-gcc   | Linux GCC-14 + gold 链接器（`--config=gcc` 为同义别名） |
+| --config=llvm        | 使用 `/opt/app/llvm` 下的 Clang + libc++ + lld         |
+| --config=macos       | macOS 默认，Homebrew LLVM + libc++                     |
+| --config=linux       | Linux 默认，自动跳过 macOS-only Swift 包               |
 
 ## Java：Bazel 与 Maven
 
@@ -116,20 +119,19 @@ bazel run //go/pl/grpc/echo/client          # Go
 | Go SDK        | 1.27.1             |
 | Python        | 3.13               |
 | protobuf      | 35.1               |
-| gRPC (C++)    | 1.85.4             |
+| gRPC (C++)    | 1.86.0             |
 | gRPC (Java)   | 1.84.0             |
-| gRPC (Go)     | 1.81.1             |
 | Abseil C++    | 20260817.0         |
-| folly         | 2025.01.13         |
+| folly         | 2026.08.31.00      |
 | brpc          | 1.18.0             |
-| Boost         | 1.90.0             |
-| FAISS         | 1.14.1             |
-| fmt           | 12.1.0             |
-| zstd / snappy | 1.5.7 / 1.2.2      |
-| GoogleTest    | 1.18               |
+| Boost         | 1.92.0             |
+| FAISS         | 1.16.1             |
+| fmt           | 12.2.1             |
+| zstd / snappy | 1.6.0 / 1.2.2      |
+| GoogleTest    | 1.18.0             |
 | Spark         | 4.0.2 / Scala 2.13 |
 | Trino SPI     | 468                |
-| rules_pkg     | 1.1.0              |
+| rules_pkg     | 1.4.0              |
 
 完整依赖列表见 [MODULE.bazel](../MODULE.bazel)。构建依赖通过 .bazelversion、MODULE.bazel.lock 和 maven_install.json 固定版本，确保可复现。
 

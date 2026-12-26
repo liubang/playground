@@ -14,3 +14,13 @@
 
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2023/05/21 02:32
+
+load("@gazelle//:def.bzl", "gazelle")
+
+# gazelle:prefix github.com/liubang/playground/go
+# gazelle:build_file_name BUILD,BUILD.bazel
+# gazelle:exclude pl/loom/internal/server/webui
+gazelle(
+    name = "gazelle",
+    visibility = ["//visibility:public"],
+)

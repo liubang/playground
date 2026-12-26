@@ -21,7 +21,7 @@ load("@rules_python//python:defs.bzl", "py_binary")
 py_binary(
     name = "test_crawler",
     srcs = ["test_crawler.py"],
-    visibility = ["@//tests:__pkg__"],
+    visibility = ["//visibility:public"],
     deps = [
         requirement("Crawl4AI"),
         requirement("async-timeout"),

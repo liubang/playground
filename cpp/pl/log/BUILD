@@ -15,14 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/06/24 01:07
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "logger",
     srcs = [
         "logger.cpp",
@@ -32,8 +27,6 @@ cc_library(
         "logger.h",
         "logstream.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
     deps = [
         "//cpp/pl/thread",
@@ -41,11 +34,9 @@ cc_library(
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "logger_test",
     srcs = ["logger_test.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":logger",
     ],

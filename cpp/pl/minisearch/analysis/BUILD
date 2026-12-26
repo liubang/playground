@@ -15,42 +15,31 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/17
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/minisearch:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "analyzer",
     srcs = ["analyzer.cpp"],
     hdrs = ["analyzer.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "@jieba_cpp//:jieba",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "analyzer_test",
     srcs = ["ut/analyzer_test.cc"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":analyzer",
         "@googletest//:gtest_main",
     ],
 )
 
-cc_test(
+pl_cc_test(
     name = "jieba_test",
     srcs = ["ut/jieba_test.cc"],
-    copts = TEST_COPTS,
     deps = [
         "@googletest//:gtest_main",
         "@jieba_cpp//:jieba",

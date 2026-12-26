@@ -17,7 +17,7 @@
 
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/minisearch:__subpackages__"])
 
 # 生成自包含发布包 dist/minisearch.tar.gz：
 #   bazel run //cpp/pl/minisearch/packaging:package
@@ -36,4 +36,5 @@ sh_binary(
         "@platforms//os:macos",
         "@platforms//cpu:aarch64",
     ],
+    visibility = ["//visibility:public"],
 )

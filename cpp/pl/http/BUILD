@@ -15,16 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/07/28 11:09
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
-cc_library(
+pl_cc_library(
     name = "server",
     srcs = [
         "http.cpp",
@@ -34,8 +29,6 @@ cc_library(
         "http.h",
         "tcp.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/log:logger",
         "//cpp/pl/scope",

@@ -15,24 +15,17 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/06/22 00:42
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "numbers",
     hdrs = ["numbers.h"],
     visibility = ["//visibility:public"],
 )
 
-cc_test(
+pl_cc_test(
     name = "numbers_test",
     srcs = ["numbers_test.cpp"],
-    copts = TEST_COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":numbers",
         "@googletest//:gtest_main",

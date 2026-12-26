@@ -15,9 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/12/06 17:18
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-cc_library(
+pl_cc_library(
     name = "lang",
     hdrs = [
         "assume.h",

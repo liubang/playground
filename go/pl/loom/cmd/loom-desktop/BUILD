@@ -24,6 +24,7 @@ load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "strip_prefix")
 load("@rules_pkg//pkg:zip.bzl", "pkg_zip")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("//bazel:go_transition.bzl", "go_configured_binary")
 load("//tools:version_status.bzl", "stable_status")
 
 go_library(
@@ -103,14 +104,23 @@ go_test(
 
 # --- .app bundle (docs/DESKTOP_DESIGN.md §6.2) ---
 
-# go_binary's declared output is loom-desktop_/loom-desktop; renames flattens
-# it to the bundle's executable name.
+# Wrap :loom-desktop in an outgoing transition so the bundle always builds
+# with wails' `production` tag and version stamping even without --config=desktop.
+go_configured_binary(
+    name = "loom_desktop_bundled",
+    output_name = "loom-desktop",
+    stamp = True,
+    tags = ["manual"],
+    tags_override = ["production"],
+    target = ":loom-desktop",
+)
+
 pkg_files(
     name = "app_binary",
-    srcs = [":loom-desktop"],
+    srcs = [":loom_desktop_bundled"],
     attributes = pkg_attributes(mode = "0755"),
     prefix = "Contents/MacOS",
-    renames = {":loom-desktop": "loom-desktop"},
+    renames = {":loom_desktop_bundled": "loom-desktop"},
     tags = ["manual"],
 )
 
@@ -206,12 +216,25 @@ sh_binary(
     tags = ["manual"],
 )
 
-# Release artifacts in dist/: per-arch macOS DMGs (arm64 + x86_64) and
-# Linux CLI .debs (amd64 + arm64).
+# Release artifacts in dist/: per-arch macOS DMGs (arm64 + x86_64), CLI
+# tarballs (darwin/linux x arm64/amd64, built via rules_go go_cross_binary),
+# and Linux CLI .debs (amd64 + arm64).
 # Usage: bazel run --config=desktop //go/pl/loom/cmd/loom-desktop:package_release
 sh_binary(
     name = "package_release",
     srcs = ["package_release.sh"],
-    data = [":loom_desktop_app"],
+    data = [
+        ":loom_desktop_app",
+        "//go/pl/loom/cmd/loom:loom_darwin_amd64",
+        "//go/pl/loom/cmd/loom:loom_darwin_arm64",
+        "//go/pl/loom/cmd/loom:loom_linux_amd64",
+        "//go/pl/loom/cmd/loom:loom_linux_arm64",
+    ],
+    env = {
+        "LOOM_CLI_DARWIN_AMD64": "$(rootpath //go/pl/loom/cmd/loom:loom_darwin_amd64)",
+        "LOOM_CLI_DARWIN_ARM64": "$(rootpath //go/pl/loom/cmd/loom:loom_darwin_arm64)",
+        "LOOM_CLI_LINUX_AMD64": "$(rootpath //go/pl/loom/cmd/loom:loom_linux_amd64)",
+        "LOOM_CLI_LINUX_ARM64": "$(rootpath //go/pl/loom/cmd/loom:loom_linux_arm64)",
+    },
     tags = ["manual"],
 )

@@ -15,19 +15,13 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/08/18 00:47
 
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "LINKOPTS",
-    "TEST_COPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_test")
 
-cc_test(
+pl_cc_test(
     name = "crc_benchmark",
     srcs = ["crc_benchmark.cpp"],
     copts = [
-    ] + TEST_COPTS,
-    linkopts = LINKOPTS,
+    ],
     deps = [
         "@boost.crc",
         "@google_benchmark//:benchmark_main",

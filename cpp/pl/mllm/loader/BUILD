@@ -15,12 +15,11 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/08/29 22:15
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/mllm:__subpackages__"])
 
-cc_library(
+pl_cc_library(
     name = "loader",
     srcs = [
         "gguf.cpp",
@@ -30,15 +29,13 @@ cc_library(
         "gguf.h",
         "mapped_file.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/core",
         "//cpp/pl/mllm/model:config",
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "model_config",
     deps = ["//cpp/pl/mllm/model:config"],
 )

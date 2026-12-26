@@ -15,27 +15,18 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2025/05/25 23:16
 
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_library", "pl_cc_test")
 
-cc_library(
+pl_cc_library(
     name = "pretty",
     srcs = ["pretty.cpp"],
     hdrs = ["pretty.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     visibility = ["//visibility:public"],
 )
 
-cc_test(
+pl_cc_test(
     name = "pretty_test",
     srcs = ["pretty_test.cpp"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":pretty",
         "@googletest//:gtest_main",

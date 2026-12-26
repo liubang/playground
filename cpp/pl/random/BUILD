@@ -15,9 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/06/22 00:01
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-cc_library(
+pl_cc_library(
     name = "random",
     hdrs = ["random.h"],
     visibility = ["//visibility:public"],

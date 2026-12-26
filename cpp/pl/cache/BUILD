@@ -15,9 +15,9 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2025/06/02 00:46
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-cc_library(
+pl_cc_library(
     name = "lru_cache",
     hdrs = ["lru_cache.h"],
     visibility = ["//visibility:public"],

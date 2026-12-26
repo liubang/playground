@@ -1,0 +1,32 @@
+name: build-swift
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "MODULE.bazel"
+      - "MODULE.bazel.lock"
+      - ".bazelrc"
+      - "bazel/**"
+      - "swift/**"
+      - ".github/workflows/build_swift.yml"
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test-macos:
+    name: swift unit tests (macOS)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - uses: bazel-contrib/setup-bazel@0.19.0
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: ${{ github.workflow }}-${{ runner.os }}
+      - name: run swift tests
+        run: |
+          bazel test \
+            --config=ci \
+            //swift/...

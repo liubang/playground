@@ -15,20 +15,18 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2026/09/11
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:defs.bzl", "objc_library")
-load("//cpp:copts/configure_copts.bzl", "COPTS", "LINKOPTS")
+load("//cpp:copts/configure_copts.bzl", "COPTS")
+load("//cpp:copts/defs.bzl", "pl_cc_library")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//cpp/pl/mllm:__subpackages__"])
 
 # Modality-neutral image container + preprocessing primitives.
 # Deliberately decode-free: hosts supply raw pixels (ImageIO, ScreenCaptureKit).
-cc_library(
+pl_cc_library(
     name = "media",
     srcs = ["image.cpp"],
     hdrs = ["image.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = ["//cpp/pl/mllm/core"],
 )
 
@@ -66,12 +64,10 @@ objc_library(
     ],
 )
 
-cc_library(
+pl_cc_library(
     name = "image_io_stub",
     srcs = ["image_io_stub.cpp"],
     hdrs = ["image_io.h"],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         "//cpp/pl/mllm/core",
         "//cpp/pl/mllm/media",

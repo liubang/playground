@@ -15,13 +15,8 @@
 # Authors: liubang (it.liubang@gmail.com)
 # Created: 2024/03/06 17:01
 
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 load("//bazel:ragel.bzl", "ragel")
-load(
-    "//cpp:copts/configure_copts.bzl",
-    "COPTS",
-    "LINKOPTS",
-)
+load("//cpp:copts/defs.bzl", "pl_cc_binary", "pl_cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -32,7 +27,7 @@ ragel(
     data = ["unicode.rl"],
 )
 
-cc_library(
+pl_cc_library(
     name = "scanner",
     srcs = [
         "scanner.cpp",
@@ -42,17 +37,13 @@ cc_library(
         "scanner.h",
         "token.h",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
 )
 
-cc_binary(
+pl_cc_binary(
     name = "scanner_test",
     srcs = [
         "scanner_test.cpp",
     ],
-    copts = COPTS,
-    linkopts = LINKOPTS,
     deps = [
         ":scanner",
     ],

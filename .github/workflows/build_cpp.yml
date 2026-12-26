@@ -82,15 +82,7 @@ jobs:
           bazel test \
             --config=release \
             --config=ci \
-            --repo_env=CC=clang-18 \
-            --repo_env=CXX=clang++-18 \
-            --action_env=CC=clang-18 \
-            --action_env=CXX=clang++-18 \
-            --cxxopt=-stdlib=libstdc++ \
-            --cxxopt=-fsized-deallocation \
-            --cxxopt=-Wno-error=unused-but-set-variable \
-            --cxxopt=-Wno-error=unused-but-set-parameter \
-            --linkopt=-stdlib=libstdc++ \
+            --config=linux-clang \
             --test_env=FLUX_MYSQL_TEST_DSN=mysql://flux:flux@127.0.0.1:3306/flux_test \
             -- //cpp/... -//cpp/pl/minisearch/embedding_server/...
   # gcc job: run coverage (which also executes all tests), then deploy report
@@ -137,11 +129,7 @@ jobs:
           bazel coverage \
             --config=release \
             --config=ci \
-            --repo_env=CC=gcc-14 \
-            --repo_env=CXX=g++-14 \
-            --action_env=CC=gcc-14 \
-            --action_env=CXX=g++-14 \
-            --linkopt=-fuse-ld=gold \
+            --config=linux-gcc \
             --test_env=FLUX_MYSQL_TEST_DSN=mysql://flux:flux@127.0.0.1:3306/flux_test \
             --combined_report=lcov \
             --instrumentation_filter="//cpp/pl[/:]" \
