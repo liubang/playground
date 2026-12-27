@@ -396,6 +396,11 @@ struct RootView: View {
                         list.explorer.tab = .changes
                         list.explorer.openDiff(path)
                     },
+                    onOpenWorkspaceFile: { path in
+                        explorerCollapsed = false
+                        list.explorer.tab = .files
+                        list.explorer.openPreview(path)
+                    },
                     viewMode: $viewMode,
                 )
                 .id(store.sessionId)

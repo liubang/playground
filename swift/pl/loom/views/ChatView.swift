@@ -30,6 +30,7 @@ struct ChatView: View {
     var reviewRequest = 0
     var gitChangeCount = 0
     var onOpenFileDiff: ((String) -> Void)?
+    var onOpenWorkspaceFile: ((String) -> Void)?
     @Binding var viewMode: SessionViewMode
     @State private var locateRequest: LocateRequest?
     @State private var traceTarget: TraceTarget?
@@ -105,7 +106,7 @@ struct ChatView: View {
                     store: store, locateRequest: $locateRequest, isReading: viewMode == .chat,
                     gutter: gutter, archived: archived, reviewRequest: reviewRequest,
                     editorFocused: editorFocused, gitChangeCount: gitChangeCount,
-                    onOpenFileDiff: onOpenFileDiff,
+                    onOpenFileDiff: onOpenFileDiff, onOpenWorkspaceFile: onOpenWorkspaceFile,
                 )
                 .opacity(viewMode == .chat ? 1 : 0)
                 .disabled(viewMode != .chat)
@@ -680,6 +681,7 @@ private struct TranscriptView: View {
     var editorFocused: Bool
     var gitChangeCount = 0
     var onOpenFileDiff: ((String) -> Void)?
+    var onOpenWorkspaceFile: ((String) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var canInteract: Bool {
         !archived && !store.readOnly
@@ -1319,14 +1321,24 @@ private struct TranscriptView: View {
     }
 
     private func messageRow(_ model: TranscriptModel.MessageRowModel, id: String) -> some View {
+        let runId = model.message.metadata?["run_id"]
+        let finals = runId.flatMap { store.transcript.processes[$0] }
+        let isProcessMessage = model.message.role == .assistant
+            && (model.isLiveProcess || (finals != nil && finals?.contains(model.message.id) == false))
+        let isCollapsedRun = (model.isLiveProcess && !store.showsLiveProcess)
+            || (runId.map { store.transcript.processes[$0] != nil && !store.processState.expandedRuns.contains($0) } ?? false)
         // Streaming mutates only the draft; skip evaluation of unchanged rows.
-        MessageRow(
+        return MessageRow(
             row: model,
             artifactLoader: { await store.artifactData($0) },
             hidesInterruptedStatus: store.turnFeedback != nil && !store.isBusy && id == lastNonSummaryRowID,
             isLastRow: !store.isBusy && id == lastNonSummaryRowID,
+            isProcessMessage: isProcessMessage,
+            showsTimelineRail: !isCollapsedRun,
             toolRevealRequest: toolRevealRequest?.rowId == id ? toolRevealRequest : nil,
             approvalActions: store.transcript.pendingApprovalRows.values.contains(id) ? approvalActions : nil,
+            onOpenFileDiff: onOpenFileDiff,
+            onOpenWorkspaceFile: onOpenWorkspaceFile,
         )
         .equatable()
         .id("chat-row-\(id)")
@@ -1368,6 +1380,8 @@ private struct TranscriptView: View {
                 draft: draft, showsProcess: store.showsLiveProcess,
                 artifactLoader: { await store.artifactData($0) }, approvalActions: approvalActions,
                 toolRevealRequest: draftRevealRequest,
+                onOpenFileDiff: onOpenFileDiff,
+                onOpenWorkspaceFile: onOpenWorkspaceFile,
             )
         }
         if let approvalActions {
@@ -2212,6 +2226,10 @@ struct ProcessDisclosure: View {
     let toggle: () -> Void
     let onLocate: (String) -> Void
 
+    @State private var hovered = false
+    @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var title: String {
         elapsed.map { "\(LoomCopy.executionProcess) · \($0)" } ?? LoomCopy.executionProcess
     }
@@ -2222,20 +2240,69 @@ struct ProcessDisclosure: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            TranscriptDisclosureButton(
-                title: LoomCopy.executionProcess, icon: "slider.horizontal.3", detail: elapsed,
-                expanded: expanded, active: activity != nil, toggle: toggle,
-            )
+            Button(action: toggle) {
+                HStack(spacing: 7) {
+                    if activity != nil {
+                        PulsingDot(color: Theme.primary, size: 7)
+                            .frame(width: 12, alignment: .center)
+                    } else {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(hovered || focused ? Theme.fg : Theme.muted)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                            .animation(reduceMotion ? nil : Theme.springSnappy, value: expanded)
+                            .frame(width: 12, alignment: .center)
+                            .accessibilityHidden(true)
+                    }
+
+                    if let activity {
+                        LiveActivityLabel(activity: activity)
+                            .font(.system(size: Theme.textSm))
+                        if !summary.tools.isEmpty {
+                            Text("· \(summary.tools.count) 步")
+                                .font(.system(size: Theme.textXs))
+                                .monospacedDigit()
+                                .foregroundStyle(Theme.muted)
+                                .fixedSize()
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Theme.muted)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                            .animation(reduceMotion ? nil : Theme.springSnappy, value: expanded)
+                            .accessibilityHidden(true)
+                    } else {
+                        Text(summary.summaryHeadline)
+                            .font(.system(size: Theme.textSm, weight: .medium))
+                            .foregroundStyle(hovered || focused || expanded ? Theme.fg : Theme.hint)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if let elapsed {
+                            Text(elapsed)
+                                .font(Theme.monoXs)
+                                .foregroundStyle(Theme.muted)
+                                .fixedSize()
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    hovered || focused ? Theme.bg1 : .clear,
+                    in: .rect(cornerRadius: Theme.radiusMd),
+                )
+                .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: focused, border: .clear)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressOpacityButtonStyle())
+            .focused($focused)
+            .onHover { hovered = $0 }
+            .padding(.leading, -8)
             .help(expanded ? LoomCopy.collapseProcess : LoomCopy.revealProcess)
             .accessibilityLabel(title)
-            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
 
             issueControl
-
-            if let activity {
-                LiveActivityLabel(activity: activity)
-                    .font(.system(size: Theme.textSm))
-            }
 
             if case let .executing(execution, _) = activity {
                 GhostButton(.inline) { onLocate(execution.callId) } label: {

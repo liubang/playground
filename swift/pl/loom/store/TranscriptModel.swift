@@ -132,13 +132,31 @@ struct ProcessSummary: Equatable {
         let status: ToolRenderModel.Status
     }
 
+    struct ActionCount: Equatable, Identifiable {
+        let label: String
+        let count: Int
+
+        var id: String {
+            label
+        }
+    }
+
     let tools: [Tool]
     let durationMs: Int64?
     let issues: [Tool]
     let issueLabel: String
+    /// Semantic verb counts (e.g. 读取 2、搜索 1、编辑 1、运行命令 1) for collapsed summaries.
+    let actionCounts: [ActionCount]
 
     var firstIssue: Tool? {
         issues.first
+    }
+
+    /// Concise collapsed summary line: `"共 N 步 · 读取 2、编辑 1"` when tools exist.
+    var summaryHeadline: String {
+        guard !tools.isEmpty else { return LoomCopy.executionProcess }
+        let breakdown = actionCounts.prefix(4).map { "\($0.label) \($0.count)" }.joined(separator: "、")
+        return breakdown.isEmpty ? "共 \(tools.count) 步" : "共 \(tools.count) 步 · \(breakdown)"
     }
 
     init(tools: [Tool], durationMs: Int64?) {
@@ -155,6 +173,31 @@ struct ProcessSummary: Equatable {
                 guard let count = counts[status], let title = status.issueTitle else { return nil }
                 return "\(count) 次\(title)"
             }.joined(separator: " · ")
+
+        var order: [String] = []
+        var byAction: [String: Int] = [:]
+        for tool in tools {
+            let bucket = Self.actionLabel(for: tool.name)
+            if byAction[bucket] == nil {
+                order.append(bucket)
+            }
+            byAction[bucket, default: 0] += 1
+        }
+        actionCounts = order.map { ActionCount(label: $0, count: byAction[$0] ?? 0) }
+    }
+
+    private static func actionLabel(for toolName: String) -> String {
+        switch toolName {
+        case "read_file", "list_dir", "view_image": "读取"
+        case "glob", "grep", "search", "search_text", "web_search", "kb_search", "kb_read": "搜索"
+        case "edit", "write", "apply_patch", "multi_edit", "MultiEdit", "write_file": "编辑"
+        case "run_cmd", "exec_session", "write_stdin": "命令"
+        case "delegate_task": "委派"
+        case "web_fetch": "网页"
+        case "read_skill": "技能"
+        case "update_plan", "update_goal": "计划"
+        default: ToolMeta.verb(for: toolName)
+        }
     }
 
     static func merge(saved: [Tool], draft: [Tool], durationMs: Int64?) -> ProcessSummary {
@@ -1137,6 +1180,8 @@ struct ToolGroupModel: Equatable, Identifiable {
     let tools: [ToolRenderModel]
     let verbs: [String]
     let combinedDurationMs: Int64?
+    /// Compact basename/target summary shown on the collapsed exploration row.
+    let targetPreview: String?
 
     var id: String {
         "tool-group-\(tools[0].callId!)"
@@ -1152,6 +1197,26 @@ struct ToolGroupModel: Equatable, Identifiable {
         self.tools = tools
         var seen: Set<String> = []
         verbs = tools.map { ToolMeta.verb(for: $0.name) }.filter { seen.insert($0).inserted }
+        var seenTargets: Set<String> = []
+        var compactTargets: [String] = []
+        for tool in tools {
+            guard let raw = tool.target?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
+            let short: String = if raw.contains("/") {
+                (raw as NSString).lastPathComponent
+            } else {
+                raw
+            }
+            if !short.isEmpty, seenTargets.insert(short).inserted {
+                compactTargets.append(short)
+            }
+        }
+        if compactTargets.isEmpty {
+            targetPreview = nil
+        } else if compactTargets.count <= 3 {
+            targetPreview = compactTargets.joined(separator: "、")
+        } else {
+            targetPreview = compactTargets.prefix(2).joined(separator: "、") + " 等 \(compactTargets.count) 处"
+        }
         var total: Int64 = 0
         var complete = true
         for tool in tools {
@@ -1201,6 +1266,9 @@ struct ToolRenderModel: Equatable, Sendable {
     var name = "tool"
     var callId: String?
     var target: String?
+    /// Untruncated workspace-relative file path for Explorer jump buttons (nil for
+    /// absolute/outside-workspace paths, truncated targets, or non-file tools).
+    var workspaceRelativePath: String?
     var status = Status.pending
     var durationMs: Int64?
     private(set) var errorCode: String?
@@ -1228,6 +1296,45 @@ struct ToolRenderModel: Equatable, Sendable {
         "read_file", "list_dir", "glob", "grep", "search", "search_text",
         "web_fetch", "web_search", "kb_search", "kb_read", "read_skill",
     ]
+
+    /// Read-only exploration tools with no pending approval, failure, media, or diff
+    /// render as lightweight single-line timeline rows instead of heavy boxed cards.
+    var isCompactReadOnly: Bool {
+        Self.readOnlyNames.contains(name)
+            && approvals.pending.isEmpty
+            && !needsAttention
+            && displayStatus != .running
+            && images.isEmpty
+            && artifacts.isEmpty
+            && (diff?.isEmpty ?? true)
+    }
+
+    var isCommandTool: Bool {
+        name == "run_cmd" || name == "exec_session"
+    }
+
+    var isFileEditTool: Bool {
+        ["edit", "write", "apply_patch", "multi_edit", "MultiEdit", "write_file"].contains(name)
+    }
+
+    var isFileReadTool: Bool {
+        name == "read_file"
+    }
+
+    var diffLineCounts: (added: Int, removed: Int)? {
+        guard let diff, !diff.isEmpty else { return nil }
+        let parsed = DiffParseCache.parse(diff)
+        var added = 0
+        var removed = 0
+        for line in parsed.lines {
+            switch line.kind {
+            case .add: added += 1
+            case .del: removed += 1
+            default: break
+            }
+        }
+        return (added, removed)
+    }
 
     /// Unsupported/oversized/absent diffs still offer source review on success.
     var needsReview: Bool {
@@ -1356,6 +1463,9 @@ struct ToolRenderModel: Equatable, Sendable {
             durationMs = result.durationMs
         }
         target = Self.displayTarget(of: item)
+        workspaceRelativePath = Self.sanitizedWorkspacePath(
+            item.call?.arguments?["path"]?.stringValue ?? item.call?.arguments?["file_path"]?.stringValue,
+        )
         if let full = Self.fullOutputText(of: item) {
             fullOutput = full
             // Display excerpt (WebUI histCompletion: 600 chars + "\n…").
@@ -1387,6 +1497,7 @@ struct ToolRenderModel: Equatable, Sendable {
         name = state.name
         callId = state.id
         target = state.target
+        workspaceRelativePath = Self.sanitizedWorkspacePath(state.target)
         switch state.status {
         case .prepared, .scheduled: status = .pending
         case .running: status = .running
@@ -1516,6 +1627,22 @@ struct ToolRenderModel: Equatable, Sendable {
             return args
         }
         return nil
+    }
+
+    private static func sanitizedWorkspacePath(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while path.hasPrefix("./") {
+            path = String(path.dropFirst(2))
+        }
+        guard !path.isEmpty,
+              !path.hasPrefix("/"),
+              !path.hasPrefix("~"),
+              !path.hasSuffix("…"),
+              !path.contains("\n"),
+              !path.split(separator: "/").contains("..")
+        else { return nil }
+        return path
     }
 
     /// Header target: the canonical file path / command from the args.

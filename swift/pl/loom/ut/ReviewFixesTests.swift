@@ -1047,4 +1047,107 @@ final class ReviewFixesTests: XCTestCase {
             XCTAssertGreaterThan(host.fittingSize.height, 0, "Tab \(tab.id) failed to lay out")
         }
     }
+
+    // MARK: - 27. Scheme A: ProcessSummary semantic breakdown, ToolGroup targetPreview & ToolRenderModel tiers
+
+    func testSchemeASemanticProcessSummaryAndToolTiers() {
+        let empty = ProcessSummary(tools: [], durationMs: 2500)
+        XCTAssertEqual(empty.summaryHeadline, LoomCopy.executionProcess)
+        XCTAssertTrue(empty.actionCounts.isEmpty)
+
+        let summary = ProcessSummary(tools: [
+            .init(id: "1", name: "read_file", target: "a/SettingsStore.swift", status: .success),
+            .init(id: "2", name: "grep", target: "dirty", status: .success),
+            .init(id: "3", name: "read_file", target: "b/SettingsView.swift", status: .success),
+            .init(id: "4", name: "edit", target: "a/SettingsStore.swift", status: .success),
+            .init(id: "5", name: "run_cmd", target: "bazel test", status: .success),
+        ], durationMs: 12400)
+        XCTAssertEqual(summary.summaryHeadline, "共 5 步 · 读取 2、搜索 1、编辑 1、命令 1")
+        XCTAssertEqual(summary.actionCounts.map(\.label), ["读取", "搜索", "编辑", "命令"])
+
+        var readTool = ToolRenderModel(live: ToolCallState(id: "r1", name: "read_file", target: "./swift/pl/loom/views/ChatView.swift", status: .success))
+        readTool.output = "line 1"
+        XCTAssertTrue(readTool.isCompactReadOnly)
+        XCTAssertTrue(readTool.isFileReadTool)
+        XCTAssertFalse(readTool.isCommandTool)
+        XCTAssertEqual(readTool.workspaceRelativePath, "swift/pl/loom/views/ChatView.swift")
+
+        let outsideTool = ToolRenderModel(live: ToolCallState(id: "r2", name: "read_file", target: "/etc/hosts", status: .success))
+        XCTAssertNil(outsideTool.workspaceRelativePath)
+        let truncatedTool = ToolRenderModel(live: ToolCallState(id: "r3", name: "read_file", target: "a/b/very_long…", status: .success))
+        XCTAssertNil(truncatedTool.workspaceRelativePath)
+
+        var cmdTool = ToolRenderModel(live: ToolCallState(id: "c1", name: "run_cmd", target: "bazel test", status: .success))
+        cmdTool.commandExitCode = 0
+        XCTAssertTrue(cmdTool.isCommandTool)
+        XCTAssertFalse(cmdTool.isCompactReadOnly)
+
+        var editTool = ToolRenderModel(live: ToolCallState(id: "e1", name: "edit", target: "ChatView.swift", status: .success))
+        editTool.diff = "@@ -1,2 +1,3 @@\n keep\n-old\n+new1\n+new2\n"
+        XCTAssertTrue(editTool.isFileEditTool)
+        XCTAssertFalse(editTool.isCompactReadOnly)
+        XCTAssertEqual(editTool.diffLineCounts?.added, 2)
+        XCTAssertEqual(editTool.diffLineCounts?.removed, 1)
+
+        // ToolGroupModel builds compact deduplicated basename preview.
+        let group = ToolGroupModel(tools: [
+            ToolRenderModel(item: .init(
+                call: ContentPart.ToolCall(id: "g1", name: "read_file", arguments: .object(["path": .string("a/SettingsStore.swift")])),
+                result: ContentPart.ToolResult(callId: "g1", status: "success", content: [.text("ok")], error: nil, startedAt: nil, finishedAt: nil),
+            )),
+            ToolRenderModel(item: .init(
+                call: ContentPart.ToolCall(id: "g2", name: "read_file", arguments: .object(["path": .string("b/SettingsView.swift")])),
+                result: ContentPart.ToolResult(callId: "g2", status: "success", content: [.text("ok")], error: nil, startedAt: nil, finishedAt: nil),
+            )),
+        ])
+        XCTAssertEqual(group.targetPreview, "SettingsStore.swift、SettingsView.swift")
+    }
+
+    // MARK: - 28. Scheme A: End-to-end SwiftUI hosting for timeline rail, live reasoning & tiered tools
+
+    func testSchemeATimelineAndTieredToolViewsHostCleanly() {
+        let summary = ProcessSummary(tools: [
+            .init(id: "1", name: "read_file", target: "SettingsStore.swift", status: .success),
+            .init(id: "2", name: "edit", target: "SettingsStore.swift", status: .success),
+            .init(id: "3", name: "run_cmd", target: "bazel test", status: .success),
+        ], durationMs: 8200)
+
+        var readTool = ToolRenderModel(live: ToolCallState(id: "r1", name: "read_file", target: "swift/pl/loom/store/SettingsStore.swift", status: .success))
+        readTool.output = "var hasUnsavedChanges: Bool"
+        readTool.durationMs = 18
+
+        var editTool = ToolRenderModel(live: ToolCallState(id: "e1", name: "edit", target: "swift/pl/loom/store/SettingsStore.swift", status: .success))
+        editTool.diff = "@@ -1,1 +1,2 @@\n-old\n+new\n+more\n"
+        editTool.durationMs = 42
+
+        var cmdTool = ToolRenderModel(live: ToolCallState(id: "c1", name: "run_cmd", target: "bazel test //swift/pl/loom/ut:loom_tests", status: .success))
+        cmdTool.commandExitCode = 0
+        cmdTool.output = "PASSED in 91.0s"
+        cmdTool.durationMs = 91000
+
+        let view = VStack(alignment: .leading, spacing: 10) {
+            ProcessDisclosure(expanded: true, summary: summary, toggle: {}, onLocate: { _ in })
+            ProcessTimelineItem(nodeColor: Theme.primary, pulsing: true, dotTopOffset: 9) {
+                ReasoningBlock(text: "Line 1\nLine 2\nLine 3 live thought preview", durationMs: nil, live: true)
+            }
+            ProcessTimelineItem(nodeColor: Theme.muted, dotTopOffset: 9) {
+                ReasoningBlock(text: "Finished reasoning", durationMs: 2600, live: false)
+            }
+            ProcessTimelineItem(nodeColor: toolTimelineNodeColor(readTool), dotTopOffset: 9) {
+                ToolBlock(model: readTool, onOpenWorkspaceFile: { _ in })
+            }
+            ProcessTimelineItem(nodeColor: toolTimelineNodeColor(editTool), dotTopOffset: 13) {
+                ToolBlock(model: editTool, onOpenFileDiff: { _ in })
+            }
+            ProcessTimelineItem(nodeColor: toolTimelineNodeColor(cmdTool), dotTopOffset: 13) {
+                ToolBlock(model: cmdTool)
+            }
+        }
+        .frame(width: 720)
+
+        let host = NSHostingView(rootView: view)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.width, 0)
+        XCTAssertGreaterThan(host.fittingSize.height, 260)
+    }
 }

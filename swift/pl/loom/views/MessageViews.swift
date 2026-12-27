@@ -28,8 +28,14 @@ struct MessageRow: View {
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
     var hidesInterruptedStatus = false
     var isLastRow = false
+    /// True for intermediate process rows inside an expanded run (not final answer prose).
+    var isProcessMessage = false
+    /// Suppresses the left timeline rail when a standalone approval surfaces while its run is folded.
+    var showsTimelineRail = true
     var toolRevealRequest: ToolRevealRequest?
     var approvalActions: ToolApprovalActions?
+    var onOpenFileDiff: ((String) -> Void)?
+    var onOpenWorkspaceFile: ((String) -> Void)?
 
     private var message: Message {
         row.message
@@ -101,33 +107,60 @@ struct MessageRow: View {
     // MARK: Assistant
 
     private var assistantRow: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(row.items.enumerated()), id: \.offset) { _, item in
                 switch item {
                 case let .markdown(text):
-                    MarkdownText(source: text)
+                    if isProcessMessage {
+                        ProcessTimelineItem(nodeColor: Theme.muted.opacity(0.55), dotTopOffset: 8) {
+                            MarkdownText(source: text)
+                                .opacity(0.88)
+                        }
+                    } else {
+                        MarkdownText(source: text)
+                    }
                 case let .answerMarkdown(blocks):
                     MarkdownText(answerBlocks: blocks, artifactLoader: artifactLoader)
                 case let .reasoning(reasoning):
-                    ReasoningBlock(
-                        text: reasoning.redacted == true ? "" : (reasoning.text ?? ""),
-                        durationMs: reasoning.durationMs,
-                        live: false,
-                    )
+                    ProcessTimelineItem(nodeColor: Theme.muted.opacity(0.6), dotTopOffset: 9) {
+                        ReasoningBlock(
+                            text: reasoning.redacted == true ? "" : (reasoning.text ?? ""),
+                            durationMs: reasoning.durationMs,
+                            live: false,
+                        )
+                    }
                 case let .tool(model):
                     let callId = model.callId ?? message.id
-                    ToolBlock(
+                    let block = ToolBlock(
                         model: model, artifactLoader: artifactLoader, approvalActions: approvalActions,
                         toolRevealRequest: toolRevealRequest?.callId == callId ? toolRevealRequest : nil,
+                        onOpenFileDiff: onOpenFileDiff,
+                        onOpenWorkspaceFile: onOpenWorkspaceFile,
                     )
+                    Group {
+                        if showsTimelineRail {
+                            ProcessTimelineItem(
+                                nodeColor: toolTimelineNodeColor(model),
+                                pulsing: model.displayStatus == .running,
+                                dotTopOffset: model.isCompactReadOnly ? 9 : 13,
+                            ) {
+                                block
+                            }
+                        } else {
+                            block
+                        }
+                    }
                     .id(ToolRevealRequest.scrollId(callId: callId, rowId: message.id))
                 case let .toolDelivery(model):
                     ToolDeliveryMedia(tool: model, artifactLoader: artifactLoader)
                 case let .toolGroup(group):
-                    ToolGroupView(
-                        group: group, rowId: message.id, artifactLoader: artifactLoader,
-                        toolRevealRequest: toolRevealRequest,
-                    )
+                    ProcessTimelineItem(nodeColor: Theme.infoText.opacity(0.8), dotTopOffset: 9) {
+                        ToolGroupView(
+                            group: group, rowId: message.id, artifactLoader: artifactLoader,
+                            toolRevealRequest: toolRevealRequest,
+                            onOpenWorkspaceFile: onOpenWorkspaceFile,
+                        )
+                    }
                     .id(group.id)
                 case let .image(image):
                     InlineImageView(mediaType: image.mediaType, data: image.data, maxDim: 360)
@@ -194,6 +227,8 @@ extension MessageRow: Equatable {
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.row == rhs.row && lhs.hidesInterruptedStatus == rhs.hidesInterruptedStatus
             && lhs.isLastRow == rhs.isLastRow
+            && lhs.isProcessMessage == rhs.isProcessMessage
+            && lhs.showsTimelineRail == rhs.showsTimelineRail
             && lhs.toolRevealRequest == rhs.toolRevealRequest
             && lhs.approvalActions?.shortcutsEnabled == rhs.approvalActions?.shortcutsEnabled
             && lhs.approvalActions?.resolvingIds == rhs.approvalActions?.resolvingIds
@@ -366,60 +401,60 @@ private struct TranscriptCopyButton: View {
     }
 }
 
-// MARK: - Transcript disclosures
+// MARK: - Transcript timeline & disclosures
 
-/// Compact controls keep operational metadata from competing with answer text.
-struct TranscriptDisclosureButton: View {
-    let title: String
-    let icon: String
-    var detail: String?
-    let expanded: Bool
-    var active = false
-    let toggle: () -> Void
-
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @FocusState private var focused: Bool
-    @State private var hovered = false
+/// Left-edge vertical timeline rail for Scheme A: visually separates process steps
+/// (reasoning, tool exploration, commands, edits, intermediate notes) from full-width answers.
+struct ProcessTimelineItem<Content: View>: View {
+    let nodeColor: Color
+    var pulsing = false
+    var dotTopOffset: CGFloat = 10
+    @ViewBuilder let content: Content
 
     var body: some View {
-        Button(action: toggle) {
-            HStack(spacing: 7) {
-                Image(systemName: icon)
-                    .font(.system(size: Theme.textXs, weight: .medium))
-                    .foregroundStyle(active ? Theme.primaryText : Theme.muted)
-                    .symbolEffect(.pulse, isActive: active && !reduceMotion)
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.system(size: Theme.textSm, weight: .medium))
-                    .foregroundStyle(active ? Theme.primaryText : Theme.fg)
-                if let detail {
-                    Text(detail)
-                        .font(.system(size: Theme.textXs))
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.muted)
-                        .fixedSize()
+        content
+            .padding(.leading, 20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) {
+                ZStack(alignment: .top) {
+                    Rectangle()
+                        .fill(Theme.fg.opacity(0.14))
+                        .frame(width: 1.5)
+                        .padding(.vertical, 2)
+                    if pulsing {
+                        PulsingDot(color: nodeColor, size: 7)
+                            .padding(.top, max(0, dotTopOffset - 0.5))
+                    } else {
+                        Circle()
+                            .fill(nodeColor)
+                            .frame(width: 6, height: 6)
+                            .padding(.top, dotTopOffset)
+                    }
                 }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.muted)
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
-                    .animation(reduceMotion ? nil : Theme.springSnappy, value: expanded)
-                    .accessibilityHidden(true)
+                .frame(width: 12)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
-            .lineLimit(1)
-            .padding(.horizontal, 10)
-            .frame(minHeight: 28)
-            .background(isEnabled && (hovered || focused) ? Theme.bg2 : Theme.bg1,
-                        in: .rect(cornerRadius: Theme.radiusMd))
-            .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: focused, border: Theme.borderSubtle)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressOpacityButtonStyle())
-        .focused($focused)
-        .onHover { hovered = $0 }
-        .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
     }
+}
+
+func toolTimelineNodeColor(_ model: ToolRenderModel) -> Color {
+    if let maxRisk = model.approvals.pending.map(\.risk).max() {
+        return maxRisk >= 3 ? Theme.errorText : Theme.warningText
+    }
+    if model.needsAttention {
+        return model.displayStatus == .failed ? Theme.errorText : Theme.warningText
+    }
+    if model.displayStatus == .running || model.isCommandTool {
+        return Theme.primary
+    }
+    if model.isFileEditTool {
+        return Theme.warningText
+    }
+    if model.isCompactReadOnly {
+        return Theme.infoText.opacity(0.8)
+    }
+    return Theme.muted
 }
 
 struct ReasoningBlock: View {
@@ -427,22 +462,91 @@ struct ReasoningBlock: View {
     var durationMs: Int64?
     var live: Bool
     @State private var expanded = false
+    @State private var hovered = false
+    @FocusState private var focused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var active: Bool {
         live && durationMs == nil
     }
 
+    private var headerTitle: String {
+        if active {
+            return LoomCopy.reasoningInProgress
+        }
+        if let durationMs {
+            return "已思考 \(formatDuration(durationMs))"
+        }
+        return LoomCopy.reasoning
+    }
+
+    /// Trailing excerpt for the subtle 2-3 line live preview while streaming.
+    private var livePreviewExcerpt: String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lines = trimmed.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let tail = lines.suffix(3).joined(separator: "\n")
+        return String(tail.suffix(260))
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TranscriptDisclosureButton(
-                title: active ? LoomCopy.reasoningInProgress : LoomCopy.reasoning,
-                icon: active ? "lightbulb.fill" : "lightbulb",
-                detail: durationMs.map(formatDuration), expanded: expanded, active: active,
-            ) {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
                 withAnimation(reduceMotion ? nil : Theme.springSnappy) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(headerTitle)
+                        .font(.system(size: Theme.textSm, weight: active ? .medium : .regular))
+                        .foregroundStyle(active ? Theme.primaryText : (hovered || focused || expanded ? Theme.fg : Theme.muted))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .animation(reduceMotion ? nil : Theme.springSnappy, value: expanded)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(hovered || focused ? Theme.bg1 : .clear, in: .rect(cornerRadius: Theme.radiusSm))
+                .controlOutline(in: .rect(cornerRadius: Theme.radiusSm), focused: focused, border: .clear)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(PressOpacityButtonStyle())
+            .focused($focused)
+            .onHover { hovered = $0 }
+            .padding(.leading, -6)
+            .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
             .accessibilityHint(expanded ? "收起推理详情" : "查看推理详情")
+
+            if active, !expanded, !livePreviewExcerpt.isEmpty {
+                Button {
+                    withAnimation(reduceMotion ? nil : Theme.springSnappy) { expanded = true }
+                } label: {
+                    Text(livePreviewExcerpt)
+                        .font(.system(size: Theme.textSm))
+                        .italic()
+                        .lineSpacing(4)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0),
+                                    .init(color: .black, location: 0.34),
+                                    .init(color: .black, location: 1),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom,
+                            ),
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("点击展开完整思考过程")
+                .transition(.opacity)
+            }
 
             if expanded {
                 let reasoningText = Text(text.isEmpty ? (active ? "正在等待推理内容…" : LoomCopy.reasoningRedacted) : text)
@@ -457,10 +561,7 @@ struct ReasoningBlock: View {
                         .defaultScrollAnchor(active ? .bottom : .top)
                 }
                 .frame(maxHeight: 280)
-                .padding(.vertical, 4)
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) { Hairline(axis: .vertical).allowsHitTesting(false) }
-                .padding(.leading, 8)
+                .padding(.vertical, 2)
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
@@ -468,39 +569,84 @@ struct ReasoningBlock: View {
     }
 }
 
-/// Completed read-only tools start collapsed; expansion retains the original
-/// ToolBlock output disclosures, copy controls and artifact-loader behavior.
+/// Completed read-only tools start collapsed as a quiet borderless timeline row;
+/// expansion renders compact single-line tool rows with full output disclosures.
 struct ToolGroupView: View {
     let group: ToolGroupModel
     let rowId: String
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
     var toolRevealRequest: ToolRevealRequest?
+    var onOpenWorkspaceFile: ((String) -> Void)?
     @State private var expanded = false
+    @State private var hovered = false
+    @FocusState private var focused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TranscriptDisclosureButton(
-                title: "\(LoomCopy.toolCallCount(group.tools.count)) · \(group.verbs.joined(separator: "、"))",
-                icon: "square.stack", detail: group.combinedDurationMs.map { "累计 \(formatDuration($0))" },
-                expanded: expanded,
-            ) {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
                 withAnimation(reduceMotion ? nil : Theme.springSnappy) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("探索了 \(group.tools.count) 处")
+                        .font(.system(size: Theme.textSm, weight: .medium))
+                        .foregroundStyle(hovered || focused || expanded ? Theme.fg : Theme.hint)
+                        .fixedSize()
+                    if let preview = group.targetPreview {
+                        Text(preview)
+                            .font(Theme.monoXs)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(group.verbs.joined(separator: "、"))
+                            .font(.system(size: Theme.textXs))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    if let combined = group.combinedDurationMs {
+                        Text(formatDuration(combined))
+                            .font(Theme.monoXs)
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize()
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .animation(reduceMotion ? nil : Theme.springSnappy, value: expanded)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(hovered || focused ? Theme.bg1 : .clear, in: .rect(cornerRadius: Theme.radiusMd))
+                .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: focused, border: .clear)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(PressOpacityButtonStyle())
+            .focused($focused)
+            .onHover { hovered = $0 }
+            .padding(.leading, -6)
+            .help("\(LoomCopy.toolCallCount(group.tools.count)) · \(group.verbs.joined(separator: "、"))")
+            .accessibilityLabel("\(LoomCopy.toolCallCount(group.tools.count)) · \(group.verbs.joined(separator: "、"))")
+            .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
             .accessibilityHint(expanded ? "收起工具详情" : "展开工具详情")
 
             if expanded {
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 2) {
                     ForEach(group.tools.indices, id: \.self) { index in
-                        if index != group.tools.startIndex {
-                            Hairline(axis: .horizontal).padding(.horizontal, 12)
-                        }
                         let tool = group.tools[index]
-                        ToolBlock(model: tool, artifactLoader: artifactLoader, grouped: true)
-                            .id(ToolRevealRequest.scrollId(callId: tool.callId ?? "\(group.id)-\(index)", rowId: rowId))
+                        ToolBlock(
+                            model: tool,
+                            artifactLoader: artifactLoader,
+                            grouped: true,
+                            onOpenWorkspaceFile: onOpenWorkspaceFile,
+                        )
+                        .id(ToolRevealRequest.scrollId(callId: tool.callId ?? "\(group.id)-\(index)", rowId: rowId))
                     }
                 }
-                .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+                .padding(.top, 2)
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
@@ -516,8 +662,11 @@ struct ToolGroupView: View {
 
 // MARK: - Tool calls
 
-/// Summary on top, detailed diagnostics and output on demand. An approval
-/// request can stay actionable even when the surrounding process is folded.
+/// Tiered Scheme A tool rendering:
+/// - Read-only exploration: lightweight borderless single-line timeline row (hover-tinted).
+/// - Commands: terminal-styled card with `$` prompt and exit status pill.
+/// - File edits: structured card with `+N -M` counts, inline diff, and explorer jump.
+/// - Approvals & failures: prominent 3pt left accent bar + subtle tint.
 struct ToolBlock: View {
     let model: ToolRenderModel
     /// Authenticated loader for result artifacts, including command attachments.
@@ -525,18 +674,33 @@ struct ToolBlock: View {
     var approvalActions: ToolApprovalActions?
     var toolRevealRequest: ToolRevealRequest?
     var grouped = false
+    var onOpenFileDiff: ((String) -> Void)?
+    var onOpenWorkspaceFile: ((String) -> Void)?
 
     @State private var targetExpanded = false
     @State private var outputExpanded = false
     @State private var reviewExpanded = false
     @State private var diagnosticExpanded = false
+    @State private var headerHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var useCompactRow: Bool {
+        grouped || model.isCompactReadOnly
+    }
+
+    private var hasToggleableOutput: Bool {
+        !(model.distinctOutput?.isEmpty ?? true)
+    }
+
+    private var usesTerminalHeader: Bool {
+        !useCompactRow && model.isCommandTool
+    }
 
     var body: some View {
         let pendingRisk = model.approvals.pending.map(\.risk).max()
         let approvalAccent: Color? = pendingRisk.map { $0 >= 3 ? Theme.errorText : Theme.warningText }
-        return VStack(alignment: .leading, spacing: 8) {
-            header.background {
+        return VStack(alignment: .leading, spacing: useCompactRow ? 5 : 8) {
+            headerRow.background {
                 // A running status lives in the header, not the potentially
                 // tall output/diff below it. Only live draft tools can run.
                 if model.status == .running, let callId = model.callId {
@@ -552,7 +716,13 @@ struct ToolBlock: View {
                 diagnosticDetails(error)
             }
             if let output = model.distinctOutput, !output.isEmpty {
-                outputDisclosure(output)
+                if useCompactRow || usesTerminalHeader {
+                    if outputExpanded {
+                        expandedOutputWell(output)
+                    }
+                } else {
+                    outputDisclosure(output)
+                }
             }
             ForEach(model.images.indices, id: \.self) { index in
                 InlineImageView(
@@ -570,13 +740,15 @@ struct ToolBlock: View {
                 DiffView(diff: diff, target: model.target, revealRequest: toolRevealRequest)
             }
         }
-        .padding(.leading, approvalAccent != nil ? Theme.chromeInset + 4 : Theme.chromeInset)
-        .padding(.trailing, Theme.chromeInset)
-        .padding(.vertical, 8)
+        .padding(.leading, useCompactRow ? 6 : (approvalAccent != nil ? Theme.chromeInset + 4 : Theme.chromeInset))
+        .padding(.trailing, useCompactRow ? 6 : Theme.chromeInset)
+        .padding(.vertical, useCompactRow ? 4 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            grouped ? .clear : Theme.cardSurface,
-            in: .rect(cornerRadius: Theme.radiusLg),
+            useCompactRow
+                ? (headerHovered ? Theme.bg1 : .clear)
+                : Theme.cardSurface,
+            in: .rect(cornerRadius: useCompactRow ? Theme.radiusMd : Theme.radiusLg),
         )
         .overlay {
             if let approvalAccent {
@@ -600,8 +772,13 @@ struct ToolBlock: View {
                 RoundedRectangle(cornerRadius: Theme.radiusLg)
                     .strokeBorder(approvalAccent.opacity(0.32))
                     .allowsHitTesting(false)
+            } else if !useCompactRow {
+                RoundedRectangle(cornerRadius: Theme.radiusLg)
+                    .strokeBorder(Theme.borderSubtle)
+                    .allowsHitTesting(false)
             }
         }
+        .padding(.leading, useCompactRow ? -6 : 0)
         .onChange(of: toolRevealRequest, initial: true) { _, request in
             guard let request, request.callId == model.callId, model.needsAttention else { return }
             if model.displayStatus == .approvalDenied, !model.approvals.results.isEmpty {
@@ -680,54 +857,158 @@ struct ToolBlock: View {
         }
     }
 
-    private var header: some View {
+    private var headerRow: some View {
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(reduceMotion ? nil : Theme.springSnappy) {
+                    if useCompactRow || usesTerminalHeader, hasToggleableOutput {
+                        outputExpanded.toggle()
+                        targetExpanded = outputExpanded
+                    } else if model.target?.isEmpty == false {
+                        targetExpanded.toggle()
+                    }
+                }
+            } label: {
+                headerContent
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { headerHovered = $0 }
+            .help(model.target ?? model.name)
+
+            if model.isFileEditTool, let path = model.workspaceRelativePath, let onOpenFileDiff {
+                GhostButton(.compact) {
+                    onOpenFileDiff(path)
+                } label: {
+                    Image(systemName: "sidebar.right")
+                }
+                .help("在右侧工作区面板中查看差异")
+                .accessibilityLabel("在工作区面板中查看 \(path) 的差异")
+            } else if model.isFileReadTool, let path = model.workspaceRelativePath, let onOpenWorkspaceFile {
+                GhostButton(.compact) {
+                    onOpenWorkspaceFile(path)
+                } label: {
+                    Image(systemName: "sidebar.right")
+                }
+                .help("在右侧工作区面板中预览文件")
+                .accessibilityLabel("在工作区面板中预览 \(path)")
+            }
+        }
+    }
+
+    private var headerContent: some View {
         HStack(spacing: 8) {
-            Image(systemName: ToolMeta.icon(for: model.name))
-                .font(.system(size: Theme.textXs, weight: .medium))
-                .foregroundStyle(Theme.hint)
-                .frame(width: 18, height: 24)
-                .accessibilityHidden(true)
+            if usesTerminalHeader {
+                Text("$")
+                    .font(.system(size: Theme.textSm, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Theme.primaryText)
+                    .frame(width: 14, alignment: .center)
+                    .accessibilityHidden(true)
 
-            Text(ToolMeta.verb(for: model.name))
-                .font(.system(size: Theme.textSm, weight: .medium))
-                .foregroundStyle(Theme.fg)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 145, alignment: .leading)
-                .fixedSize(horizontal: true, vertical: false)
-                .help(model.name)
+                Text(model.target?.isEmpty == false ? model.target! : ToolMeta.verb(for: model.name))
+                    .font(Theme.monoXs)
+                    .foregroundStyle(Theme.fg)
+                    .lineLimit(targetExpanded ? nil : 1)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Image(systemName: ToolMeta.icon(for: model.name))
+                    .font(.system(size: Theme.textXs, weight: .medium))
+                    .foregroundStyle(useCompactRow ? Theme.muted : Theme.hint)
+                    .frame(width: 16, height: 20)
+                    .accessibilityHidden(true)
 
-            if let target = model.target, !target.isEmpty {
-                Button { targetExpanded.toggle() } label: {
+                Text(ToolMeta.verb(for: model.name))
+                    .font(.system(size: Theme.textSm, weight: useCompactRow ? .regular : .medium))
+                    .foregroundStyle(useCompactRow ? Theme.hint : Theme.fg)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 145, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                if let target = model.target, !target.isEmpty {
                     Text(target)
                         .font(Theme.monoXs)
                         .foregroundStyle(Theme.muted)
                         .lineLimit(targetExpanded ? nil : 1)
                         .truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .help(target)
-                .accessibilityHint(targetExpanded ? "收起完整参数" : "显示完整参数")
+
+                if model.isFileEditTool, let counts = model.diffLineCounts, counts.added > 0 || counts.removed > 0 {
+                    DiffChangeCounts(added: counts.added, removed: counts.removed)
+                        .fixedSize()
+                }
             }
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
 
             if model.approvals.pending.isEmpty || approvalActions == nil {
-                statusView.fixedSize()
+                if usesTerminalHeader, let code = model.commandExitCode, model.displayStatus == .success || model.displayStatus == .failed {
+                    StatusPill(
+                        title: "exit \(code)",
+                        foreground: code == 0 ? Theme.successText : Theme.errorText,
+                    )
+                    .fixedSize()
+                } else if !useCompactRow || model.displayStatus != .success {
+                    statusView.fixedSize()
+                }
             } else {
                 StatusPill(title: LoomCopy.awaitingApproval, foreground: Theme.warningText)
                     .fixedSize()
             }
+
             if let durationMs = model.executionDurationMs {
                 Text(formatDuration(durationMs))
                     .font(Theme.monoXs)
                     .foregroundStyle(Theme.muted)
                     .fixedSize()
             }
+
+            if useCompactRow || usesTerminalHeader, hasToggleableOutput {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .rotationEffect(.degrees(outputExpanded ? 90 : 0))
+                    .animation(reduceMotion ? nil : Theme.springSnappy, value: outputExpanded)
+                    .accessibilityHidden(true)
+            }
         }
         .font(.system(size: Theme.textXs))
+    }
+
+    private func expandedOutputWell(_ output: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .topTrailing) {
+                let outputText = Text(output)
+                    .font(Theme.monoSm)
+                    .lineSpacing(4.5)
+                    .foregroundStyle(Theme.fg)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                ViewThatFits(in: .vertical) {
+                    outputText.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { outputText }
+                }
+                .frame(maxHeight: 200)
+                .outlinedSurface(Theme.codeWellSurface, radius: Theme.radiusSm, border: Theme.borderSubtle)
+
+                TranscriptCopyButton(
+                    text: model.fullOutput ?? output,
+                    title: model.commandOutputFormatted ? "复制预览" : "复制输出",
+                    tooltip: model.commandOutputFormatted && !model.outputAttachments.isEmpty
+                        ? "复制命令输出预览；完整输出可在附件中复制" : nil,
+                )
+                .padding(4)
+            }
+            if let artifactLoader {
+                ForEach(model.outputAttachments, id: \.name) { entry in
+                    RunCmdAttachmentView(name: entry.name, artifact: entry.artifact, loader: artifactLoader)
+                }
+            }
+        }
     }
 
     /// Success is icon-only (the common case — repeated "Succeeded"
@@ -816,7 +1097,7 @@ struct ToolBlock: View {
                     ScrollView { outputText }
                 }
                 .frame(maxHeight: 200)
-                .background(Theme.bg0, in: .rect(cornerRadius: Theme.radiusSm))
+                .outlinedSurface(Theme.codeWellSurface, radius: Theme.radiusSm, border: Theme.borderSubtle)
                 if let artifactLoader {
                     ForEach(model.outputAttachments, id: \.name) { entry in
                         RunCmdAttachmentView(name: entry.name, artifact: entry.artifact, loader: artifactLoader)
@@ -1599,27 +1880,51 @@ struct DraftView: View {
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
     var approvalActions: ToolApprovalActions?
     var toolRevealRequest: ToolRevealRequest?
+    var onOpenFileDiff: ((String) -> Void)?
+    var onOpenWorkspaceFile: ((String) -> Void)?
 
     var body: some View {
         let segments = draft.visibleSegments(showingProcess: showsProcess)
         if !segments.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 ForEach(segments) { segment in
                     switch segment {
                     case let .reasoning(reasoning):
-                        ReasoningBlock(
-                            text: reasoning.text, durationMs: reasoning.durationMs, live: reasoning.live,
-                        )
+                        let isLiveThinking = reasoning.live && reasoning.durationMs == nil
+                        ProcessTimelineItem(
+                            nodeColor: isLiveThinking ? Theme.primary : Theme.muted.opacity(0.6),
+                            pulsing: isLiveThinking,
+                            dotTopOffset: 9,
+                        ) {
+                            ReasoningBlock(
+                                text: reasoning.text, durationMs: reasoning.durationMs, live: reasoning.live,
+                            )
+                        }
                     case let .text(text):
                         // Live markdown defers code highlighting until the segment seals.
                         MarkdownText(source: text.text, live: text.live, streamCursor: text.live)
                     case let .tool(tool):
                         if let model = draft.toolModels[tool.id] {
                             if showsProcess || model.requiresFullToolBlock {
-                                ToolBlock(
+                                let block = ToolBlock(
                                     model: model, artifactLoader: artifactLoader, approvalActions: approvalActions,
                                     toolRevealRequest: toolRevealRequest?.callId == tool.id ? toolRevealRequest : nil,
+                                    onOpenFileDiff: onOpenFileDiff,
+                                    onOpenWorkspaceFile: onOpenWorkspaceFile,
                                 )
+                                Group {
+                                    if showsProcess {
+                                        ProcessTimelineItem(
+                                            nodeColor: toolTimelineNodeColor(model),
+                                            pulsing: model.displayStatus == .running,
+                                            dotTopOffset: model.isCompactReadOnly ? 9 : 13,
+                                        ) {
+                                            block
+                                        }
+                                    } else {
+                                        block
+                                    }
+                                }
                                 .id(ToolRevealRequest.scrollId(callId: tool.id))
                             } else {
                                 ToolDeliveryMedia(tool: model, artifactLoader: artifactLoader)
