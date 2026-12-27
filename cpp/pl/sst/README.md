@@ -2,7 +2,7 @@
 
 用 C++20 实现的 SSTable (Sorted String Table) 存储引擎，即 LSM-Tree 数据库的核心磁盘组件。支持完整的读写路径：Block 前缀压缩编解码、布隆过滤器（Standard + Blocked Bloom）、压缩（Snappy/ZSTD）、两级迭代器、Copy-on-Write 版本管理。
 
-数据模型为宽列模型，类似 HBase：`rowkey + column_family + column_qualifier + timestamp + type`。
+数据模型为宽列模型，类似 HBase：rowkey + column_family + column_qualifier + timestamp + type。
 
 ## 文档
 

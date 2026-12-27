@@ -1,13 +1,11 @@
 # MLX Embedding & Rerank Server
 
-基于 Apple MLX 框架的本地推理服务，专为 Apple Silicon (M1/M2/M3/M4) 优化：
+基于 Apple MLX 框架的本地推理服务，面向 Apple Silicon（M1/M2/M3/M4）：
 
-- `POST /v1/embeddings` — OpenAI 兼容的 Embedding API
-- `POST /v1/rerank` — Cohere 风格的 Cross-Encoder 重排 API
+- POST /v1/embeddings — OpenAI 兼容的 Embedding API
+- POST /v1/rerank — Cohere 风格的 Cross-Encoder 重排 API
 
-同时支持 BERT 与 (XLM-)RoBERTa 架构的 checkpoint（自动处理权重前缀、可选
-token-type embedding、position id 偏移）；pooling 方式从模型自带的
-sentence-transformers `1_Pooling/config.json` 读取（BGE 系列为 CLS）。
+同时支持 BERT 与 (XLM-)RoBERTa 架构的 checkpoint（自动处理权重前缀、可选 token-type embedding、position id 偏移）；pooling 方式从模型自带的 sentence-transformers 1_Pooling/config.json 读取（BGE 系列为 CLS）。
 
 ## 架构
 
@@ -56,7 +54,7 @@ python cpp/pl/minisearch/embedding_server/server.py \
 
 OpenAI 兼容的 Embedding 接口。
 
-**请求：**
+请求：
 
 ```json
 {
@@ -74,7 +72,7 @@ OpenAI 兼容的 Embedding 接口。
 }
 ```
 
-**响应：**
+响应：
 
 ```json
 {
@@ -101,9 +99,9 @@ OpenAI 兼容的 Embedding 接口。
 
 ### POST /v1/rerank
 
-Cohere 风格的重排接口（需以 `--rerank-model` 启动）。
+Cohere 风格的重排接口（需以 --rerank-model 启动）。
 
-**请求：**
+请求：
 
 ```json
 {
@@ -114,7 +112,7 @@ Cohere 风格的重排接口（需以 `--rerank-model` 启动）。
 }
 ```
 
-**响应：**
+响应：
 
 ```json
 {
@@ -148,19 +146,19 @@ curl http://localhost:8000/health
 
 ## 支持的模型
 
-支持 BERT 与 (XLM-)RoBERTa 架构的 HuggingFace 模型，推荐（本地可运行的最佳组合）：
+支持 BERT 与 (XLM-)RoBERTa 架构的 HuggingFace 模型，常用本地组合：
 
 | 用途 | 模型 | 维度/参数量 | 语言 | 说明 |
-|------|------|------|------|
-| Embedding | BAAI/bge-m3 | 1024 / 568M | 多语言 | 默认推荐，中英文效果优秀 |
+|------|------|------|------|------|
+| Embedding | BAAI/bge-m3 | 1024 / 568M | 多语言 | 默认推荐，中英文效果好 |
 | Embedding | BAAI/bge-large-zh-v1.5 | 1024 / 326M | 中文 | 中文专用 |
 | Embedding | BAAI/bge-small-zh-v1.5 | 512 / 24M | 中文 | 轻量级 |
-| Rerank | BAAI/bge-reranker-v2-m3 | 568M | 多语言 | 与 bge-m3 同家族的最强重排 |
+| Rerank | BAAI/bge-reranker-v2-m3 | 568M | 多语言 | 与 bge-m3 同系列的重排模型 |
 | Rerank | BAAI/bge-reranker-large | 560M | 中英 | 大模型重排 |
 
 ## 依赖管理
 
-依赖声明在 `requirements.in`，锁定文件通过以下命令生成：
+依赖声明在 requirements.in，锁定文件通过以下命令生成：
 
 ```bash
 uv pip compile cpp/pl/minisearch/embedding_server/requirements.in \
@@ -170,5 +168,4 @@ uv pip compile cpp/pl/minisearch/embedding_server/requirements.in \
     -o cpp/pl/minisearch/embedding_server/requirements_lock.txt
 ```
 
-注意：由于 MLX 仅支持 Apple Silicon，lock 文件限定了 `aarch64-apple-darwin` 平台，
-不会影响 Linux CI 上其他 Python target 的构建。
+注意：由于 MLX 仅支持 Apple Silicon，lock 文件限定了 aarch64-apple-darwin 平台，不会影响 Linux CI 上其他 Python target 的构建。

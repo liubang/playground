@@ -43,13 +43,13 @@ sudo chmod +x /usr/local/bin/bazel
 
 | 配置                 | 说明                                                   |
 | -------------------- | ------------------------------------------------------ |
-| 默认                 | C++20，fastbuild + AddressSanitizer（`build`/`test` 共享缓存） |
-| --config=release     | 优化构建（`-c opt`），关闭 ASan，启用 `--stamp`        |
-| --config=profiler    | 优化构建（`-c opt`），开启 gperftools profiler，关闭 ASan |
-| --config=desktop     | Go wails `production` build tag + `--stamp`            |
+| 默认                 | C++20，fastbuild + AddressSanitizer（build/test 共享缓存） |
+| --config=release     | 优化构建（-c opt），关闭 ASan，启用 --stamp            |
+| --config=profiler    | 优化构建（-c opt），开启 gperftools profiler，关闭 ASan |
+| --config=desktop     | Go wails production build tag + --stamp                |
 | --config=linux-clang | Linux Clang-18 + libstdc++                             |
-| --config=linux-gcc   | Linux GCC-14 + gold 链接器（`--config=gcc` 为同义别名） |
-| --config=llvm        | 使用 `/opt/app/llvm` 下的 Clang + libc++ + lld         |
+| --config=linux-gcc   | Linux GCC-14 + gold 链接器（--config=gcc 为同义别名）  |
+| --config=llvm        | 使用 /opt/app/llvm 下的 Clang + libc++ + lld           |
 | --config=macos       | macOS 默认，Homebrew LLVM + libc++                     |
 | --config=linux       | Linux 默认，自动跳过 macOS-only Swift 包               |
 

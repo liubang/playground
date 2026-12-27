@@ -1,10 +1,16 @@
 # Doris 模块测试指南
 
-本文档覆盖 Doris 集群（1 FE + 2 BE + 内置 MySQL 数据源）的功能验证，包括建表模型、数据导入、查询能力、高可用、Schema 变更与外表联邦查询。
+本文覆盖 Doris 集群（1 FE + 2 BE + 内置 MySQL 数据源）的功能验证，涵盖建表模型、数据导入、查询能力、高可用、Schema 变更与外表联邦查询。
 
-> **前置条件**：已通过 `./bootstrap.sh` 启动集群，且 `SHOW BACKENDS\G` 显示 2 个 BE 均 `Alive: true`。
+> 前置条件：已通过 ./bootstrap.sh 启动集群，且 SHOW BACKENDS\G 显示 2 个 BE 均为 Alive: true。
 
-> **约定**：各章节自包含（自带建表和清理），可独立执行；`demo.orders`（`init-sql/01-init.sql` 自动创建）除外，作为常驻示例表保留，不建议删除。执行命令前先加载密码：`export DORIS_ROOT_PASSWORD=$(grep '^DORIS_ROOT_PASSWORD=' .env | cut -d= -f2-)`。
+> 约定：各章节自带建表和清理，可独立执行；demo.orders 由 init-sql/01-init.sql 自动创建，作为常驻示例表保留，不建议删除。
+
+执行命令前先加载密码：
+
+```bash
+export DORIS_ROOT_PASSWORD=$(grep '^DORIS_ROOT_PASSWORD=' .env | cut -d= -f2-)
+```
 
 ## 目录
 
@@ -28,7 +34,7 @@ cd doris
 docker compose ps
 ```
 
-预期：`doris-fe`、`doris-be1`、`doris-be2` 均为 `Up`（`doris-fe` 还会显示 `healthy`）。
+预期：doris-fe、doris-be1、doris-be2 均为 Up（doris-fe 还会显示 healthy）。
 
 ### 0.2 端口连通性检查
 
@@ -49,13 +55,13 @@ curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8041
 
 ### 0.3 连接信息速查
 
-| 组件          | 连接方式                                | 认证                                    |
-| ------------- | --------------------------------------- | --------------------------------------- |
-| FE MySQL      | `mysql -h 127.0.0.1 -P 9030 -u root -p` | 密码见 `.env` 的 `DORIS_ROOT_PASSWORD`  |
-| FE 控制台     | http://localhost:8030                   | 部分接口无需认证，默认仅绑定本机        |
-| BE1 Web       | http://localhost:8040                   | 无，默认仅绑定本机                      |
-| BE2 Web       | http://localhost:8041                   | 无，默认仅绑定本机                      |
-| 内置 MySQL    | `mysql -h 127.0.0.1 -P 3308 -u root -p` | 密码见 `.env` 的 `MYSQL_ROOT_PASSWORD`  |
+| 组件 | 连接方式 | 认证 |
+| --- | --- | --- |
+| FE MySQL | mysql -h 127.0.0.1 -P 9030 -u root -p | 密码见 .env 的 DORIS_ROOT_PASSWORD |
+| FE 控制台 | http://localhost:8030 | 部分接口无需认证，默认仅绑定本机 |
+| BE1 Web | http://localhost:8040 | 无，默认仅绑定本机 |
+| BE2 Web | http://localhost:8041 | 无，默认仅绑定本机 |
+| 内置 MySQL | mysql -h 127.0.0.1 -P 3308 -u root -p | 密码见 .env 的 MYSQL_ROOT_PASSWORD |
 
 ### 0.4 集群状态检查
 
@@ -80,7 +86,7 @@ SHOW VARIABLES LIKE 'version_comment';
 
 ## 1. 建表模型测试
 
-Doris 支持三种核心建表模型，语义差异很大，是最值得验证的部分。本节均使用独立的 `test_model` 库，互不影响，最后统一清理。
+Doris 有三种核心建表模型，语义差异较大。本节均使用独立的 test_model 库，互不影响，最后统一清理。
 
 ```sql
 CREATE DATABASE IF NOT EXISTS test_model;
@@ -89,7 +95,7 @@ USE test_model;
 
 ### 1.1 Duplicate Key 模型（明细模型）
 
-不做任何聚合，等价于普通明细表，`demo.orders` 就是这种模型。
+不做任何聚合，等价于普通明细表，demo.orders 就是这种模型。
 
 ```sql
 CREATE TABLE dup_events (
@@ -257,10 +263,10 @@ DROP DATABASE test_model FORCE;
 
 Stream Load 是 Doris 最常用的实时导入方式，通过 HTTP PUT 提交数据，同步返回导入结果。
 
-> **两个注意事项**：
+> 注意事项：
 >
-> 1. curl 必须显式带上 `-H "Expect:100-continue"`，否则会报 `There is no 100-continue header` 而失败。
-> 2. 请求发给 FE（8030）会被 `307` 重定向到某个 BE 的**容器内网地址**（如 `172.28.10.11:8040`），宿主机默认路由不到这个地址会导致 `Couldn't connect to server`。本环境下请直接对 BE 的宿主机映射端口（`8040` 对应 be1，`8041` 对应 be2）发起请求，无需 `--location-trusted`。以下示例使用 be1；若 be1 不可用，可将端口改为 `8041`。
+> 1. curl 必须显式带上 -H "Expect:100-continue"，否则会报 There is no 100-continue header 而失败。
+> 2. 请求发给 FE（8030）会被 307 重定向到某个 BE 的容器内网地址（如 172.28.10.11:8040），宿主机默认路由不到该地址，会导致 Couldn't connect to server。本环境下直接对 BE 的宿主机映射端口（8040 对应 be1，8041 对应 be2）发起请求即可，无需 --location-trusted。以下示例使用 be1；若 be1 不可用，将端口改为 8041。
 
 ### 2.1 准备目标表
 
@@ -296,7 +302,7 @@ curl -v -u "root:${DORIS_ROOT_PASSWORD}" \
     -XPUT http://localhost:8040/api/test_load/csv_users/_stream_load
 ```
 
-预期响应 JSON 中 `"Status": "Success"`，`NumberLoadedRows` 为 3。
+预期响应 JSON 中 "Status": "Success"，NumberLoadedRows 为 3。
 
 ```sql
 SELECT * FROM test_load.csv_users ORDER BY id;
@@ -344,7 +350,7 @@ SHOW LOAD FROM test_load ORDER BY CreateTime DESC LIMIT 5\G
 
 ### 2.5 错误数据与容忍度
 
-默认（非严格模式）下，Doris 对类型不匹配会做宽松处理（例如字符串截断、非法数字转 `NULL`）而不是直接过滤丢弃整行。要让不合法的数据被真正过滤统计，需要显式开启 `strict_mode`：
+默认（非严格模式）下，Doris 对类型不匹配会做宽松处理（例如字符串截断、非法数字转 NULL），不会直接过滤丢弃整行。要让不合法的数据被真正过滤并计入统计，需要显式开启 strict_mode：
 
 ```bash
 # 建一张 name 只有 5 个字符的表，便于演示宽松模式下的自动截断
@@ -437,10 +443,10 @@ EXPLAIN SELECT status, SUM(amount) FROM orders GROUP BY status;
 
 ### 3.3 物化视图（同步物化视图）
 
-物化视图能针对高频聚合查询自动预计算，Doris 优化器会自动路由命中，无需改写 SQL。使用时有两条容易踩坑的限制：
+同步物化视图会对高频聚合查询做预计算，查询原表时由优化器自动改写命中，无需改写 SQL。使用时有两条限制：
 
-- **SELECT 列表中的列名不能与原表列名重复**（包括作为 GROUP BY key 的列），必须用 `AS 别名` 规避，否则建表报 `Duplicate column name`
-- 同步物化视图**不能被直接 SELECT**，只能通过查询原表、由优化器自动改写命中
+- SELECT 列表中的列名不能与原表列名重复（包括 GROUP BY 列），必须用 AS 别名规避，否则建表报 Duplicate column name。
+- 同步物化视图不能直接 SELECT，只能通过查询原表触发优化器改写。
 
 ```sql
 -- 基于 orders 创建按 status 汇总金额的物化视图
@@ -472,7 +478,7 @@ DROP MATERIALIZED VIEW mv_orders_by_status ON orders;
 
 ## 4. 高可用与多副本测试
 
-`demo.orders` 及 [第 1 节](#1-建表模型测试) 中的表均设置 `replication_allocation = tag.location.default: 2`，即每个 tablet 在 2 个 BE 上都有副本。本节验证停掉一个 BE 后，**查询**是否还能正常返回，以及**写入**在副本不齐时的真实表现（结论和直觉不完全一致，见 4.3 节）。
+demo.orders 及 [第 1 节](#1-建表模型测试) 中的表均设置 replication_allocation = tag.location.default: 2，即每个 tablet 在 2 个 BE 上都有副本。本节验证停掉一个 BE 后查询是否正常返回，以及副本不齐时写入的实际表现（见 4.3 节）。
 
 ### 4.1 确认当前副本分布
 
@@ -515,7 +521,7 @@ VALUES (99, 1099, 66.60, '2026-07-06 12:00:00', 'PAID');
 -- num 1 < load required replica num 2, alive backends: [...]
 ```
 
-> **关键结论**：`replication_allocation=2` 只保证了**读高可用**（缺一个副本时查询仍可用旧副本正常返回），但**不保证写高可用**——Doris 默认要求写入时满足多数派/全部副本存活（quorum），只要有 tablet 的存活副本数低于配置的副本数，写入就会直接失败，而不是"降级写入、待节点恢复后自动补齐"。这是很多初次接触 Doris 的人容易搞错的地方；如果业务要求"少数副本故障时仍可写入"，需要把副本数设置为 3 及以上（多数派容忍 1 台故障），2 副本配置本质上只能容忍"只读降级"。
+> 结论：replication_allocation=2 只保证读高可用（缺一个副本时查询仍可从存活副本正常返回），不保证写高可用。Doris 默认要求写入时满足多数派/全部副本存活（quorum），只要有 tablet 的存活副本数低于配置的副本数，写入就会直接失败，而不是降级写入、待节点恢复后再补齐。如果业务要求少数副本故障时仍可写入，需要把副本数设置为 3 及以上（多数派容忍 1 台故障）；2 副本配置在单节点故障时只能只读降级。
 
 ### 4.4 恢复 BE，验证副本重新可写
 
@@ -549,7 +555,7 @@ ADMIN SHOW REPLICA DISTRIBUTION FROM demo.orders;
 DELETE FROM demo.orders WHERE order_id = 99;
 ```
 
-> 若想验证"两个 BE 都不可用"的极端场景，预期是查询和写入均直接报错（无可用副本）。这也说明 `replication_allocation` 设置为几并非越大越好而是按需权衡：副本数越高，可容忍的同时故障数越多，但存储和写入开销也越大。
+> 若验证两个 BE 都不可用的极端场景，查询和写入均会直接报错（无可用副本）。replication_allocation 需按需权衡：副本数越高，可容忍的同时故障数越多，但存储和写入开销也越大。
 
 ---
 
@@ -606,9 +612,9 @@ DESC orders;
 
 ## 6. 外表联邦查询测试
 
-`bootstrap.sh` 会自动创建外表 Catalog 并做连通性验证：`mysql_fed`（JDBC Catalog，连接本模块内置 MySQL 数据源，始终创建）；bigdata 模块运行时还会创建 `hive_fed`（HMS Catalog）与 `paimon_fed`（Paimon Catalog，均通过 bigdata 的 Hive Metastore 注册、从 HDFS 读数据）。两个模块通过共享外部网络 `doris-bigdata-federation` 互通。
+bootstrap.sh 会自动创建外表 Catalog 并做连通性验证：mysql_fed（JDBC Catalog，连接本模块内置 MySQL 数据源，始终创建）；bigdata 模块运行时还会创建 hive_fed（HMS Catalog）与 paimon_fed（Paimon Catalog，均通过 bigdata 的 Hive Metastore 注册、从 HDFS 读数据）。两个模块通过共享外部网络 doris-bigdata-federation 互通。
 
-> 前置：6.3 / 6.4 需要 bigdata 模块已启动且完成示例数据初始化（先运行 `bigdata/bootstrap.sh`，再重跑本模块 `bootstrap.sh` 补齐 Catalog 与验证）。
+> 前置：6.3 / 6.4 需要 bigdata 模块已启动且完成示例数据初始化（先运行 bigdata/bootstrap.sh，再重跑本模块 bootstrap.sh 补齐 Catalog 与验证）。
 
 ### 6.1 查看已配置的 Catalog
 
@@ -623,7 +629,7 @@ SHOW CREATE CATALOG mysql_fed\G
 
 ### 6.2 MySQL JDBC 外表（mysql_fed）
 
-内置 MySQL 数据源由 `mysql-init/01-federation-demo.sql` 初始化（容器首次启动时执行一次），包含 `federation_demo.users` 表（5 行，`user_id` 与 `demo.orders.user_id` 对应）。
+内置 MySQL 数据源由 mysql-init/01-federation-demo.sql 初始化（容器首次启动时执行一次），包含 federation_demo.users 表（5 行，user_id 与 demo.orders.user_id 对应）。
 
 ```sql
 -- 外表元数据与数据读取
@@ -649,7 +655,7 @@ ORDER BY u.user_id;
 
 ### 6.3 Hive 外表（hive_fed，依赖 bigdata 模块）
 
-数据源为 bigdata 模块的 Hive Metastore（`thrift://hivemetastore:9083`），表数据在 bigdata 的 HDFS 上。
+数据源为 bigdata 模块的 Hive Metastore（thrift://hivemetastore:9083），表数据在 bigdata 的 HDFS 上。
 
 ```sql
 SHOW DATABASES FROM hive_fed;
@@ -668,7 +674,7 @@ ORDER BY o.order_id;
 
 ### 6.4 Paimon 外表（paimon_fed，依赖 bigdata 模块）
 
-数据源为 bigdata 模块由 Spark 写入的 Paimon 表（HMS 注册，数据落在 HMS warehouse 下的 `hdfs://namenode:9000/user/hive/warehouse/lake.db/`，与 Hive 表分库隔离）。
+数据源为 bigdata 模块由 Spark 写入的 Paimon 表（HMS 注册，数据落在 HMS warehouse 下的 hdfs://namenode:9000/user/hive/warehouse/lake.db/，与 Hive 表分库隔离）。
 
 ```sql
 SHOW TABLES FROM paimon_fed.lake;
@@ -695,7 +701,7 @@ DROP CATALOG hive_fed;
 DROP CATALOG paimon_fed;
 ```
 
-重跑 `./bootstrap.sh` 即可以 `IF NOT EXISTS` 方式重建并重新验证；bigdata 不可达时湖仓 Catalog 自动跳过，不影响 `mysql_fed`。
+重跑 ./bootstrap.sh 即可以 IF NOT EXISTS 方式重建并重新验证；bigdata 不可达时湖仓 Catalog 自动跳过，不影响 mysql_fed。
 
 ### 6.6 清理
 
@@ -753,27 +759,27 @@ docker compose restart be1
 docker compose restart fe   # 谨慎：FE 重启期间集群短暂不可写
 ```
 
-### 完全重置（清除所有数据和本模块 `.env`）
+### 完全重置（清除所有数据和本模块 .env）
 
 ```bash
 ./bootstrap.sh --reset
 ```
 
-该命令会删除命名卷和 `.env`，随后重新生成随机密码并启动集群。若希望保留现有密码，只清除数据卷，可执行 `docker compose down -v && ./bootstrap.sh`。
+该命令会删除命名卷和 .env，随后重新生成随机密码并启动集群。若希望保留现有密码、只清除数据卷，执行 docker compose down -v && ./bootstrap.sh。
 
 ### 常见问题
 
-| 问题                                                             | 原因                                                                      | 解决                                                                                                              |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| BE 一直不 Alive                                                  | FE/BE 之间网络或心跳端口不通                                              | 检查 `docker compose logs be1`，确认 `FE_SERVERS`/`BE_ADDR` 与网络配置一致                                        |
-| Stream Load 报 `Fail` + 找不到表                                 | 表未创建或库名/表名拼写错误                                               | 先 `SHOW TABLES FROM <db>` 确认表存在                                                                             |
-| Stream Load 报 `There is no 100-continue header`                 | curl 未带 `Expect` 头                                                     | 加上 `-H "Expect:100-continue"`                                                                                   |
-| Stream Load 请求 FE 后报 `Couldn't connect to server`            | FE 把请求 307 重定向到了 BE 的容器内网地址，宿主机路由不到                | 直接对 BE 的宿主机映射端口（`8040`/`8041`）发起请求，无需经过 FE                                                  |
-| 建表报 `Failed to find enough backend`                           | 可用 BE 数量小于副本数                                                    | 确认 2 个 BE 均 Alive，或调低 `replication_allocation`                                                            |
-| Schema Change 长时间 PENDING                                     | 数据量大导致后台重写耗时长                                                | `SHOW ALTER TABLE COLUMN` 观察进度，或检查 BE 是否有资源瓶颈                                                      |
-| 聚合模型 `SELECT *` 看到未合并的多行                             | Compaction 尚未执行，数据还在 base/cumulative rowset 中                   | 属正常现象，可用 `GROUP BY` 主动聚合，或等待后台 compaction                                                       |
-| 停 BE 后查询报错 `no queryable replica`                          | 该 tablet 的另一副本也不可用，或副本数设置为 1                            | 确认 `replication_allocation` ≥ 2，且至少 2 个 BE 存活                                                            |
-| 停 BE 后写入报错 `alive replica num < load required replica num` | 存活副本数低于建表时的 `replication_allocation`，Doris 默认不允许降级写入 | 属预期行为（见 [4.3 节](#43-验证单-be-存活时的写入行为会失败这是预期行为)），恢复对应 BE 或调低副本数即可继续写入 |
-| 建物化视图报 `Duplicate column name`                             | SELECT 列表中的列（含 GROUP BY key）与原表列同名                          | 给列起别名，如 `status AS status_`                                                                                |
-| 物化视图创建后直接 `SELECT mv_xxx` 报错                          | 同步物化视图不支持直接查询                                                | 查询原表，让优化器自动改写命中物化视图，用 `EXPLAIN` 验证是否命中                                                 |
-| `docker compose stop` 后端口仍被占用                             | 容器未完全退出                                                            | `docker compose ps` 确认状态，必要时 `docker compose down` 再 `up -d`                                             |
+| 问题 | 原因 | 解决 |
+| --- | --- | --- |
+| BE 一直不 Alive | FE/BE 之间网络或心跳端口不通 | 检查 docker compose logs be1，确认 FE_SERVERS/BE_ADDR 与网络配置一致 |
+| Stream Load 报 Fail 且找不到表 | 表未创建或库名/表名拼写错误 | 先执行 SHOW TABLES FROM <库名> 确认表存在 |
+| Stream Load 报 There is no 100-continue header | curl 未带 Expect 头 | 加上 -H "Expect:100-continue" |
+| Stream Load 请求 FE 后报 Couldn't connect to server | FE 把请求 307 重定向到了 BE 的容器内网地址，宿主机路由不到 | 直接对 BE 的宿主机映射端口（8040/8041）发起请求，无需经过 FE |
+| 建表报 Failed to find enough backend | 可用 BE 数量小于副本数 | 确认 2 个 BE 均 Alive，或调低 replication_allocation |
+| Schema Change 长时间 PENDING | 数据量大导致后台重写耗时长 | 用 SHOW ALTER TABLE COLUMN 观察进度，或检查 BE 是否有资源瓶颈 |
+| 聚合模型 SELECT * 看到未合并的多行 | Compaction 尚未执行，数据还在 base/cumulative rowset 中 | 属正常现象，可用 GROUP BY 主动聚合，或等待后台 compaction |
+| 停 BE 后查询报错 no queryable replica | 该 tablet 的另一副本也不可用，或副本数设置为 1 | 确认 replication_allocation ≥ 2，且至少 2 个 BE 存活 |
+| 停 BE 后写入报错 alive replica num < load required replica num | 存活副本数低于建表时的 replication_allocation，Doris 默认不允许降级写入 | 属预期行为（见 [4.3 节](#43-验证单-be-存活时的写入行为会失败这是预期行为)），恢复对应 BE 或调低副本数即可继续写入 |
+| 建物化视图报 Duplicate column name | SELECT 列表中的列（含 GROUP BY key）与原表列同名 | 给列起别名，如 status AS status_ |
+| 物化视图创建后直接 SELECT mv_xxx 报错 | 同步物化视图不支持直接查询 | 查询原表，让优化器自动改写命中物化视图，用 EXPLAIN 验证是否命中 |
+| docker compose stop 后端口仍被占用 | 容器未完全退出 | 用 docker compose ps 确认状态，必要时先 docker compose down 再 up -d |

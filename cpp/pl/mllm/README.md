@@ -9,24 +9,24 @@ mllm 是一个面向 Apple Silicon 的本地大语言模型推理引擎，使用
 
 ## 特性
 
-- **模型格式**：GGUF v3，权重通过 mmap 零拷贝加载。
-- **双后端**：metal（GPU，decode 优化，推荐实际推理）与 cpu（纯 C++20 参考实现，用于正确性/调试）。
-- **KV cache**：strict 与 ring（滑动窗口）两种模式；ring 模式超窗自动丢弃最旧 token，可无限长度生成。
-- **采样**：greedy、temperature、top-k、top-p、repeat penalty，seed 可复现。
-- **Chat 模板**：ChatML / Llama-2 / Llama-3 / PaddleOCR-VL 家族，取自 GGUF 元数据。
-- **多模态**：PaddleOCR-VL 视觉塔（SigLIP-derived NaViT encoder + MLP projector），Qwen2-VL 智能缩放与 bicubic 预处理。
-- **HTTP 服务**：OpenAI 兼容 `/v1/chat/completions` 与专用 `/v1/ocr`，单 Engine 常驻进程。
-- **验证体系**：逐 kernel Metal/CPU 一致性单测 + 与 llama.cpp 的 greedy parity + 真实模型 golden OCR 回归。
+- 模型格式：GGUF v3，权重通过 mmap 零拷贝加载。
+- 双后端：metal（GPU，decode 优化，推荐实际推理）与 cpu（纯 C++20 参考实现，用于正确性验证和调试）。
+- KV cache：strict 与 ring（滑动窗口）两种模式；ring 模式超窗自动丢弃最旧 token，可无限长度生成。
+- 采样：greedy、temperature、top-k、top-p、repeat penalty，seed 可复现。
+- Chat 模板：ChatML / Llama-2 / Llama-3 / PaddleOCR-VL 家族，取自 GGUF 元数据。
+- 多模态：PaddleOCR-VL 视觉塔（SigLIP-derived NaViT encoder + MLP projector），Qwen2-VL 智能缩放与 bicubic 预处理。
+- HTTP 服务：OpenAI 兼容 /v1/chat/completions 与专用 /v1/ocr，单 Engine 常驻进程。
+- 验证体系：逐 kernel Metal/CPU 一致性单测 + 与 llama.cpp 的 greedy parity + 真实模型 golden OCR 回归。
 
 ## 环境要求
 
 - macOS 14+，Apple Silicon（arm64）。Metal 后端仅 macOS 可用；CPU 后端可跨平台编译。
 - Xcode Command Line Tools 提供的 Apple Clang。
-- Bazel（版本由仓库根 `.bazelversion` 锁定，直接用 `bazel` 命令即可）。
+- Bazel（版本由仓库根 .bazelversion 锁定，直接用 bazel 命令即可）。
 
 ## 构建
 
-在**仓库根目录**执行：
+在仓库根目录执行：
 
 ```bash
 # CLI（推理命令行）
@@ -39,7 +39,7 @@ bazel build //cpp/pl/mllm/server:mllm_server --config=release
 bazel build //cpp/pl/mllm/...
 ```
 
-产物位于 `bazel-bin/cpp/pl/mllm/...`。
+产物位于 bazel-bin/cpp/pl/mllm/...。
 
 ## 拉取模型
 
@@ -66,7 +66,7 @@ python llama.cpp/convert_hf_to_gguf.py <hf-model-dir> \
 llama-quantize <models-dir>/<name>-f16.gguf <models-dir>/<name>-q8_0.gguf Q8_0
 ```
 
-转换产物需包含 tokenizer 元数据（`tokenizer.ggml.*`），`convert_hf_to_gguf.py` 默认会写入。
+转换产物需包含 tokenizer 元数据（tokenizer.ggml.*），convert_hf_to_gguf.py 默认会写入。
 
 ## 文本生成（CLI）
 
@@ -97,7 +97,7 @@ $CLI -m <model.gguf> -p "Write a very long story." -n 2000 --ring --ctx 512 \
      --backend metal
 ```
 
-注意：窗口外的上下文对模型不可见，超长剧情可能「忘记」开头，这是滑动窗口的固有语义。
+注意：窗口外的上下文对模型不可见，超长剧情可能“忘记”开头，这是滑动窗口的固有语义。
 
 ## 多模态 OCR（CLI）
 
@@ -107,7 +107,7 @@ $CLI -m paddleocr-vl-1.8.gguf --mmproj paddleocr-vl-1.8-mmproj.gguf \
      -p "OCR:" --image doc.png -n 256 --backend metal
 ```
 
-`--image` 可重复传入多张图；`--mmproj` 为空时 `--image` 会报错。
+--image 可重复传入多张图；--mmproj 为空时 --image 会报错。
 
 ## HTTP 服务
 
@@ -118,10 +118,10 @@ bazel-bin/cpp/pl/mllm/server/mllm_server \
 
 端点：
 
-- `GET  /healthz` → `{"status":"ok"}`
-- `GET  /v1/models` → OpenAI 模型列表（单条）
-- `POST /v1/ocr` → 图像 OCR（`image` 为 base64 或 data URL，可选 `prompt` / `max_tokens`）
-- `POST /v1/chat/completions` → OpenAI 兼容对话（content 可含 `image_url` data URL；暂不支持流式）
+- GET /healthz → {"status":"ok"}
+- GET /v1/models → OpenAI 模型列表（单条）
+- POST /v1/ocr → 图像 OCR（image 为 base64 或 data URL，可选 prompt / max_tokens）
+- POST /v1/chat/completions → OpenAI 兼容对话（content 可含 image_url data URL；暂不支持流式）
 
 ```bash
 curl -s localhost:8310/healthz
@@ -137,13 +137,13 @@ curl -s localhost:8310/v1/chat/completions \
   -d '{"model":"mllm","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-完整参数见 `mllm_cli -h` 与 `mllm_server --help`。
+完整参数见 mllm_cli -h 与 mllm_server --help。
 
 ## 支持的模型
 
 ### 架构
 
-根据 GGUF 元数据中的 `general.architecture` 字段识别：
+根据 GGUF 元数据中的 general.architecture 字段识别：
 
 | 架构  | 说明                          | 典型模型                        |
 | ----- | ----------------------------- | ------------------------------- |
@@ -154,7 +154,7 @@ curl -s localhost:8310/v1/chat/completions \
 ### 量化与视觉
 
 - 权重量化：F32、F16、Q8_0、Q4_0（block-wise，block size 32）。K-quants 暂不支持。
-- 视觉塔：PaddleOCR-VL（GGUF `clip.projector_type=paddleocr`）。
+- 视觉塔：PaddleOCR-VL（GGUF clip.projector_type=paddleocr）。
 
 ## 文档
 

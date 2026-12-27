@@ -1,16 +1,20 @@
 # Bigdata 模块测试指南
 
-本文档覆盖 bigdata 环境中各个组件的独立验证，以及组件间的组合使用场景测试。
+覆盖 bigdata 环境中各组件的独立验证，以及多组件组合场景测试。
 
-> **前置条件**：已通过 `./bootstrap.sh` 启动所有服务，且 `docker compose ps` 显示全部 healthy。
+> 前置条件：已通过 ./bootstrap.sh 启动所有服务，且 docker compose ps 显示全部 healthy。
 
-> **约定**：各章节自包含（自带建表和清理），可独立执行。多组件场景（第 7 节）也是自包含的。执行非交互 MySQL 命令前可加载密码：`export MYSQL_ROOT_PASSWORD=$(grep '^MYSQL_ROOT_PASSWORD=' .env | cut -d= -f2-)`。
+> 约定：各章节自带建表和清理步骤，可独立执行；第 7 节的多组件场景同样自包含。执行非交互 MySQL 命令前，可先从 .env 加载密码：
+
+```bash
+export MYSQL_ROOT_PASSWORD=$(grep '^MYSQL_ROOT_PASSWORD=' .env | cut -d= -f2-)
+```
 
 ## 自动化扩展 E2E
 
-从 `docker/bigdata/` 执行 `./tests/e2e.sh all`，默认使用 Bazel 完成单元测试和构建，再执行 Spark/Trino 扩展投放、集群重建、DataNode 与服务就绪检查、SQL 断言以及测试数据和投放产物清理。扩展源码位于 `../../java/pl/bigdata/`。如需验证备用 Maven 构建，可执行 `BUILD_SYSTEM=maven ./tests/e2e.sh all`，该模式使用固定 Maven/JDK 23 容器。
+从 docker/bigdata/ 执行 ./tests/e2e.sh all，默认使用 Bazel 完成单元测试和构建，再执行 Spark/Trino 扩展投放、集群重建、DataNode 与服务就绪检查、SQL 断言以及测试数据和投放产物清理。扩展源码位于 ../../java/pl/bigdata/。如需验证备用 Maven 构建，可执行 BUILD_SYSTEM=maven ./tests/e2e.sh all，该模式使用固定 Maven/JDK 23 容器。
 
-支持的子命令为 `build`、`start`、`test`、`clean`、`down`、`reset`。测试失败时不会关闭容器或删除 volume，以保留诊断现场。
+支持的子命令为 build、start、test、clean、down、reset。测试失败时不会关闭容器或删除 volume，以保留诊断现场。
 
 ## 目录
 
@@ -35,7 +39,7 @@ cd bigdata
 docker compose ps
 ```
 
-预期：带健康检查的服务显示 `Up (healthy)`，其余服务显示 `Up`。首次启动需等待 1-2 分钟（各服务健康检查和依赖链会依次启动）。
+预期：带健康检查的服务显示 Up (healthy)，其余服务显示 Up。首次启动需等待 1-2 分钟（各服务按健康检查和依赖链依次启动）。
 
 ### 0.2 端口连通性检查
 
@@ -67,18 +71,18 @@ nc -z localhost 3307 && echo "OK"
 
 ### 0.3 连接信息速查
 
-| 组件           | 连接方式                                                         | 认证                                   |
-| -------------- | ---------------------------------------------------------------- | -------------------------------------- |
-| HDFS NameNode  | `hdfs://namenode:9000`（容器内）/ Web UI `http://localhost:9870` | 无                                     |
-| MySQL          | `mysql -h 127.0.0.1 -P 3307 -u root -p`                          | 密码见 `.env` 的 `MYSQL_ROOT_PASSWORD` |
-| Hive Metastore | `thrift://hivemetastore:9083`（容器内）                          | 无                                     |
-| HiveServer2    | `beeline -u jdbc:hive2://localhost:10000`                        | 无                                     |
-| Spark Master   | `spark://localhost:7077`                                         | 无                                     |
-| Trino          | `trino --server localhost:8099`                                  | 无（本地开发环境）                     |
+| 组件 | 连接方式 | 认证 |
+| --- | --- | --- |
+| HDFS NameNode | hdfs://namenode:9000（容器内）/ Web UI http://localhost:9870 | 无 |
+| MySQL | mysql -h 127.0.0.1 -P 3307 -u root -p | 密码见 .env 的 MYSQL_ROOT_PASSWORD |
+| Hive Metastore | thrift://hivemetastore:9083（容器内） | 无 |
+| HiveServer2 | beeline -u jdbc:hive2://localhost:10000 | 无 |
+| Spark Master | spark://localhost:7077 | 无 |
+| Trino | trino --server localhost:8099 | 无（本地开发环境） |
 
 ### 0.4 CLI 工具说明
 
-本文档中部分命令需要宿主机安装对应 CLI（`mysql`、`trino`）。如果未安装，可使用当前镜像内置的客户端替代：
+本文档中部分命令需要宿主机安装对应 CLI（mysql、trino）。如果未安装，可使用当前镜像内置的客户端替代：
 
 ```bash
 # MySQL → 用容器内的 mysql 客户端（交互式输入 .env 中的密码）
@@ -94,11 +98,11 @@ docker compose exec trino-coordinator trino --server http://127.0.0.1:8099
 
 ### 1.1 Web UI 验证
 
-浏览器打开 `http://localhost:9870`，确认：
+浏览器打开 http://localhost:9870，确认：
 
-- Overview 页面显示 `Cluster ID: test`
+- Overview 页面显示 Cluster ID: test
 - Datanodes 页面有 1 个 DataNode 在线
-- `dfs.replication = 1`，容量正常
+- dfs.replication = 1，容量正常
 
 ### 1.2 文件操作
 
@@ -141,7 +145,7 @@ docker exec -it namenode hdfs dfs -ls /user/hive/warehouse
 
 ## 2. MySQL 测试
 
-MySQL 在本环境中承担两个角色：Hive Metastore 的元数据存储，以及通过 Trino `mysql` catalog 可查询的数据源。
+MySQL 在本环境中承担两个角色：Hive Metastore 的元数据存储，以及通过 Trino mysql catalog 可查询的数据源。
 
 ### 2.1 连接 MySQL
 
@@ -202,14 +206,14 @@ SELECT * FROM users;
 exit;
 ```
 
-> ⚠️ **权限设置**：Trino 通过 MySQL catalog 连接时使用 `hive` 用户，默认无权访问 `root` 创建的 `biz` 库。需执行以下授权：
+> 权限设置：Trino 通过 MySQL catalog 连接时使用 hive 用户，默认无权访问 root 创建的 biz 库。需执行以下授权：
 >
 > ```sql
 > GRANT ALL PRIVILEGES ON biz.* TO 'hive'@'%';
 > FLUSH PRIVILEGES;
 > ```
 
-> 这张 `biz.users` 表会在 [第 7.3 节](#73-trino-联邦查询)的跨数据源 JOIN 中使用。
+> 这张 biz.users 表会在 [第 7.3 节](#73-trino-联邦查询)的跨数据源 JOIN 中使用。
 
 ### 2.4 通过 Trino 访问 MySQL
 
@@ -313,7 +317,7 @@ docker exec -it hiveserver2 beeline -u "jdbc:hive2://localhost:10000" -e "DROP D
 docker exec -it spark-master /opt/spark/bin/spark-shell --master spark://spark-master:7077
 ```
 
-> 注意：`spark-shell` 和 `spark-sql` 未加入容器 PATH，需使用完整路径 `/opt/spark/bin/`。
+> 注意：spark-shell 和 spark-sql 未加入容器 PATH，需使用完整路径 /opt/spark/bin/。
 
 ```scala
 // spark-shell 自动导入 spark.implicits._ 和 org.apache.spark.sql.functions._
@@ -397,20 +401,20 @@ docker exec -it hiveserver2 beeline -u "jdbc:hive2://localhost:10000" \
 
 ### 4.4 验证 Spark Worker 资源
 
-浏览器打开 `http://localhost:8080`，确认：
+浏览器打开 http://localhost:8080，确认：
 
 - Workers 列表有 1 个 Worker 在线
 - Worker 的 Cores 和 Memory 正确识别（4 cores, 8g）
 
 ### 4.5 自定义数据格式扩展测试
 
-将按 Spark 4.0.2、Scala 2.13、Java 17 构建的 DataSource jar 放入 `extensions/spark/jars/`，再重建 Master 和 Worker：
+将按 Spark 4.0.2、Scala 2.13、Java 17 构建的 DataSource jar 放入 extensions/spark/jars/，再重建 Master 和 Worker：
 
 ```bash
 docker compose up -d --force-recreate spark-master spark-worker
 ```
 
-以下以实现类 `com.example.spark.CustomFileFormat` 为例，通过 CTAS 同时验证 Driver 解析、Executor 写入和回读。若扩展实现了 `DataSourceRegister`，也可将实现类全名替换为其短名称。
+以下以实现类 com.example.spark.CustomFileFormat 为例，通过 CTAS 同时验证 Driver 解析、Executor 写入和回读。若扩展实现了 DataSourceRegister，也可将实现类全名替换为其短名称。
 
 ```sql
 DROP TABLE IF EXISTS default.custom_format_ctas;
@@ -431,7 +435,7 @@ DESCRIBE EXTENDED default.custom_format_ctas;
 DROP TABLE default.custom_format_ctas;
 ```
 
-如 Driver 能找到类但 Executor 报 `ClassNotFoundException`，确认 jar 已挂载到 Spark Worker，并重新创建 Master、Worker 和当前 `spark-sql` 会话。
+如 Driver 能找到类但 Executor 报 ClassNotFoundException，确认 jar 已挂载到 Spark Worker，并重新创建 Master、Worker 和当前 spark-sql 会话。
 
 ### 4.6 清理
 
@@ -467,7 +471,7 @@ SELECT node_id, state, coordinator FROM system.runtime.nodes;
 
 ### 5.3 Trino 通过 Hive catalog 查询表
 
-> ⚠️ **重要限制**：由于 Hive 4.0 Metastore 默认将非 ACID 事务表转换为 `EXTERNAL_TABLE`，而 Trino Hive connector 不允许写入 `EXTERNAL_TABLE`，因此 Trino **只能读取** Hive 表，无法执行 INSERT/UPDATE/DELETE。如需通过 Trino 写入数据，请使用 Iceberg catalog（见第 6 节）。
+> 重要限制：由于 Hive 4.0 Metastore 默认将非 ACID 事务表转换为 EXTERNAL_TABLE，而 Trino Hive connector 不允许写入 EXTERNAL_TABLE，因此 Trino **只能读取** Hive 表，无法执行 INSERT/UPDATE/DELETE。如需通过 Trino 写入数据，请使用 Iceberg catalog（见第 6 节）。
 
 ```sql
 -- Trino 可以通过 hive catalog 查询 Hive 表
@@ -532,7 +536,7 @@ extensions/trino/plugins/my-plugin/
   dependency-a.jar
 ```
 
-Connector 对应的 Catalog 配置放在 `extensions/trino/catalogs/`。重新构建派生镜像并重建所有 Trino 节点：
+Connector 对应的 Catalog 配置放在 extensions/trino/catalogs/。重新构建派生镜像并重建所有 Trino 节点：
 
 ```bash
 docker compose build trino-coordinator
@@ -547,7 +551,7 @@ docker compose exec trino-coordinator trino --server http://127.0.0.1:8099 \
   --execute "SELECT node_id, coordinator, state FROM system.runtime.nodes; SHOW CATALOGS;"
 ```
 
-预期：自定义插件在 Coordinator 和 Worker 各加载一次，两个节点均为 `active`，并保留 `hive`、`iceberg`、`mysql`、`system` Catalog。新增 Connector 时还应验证对应 Catalog 出现在 `SHOW CATALOGS` 中。
+预期：自定义插件在 Coordinator 和 Worker 各加载一次，两个节点均为 active，并保留 hive、iceberg、mysql、system Catalog。新增 Connector 时还应验证对应 Catalog 出现在 SHOW CATALOGS 中。
 
 ### 5.8 清理
 
@@ -916,7 +920,7 @@ DROP SCHEMA iceberg.lake;
 
 验证 Trino 同时查询 MySQL 和 Hive，做跨数据源 JOIN。
 
-> 前置：已完成 [2.3 节](#23-创建业务数据供-trino-联邦查询使用)创建 `mysql.biz.users` 表。
+> 前置：已完成 [2.3 节](#23-创建业务数据供-trino-联邦查询使用)创建 mysql.biz.users 表。
 
 **准备 Hive 侧数据：**
 
@@ -988,8 +992,12 @@ DROP SCHEMA hive.fed;
 
 验证通过 Spark DataFrame API 写入 Iceberg 表，再用 Trino 读取。
 
-> 前置：需确保 `iceberg.demo` schema 已存在。如第 6 节已清理，需先执行：
-> `docker compose exec -T trino-coordinator trino --server http://127.0.0.1:8099 --execute "CREATE SCHEMA IF NOT EXISTS iceberg.demo"`
+> 前置：需确保 iceberg.demo schema 已存在。如第 6 节已清理，需先执行：
+
+```bash
+docker compose exec -T trino-coordinator trino --server http://127.0.0.1:8099 \
+  --execute "CREATE SCHEMA IF NOT EXISTS iceberg.demo"
+```
 
 ```bash
 docker exec -it spark-master /opt/spark/bin/spark-shell --master spark://spark-master:7077
@@ -1114,9 +1122,9 @@ DROP SCHEMA hive.part_test CASCADE;
 
 ### 7.6 Spark 读写 Paimon 表
 
-`bootstrap.sh` 已通过 spark-sql 幂等初始化 Paimon 示例表（`paimon.lake.events`，HMS 注册）。本节验证 Paimon catalog 的读写、HMS 注册与物理存储。
+bootstrap.sh 已通过 spark-sql 幂等初始化 Paimon 示例表（paimon.lake.events，HMS 注册）。本节验证 Paimon catalog 的读写、HMS 注册与物理存储。
 
-> 注意：Spark 侧 Paimon 表落在 HMS 的 `lake` 库（`/user/hive/warehouse/lake.db/`），与 Hive 侧的 `demo` 库隔离。hive 模式下 paimon catalog 不显式配置 warehouse——db/table 落盘位置跟随 HMS 的 `hive.metastore.warehouse.dir`。
+> 注意：Spark 侧 Paimon 表落在 HMS 的 lake 库（/user/hive/warehouse/lake.db/），与 Hive 侧的 demo 库隔离。hive 模式下 paimon catalog 不显式配置 warehouse——db/table 落盘位置跟随 HMS 的 hive.metastore.warehouse.dir。
 
 **步骤 1：读取示例表**
 
@@ -1136,7 +1144,7 @@ INSERT OVERWRITE TABLE paimon.lake.paimon_verify VALUES (1, 'a'), (2, 'b'), (3, 
 SELECT COUNT(*), sum(id) FROM paimon.lake.paimon_verify"
 ```
 
-预期：`3    6`。表注册在 Hive Metastore 的 `lake` 库中（beeline `SHOW TABLES IN lake;` 可见）。
+预期：返回 3 和 6（对应 COUNT(*) 与 sum(id)）。表注册在 Hive Metastore 的 lake 库中（beeline 执行 SHOW TABLES IN lake; 可见）。
 
 **步骤 3：验证 HDFS 物理存储**
 
@@ -1144,7 +1152,7 @@ SELECT COUNT(*), sum(id) FROM paimon.lake.paimon_verify"
 docker compose exec -T namenode hdfs dfs -ls /user/hive/warehouse/lake.db/events/
 ```
 
-预期：存在 `bucket-0`（数据文件）、`manifest`、`schema`、`snapshot` 等 Paimon 元数据目录。
+预期：存在 bucket-0（数据文件）、manifest、schema、snapshot 等 Paimon 元数据目录。
 
 **步骤 4：清理**
 
@@ -1158,7 +1166,7 @@ docker compose exec -T namenode hdfs dfs -rm -r /user/hive/warehouse/lake.db/pai
 
 ### 7.7 与 Doris 模块的外表联邦联调
 
-依赖 [`../doris`](../doris) 模块（两个模块共享外部网络 `doris-bigdata-federation`，由任一模块的 `bootstrap.sh` 自动创建）。Doris 侧启动时会自动创建 `hive_fed` / `paimon_fed` Catalog 并完成本节验证，详见 [`../doris/TESTING.md`](../doris/TESTING.md) 第 6 节。
+依赖 [../doris](../doris) 模块（两个模块共享外部网络 doris-bigdata-federation，由任一模块的 bootstrap.sh 自动创建）。Doris 侧启动时会自动创建 hive_fed / paimon_fed Catalog 并完成本节验证，详见 [../doris/TESTING.md](../doris/TESTING.md) 第 6 节。
 
 **步骤 1：按顺序启动两个模块**
 
@@ -1236,17 +1244,17 @@ docker compose down -v    # -v 删除所有 volume
 
 ### 常见问题
 
-| 问题                      | 原因                                | 解决                                                                  |
-| ------------------------- | ----------------------------------- | --------------------------------------------------------------------- |
-| Trino 连接被拒            | 服务未就绪                          | 等待 healthcheck 通过，或 `docker compose restart trino-coordinator`  |
-| Hive 建表失败             | Metastore 未就绪                    | `docker compose logs hivemetastore` 检查                              |
-| Spark 看不到 Hive 表      | hive-site.xml 未挂载                | 确认 `docker-compose.yml` volumes 配置                                |
-| Trino 看不到 Iceberg 表   | catalog 配置错误                    | 检查 `extensions/trino/catalogs/iceberg.properties`                   |
-| Trino 无法写入 Hive 表    | Hive 4.0 默认建表为 EXTERNAL_TABLE  | Trino Hive connector 不允许写入外部表；如需写入请使用 Iceberg catalog |
-| Trino 查 MySQL 报表不存在 | `hive` 用户无权访问 `root` 创建的库 | 在 MySQL 中执行 `GRANT ALL PRIVILEGES ON biz.* TO 'hive'@'%'`         |
-| Spark 看不到 Iceberg 表    | iceberg jar 未下载                  | 运行 `./bootstrap.sh` 重新下载                                        |
-| Spark 读写 Paimon 报 ClassNotFound | paimon jar 未下载           | 运行 `./bootstrap.sh` 重新下载 `spark/jars/paimon-spark-4.0-*.jar`    |
-| Paimon DROP TABLE 后数据文件残留 | Paimon 1.3 仅清理 HMS 元数据 | 手动 `hdfs dfs -rm -r /user/hive/warehouse/<db>.db/<table>`           |
-| HDFS 空间不足             | DataNode 容量限制                   | 清理无用数据或调整 `deploy.resources`                                 |
-| 端口冲突                  | 宿主机端口被占用                    | 修改 `docker-compose.yml` 端口映射                                    |
-| 首次启动 Trino 失败       | metastore 还在初始化                | 等待 1-2 分钟后 `docker compose restart`                              |
+| 问题 | 原因 | 解决 |
+| --- | --- | --- |
+| Trino 连接被拒 | 服务未就绪 | 等待 healthcheck 通过，或执行 docker compose restart trino-coordinator |
+| Hive 建表失败 | Metastore 未就绪 | 执行 docker compose logs hivemetastore 检查 |
+| Spark 看不到 Hive 表 | hive-site.xml 未挂载 | 确认 docker-compose.yml volumes 配置 |
+| Trino 看不到 Iceberg 表 | catalog 配置错误 | 检查 extensions/trino/catalogs/iceberg.properties |
+| Trino 无法写入 Hive 表 | Hive 4.0 默认建表为 EXTERNAL_TABLE | Trino Hive connector 不允许写入外部表；如需写入请使用 Iceberg catalog |
+| Trino 查 MySQL 报表不存在 | hive 用户无权访问 root 创建的库 | 在 MySQL 中执行 GRANT ALL PRIVILEGES ON biz.* TO 'hive'@'%' |
+| Spark 看不到 Iceberg 表 | iceberg jar 未下载 | 运行 ./bootstrap.sh 重新下载 |
+| Spark 读写 Paimon 报 ClassNotFound | paimon jar 未下载 | 运行 ./bootstrap.sh 重新下载 spark/jars/paimon-spark-4.0-*.jar |
+| Paimon DROP TABLE 后数据文件残留 | Paimon 1.3 仅清理 HMS 元数据 | 手动执行 hdfs dfs -rm -r /user/hive/warehouse/\<db\>.db/\<table\> |
+| HDFS 空间不足 | DataNode 容量限制 | 清理无用数据或调整 deploy.resources |
+| 端口冲突 | 宿主机端口被占用 | 修改 docker-compose.yml 端口映射 |
+| 首次启动 Trino 失败 | metastore 还在初始化 | 等待 1-2 分钟后执行 docker compose restart |

@@ -1,7 +1,7 @@
 # Base64
 
-`fastpybase64` is a Python binding; its C++ Base64 engine is
-[`simdutf`](https://github.com/simdutf/simdutf). This package exposes that engine
+fastpybase64 is a Python binding; its C++ Base64 engine is
+[simdutf](https://github.com/simdutf/simdutf). This package exposes that engine
 through a small C++ wrapper.
 
 ```bash

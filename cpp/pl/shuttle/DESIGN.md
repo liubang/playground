@@ -1,23 +1,23 @@
 # Shuttle：面向 Coding Agent 的工程知识检索服务设计
 
-> `Shuttle`（梭子）在代码、文档与工程历史之间穿梭，为 `Loom`（织布机）持续送入可验证、可引用的知识。
+> Shuttle（梭子）在代码、文档与工程历史之间穿梭，为 Loom（织布机）提供可验证、可引用的知识。
 
 | 字段 | 值 |
 |---|---|
 | 作者 | liubang (it.liubang@gmail.com) |
 | 版本 | 0.1 |
 | 状态 | Draft |
-| 模块 | `cpp/pl/shuttle` |
+| 模块 | cpp/pl/shuttle |
 | 核心语言 | C++20 |
 | 服务协议 | gRPC + Protobuf |
 
 ## 1. 背景
 
-通用 Coding Agent 可以读取当前工作区，却不了解用户跨仓库积累的设计文档、历史实现、故障经验和架构决策。仅靠 `grep`、LSP 或把大量文件直接放入模型上下文，会遇到跨数据源发现困难、上下文超限、历史信息丢失和证据不可复现等问题。
+通用 Coding Agent 可以读取当前工作区，却不了解用户跨仓库积累的设计文档、历史实现、故障经验和架构决策。仅靠 grep、LSP 或把大量文件直接放入模型上下文，会遇到跨数据源发现困难、上下文超限、历史信息丢失和证据不可复现等问题。
 
 Shuttle 是独立于 Loom 的工程知识检索服务。它负责采集、规范化、切分、索引和检索代码及文档，返回带稳定来源、版本、可信度和快照信息的证据。Loom 仍负责 Agent Loop、工具权限、上下文预算、Prompt 构造和最终回答。
 
-Shuttle 不是现有 `cpp/pl/recall` 的直接扩展。`recall` 是面向库表元数据的轻量向量召回服务；Shuttle 面向版本化工程知识，需要代码感知切分、稀疏与稠密混合检索、不可变快照、增量索引、引用溯源和更严格的恢复语义。底层 FAISS、Embedding Client 等成熟组件可在接口稳定后抽取复用，但两个服务不共享业务协议和持久化格式。
+Shuttle 不是现有 cpp/pl/recall 的直接扩展。recall 是面向库表元数据的轻量向量召回服务；Shuttle 面向版本化工程知识，需要代码感知切分、稀疏与稠密混合检索、不可变快照、增量索引、引用溯源和更严格的恢复语义。底层 FAISS、Embedding Client 等成熟组件可在接口稳定后抽取复用，但两个服务不共享业务协议和持久化格式。
 
 ## 2. 目标与非目标
 
@@ -37,7 +37,7 @@ Shuttle 不是现有 `cpp/pl/recall` 的直接扩展。`recall` 是面向库表�
 ### 2.2 非目标
 
 1. Shuttle 不生成最终自然语言答案，不承担 Agent 推理。
-2. Shuttle 不替代 `grep`、`read_file`、LSP、Clang AST 或编译器；它是补充证据源。
+2. Shuttle 不替代 grep、read_file、LSP、Clang AST 或编译器；它是补充证据源。
 3. 首版不实现通用网页爬虫、Office/PDF 全格式解析和企业级连接器市场。
 4. 首版不实现多节点分布式一致性、跨地域复制和多租户 SaaS。
 5. 首版不实现 Personal Memory 的提取、冲突、遗忘和生命周期管理；Memory 使用独立服务协议。
@@ -46,15 +46,15 @@ Shuttle 不是现有 `cpp/pl/recall` 的直接扩展。`recall` 是面向库表�
 
 ## 3. 设计原则
 
-1. **证据而非答案**：服务返回原始证据、引用和排序解释，不返回不可审计结论。
-2. **精确检索优先**：代码符号、路径、错误码和配置键优先使用词法/符号检索，向量检索用于语义补充。
-3. **快照即查询边界**：一次请求只读取一个不可变快照，绝不混用新旧索引。
-4. **发布而非原地修改**：索引更新生成新 Segment，验证后原子发布新 Manifest。
-5. **内容与指令分离**：被索引资料是不可信数据，不能成为系统指令或提升 Loom 权限。
-6. **版本是一等公民**：Chunker、Tokenizer、Embedding、Reranker、索引格式和协议均显式版本化。
-7. **故障可判定**：写入和发布具有幂等键；无法判定结果时返回 `OUTCOME_UNKNOWN`，不得盲目重放。
-8. **本地可用、远程可演进**：单机实现先满足个人使用，但协议和数据模型保留权限与多 Corpus 边界。
-9. **质量由评测驱动**：索引和模型变更必须用版本化数据集比较 Recall、排序、引用和最终任务成功率。
+1. 证据而非答案：服务返回原始证据、引用和排序解释，不返回不可审计结论。
+2. 精确检索优先：代码符号、路径、错误码和配置键优先使用词法/符号检索，向量检索用于语义补充。
+3. 快照即查询边界：一次请求只读取一个不可变快照，绝不混用新旧索引。
+4. 发布而非原地修改：索引更新生成新 Segment，验证后原子发布新 Manifest。
+5. 内容与指令分离：被索引资料是不可信数据，不能成为系统指令或提升 Loom 权限。
+6. 版本是一等公民：Chunker、Tokenizer、Embedding、Reranker、索引格式和协议均显式版本化。
+7. 故障可判定：写入和发布具有幂等键；无法判定结果时返回 OUTCOME_UNKNOWN，不得盲目重放。
+8. 本地可用、远程可演进：单机实现先满足个人使用，但协议和数据模型保留权限与多 Corpus 边界。
+9. 质量由评测驱动：索引和模型变更必须用版本化数据集比较 Recall、排序、引用和最终任务成功率。
 
 ## 4. 系统上下文与信任边界
 
@@ -113,7 +113,7 @@ Authenticate
   → citations and diagnostics
 ```
 
-Query Plane 不等待索引构建，不读取 staging 数据，也不在请求路径修改索引。Embedding 或 Reranker 不可用时，可按请求策略降级到 Sparse Search，并在响应中标记 `degraded`。
+Query Plane 不等待索引构建，不读取 staging 数据，也不在请求路径修改索引。Embedding 或 Reranker 不可用时，可按请求策略降级到 Sparse Search，并在响应中标记 degraded。
 
 ### 5.2 Ingestion Plane
 
@@ -144,12 +144,12 @@ COMMITTING 中断 → RECOVERING → COMPLETED | FAILED | OUTCOME_UNKNOWN
 
 ### 5.3 Storage Plane
 
-- **Catalog**：SQLite WAL，保存 Corpus、Source、Document、Chunk 元数据、任务、Manifest 和引用计数。
-- **Content Store**：SHA-256 内容寻址目录，保存规范化原文、Chunk 正文和解析产物。
-- **Sparse Segment**：每个 Segment 是独立、只读的 SQLite FTS5 数据库，包含词法、路径和符号索引；发布后不再写入。
-- **Dense Segment**：FAISS 索引及向量 ID 映射。
-- **Manifest**：描述一个可查询快照所引用的全部 Segment、版本和高水位。
-- **Task Journal**：记录异步任务阶段和发布意图；与 Catalog 事务共同确定恢复边界。
+- Catalog：SQLite WAL，保存 Corpus、Source、Document、Chunk 元数据、任务、Manifest 和引用计数。
+- Content Store：SHA-256 内容寻址目录，保存规范化原文、Chunk 正文和解析产物。
+- Sparse Segment：每个 Segment 是独立、只读的 SQLite FTS5 数据库，包含词法、路径和符号索引；发布后不再写入。
+- Dense Segment：FAISS 索引及向量 ID 映射。
+- Manifest：描述一个可查询快照所引用的全部 Segment、版本和高水位。
+- Task Journal：记录异步任务阶段和发布意图；与 Catalog 事务共同确定恢复边界。
 
 SQLite 是控制元数据的事实来源；大文本和索引文件不放入 SQLite BLOB。Segment 和 Manifest 自身带格式版本、长度、SHA-256/CRC32C 校验。
 
@@ -159,46 +159,46 @@ SQLite 是控制元数据的事实来源；大文本和索引文件不放入 SQL
 
 | 对象 | 含义 |
 |---|---|
-| `Principal` | 调用者身份及 Capability |
-| `Corpus` | 权限、出口和索引策略一致的知识域 |
-| `Source` | Git 仓库、目录或文档源 |
-| `SourceRevision` | Git commit/tree、文档版本或扫描代次 |
-| `Document` | 稳定 URI 对应的逻辑文档 |
-| `DocumentRevision` | 文档某版本的规范化内容 |
-| `Chunk` | 可检索且可引用的最小语义单元 |
-| `Segment` | 一组不可变索引文件 |
-| `SnapshotManifest` | 某一时刻完整、可查询的索引视图 |
-| `IngestJob` | 可恢复、幂等的索引任务 |
-| `Tombstone` | 在新快照中屏蔽旧文档或 Chunk 的逻辑删除记录 |
+| Principal | 调用者身份及 Capability |
+| Corpus | 权限、出口和索引策略一致的知识域 |
+| Source | Git 仓库、目录或文档源 |
+| SourceRevision | Git commit/tree、文档版本或扫描代次 |
+| Document | 稳定 URI 对应的逻辑文档 |
+| DocumentRevision | 文档某版本的规范化内容 |
+| Chunk | 可检索且可引用的最小语义单元 |
+| Segment | 一组不可变索引文件 |
+| SnapshotManifest | 某一时刻完整、可查询的索引视图 |
+| IngestJob | 可恢复、幂等的索引任务 |
+| Tombstone | 在新快照中屏蔽旧文档或 Chunk 的逻辑删除记录 |
 
 ### 6.2 ID 规则
 
 外部 ID 使用不透明 UUID/ULID；内容对象额外保存 SHA-256。不得用本机绝对路径作为仓库或文档的唯一身份。
 
-- `corpus_id`：创建时分配，跨机器稳定。
-- `source_id`：由 Corpus 内注册操作分配。
-- `document_id`：`H(source_id, canonical_uri)`；重命名默认建模为删除加新增。
-- `document_revision_id`：`H(document_id, normalized_content_hash, source_revision)`。
-- `chunk_id`：`H(document_revision_id, chunker_id, chunker_version, kind, byte_range, normalized_chunk_hash)`。
-- `segment_id`：Segment 内容哈希。
-- `snapshot_id`：规范化 `ManifestPayload` 的 SHA-256；计算时排除 `snapshot_id`、文件 checksum、签名和 Catalog generation 等自描述/发布字段。
+- corpus_id：创建时分配，跨机器稳定。
+- source_id：由 Corpus 内注册操作分配。
+- document_id：H(source_id, canonical_uri)；重命名默认建模为删除加新增。
+- document_revision_id：H(document_id, normalized_content_hash, source_revision)。
+- chunk_id：H(document_revision_id, chunker_id, chunker_version, kind, byte_range, normalized_chunk_hash)。
+- segment_id：Segment 内容哈希。
+- snapshot_id：规范化 ManifestPayload 的 SHA-256；计算时排除 snapshot_id、文件 checksum、签名和 Catalog generation 等自描述/发布字段。
 
-Chunk ID 包含 Chunker 版本，避免切分策略升级后错误复用；去重可另用 `normalized_chunk_hash`，不能混淆身份与内容相同。所有内容寻址 ID 只覆盖稳定业务负载，禁止把自身 ID 或校验字段纳入哈希形成自引用。Catalog generation 是单调发布序号，不参与 `snapshot_id`。
+Chunk ID 包含 Chunker 版本，避免切分策略升级后错误复用；去重可另用 normalized_chunk_hash，不能混淆身份与内容相同。所有内容寻址 ID 只覆盖稳定业务负载，禁止把自身 ID 或校验字段纳入哈希形成自引用。Catalog generation 是单调发布序号，不参与 snapshot_id。
 
 ### 6.3 Chunk 类型
 
-- `SYMBOL`：函数、方法、类、结构体、接口、枚举等完整符号。
-- `CONTEXT`：符号附近注释、声明和有限上下文。
-- `SECTION`：Markdown/文档标题下的语义段落。
-- `FILE_SUMMARY`：文件级摘要；仅允许由版本化、可追踪的离线步骤产生。
-- `COMMIT`：提交说明及关联变更摘要。
-- `FALLBACK_WINDOW`：解析失败时的有重叠 Token 窗口。
+- SYMBOL：函数、方法、类、结构体、接口、枚举等完整符号。
+- CONTEXT：符号附近注释、声明和有限上下文。
+- SECTION：Markdown/文档标题下的语义段落。
+- FILE_SUMMARY：文件级摘要；仅允许由版本化、可追踪的离线步骤产生。
+- COMMIT：提交说明及关联变更摘要。
+- FALLBACK_WINDOW：解析失败时的有重叠 Token 窗口。
 
-每个 Chunk 保存 `path`、语言、标题路径、符号限定名、字节范围、行范围、父 Chunk、内容哈希、解析器版本和来源版本。
+每个 Chunk 保存 path、语言、标题路径、符号限定名、字节范围、行范围、父 Chunk、内容哈希、解析器版本和来源版本。
 
 ## 7. gRPC 协议
 
-Proto package 建议使用 `pl.shuttle.v1`。字段只能追加，已发布 field number 永不复用；破坏性变更创建 `v2`。`request_id`、`trace_id` 通过 metadata 或请求字段传递；deadline 和取消从 gRPC context 获取。`effective_principal` 必须由 UDS peer credential、Token 或 mTLS 认证层解析，客户端自报字段最多作为审计 hint，绝不参与授权决策。服务端始终施加比客户端请求更严格的硬上限。
+Proto package 建议使用 pl.shuttle.v1。字段只能追加，已发布 field number 永不复用；破坏性变更创建 v2。request_id、trace_id 通过 metadata 或请求字段传递；deadline 和取消从 gRPC context 获取。effective_principal 必须由 UDS peer credential、Token 或 mTLS 认证层解析，客户端自报字段最多作为审计 hint，绝不参与授权决策。服务端始终施加比客户端请求更严格的硬上限。
 
 ### 7.1 QueryService
 
@@ -212,25 +212,25 @@ service QueryService {
 }
 ```
 
-`SearchRequest` 关键字段：
+SearchRequest 关键字段：
 
 - 查询文本及可选精确标识符；
 - Corpus/Source/仓库/路径/语言过滤器；
-- `LATEST_CONSISTENT`、`EXACT_SNAPSHOT` 或最小 Source Revision；
-- `SPARSE`、`DENSE`、`HYBRID` 检索模式；
-- `top_k`、候选数和最大返回 Token/字节；
+- LATEST_CONSISTENT、EXACT_SNAPSHOT 或最小 Source Revision；
+- SPARSE、DENSE、HYBRID 检索模式；
+- top_k、候选数和最大返回 Token/字节；
 - 是否允许 Embedding/Reranker、是否允许降级；
 - 当前仓库、Commit、编辑文件等非权威排序 Hint。
 
-`SearchResponse` 关键字段：
+SearchResponse 关键字段：
 
-- `snapshot_id`、Manifest generation、Source revision 和 `freshness_state`；
-- `hits`：路径、行号、符号、分项分数、最终排序、来源和 trust label；正文使用统一的 `ContentMode = INLINE | REF | ELIDED`，并携带 `content_hash`、字节数和因策略省略时所需的 Capability；
-- `pack_hints`：相邻关系、建议 merge group 和证据类型，不包含最终裁剪或 Prompt 顺序；
-- `diagnostics`：使用的 Retriever、模型版本、候选数、截断、降级与阶段延迟；
-- `next_page_token`；Token 绑定请求过滤器与 Snapshot，不能跨快照使用。
+- snapshot_id、Manifest generation、Source revision 和 freshness_state；
+- hits：路径、行号、符号、分项分数、最终排序、来源和 trust label；正文使用统一的 ContentMode = INLINE | REF | ELIDED，并携带 content_hash、字节数和因策略省略时所需的 Capability；
+- pack_hints：相邻关系、建议 merge group 和证据类型，不包含最终裁剪或 Prompt 顺序；
+- diagnostics：使用的 Retriever、模型版本、候选数、截断、降级与阶段延迟；
+- next_page_token；Token 绑定请求过滤器与 Snapshot，不能跨快照使用。
 
-`ExplainHit` 返回可公开的排序组成和匹配词，不暴露模型私有推理。Shuttle 只产生不可变 Hit 与 Pack Hint；最终上下文排序、合并、裁剪、Token 预算和 Prompt Hash 由 Loom 独占负责。
+ExplainHit 返回可公开的排序组成和匹配词，不暴露模型私有推理。Shuttle 只产生不可变 Hit 与 Pack Hint；最终上下文排序、合并、裁剪、Token 预算和 Prompt Hash 由 Loom 独占负责。
 
 ### 7.2 CorpusAdminService
 
@@ -250,9 +250,9 @@ service CorpusAdminService {
 }
 ```
 
-`StartIngest` 接受 `idempotency_key` 和 `base_snapshot_id`。`idempotency_key → job_id` 映射与 Job 状态持久化在 Catalog；重复键返回同一 Job，不重复构建。正常发布仅当 `current_active_snapshot == job.base_snapshot_id` 时 CAS 成功，否则返回 `SNAPSHOT_CONFLICT/REBASE_REQUIRED`，不得覆盖并发更新。首版按 Corpus 线性化发布，不自动合并两个基于同一基线构建的完整视图。
+StartIngest 接受 idempotency_key 和 base_snapshot_id。idempotency_key → job_id 映射与 Job 状态持久化在 Catalog；重复键返回同一 Job，不重复构建。正常发布仅当 current_active_snapshot == job.base_snapshot_id 时 CAS 成功，否则返回 SNAPSHOT_CONFLICT/REBASE_REQUIRED，不得覆盖并发更新。首版按 Corpus 线性化发布，不自动合并两个基于同一基线构建的完整视图。
 
-`ActivateSnapshot` 使用 `expected_active_snapshot` 乐观锁，防止旧任务覆盖更新版本。正常 Ingest 在发布事务内自动激活新 Snapshot；该 RPC 仅用于将已验证且仍被保留的 Snapshot 手动回滚/前滚，不是正常 Ingest 的必需步骤。
+ActivateSnapshot 使用 expected_active_snapshot 乐观锁，防止旧任务覆盖更新版本。正常 Ingest 在发布事务内自动激活新 Snapshot；该 RPC 仅用于将已验证且仍被保留的 Snapshot 手动回滚/前滚，不是正常 Ingest 的必需步骤。
 
 ### 7.3 MetaService
 
@@ -271,29 +271,29 @@ Capability 至少公布协议版本、索引格式、Chunk 类型、Retriever、
 
 使用 gRPC canonical status，并在 details 中附带稳定领域错误：
 
-- `INVALID_ARGUMENT`
-- `UNAUTHENTICATED` / `PERMISSION_DENIED`
-- `CORPUS_NOT_FOUND` / `SNAPSHOT_NOT_FOUND`
-- `SNAPSHOT_CONFLICT`
-- `SOURCE_STALE`
-- `MODEL_UNAVAILABLE`
-- `RESOURCE_EXHAUSTED`
-- `DEADLINE_EXCEEDED` / `CANCELLED`
-- `CORRUPT_INDEX`
-- `OUTCOME_UNKNOWN`
-- `INTERNAL`
+- INVALID_ARGUMENT
+- UNAUTHENTICATED / PERMISSION_DENIED
+- CORPUS_NOT_FOUND / SNAPSHOT_NOT_FOUND
+- SNAPSHOT_CONFLICT
+- SOURCE_STALE
+- MODEL_UNAVAILABLE
+- RESOURCE_EXHAUSTED
+- DEADLINE_EXCEEDED / CANCELLED
+- CORRUPT_INDEX
+- OUTCOME_UNKNOWN
+- INTERNAL
 
-错误 detail 包含安全消息、`retryable`、建议退避、操作 ID 和状态查询方式，不返回本地秘密路径、凭证或未过滤正文。关键错误映射固定如下：
+错误 detail 包含安全消息、retryable、建议退避、操作 ID 和状态查询方式，不返回本地秘密路径、凭证或未过滤正文。关键错误映射固定如下：
 
 | Shuttle 错误 | Loom 语义与动作 |
 |---|---|
-| `MODEL_UNAVAILABLE` | `unavailable`；允许降级时使用 Sparse/local，否则按退避重试只读请求 |
-| `SOURCE_STALE` | `stale_data`；不得重试同一 Snapshot，优先本地 `read_file` |
-| `SNAPSHOT_CONFLICT` | `conflict`；Admin 操作必须 rebase，只读查询仅在未要求精确 Snapshot 时可重取 active |
-| `CORRUPT_INDEX` | `unavailable/internal`；标记 Corpus unhealthy，不静默切换到语义未知的 Snapshot |
-| `OUTCOME_UNKNOWN` | Admin 操作挂起并调用 `GetJob` 对账，禁止自动重放 |
+| MODEL_UNAVAILABLE | unavailable；允许降级时使用 Sparse/local，否则按退避重试只读请求 |
+| SOURCE_STALE | stale_data；不得重试同一 Snapshot，优先本地 read_file |
+| SNAPSHOT_CONFLICT | conflict；Admin 操作必须 rebase，只读查询仅在未要求精确 Snapshot 时可重取 active |
+| CORRUPT_INDEX | unavailable/internal；标记 Corpus unhealthy，不静默切换到语义未知的 Snapshot |
+| OUTCOME_UNKNOWN | Admin 操作挂起并调用 GetJob 对账，禁止自动重放 |
 
-`GetJob` 至少返回 Job 状态、base/candidate Snapshot、观察到的 active Snapshot、最后一次 Reconcile 结论和 `safe_retry`。只有 Catalog、Job Journal 与对象存储证据均不足以判定时才使用 `OUTCOME_UNKNOWN`。
+GetJob 至少返回 Job 状态、base/candidate Snapshot、观察到的 active Snapshot、最后一次 Reconcile 结论和 safe_retry。只有 Catalog、Job Journal 与对象存储证据均不足以判定时才使用 OUTCOME_UNKNOWN。
 
 ## 8. 数据采集、规范化与切分
 
@@ -301,12 +301,12 @@ Capability 至少公布协议版本、索引格式、Chunk 类型、Retriever、
 
 首批 Connector：
 
-1. `GitConnector`：索引已提交 tree，revision 为 Commit/Tree Hash。
-2. `DirectoryConnector`：索引显式允许的本地目录，revision 为扫描代次及内容 Merkle Root。
+1. GitConnector：索引已提交 tree，revision 为 Commit/Tree Hash。
+2. DirectoryConnector：索引显式允许的本地目录，revision 为扫描代次及内容 Merkle Root。
 
-Phase 4 再提供默认关闭的 `GitHistoryConnector`，按 Corpus Policy 索引 Commit Message、变更路径和有限 Diff 摘要，避免历史内容在基础排序尚未稳定时制造重复和过期证据。
+Phase 4 再提供默认关闭的 GitHistoryConnector，按 Corpus Policy 索引 Commit Message、变更路径和有限 Diff 摘要，避免历史内容在基础排序尚未稳定时制造重复和过期证据。
 
-Connector 只产生标准 `SourceDocument`，不直接写索引。它必须遵守 ignore 规则、文件数/大小/深度上限，不跟随越界符号链接，不读取特殊文件。
+Connector 只产生标准 SourceDocument，不直接写索引。它必须遵守 ignore 规则、文件数/大小/深度上限，不跟随越界符号链接，不读取特殊文件。
 
 ### 8.2 规范化
 
@@ -384,20 +384,20 @@ Sparse Index 至少支持：
 - 符号限定名与标题路径；
 - 仓库、Commit、语言、路径和 Chunk 类型过滤。
 
-首版确定使用**不可变 FTS5 Segment**：每次增量任务创建新的 SQLite 数据库文件，完成写入后执行 `optimize`、关闭 Writer、计算校验和并以只读 immutable URI 打开。Manifest 引用一组 FTS Segment 和 Snapshot-scoped Tombstone；查询对该集合并行检索、过滤删除项并融合排名。旧 Snapshot 始终引用原 Segment 集，因此不会被新发布修改。Compaction 读取一组旧 Segment，生成语义等价的新 Segment/Tombstone 集，只有新 Manifest 激活且旧对象不再被任何 active/pinned/retained Snapshot 引用后才能回收旧文件。
+首版确定使用**不可变 FTS5 Segment**：每次增量任务创建新的 SQLite 数据库文件，完成写入后执行 optimize、关闭 Writer、计算校验和并以只读 immutable URI 打开。Manifest 引用一组 FTS Segment 和 Snapshot-scoped Tombstone；查询对该集合并行检索、过滤删除项并融合排名。旧 Snapshot 始终引用原 Segment 集，因此不会被新发布修改。Compaction 读取一组旧 Segment，生成语义等价的新 Segment/Tombstone 集，只有新 Manifest 激活且旧对象不再被任何 active/pinned/retained Snapshot 引用后才能回收旧文件。
 
-FTS5 `bm25()` 仅用于单 Segment 内排序，因为不同 Segment 的文档频率和长度统计不可直接比较。`SparseSegmentCoordinator` 为每个 Segment 分配有界候选预算，先应用 Tombstone/ACL 过滤，再使用 rank-based RRF 合并各 Segment 排名；精确路径和限定符号属于独立 protected channel，高于普通 BM25。首版不承诺全局 BM25；若以后需要，必须引入 Snapshot 级全局词法统计。
+FTS5 bm25() 仅用于单 Segment 内排序，因为不同 Segment 的文档频率和长度统计不可直接比较。SparseSegmentCoordinator 为每个 Segment 分配有界候选预算，先应用 Tombstone/ACL 过滤，再使用 rank-based RRF 合并各 Segment 排名；精确路径和限定符号属于独立 protected channel，高于普通 BM25。首版不承诺全局 BM25；若以后需要，必须引入 Snapshot 级全局词法统计。
 
-Query Plane 通过 `SparseIndex` 抽象访问，API 不暴露 FTS5 格式。若容量评测证明多 Segment fan-out 或 FTS5 并发无法达标，可替换 Segment 实现，但必须保持相同的 immutable/pin/manifest 契约。禁止使用共享可变 FTS 库加 generation filter 冒充快照隔离。Phase 0 必须通过 Bazel Smoke Test 和启动探针实际执行 `CREATE VIRTUAL TABLE ... USING fts5`；缺少 FTS5 时 fail fast，不允许静默退化。
+Query Plane 通过 SparseIndex 抽象访问，API 不暴露 FTS5 格式。若容量评测证明多 Segment fan-out 或 FTS5 并发无法达标，可替换 Segment 实现，但必须保持相同的 immutable/pin/manifest 契约。禁止使用共享可变 FTS 库加 generation filter 冒充快照隔离。Phase 0 必须通过 Bazel Smoke Test 和启动探针实际执行 CREATE VIRTUAL TABLE ... USING fts5；缺少 FTS5 时 fail fast，不允许静默退化。
 
 ### 10.2 Dense Retrieval
 
-FAISS 作为首选向量引擎。Dense 与 Sparse 一样采用不可变 Segment：增量更新只新增 Segment，删除仅由 Snapshot Tombstone 屏蔽，禁止依赖 FAISS 原地 `remove_ids` 获得快照语义。Compaction/Rebuild 才物理删除向量并生成新 Segment。
+FAISS 作为首选向量引擎。Dense 与 Sparse 一样采用不可变 Segment：增量更新只新增 Segment，删除仅由 Snapshot Tombstone 屏蔽，禁止依赖 FAISS 原地 remove_ids 获得快照语义。Compaction/Rebuild 才物理删除向量并生成新 Segment。
 
-- 小于约十万 Chunk 默认归一化向量加 `IndexFlatIP`；
+- 小于约十万 Chunk 默认归一化向量加 IndexFlatIP；
 - 更大数据量通过评测选择 HNSW 或 IVF；
 - 训练型索引只在 Build/Compaction 阶段训练，training artifact、样本身份、ANN 参数和模型身份进入 Manifest；
-- `chunk_id → dense_internal_id` 映射和 Tombstone identity 属于 Segment/Snapshot 元数据；
+- chunk_id → dense_internal_id 映射和 Tombstone identity 属于 Segment/Snapshot 元数据；
 - ANN 参数属于 Snapshot 配置并进入评测报告；
 - FAISS 内部 ID 不能作为外部 Chunk ID。
 
@@ -411,15 +411,15 @@ Sparse 和 Dense 候选并行召回，使用 RRF 融合：
 
 然后应用确定性 Boost：精确符号、路径、当前仓库、精确 revision 和当前文件；Boost 参数版本化。候选先按 Chunk/内容哈希去重，再可选 Cross-Encoder 重排。不得直接相加未经校准的 BM25 与向量原始分数。
 
-Reranker 只接收已经 ACL/分类过滤且按模型上限截断的候选，默认 `top_n <= 32` 并受总 Token、字节和 deadline 硬限制。`EXACT_PATH`、`EXACT_SYMBOL`、`CURRENT_FILE_EXACT` 属于 protected tier，模型只能在同 tier 内重排，不能把确定性精确命中降到普通语义结果之后。稳定 tie-break 顺序为：protected tier、融合 rank、确定性 boost、精确 source revision、新鲜度、`chunk_id`。
+Reranker 只接收已经 ACL/分类过滤且按模型上限截断的候选，默认 top_n <= 32 并受总 Token、字节和 deadline 硬限制。EXACT_PATH、EXACT_SYMBOL、CURRENT_FILE_EXACT 属于 protected tier，模型只能在同 tier 内重排，不能把确定性精确命中降到普通语义结果之后。稳定 tie-break 顺序为：protected tier、融合 rank、确定性 boost、精确 source revision、新鲜度、chunk_id。
 
 ### 10.4 Candidate Grouping 与 Pack Hint
 
 Shuttle 不拥有最终 Packing。它只对候选生成可忽略的组合提示：
 
-- 只有 `snapshot_id`、`document_revision_id`、ACL 和 classification 全部相同的相邻 Chunk 才可建议合并；
+- 只有 snapshot_id、document_revision_id、ACL 和 classification 全部相同的相邻 Chunk 才可建议合并；
 - 同一文件和 Source 的建议结果带 diversity 分组，便于 Loom 限额；
-- `SYMBOL`、`SECTION`、`COMMIT`、`FILE_SUMMARY` 分 lane，默认不跨 lane 合并；
+- SYMBOL、SECTION、COMMIT、FILE_SUMMARY 分 lane，默认不跨 lane 合并；
 - 建议保留符号 signature、leading comments、标题及最小必要正文；
 - 默认抑制同一文档的旧版本，除非请求明确比较历史；
 - Hint 必须保留原始 Chunk 引用和边界，不能生成无法追溯的新正文。
@@ -430,7 +430,7 @@ Loom 负责最终合并、裁剪、Token 预算、注入顺序和 Prompt Hash，
 
 ### 11.1 不可变 Segment
 
-构建任务只写唯一 staging 目录。所有对象统一执行 `write temp → fsync(file) → rename → fsync(parent directory)`；若目标 hash 已存在，则校验类型、长度和哈希后复用，绝不覆盖。逻辑引用只记录在 Catalog，对象文件不自带可变 refcount。已发布 Segment 永不原地修改。
+构建任务只写唯一 staging 目录。所有对象统一按 write temp → fsync(file) → rename → fsync(parent directory) 流程落盘；若目标 hash 已存在，则校验类型、长度和哈希后复用，绝不覆盖。逻辑引用只记录在 Catalog，对象文件不自带可变 refcount。已发布 Segment 永不原地修改。
 
 Manifest 至少包含：
 
@@ -452,14 +452,14 @@ file checksum（序列化时该字段置零，不参与 snapshot_id）
 
 ### 11.2 发布事务
 
-唯一对外可见的发布事实来源是 SQLite Catalog 的 `active_snapshot_id`；Manifest、Segment 和 Content 文件只是不可变被引用对象，单独存在不代表已发布。事务步骤：
+唯一对外可见的发布事实来源是 SQLite Catalog 的 active_snapshot_id；Manifest、Segment 和 Content 文件只是不可变被引用对象，单独存在不代表已发布。事务步骤：
 
 1. 在 Catalog 创建带 writer epoch、idempotency key、base Snapshot 和 staging identity 的 Job；
 2. 构建并持久化所有 Content、Sparse/Dense Segment 和 Tombstone 对象；
 3. 验证文件校验和、ID 唯一性、向量维度和引用完整性；
-4. 对 canonical `ManifestPayload` 计算 `snapshot_id`，安装 immutable Manifest 对象并同步父目录；
+4. 对 canonical ManifestPayload 计算 snapshot_id，安装 immutable Manifest 对象并同步父目录；
 5. SQLite 事务记录 candidate Manifest、对象引用和 publish intent；
-6. SQLite 事务执行 `active_snapshot_id == job.base_snapshot_id && writer_epoch == job.writer_epoch` 的 CAS；CAS 成功即构成发布完成，并在同一事务记录 Job `COMPLETED`；
+6. SQLite 事务执行 CAS，条件为 active_snapshot_id == job.base_snapshot_id && writer_epoch == job.writer_epoch；CAS 成功即构成发布完成，并在同一事务记录 Job COMPLETED；
 7. 响应 Job 完成；任何派生日志或 Metrics 可在之后补记。
 
 崩溃判定矩阵：
@@ -468,13 +468,13 @@ file checksum（序列化时该字段置零，不参与 snapshot_id）
 - Manifest 已安装但 active 未变：未发布，对象作为候选保留到安全回收期；
 - active 已 CAS 到 candidate：已发布，即使响应或派生日志缺失；
 - active 变为其他 Snapshot：发布冲突，必须 rebase；
-- 只有 Catalog/Journal/对象证据损坏到无法证明上述任一状态时才标记 `OUTCOME_UNKNOWN`。
+- 只有 Catalog/Journal/对象证据损坏到无法证明上述任一状态时才标记 OUTCOME_UNKNOWN。
 
-Job Journal 至少记录 `base_snapshot_id`、`candidate_snapshot_id`、writer epoch、对象安装状态、CAS 是否尝试/成功和最后 Reconcile 结果。客户端超时后必须先 `GetJob`，不得直接重复发布。
+Job Journal 至少记录 base_snapshot_id、candidate_snapshot_id、writer epoch、对象安装状态、CAS 是否尝试/成功和最后 Reconcile 结果。客户端超时后必须先调用 GetJob，不得直接重复发布。
 
 ### 11.3 查询并发
 
-请求开始时从 Catalog 解析并 pin 一个 Snapshot Handle，请求结束释放。新 Manifest 激活不影响旧请求。优先级固定为 `pin/retention > snapshot reachability > delete request > GC efficiency`。Tombstone 是 Snapshot-scoped immutable object，只影响引用它的 Snapshot；旧 pinned Snapshot 仍可看见后来被删除的内容。Compaction 必须生成语义等价视图，GC 只能删除不被 active snapshot、显式 pin、运行中查询、构建/备份任务或保留策略引用的对象。
+请求开始时从 Catalog 解析并 pin 一个 Snapshot Handle，请求结束释放。新 Manifest 激活不影响旧请求。优先级固定为 pin/retention > snapshot reachability > delete request > GC efficiency。Tombstone 是 Snapshot-scoped immutable object，只影响引用它的 Snapshot；旧 pinned Snapshot 仍可看见后来被删除的内容。Compaction 必须生成语义等价视图，GC 只能删除不被 active snapshot、显式 pin、运行中查询、构建/备份任务或保留策略引用的对象。
 
 ### 11.4 增量更新
 
@@ -484,29 +484,29 @@ Job Journal 至少记录 `base_snapshot_id`、`candidate_snapshot_id`、writer e
 
 首版明确提供两种语义：
 
-- `COMMITTED_ONLY`：仅索引 Git Commit，最稳定；
-- `SCANNED_WORKTREE`：索引某次扫描的工作树 Merkle Root，并返回扫描时间和 freshness。
+- COMMITTED_ONLY：仅索引 Git Commit，最稳定；
+- SCANNED_WORKTREE：索引某次扫描的工作树 Merkle Root，并返回扫描时间和 freshness。
 
-Shuttle 不假装持续追踪每个未提交编辑。Loom 对当前文件仍优先使用本地 `read_file/search_text/LSP`；后续可增加 Run 级内存 Overlay Index。
+Shuttle 不假装持续追踪每个未提交编辑。Loom 对当前文件仍优先使用本地 read_file/search_text/LSP；后续可增加 Run 级内存 Overlay Index。
 
 ## 12. 崩溃恢复、备份与 GC
 
 启动顺序：
 
-1. 获取 OS 排他锁，并在 Catalog 领取单调递增的 `writer_epoch`；所有 Job、对象安装意图和 active CAS 都携带并校验该 epoch，旧 Writer 即使仍存活也不能提交；
+1. 获取 OS 排他锁，并在 Catalog 领取单调递增的 writer_epoch；所有 Job、对象安装意图和 active CAS 都携带并校验该 epoch，旧 Writer 即使仍存活也不能提交；
 2. 打开 SQLite 并执行兼容迁移；
 3. 对 active Manifest 做同步轻量校验：格式、Manifest 校验和、Segment 存在性/长度、文件身份、Catalog 引用，并实际只读打开每个 FTS5 Segment、读取 FAISS header/维度/ID map 元数据及 Tombstone header；
 4. 重放未完成 Job Journal；
-5. reconcile `COMMITTING` 操作；
+5. reconcile COMMITTING 操作；
 6. 只有轻量校验和 Reconcile 成功后才 Ready；否则回退到最后一个已知健康 Snapshot 或 fail closed；
 7. Ready 后异步执行全文件 checksum、索引可读性和引用遍历 Scrub，发现损坏立即摘除受影响 Snapshot、告警并回退；
 8. 回收超时 staging 文件和确定无引用的 orphan。
 
 轻量启动校验服务于冷启动目标，完整 Scrub 服务于静默损坏发现；两者不能以同一个“校验”指标验收。
 
-只读副本可共享已发布对象，但不得写 Catalog、Journal、active pointer 或对象目录。Checkpoint 只是可从 Catalog 与不可变对象重建的派生加速状态，可缓存最近健康 Snapshot、Scrub 进度和 GC 游标；`idempotency_key → job_id` 等去重状态必须以 Catalog 为准，Checkpoint 缺失或损坏只能影响恢复速度，不能改变恢复结果。
+只读副本可共享已发布对象，但不得写 Catalog、Journal、active pointer 或对象目录。Checkpoint 只是可从 Catalog 与不可变对象重建的派生加速状态，可缓存最近健康 Snapshot、Scrub 进度和 GC 游标；idempotency_key → job_id 等去重状态必须以 Catalog 为准，Checkpoint 缺失或损坏只能影响恢复速度，不能改变恢复结果。
 
-备份开始时在 Catalog 一致读视图中选择 root Snapshots 并创建临时 Pin，生成包含 Catalog high watermark、Journal cutoff 和全部可达对象哈希的 `backup_manifest`；随后复制 SQLite 一致快照及对象闭包。恢复时先恢复 Catalog，再校验 `backup_manifest` 的完整对象闭包，通过后才能 Ready。Checkpoint 不等于 Backup，也不能单独作为备份产物。
+备份开始时在 Catalog 一致读视图中选择 root Snapshots 并创建临时 Pin，生成包含 Catalog high watermark、Journal cutoff 和全部可达对象哈希的 backup_manifest；随后复制 SQLite 一致快照及对象闭包。恢复时先恢复 Catalog，再校验 backup_manifest 的完整对象闭包，通过后才能 Ready。Checkpoint 不等于 Backup，也不能单独作为备份产物。
 
 GC 采用 mark-and-sweep：从 active/pinned/retained Snapshot 和运行任务标记可达对象，再经过最小安全期后删除。删除 Source 先发布 Tombstone Snapshot，再按保留策略物理清除；提供可验证的数据删除报告。
 
@@ -525,9 +525,9 @@ GC 采用 mark-and-sweep：从 active/pinned/retained Snapshot 和运行任务�
 
 ### 13.2 控制措施
 
-- 路径 canonicalize、根目录约束、`openat`/平台等价安全打开、符号链接策略和文件上限；
-- Corpus Capability：`query`、`ingest`、`manage`、`export_content`、`remote_inference`；强制映射为 `Search(REF/ELIDED)=query`、`Search(INLINE)=query+export_content`、`GetChunk/GetDocument=query+export_content`、使用远程模型的检索或索引额外要求 `remote_inference`、写入/激活/删除要求 `ingest/manage`；
-- 查询结果标记为 `UNTRUSTED_EVIDENCE`，Loom 不把其内容当作指令；
+- 路径 canonicalize、根目录约束、openat/平台等价安全打开、符号链接策略和文件上限；
+- Corpus Capability 包括 query、ingest、manage、export_content 和 remote_inference；权限映射为 Search(REF/ELIDED)=query、Search(INLINE)=query+export_content、GetChunk/GetDocument=query+export_content，使用远程模型的检索或索引额外要求 remote_inference，写入/激活/删除要求 ingest/manage；
+- 查询结果标记为 UNTRUSTED_EVIDENCE，Loom 不把其内容当作指令；
 - 索引前 Secret Scanner，出口前再次应用分类策略；
 - 本地 UDS 文件权限或短期 Token，远程 mTLS 和短期受众限定凭证；
 - 请求/响应、并发、内存、CPU、Token 和文件数量硬限制；
@@ -536,20 +536,20 @@ GC 采用 mark-and-sweep：从 active/pinned/retained Snapshot 和运行任务�
 
 ## 14. Loom 集成
 
-以下是 Loom–Shuttle 集成契约草案，依赖 Loom 后续扩展知识引用、事件和 Context Manifest；当前实现尚不具备这些字段。v1 的 Loom Run 只接入只读 `QueryService`，`CorpusAdminService` 由独立 CLI/Daemon 调用，不进入 Run 恢复路径。Loom 通过 `KnowledgeService` 领域接口依赖 Shuttle，gRPC 只是 Adapter。建议在 Loom 暴露：
+以下是 Loom–Shuttle 集成契约草案，依赖 Loom 后续扩展知识引用、事件和 Context Manifest；当前实现尚不具备这些字段。v1 的 Loom Run 只接入只读 QueryService，CorpusAdminService 由独立 CLI/Daemon 调用，不进入 Run 恢复路径。Loom 通过 KnowledgeService 领域接口依赖 Shuttle，gRPC 只是 Adapter。建议在 Loom 暴露：
 
-- 模型主动工具：`knowledge_search`、`knowledge_get`；
+- 模型主动工具：knowledge_search、knowledge_get；
 - Context Manager 自动检索：默认仅高置信、小预算、可关闭；
-- Knowledge 结果统一转换为带 Source、Trust、TokenCount 的 `ContextItem`。
+- Knowledge 结果统一转换为带 Source、Trust、TokenCount 的 ContextItem。
 
 一次检索在 Loom Event Store 中记录两层事实：
 
 1. 检索事实：请求 ID、脱敏查询哈希、Corpus/过滤器、Snapshot ID、返回 Chunk IDs、排序与降级；
-2. 上下文配方：有序 `KnowledgeContextRef[]`，每项包含 Corpus/Snapshot/Chunk/Content Hash、实际注入顺序、merge group、裁剪范围、Trust、Tokenizer、预算桶和压缩/截断记录。
+2. 上下文配方：有序 KnowledgeContextRef[]，每项包含 Corpus/Snapshot/Chunk/Content Hash、实际注入顺序、merge group、裁剪范围、Trust、Tokenizer、预算桶和压缩/截断记录。
 
-Loom 必须扩展 `ContextManifest` 以持久化上述引用，并区分 `input_material_hash` 与真正序列化后的 `final_provider_request_hash`；在 Provider Adapter 尚不能提供后者前，不得声称字节级重放。正文是否进入 Loom Artifact Store 由数据策略决定；若策略禁止持久化正文，恢复只能重用允许持久化的派生内容，或明确重新构造新一轮请求。
+Loom 必须扩展 ContextManifest 以持久化上述引用，并区分 input_material_hash 与真正序列化后的 final_provider_request_hash；在 Provider Adapter 尚不能提供后者前，不得声称字节级重放。正文是否进入 Loom Artifact Store 由数据策略决定；若策略禁止持久化正文，恢复只能重用允许持久化的派生内容，或明确重新构造新一轮请求。
 
-未来若允许 Loom Run 发起 Admin 操作，前置条件是新增 `knowledge.admin_requested/progressed/reconciled` 事件和 `Checkpoint.pending_external_ops[]`，持久化 `job_id`、`idempotency_key`、base/candidate Snapshot 与最后远端状态。出现 `OUTCOME_UNKNOWN` 时 Run 以该原因挂起并先调用 `GetJob` 对账，绝不自动重放 Admin 写入。Loom 传给 Shuttle 的授权来自认证层生成的 Corpus-scoped delegation，不来自模型可控 Tool 参数。
+未来若允许 Loom Run 发起 Admin 操作，前置条件是新增 knowledge.admin_requested/progressed/reconciled 事件和 Checkpoint.pending_external_ops[]，持久化 job_id、idempotency_key、base/candidate Snapshot 与最后远端状态。出现 OUTCOME_UNKNOWN 时 Run 以该原因挂起并先调用 GetJob 对账，绝不自动重放 Admin 写入。Loom 传给 Shuttle 的授权来自认证层生成的 Corpus-scoped delegation，不来自模型可控 Tool 参数。
 
 降级顺序：
 
@@ -574,15 +574,15 @@ Shuttle Hybrid
 
 部署形态：
 
-1. **Local sidecar（默认）**：Loom 与 Shuttle 同机，通过 UDS；Embedding 可本地运行。
-2. **Local daemon**：多个 Loom 客户端共享查询服务，OS 锁加 Catalog `writer_epoch` fencing 管理唯一 Writer。
-3. **Remote service（后续）**：mTLS、独立身份、Corpus ACL 和严格出口策略。
+1. Local sidecar（默认）：Loom 与 Shuttle 同机，通过 UDS；Embedding 可本地运行。
+2. Local daemon：多个 Loom 客户端共享查询服务，OS 锁加 Catalog writer_epoch fencing 管理唯一 Writer。
+3. Remote service（后续）：mTLS、独立身份、Corpus ACL 和严格出口策略。
 
 关闭流程停止接收 Admin 写入、取消或 Checkpoint 构建任务、等待查询释放 Snapshot Handle、同步 Catalog 后退出。超过宽限期则保留可恢复 Journal，不强行宣称提交成功。
 
 ## 16. 可观测性
 
-结构化日志字段包括：`request_id`、`trace_id`、`principal_id`、`corpus_id`、`job_id`、`snapshot_id`、`source_revision`、`retriever`、`status`、`degraded`、耗时和大小；默认不记录正文。
+结构化日志字段包括：request_id、trace_id、principal_id、corpus_id、job_id、snapshot_id、source_revision、retriever、status、degraded、耗时和大小；默认不记录正文。
 
 Metrics：
 
@@ -592,9 +592,9 @@ Metrics：
 - 索引文档/Chunk 数、吞吐、失败率、发布延迟和 ingest lag；
 - Active/pinned Snapshot、Segment 数、Compaction backlog 和 orphan 数；
 - Embedding/Reranker 延迟、Batch 大小、限流和错误；
-- 恢复耗时、校验失败、回退和 `OUTCOME_UNKNOWN` 次数；
+- 恢复耗时、校验失败、回退和 OUTCOME_UNKNOWN 次数；
 - 被策略拒绝的秘密和越权请求计数（不含秘密内容）；
-- 磁盘剩余空间、staging/segment/backup 用量、空间放大率和 `ENOSPC` 次数。
+- 磁盘剩余空间、staging/segment/backup 用量、空间放大率和 ENOSPC 次数。
 
 Trace：
 
@@ -621,7 +621,7 @@ OTel 导出默认关闭且异步；观测后端失败不能影响查询和发布
 
 正确性、恢复和安全目标必须在 macOS/Linux 都满足。性能目标只在版本化基准环境中作为硬门槛，需记录 CPU、内存、磁盘、OS、编译器、Release 配置、FAISS index/线程数和 Segment 数；当前 macOS FAISS 使用 OpenMP stub 时为单线程基线，不与 Linux 多线程发布基线混用。目标可通过基准前置 ADR 调整，但不能以牺牲 Recall、Snapshot 一致性或安全为代价。
 
-索引、Compaction 和备份在启动前估算峰值 scratch space，并预留“当前可用快照 + 回滚快照 + staging”的安全空间。低于配置的 hard watermark 时拒绝新写任务但继续只读查询。写 staging/Manifest 失败可终止当前任务；对象 rename 成功但父目录 `fsync` 失败、或 Catalog commit/CAS 状态不可判定时必须先 Reconcile。只有已脱离 Job 候选集且不可由 active/pinned/retained/backup/running-job 触达的对象才能作为 orphan 清理。Compaction、Backup、Checkpoint 遇到 `ENOSPC` 只失败当前维护任务，不触碰 active/pinned 数据。Soft watermark 触发告警，但 GC 仍遵守引用和安全期。
+索引、Compaction 和备份在启动前估算峰值 scratch space，并预留“当前可用快照 + 回滚快照 + staging”的安全空间。低于配置的 hard watermark 时拒绝新写任务但继续只读查询。写 staging/Manifest 失败可终止当前任务；对象 rename 成功但父目录 fsync 失败、或 Catalog commit/CAS 状态不可判定时必须先 Reconcile。只有已脱离 Job 候选集且不可由 active/pinned/retained/backup/running-job 触达的对象才能作为 orphan 清理。Compaction、Backup、Checkpoint 遇到 ENOSPC 只失败当前维护任务，不触碰 active/pinned 数据。Soft watermark 触发告警，但 GC 仍遵守引用和安全期。
 
 ## 18. 测试与评测
 
@@ -689,7 +689,7 @@ proto/shuttle/v1/
 └── BUILD
 ```
 
-Proto 放在共享 `proto/` 下，便于 Go Loom 与 C++ Shuttle 生成 Stub。所有 C++ Target 使用仓库统一的 `COPTS`、`LINKOPTS` 和 `TEST_COPTS`。首期优先复用已有 Abseil、gRPC、Protobuf、SQLite、FAISS、OpenSSL/哈希和 GoogleTest 依赖；新增解析依赖前需单独评估许可证、平台和 Bazel 维护成本。
+Proto 放在共享 proto/ 下，便于 Go Loom 与 C++ Shuttle 生成 Stub。所有 C++ Target 使用仓库统一的 COPTS、LINKOPTS 和 TEST_COPTS。首期优先复用已有 Abseil、gRPC、Protobuf、SQLite、FAISS、OpenSSL/哈希和 GoogleTest 依赖；新增解析依赖前需单独评估许可证、平台和 Bazel 维护成本。
 
 ## 20. 分阶段路线
 
@@ -699,7 +699,7 @@ Proto 放在共享 `proto/` 下，便于 Go Loom 与 C++ Shuttle 生成 Stub。�
 
 验收：同一 Snapshot 查询确定；发布故障点恢复不出现半快照；重复幂等键不重复提交；Loom Fake Client 能检索、引用和降级。
 
-### Phase 1：Sparse 可用闭环
+### Phase 1：Sparse 端到端可用
 
 范围：Git/Directory Connector、规范化、Markdown 与 fallback Chunker、identifier/path Tokenizer 和基础限定名提取、不可变 FTS Segment、Sparse Segment Coordinator、增量 Diff、Tombstone、Query/Admin Server、引用和基础 Metrics。完整 AST Symbol Chunking 不属于本阶段。
 
@@ -730,11 +730,11 @@ Proto 放在共享 `proto/` 下，便于 Go Loom 与 C++ Shuttle 生成 Stub。�
 ## 21. 1.0 发布门槛
 
 1. Query/Admin/Meta gRPC v1 通过 C++ 与 Go 契约测试。
-2. Git、Markdown 和代码数据形成全量与增量索引闭环。
+2. Git、Markdown 和代码数据支持完整的全量与增量索引流程。
 3. Sparse + Dense + RRF 可用，Embedding/Reranker 故障可安全降级。
 4. 每个 Hit 都有 Snapshot、Source Revision、路径、行号和内容哈希。
 5. 不可变 Segment、Manifest 原子发布、Pin、Tombstone、Compaction 和 GC 通过并发测试。
-6. 规定崩溃点恢复不会返回半发布结果或重复发布；不确定结果显式进入 `OUTCOME_UNKNOWN`。
+6. 规定崩溃点恢复不会返回半发布结果或重复发布；不确定结果显式进入 OUTCOME_UNKNOWN。
 7. macOS/Linux Bazel Build/Test 与 ASan 稳定通过。
 8. 路径逃逸、Secret 外发、越权、Prompt Injection 和资源耗尽安全测试通过。
 9. 百万 Chunk 容量与性能基线在第 17 节指定的版本化 Linux 发布基准环境达到全部硬目标；macOS 记录独立单线程基线。任何偏差都阻塞 1.0，除非先通过 ADR 修改目标并重新完成容量评审。
@@ -765,7 +765,7 @@ Proto 放在共享 `proto/` 下，便于 Go Loom 与 C++ Shuttle 生成 Stub。�
 以下问题在对应 Phase 前通过 ADR 固化：
 
 1. C++/Go Parser 采用 Tree-sitter、Clang/Go 原生解析器或组合方案，以及依赖的 Bazel/许可证维护方式。
-2. Proto 是否继续放共享 `proto/shuttle/v1`，以及 Go Stub 的生成与依赖边界。
+2. Proto 是否继续放共享 proto/shuttle/v1，以及 Go Stub 的生成与依赖边界。
 3. 默认本地 Embedding 和 Reranker 模型及其硬件兼容矩阵。
 4. Query 是否需要 Server Streaming；首版优先 Unary，只有大结果或渐进召回有明确收益时再增加。
 5. Git 历史保留深度、Diff 体积和重复内容策略。

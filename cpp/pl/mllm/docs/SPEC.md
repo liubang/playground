@@ -1,6 +1,6 @@
 # mllm — LLM Inference Engine for Apple Silicon
 
-mllm 是一个面向 Apple Silicon 的本地 LLM 推理引擎，使用 C++20（Metal 边界为 Objective-C++）实现，直接从 GGUF 文件加载模型，支持 Metal GPU 与 CPU 两种计算后端。本文档以当前实现为基准，描述系统的范围、架构、接口边界、验证策略与交付状态。
+mllm 是一个面向 Apple Silicon 的本地 LLM 推理引擎，使用 C++20（Metal 边界为 Objective-C++）实现，直接从 GGUF 文件加载模型，支持 Metal GPU 与 CPU 两种计算后端。本文档记录当前实现的范围、架构、接口边界、验证策略与交付状态。
 
 核心策略：先交付一条小而完整的端到端推理路径，以 llama.cpp 作为正确性和性能参照；再根据 profiling 结果替换热点 kernel。每个阶段都有明确的验收标准。
 
@@ -806,20 +806,20 @@ Result<std::unique_ptr<VisionTower>> CreateVisionTower(
     const GGUFFile& mmproj, std::span<const WeightEntry> weights);
 ```
 
-- mmproj 是独立 GGUF，`clip.projector_type` 元数据选择塔族；视觉权重带 `v.` 前缀，与文本权重命名空间不冲突。
+- mmproj 是独立 GGUF，由 clip.projector_type 元数据选择塔族；视觉权重带 v. 前缀，与文本权重命名空间不冲突。
 - Engine 一次性导入文本 + 视觉权重；塔的 mmap 生命周期由 Engine 持有的 GGUFFile 保活。
 
 ### 9.3 PaddleOCR-VL
 
-`PaddleOcrTower` 是当前唯一实现，参考 HF transformers `models/paddleocr_vl` 与 llama.cpp `tools/mtmd/models/paddleocr.cpp`：
+PaddleOcrTower 是当前唯一实现，参考 HF transformers 的 models/paddleocr_vl 与 llama.cpp 的 tools/mtmd/models/paddleocr.cpp：
 
 - 编码器：SigLIP-derived NaViT——变分辨率图像、conv patchify、双线性插值的可学习位置编码、ViT block 使用 2D RoPE（Qwen2-VL vision 约定，neox 配对，h/w 频率各半）。
 - 投影器：「mlp_AR」——LayerNorm → 2×2 空间合并 → Linear → GELU → Linear，映射到 LM 隐层空间。
-- 视觉 MRoPE：`clip.vision.*` 元数据给出图像预处理界与 rope base；LM 侧 MRoPE 的 (t,h,w) 段切分可用 `--mrope-section` 覆盖。
+- 视觉 MRoPE：clip.vision.* 元数据给出图像预处理边界与 rope base；LM 侧 MRoPE 的 (t,h,w) 段切分可用 --mrope-section 覆盖。
 
 ### 9.4 多模态拼接（Engine 侧）
 
-Engine 的 RunPrefillMultimodal：对每张图 Encode → 把视觉 token 拼到 prompt 行序列的占位符位置 → 构建 MRoPE 位置几何 → 按拼接后的序列 prefill。prompt 中每个 `image_placeholder`（默认 `<|IMAGE_PLACEHOLDER|>`）对应一张图；纯文本 prompt 即 images 为空的 GenerateInput。
+Engine 的 RunPrefillMultimodal：对每张图执行 Encode，把视觉 token 拼到 prompt 行序列的占位符位置，构建 MRoPE 位置几何，再按拼接后的序列 prefill。prompt 中每个 image_placeholder（默认 <|IMAGE_PLACEHOLDER|>）对应一张图；纯文本 prompt 即 images 为空的 GenerateInput。
 
 ---
 
@@ -904,23 +904,23 @@ on_piece 返回 false 时 Engine 返回 Status{ErrorCode::kCancelled, "cancelled
 
 ### 11.1 概述
 
-server/ 提供 OpenAI 兼容(ish) 的 HTTP 服务，跑在单个 Engine 实例上。Engine 非线程安全（GPU 并发也无益），因此所有生成在 mutex 上串行：并发请求排队而非破坏 KV cache。
+server/ 提供 OpenAI 兼容的 HTTP 服务，运行在单个 Engine 实例上。Engine 非线程安全（GPU 并发也无益），因此所有生成通过 mutex 串行执行：并发请求排队而非破坏 KV cache。
 
 proto 层用空 message + brpc RESTful wiring：请求体直接读写 controller attachment（API 是 OpenAI 形状 JSON，非 protobuf）。
 
 ### 11.2 端点
 
-| 端点                      | 说明                                                         |
-| ------------------------- | ------------------------------------------------------------ |
-| GET /healthz              | 健康检查，返回 `{"status":"ok"}`                             |
-| GET /v1/models            | OpenAI 模型列表（单条）                                      |
-| POST /v1/ocr              | 图像 OCR：`{"image":"<base64                                 | data-url>","prompt":"OCR:"?,"max_tokens":N?}`→`{"text","usage","perf"}` |
+| 端点 | 说明 |
+| --- | --- |
+| GET /healthz | 健康检查，返回 {"status":"ok"} |
+| GET /v1/models | OpenAI 模型列表（单条） |
+| POST /v1/ocr | 图像 OCR：请求体 {"image":"base64 或 data-url","prompt":"OCR:"?,"max_tokens":N?}，返回 {"text","usage","perf"} |
 | POST /v1/chat/completions | OpenAI 对话（content 可含 image_url data URL；当前仅非流式） |
 
 ### 11.3 关键配置（ServerConfig）
 
 - model_name：/v1/models 报告并在响应回显；默认取模型文件 basename（去 .gguf）。
-- image_placeholder：与 Engine Options 一致（默认 `<|IMAGE_PLACEHOLDER|>`）。
+- image_placeholder：与 Engine Options 一致（默认 <|IMAGE_PLACEHOLDER|>）。
 - ocr_template：/v1/ocr 的 prompt 脚手架，默认是 PaddleOCR-VL 训练所用的 chat 模板（裸 task 前缀会让模型 off-distribution、永不吐 EOS）。
 - ocr_task：请求缺省 prompt 时的默认任务串（默认 "OCR:"）。
 - default_max_tokens：缺省生成上限（默认 2048）。
@@ -1133,6 +1133,6 @@ cpp/pl/mllm/
 - 架构差异用注册表 feature flag（qkv_bias / qk_norm / head_dim 解耦）表达，一族一个 dense decoder。
 - 不把零拷贝作为上层 API 承诺；mmap 引用（CPU）/ 上传（Metal）都是 backend 细节。
 - media 保持 decode-free，图像解码由宿主完成，核心库零第三方依赖。
-- 视觉塔与文本模型共用 Backend 抽象；视觉权重带 `v.` 前缀隔离命名空间。
+- 视觉塔与文本模型共用 Backend 抽象；视觉权重带 v. 前缀隔离命名空间。
 - HTTP 服务单 Engine 串行（mutex 排队），暂不做流式响应与 continuous batching。
 - 所有性能优化必须有 benchmark 和 correctness test。

@@ -100,3 +100,8 @@ GitHub Actions in `.github/workflows/`:
 
 ### Bazel registry
 `registry/` holds `MODULE.bazel` stubs for modules not in BCR: `colm`, `croaring`, `darts_clone`, `duckdb`, `isa-l`, `jieba_cpp`, `lemon`, `leveldb`, `nanobench`, `openblas`, `ragel`. Referenced via `--registry=file://%workspace%/registry` in `.bazelrc`.
+
+### Documentation conventions
+- Avoid inline code blocks (backticks) in prose, headings, lists, and tables; write identifiers, file paths, flags, types, and short terms directly in plain text.
+- Use fenced code blocks (行间代码块) for commands, code snippets, schemas, byte layouts, and multi-line examples.
+- Keep prose direct, concrete, and technically precise; avoid AI boilerplate, filler transitions, decorative emojis, and repetitive bold lead-ins. Reference style: `docs/memcomparable.md` and `cpp/pl/prism/docs/design.md`.
