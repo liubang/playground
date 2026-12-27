@@ -19,6 +19,7 @@
 
 #include <cassert>
 #include <filesystem>
+#include <string>
 
 #include "cpp/pl/arena/arena.h"
 #include "cpp/pl/fs/fs.h"
@@ -74,7 +75,7 @@ private:
     FileDescriptorRef fd_;
     FileSystemRef reader_;
     FilterReaderPtr filter_;
-    std::unique_ptr<const char[]> filter_data_;
+    std::string filter_data_;
     FileMetaRef file_meta_{nullptr};
     BlockRef index_block_{nullptr};
 };

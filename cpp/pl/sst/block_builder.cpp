@@ -105,6 +105,7 @@ void BlockBuilder::reset() {
     last_key_.clear();
     counter_ = 0;
     finished_ = false;
+    last_rowkey_len_ = 0;
     restarts_.clear();
     restarts_.push_back(0);
 }

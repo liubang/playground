@@ -19,10 +19,10 @@
 
 #include <cassert>
 #include <crc32c/crc32c.h>
-#include <zstd.h>
+#include <utility>
 
+#include "cpp/pl/sst/compression.h"
 #include "cpp/pl/sst/encoding.h"
-#include "snappy.h"
 
 namespace pl {
 
@@ -211,10 +211,10 @@ Result<BlockContents> BlockReader::readBlock(const FileSystemRef& reader,
                                              const BlockHandle& handle) {
     // read block trailer
     auto s = static_cast<std::size_t>(handle.size());
-    auto buf = std::make_unique<char[]>(s + BLOCK_TRAILER_LEN);
+    std::string raw_buf(s + BLOCK_TRAILER_LEN, '\0');
 
     std::string_view content;
-    auto result = reader->pread(fd, handle.offset(), s + BLOCK_TRAILER_LEN, buf.get(), &content);
+    auto result = reader->pread(fd, handle.offset(), raw_buf.size(), raw_buf.data(), &content);
     RETURN_AND_LOG_ON_ERROR(result);
 
     // invalid content
@@ -230,51 +230,21 @@ Result<BlockContents> BlockReader::readBlock(const FileSystemRef& reader,
         return makeError(StatusCode::kDataCorruption, "crc error");
     }
 
-    BlockContents block_contents;
+    auto compression_type = static_cast<CompressionType>(data[s]);
+    auto adapter_result = createCompressionAdapter(compression_type);
+    RETURN_AND_LOG_ON_ERROR(adapter_result);
 
-    switch (static_cast<CompressionType>(data[s])) {
-        case CompressionType::SNAPPY: {
-            size_t ulen;
-            if (!snappy::GetUncompressedLength(data, s, &ulen)) {
-                return makeError(StatusCode::kDataCorruption,
-                                 "can't get snappy uncompressed length");
-            }
-            auto ubuf = std::make_unique<char[]>(ulen);
-            if (!snappy::RawUncompress(data, s, ubuf.get())) {
-                return makeError(StatusCode::kDataCorruption, "uncompress error");
-            }
-            block_contents.data = std::string_view(ubuf.release(), ulen);
-            block_contents.heap_allocated = true;
-            block_contents.cachable = true;
-            break;
-        }
-        case CompressionType::ZSTD: {
-            size_t ulen = ZSTD_getFrameContentSize(data, s);
-            if (ulen == 0) {
-                return makeError(StatusCode::kDataCorruption, "can't get zstd uncompressed length");
-            }
-            auto ubuf = std::make_unique<char[]>(ulen);
-            ZSTD_DCtx* ctx = ZSTD_createDCtx();
-            size_t outlen = ZSTD_decompressDCtx(ctx, ubuf.get(), ulen, data, s);
-            ZSTD_freeDCtx(ctx);
-            if (ZSTD_isError(outlen) != 0u) {
-                return makeError(StatusCode::kDataCorruption, "uncompress error");
-            }
-            block_contents.data = std::string_view(ubuf.release(), ulen);
-            block_contents.heap_allocated = true;
-            block_contents.cachable = true;
-            break;
-        }
-        case CompressionType::ISAL: {
-            // TODO(liubang):
-            return makeError(StatusCode::kNotImplemented, "ISAL compression not implemented");
-        }
-        default: {
-            block_contents.data = std::string_view(buf.release(), s);
-            block_contents.heap_allocated = true;
-            block_contents.cachable = true;
-            break;
-        }
+    BlockContents block_contents;
+    block_contents.cachable = true;
+
+    if (adapter_result.value() == nullptr) {
+        // CompressionType::NONE: strip trailer in place and transfer ownership with zero copy.
+        raw_buf.resize(s);
+        block_contents.owned_data = std::move(raw_buf);
+    } else {
+        auto uncompress_result = adapter_result.value()->uncompress(std::string_view(data, s),
+                                                                    &block_contents.owned_data);
+        RETURN_AND_LOG_ON_ERROR(uncompress_result);
     }
 
     return block_contents;

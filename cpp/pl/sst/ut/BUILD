@@ -25,9 +25,11 @@ load("//cpp:copts/defs.bzl", "pl_cc_test")
         ],
         linkopts = ["-pthread"],
         deps = [
+            "//cpp/pl/fs",
             "//cpp/pl/log:logger",
             "//cpp/pl/random",
             "//cpp/pl/sst:sstable",
+            "@crc32c",
             "@folly//folly/logging",
             "@googletest//:gtest_main",
         ],

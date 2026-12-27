@@ -272,9 +272,13 @@ private:
 };
 
 struct BlockContents {
+    std::string owned_data;
     std::string_view data;
-    bool cachable;
-    bool heap_allocated;
+    bool cachable{false};
+
+    [[nodiscard]] std::string_view view() const noexcept {
+        return owned_data.empty() ? data : std::string_view(owned_data);
+    }
 };
 
 class BlockReader {

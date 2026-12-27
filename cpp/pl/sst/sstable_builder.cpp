@@ -20,11 +20,9 @@
 #include <cassert>
 #include <crc32c/crc32c.h>
 #include <utility>
-#include <zstd.h>
 
 #include "cpp/pl/fs/posix_fs.h"
 #include "cpp/pl/sst/encoding.h"
-#include "snappy.h"
 
 namespace pl {
 
@@ -37,9 +35,13 @@ Result<Void> SSTableBuilder::open() {
     if (options_->filter_type == FilterPolicyType::STANDARD_BLOOM_FILTER) {
         filter_builder_ = std::make_unique<StandardBloomFilterBuilder>(options_->bits_per_key);
     } else if (options_->filter_type == FilterPolicyType::BLOCKED_BLOOM_FILTER) {
-        filter_builder_ =
-            std::make_unique<BlockedBloomFilterBuilder>(options_->bits_per_key * 1000.0 + 0.500001);
+        filter_builder_ = std::make_unique<BlockedBloomFilterBuilder>(options_->bits_per_key);
     }
+
+    auto compressor_result =
+        createCompressionAdapter(options_->compression_type, options_->zstd_compress_level);
+    RETURN_AND_LOG_ON_ERROR(compressor_result);
+    compressor_ = std::move(compressor_result).value();
 
     sst_file_ = (options_->data_dir / toString(options_->sst_type) /
                  (std::to_string(options_->sst_id) + ".sst"))
@@ -71,7 +73,8 @@ Result<Void> SSTableBuilder::add(const Cell& cell) {
     if (comp > 0) {
         const size_t s = data_block_->sizeEstimate();
         if (s >= options_->block_size) {
-            flush();
+            auto flush_result = flush();
+            RETURN_AND_LOG_ON_ERROR(flush_result);
         }
     }
 
@@ -119,38 +122,10 @@ Result<Void> SSTableBuilder::flush() {
 Result<Void> SSTableBuilder::writeBlock(BlockBuilder* block, BlockHandle* handle) {
     auto raw = block->finish();
     std::string compressed;
-    switch (options_->compression_type) {
-        case CompressionType::SNAPPY: {
-            auto outlen = snappy::Compress(raw.data(), raw.size(), &compressed);
-            compressed.resize(outlen);
-            raw = compressed;
-            break;
-        }
-        case CompressionType::ZSTD: {
-            size_t outlen = ZSTD_compressBound(raw.size());
-            if (ZSTD_isError(outlen) != 0u) {
-                // TODO(liubang): error handler
-                assert(false);
-            }
-            compressed.resize(outlen);
-            ZSTD_CCtx* ctx = ZSTD_createCCtx();
-            ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, options_->zstd_compress_level);
-            outlen =
-                ZSTD_compress2(ctx, &(compressed)[0], compressed.size(), raw.data(), raw.size());
-            ZSTD_freeCCtx(ctx);
-            if (ZSTD_isError(outlen) != 0u) {
-                // TODO(liubang): error handler
-                assert(false);
-            }
-            compressed.resize(outlen);
-            raw = compressed;
-            break;
-        }
-        case CompressionType::ISAL: {
-            return makeError(StatusCode::kNotImplemented, "ISAL compression not implemented");
-        }
-        default:
-            break;
+    if (compressor_ != nullptr) {
+        auto comp_result = compressor_->compress(raw, &compressed);
+        RETURN_AND_LOG_ON_ERROR(comp_result);
+        raw = compressed;
     }
     auto result = writeBlockRaw(raw, options_->compression_type, handle);
     block->reset();
@@ -243,7 +218,8 @@ Result<Void> SSTableBuilder::writeBlockRaw(std::string_view content,
  */
 Result<Void> SSTableBuilder::finish() {
     assert(!closed_);
-    flush();
+    auto flush_result = flush();
+    RETURN_AND_LOG_ON_ERROR(flush_result);
     closed_ = true;
     BlockHandle filter_block_handle;
     BlockHandle index_block_handle;

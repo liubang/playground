@@ -45,9 +45,8 @@ protected:
         block_data_ = std::string(data);
         BlockContents contents;
         contents.data = block_data_;
-        contents.heap_allocated = false;
         contents.cachable = false;
-        return std::make_shared<Block>(contents);
+        return std::make_shared<Block>(std::move(contents));
     }
 
     ComparatorRef comparator_ = std::make_shared<BytewiseComparator>();
@@ -296,9 +295,8 @@ TEST_F(BlockTest, invalid_block_too_many_restarts) {
 
     BlockContents contents;
     contents.data = data;
-    contents.heap_allocated = false;
     contents.cachable = false;
-    Block block(contents);
+    Block block(std::move(contents));
     EXPECT_FALSE(block.valid());
 }
 
@@ -314,19 +312,24 @@ TEST_F(BlockTest, block_move_semantics) {
     }
     auto data = builder.finish();
 
-    auto* buf = new char[data.size()];
-    std::memcpy(buf, data.data(), data.size());
     BlockContents contents;
-    contents.data = std::string_view(buf, data.size());
-    contents.heap_allocated = true;
+    contents.owned_data = std::string(data);
     contents.cachable = true;
 
-    auto block1 = std::make_shared<Block>(contents);
+    auto block1 = std::make_shared<Block>(std::move(contents));
     EXPECT_TRUE(block1->valid());
 
-    Block block2(std::move(*block1));
-    EXPECT_TRUE(block2.valid());
+    auto block2 = std::make_shared<Block>(std::move(*block1));
+    EXPECT_TRUE(block2->valid());
     EXPECT_FALSE(block1->valid());
+
+    auto iter = block2->iterator(comparator_);
+    iter->first();
+    ASSERT_TRUE(iter->valid());
+    EXPECT_EQ(iter->cell()->rowkey(), "key1");
+    iter->next();
+    ASSERT_TRUE(iter->valid());
+    EXPECT_EQ(iter->cell()->rowkey(), "key2");
 }
 
 // ==================== CellType Preservation ====================
@@ -396,6 +399,46 @@ TEST_F(BlockTest, multiple_cf_and_columns) {
     iter->next();
     ASSERT_TRUE(iter->valid());
     EXPECT_EQ(iter->cell()->rowkey(), "user_002");
+}
+
+TEST_F(BlockTest, seek_same_rowkey_spanning_restart_points) {
+    // options_->block_restart_interval = 4
+    // layout:
+    //  [restart 0] idx  0: row_a / c0
+    //              idx  1: row_b / c0       <-- seek("row_b") must be here
+    //              idx  2: row_b / c1
+    //              idx  3: row_b / c2
+    //  [restart 1] idx  4: row_b / c3       <-- mid_key == "row_b"
+    //              idx  5: row_b / c4
+    //              idx  6: row_b / c5
+    //              idx  7: row_b / c6
+    //  [restart 2] idx  8: row_b / c7       <-- mid_key == "row_b"
+    //              idx  9: row_b / c8
+    //              idx 10: row_c / c0
+    auto block = buildBlockWith([](BlockBuilder& builder) {
+        builder.add(Cell(CellType::CT_PUT, "row_a", "cf", "c0", "va", 1000));
+        for (int i = 0; i < 9; ++i) {
+            std::string col = "c" + std::to_string(i);
+            std::string val = "v" + std::to_string(i);
+            builder.add(Cell(CellType::CT_PUT, "row_b", "cf", col, val, 1000));
+        }
+        builder.add(Cell(CellType::CT_PUT, "row_c", "cf", "c0", "vc", 1000));
+    });
+
+    auto iter = block->iterator(comparator_);
+    iter->seek("row_b");
+
+    // 必须从 c0 开始，完整读出 c0 ~ c8 9个 cell
+    int count = 0;
+    while (iter->valid() && iter->cell()->rowkey() == "row_b") {
+        EXPECT_EQ(iter->cell()->col(), "c" + std::to_string(count));
+        EXPECT_EQ(iter->cell()->value(), "v" + std::to_string(count));
+        iter->next();
+        ++count;
+    }
+    EXPECT_EQ(count, 9);
+    ASSERT_TRUE(iter->valid());
+    EXPECT_EQ(iter->cell()->rowkey(), "row_c");
 }
 
 } // namespace pl

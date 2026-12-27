@@ -32,7 +32,6 @@ pl_cc_library(
         "//cpp/pl/random",
         "//cpp/pl/utility",
         "@crc32c",
-        "@folly//folly:scope_guard",
         "@folly//folly/logging",
         "@snappy",
         "@xxhash",

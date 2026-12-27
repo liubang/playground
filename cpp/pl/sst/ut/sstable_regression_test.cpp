@@ -15,6 +15,8 @@
 // Authors: liubang (it.liubang@gmail.com)
 // Created: 2026/03/29 12:01
 
+#include <crc32c/crc32c.h>
+#include <cstdio>
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <memory>
@@ -22,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "cpp/pl/fs/posix_fs.h"
+#include "cpp/pl/sst/encoding.h"
 #include "cpp/pl/sst/sstable_builder.h"
 #include "cpp/pl/sst/sstable_iterator.h"
 #include "cpp/pl/sst/sstable_version_manager.h"
@@ -141,6 +145,47 @@ private:
     return table_result.hasValue() ? SSTableRef(std::move(table_result).value()) : SSTableRef{};
 }
 
+TEST(SSTableRegressionTest, GetAndSeekReturnAllCellsWhenRowSpansRestartPoints) {
+    const auto root = makeTempDir("pl_sst_spans_restarts");
+    std::vector<CellRef> cells;
+    cells.emplace_back(std::make_shared<Cell>(CellType::CT_PUT, "row-001", "cf", "col-00", "v", 1));
+    // 默认 block_restart_interval = 16，这里塞 25 列保证 row-002 从非 restart 位置开始并跨过
+    // restart 1
+
+    std::vector<std::string> col_names;
+    col_names.reserve(25);
+    for (int i = 0; i < 25; ++i) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "col-%02d", i);
+        col_names.emplace_back(buf);
+    }
+
+    for (const auto& col : col_names) {
+        cells.emplace_back(
+            std::make_shared<Cell>(CellType::CT_PUT, "row-002", "cf", col, "val", 1));
+    }
+
+    cells.emplace_back(std::make_shared<Cell>(CellType::CT_PUT, "row-003", "cf", "col-00", "v", 1));
+
+    auto table = buildAndOpenTable(root, CompressionType::NONE, 41, cells);
+    ASSERT_NE(table, nullptr);
+
+    Arena arena;
+    auto res = table->get("row-002", &arena);
+    ASSERT_TRUE(res.hasValue()) << res.error().describe();
+    ASSERT_EQ(25u, res.value().size());
+    EXPECT_EQ("col-00", res.value().front()->col());
+    EXPECT_EQ("col-24", res.value().back()->col());
+
+    auto iter = table->iterator();
+    iter->seek("row-002");
+    ASSERT_TRUE(iter->valid());
+    EXPECT_EQ("row-002", iter->cell()->rowkey());
+    EXPECT_EQ("col-00", iter->cell()->col());
+
+    std::filesystem::remove_all(root);
+}
+
 TEST(SSTableIteratorRegressionTest, ForwardScanStopsOnCorruptedDataBlock) {
     std::vector<CellRef> index_cells;
     index_cells.emplace_back(makeCell("a", "good-1"));
@@ -242,6 +287,50 @@ TEST(SSTableBuilderRegressionTest, ISALCompressionFailsFastWithoutWritingMislabe
     auto finish_result = builder.finish();
     ASSERT_TRUE(finish_result.hasError());
     EXPECT_EQ(StatusCode::kNotImplemented, finish_result.error().code());
+
+    std::filesystem::remove_all(root);
+}
+
+TEST(BlockReaderRegressionTest, RejectsCorruptedZstdAndUnknownCompressionType) {
+    const auto root = makeTempDir("pl_sst_block_reader_compression_regression");
+    const auto file_path = (root / "corrupt_blocks.bin").string();
+
+    FileSystemRef fs = std::make_shared<PosixFileSystem>();
+    FileDescriptorRef wfd;
+    ASSERT_TRUE(fs->open(file_path, O_TRUNC | O_WRONLY | O_CREAT, &wfd).hasValue());
+
+    auto write_raw_block = [&](std::string_view payload, uint8_t comp_byte, uint64_t offset) {
+        EXPECT_TRUE(fs->append(wfd, 0, payload).hasValue());
+        std::string trailer;
+        trailer.push_back(static_cast<char>(comp_byte));
+        encodeInt<uint32_t>(&trailer, ::crc32c::Crc32c(payload));
+        EXPECT_TRUE(fs->append(wfd, 0, trailer).hasValue());
+        BlockHandle handle;
+        handle.setOffset(offset);
+        handle.setSize(payload.size());
+        return handle;
+    };
+
+    const std::string bad_zstd = "not-a-valid-zstd-frame";
+    BlockHandle zstd_handle =
+        write_raw_block(bad_zstd, static_cast<uint8_t>(CompressionType::ZSTD), 0);
+
+    const std::string payload = "raw-payload";
+    BlockHandle unknown_handle =
+        write_raw_block(payload, 0xFF, bad_zstd.size() + BLOCK_TRAILER_LEN);
+    ASSERT_TRUE(fs->fsync(wfd, 0).hasValue());
+    wfd.reset();
+
+    FileDescriptorRef rfd;
+    ASSERT_TRUE(fs->open(file_path, O_RDONLY, &rfd).hasValue());
+
+    auto zstd_res = BlockReader::readBlock(fs, rfd, zstd_handle);
+    ASSERT_TRUE(zstd_res.hasError());
+    EXPECT_EQ(StatusCode::kDataCorruption, zstd_res.error().code());
+
+    auto unknown_res = BlockReader::readBlock(fs, rfd, unknown_handle);
+    ASSERT_TRUE(unknown_res.hasError());
+    EXPECT_EQ(StatusCode::kDataCorruption, unknown_res.error().code());
 
     std::filesystem::remove_all(root);
 }

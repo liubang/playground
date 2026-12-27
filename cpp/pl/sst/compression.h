@@ -16,8 +16,16 @@
 // Created: 2025/03/21 20:29
 #pragma once
 
+#include <memory>
+#include <string>
+#include <string_view>
+
+#include "cpp/pl/sst/sstable_format.h"
 #include "cpp/pl/status/result.h"
 #include "cpp/pl/utility/utility.h"
+
+struct ZSTD_CCtx_s;
+struct ZSTD_DCtx_s;
 
 namespace pl {
 
@@ -30,6 +38,8 @@ public:
     virtual Result<Void> uncompress(std::string_view input, std::string* output) = 0;
 };
 
+using CompressionAdapterPtr = std::unique_ptr<CompressionAdapter>;
+
 class SnappyCompressionAdapter : public CompressionAdapter {
 public:
     ~SnappyCompressionAdapter() override = default;
@@ -41,11 +51,18 @@ public:
 
 class ZstdCompressionAdapter : public CompressionAdapter {
 public:
-    ~ZstdCompressionAdapter() override = default;
+    explicit ZstdCompressionAdapter(int compress_level = 1) : compress_level_(compress_level) {}
+
+    ~ZstdCompressionAdapter() override;
 
     Result<Void> compress(std::string_view input, std::string* output) override;
 
     Result<Void> uncompress(std::string_view input, std::string* output) override;
+
+private:
+    int compress_level_{1};
+    ZSTD_CCtx_s* cctx_{nullptr};
+    ZSTD_DCtx_s* dctx_{nullptr};
 };
 
 class IsalCompressionAdapter : public CompressionAdapter {
@@ -56,5 +73,8 @@ public:
 
     Result<Void> uncompress(std::string_view input, std::string* output) override;
 };
+
+[[nodiscard]] Result<CompressionAdapterPtr> createCompressionAdapter(CompressionType type,
+                                                                     int zstd_compress_level = 1);
 
 } // namespace pl

@@ -25,51 +25,54 @@
 
 namespace pl {
 
-Block::Block(const BlockContents& content)
-    : data_(content.data.data()), size_(content.data.size()), owned_(content.heap_allocated) {
-    num_restarts_ = decodeInt<uint32_t>(data_ + size_ - 4);
-    std::size_t max_num_restarts = (size_ - 4) / 4;
-    if (num_restarts_ > max_num_restarts) {
+Block::Block(BlockContents content) : owned_data_(std::move(content.owned_data)) {
+    const std::string_view view =
+        owned_data_.empty() ? content.data : std::string_view(owned_data_);
+    data_ = view.data();
+    size_ = view.size();
+    if (size_ < sizeof(uint32_t)) {
+        size_ = 0;
+        return;
+    }
+    num_restarts_ = decodeInt<uint32_t>(data_ + size_ - sizeof(uint32_t));
+    std::size_t max_num_restarts = (size_ - sizeof(uint32_t)) / sizeof(uint32_t);
+    if (num_restarts_ == 0 || num_restarts_ > max_num_restarts) {
         // invalid block
         size_ = 0;
+        num_restarts_ = 0;
     } else {
         // 计算restart的起始地址偏移
-        restart_offset_ = static_cast<uint32_t>(size_ - (1 + num_restarts_) * 4);
+        restart_offset_ = static_cast<uint32_t>(size_ - (1 + num_restarts_) * sizeof(uint32_t));
     }
 }
 
 Block::Block(Block&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)),
-      size_(std::exchange(other.size_, 0)),
-      num_restarts_(std::exchange(other.num_restarts_, 0)),
-      restart_offset_(std::exchange(other.restart_offset_, 0)),
-      owned_(std::exchange(other.owned_, false)) {}
+    : owned_data_(std::move(other.owned_data_)),
+      data_(owned_data_.empty() ? other.data_ : owned_data_.data()),
+      size_(other.size_),
+      num_restarts_(other.num_restarts_),
+      restart_offset_(other.restart_offset_) {
+    other.reset();
+}
 
 Block& Block::operator=(Block&& other) noexcept {
     if (this != &other) {
-        cleanup();
-        data_ = std::exchange(other.data_, nullptr);
-        size_ = std::exchange(other.size_, 0);
-        num_restarts_ = std::exchange(other.num_restarts_, 0);
-        restart_offset_ = std::exchange(other.restart_offset_, 0);
-        owned_ = std::exchange(other.owned_, false);
+        owned_data_ = std::move(other.owned_data_);
+        data_ = owned_data_.empty() ? other.data_ : owned_data_.data();
+        size_ = other.size_;
+        num_restarts_ = other.num_restarts_;
+        restart_offset_ = other.restart_offset_;
+        other.reset();
     }
     return *this;
 }
 
-void Block::cleanup() noexcept {
-    if (owned_ && (data_ != nullptr)) {
-        delete[] data_;
-    }
+void Block::reset() noexcept {
+    owned_data_.clear();
     data_ = nullptr;
     size_ = 0;
     num_restarts_ = 0;
     restart_offset_ = 0;
-    owned_ = false;
-}
-
-Block::~Block() {
-    cleanup();
 }
 
 class Block::BlockIterator : public Iterator {
@@ -175,10 +178,6 @@ private:
             std::string_view mid_key(key_ptr, entry.rowkey_size);
             int cmp = compare(mid_key, target);
 
-            if (cmp == 0) {
-                left = mid;
-                break;
-            }
             if (cmp < 0) {
                 left = mid;
             } else {

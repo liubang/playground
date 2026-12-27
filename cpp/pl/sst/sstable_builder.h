@@ -20,6 +20,7 @@
 #include "cpp/pl/fs/fs.h"
 #include "cpp/pl/sst/block_builder.h"
 #include "cpp/pl/sst/cell.h"
+#include "cpp/pl/sst/compression.h"
 #include "cpp/pl/sst/filter_policy.h"
 #include "cpp/pl/sst/options.h"
 #include "cpp/pl/sst/sstable_format.h"
@@ -59,6 +60,7 @@ private:
     BlockBuilderPtr data_block_;
     BlockBuilderPtr index_block_;
     FilterBuilderPtr filter_builder_;
+    CompressionAdapterPtr compressor_;
     BlockHandle pending_handler_;
     std::string first_key_; // min rowkey
     std::string last_key_;  // max rowkey

@@ -237,4 +237,36 @@ TEST_F(CompressionTest, zstd_multiple_compress_same_adapter) {
     }
 }
 
+TEST_F(CompressionTest, factory_creates_expected_adapters) {
+    auto none_adapter = createCompressionAdapter(CompressionType::NONE);
+    ASSERT_TRUE(none_adapter.hasValue());
+    EXPECT_EQ(none_adapter.value(), nullptr);
+
+    auto snappy_adapter = createCompressionAdapter(CompressionType::SNAPPY);
+    ASSERT_TRUE(snappy_adapter.hasValue());
+    ASSERT_NE(snappy_adapter.value(), nullptr);
+
+    auto zstd_adapter = createCompressionAdapter(CompressionType::ZSTD, 3);
+    ASSERT_TRUE(zstd_adapter.hasValue());
+    ASSERT_NE(zstd_adapter.value(), nullptr);
+
+    std::string input(4096, 'Z');
+    std::string compressed;
+    std::string decompressed;
+    ASSERT_TRUE(zstd_adapter.value()->compress(input, &compressed).hasValue());
+    ASSERT_TRUE(zstd_adapter.value()->uncompress(compressed, &decompressed).hasValue());
+    EXPECT_EQ(decompressed, input);
+
+    auto isal_adapter = createCompressionAdapter(CompressionType::ISAL);
+    ASSERT_TRUE(isal_adapter.hasValue());
+    ASSERT_NE(isal_adapter.value(), nullptr);
+    auto isal_res = isal_adapter.value()->compress(input, &compressed);
+    ASSERT_TRUE(isal_res.hasError());
+    EXPECT_EQ(isal_res.error().code(), StatusCode::kNotImplemented);
+
+    auto unknown_adapter = createCompressionAdapter(static_cast<CompressionType>(99));
+    ASSERT_TRUE(unknown_adapter.hasError());
+    EXPECT_EQ(unknown_adapter.error().code(), StatusCode::kDataCorruption);
+}
+
 } // namespace pl

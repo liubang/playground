@@ -17,8 +17,8 @@
 
 #include "cpp/pl/sst/sstable.h"
 
-#include <folly/ScopeGuard.h>
 #include <folly/logging/xlog.h>
+#include <utility>
 
 #include "cpp/pl/fs/posix_fs.h"
 #include "cpp/pl/sst/encoding.h"
@@ -63,31 +63,24 @@ Result<SSTablePtr> SSTable::open(const ReadOptionsRef& options,
     RETURN_AND_LOG_ON_ERROR(result);
 
     // file meta
-    BlockContents file_meta_content;
     auto file_block_result = BlockReader::readBlock(fs, fd, footer.fileMetaHandle());
     RETURN_AND_LOG_ON_ERROR(file_block_result);
-    file_meta_content = file_block_result.value();
+    BlockContents file_meta_content = std::move(file_block_result).value();
 
-    SCOPE_EXIT {
-        if (file_meta_content.heap_allocated) {
-            delete[] file_meta_content.data.data();
-        }
-    };
     auto file_meta = std::make_unique<FileMeta>();
-    result = file_meta->decodeFrom(file_meta_content.data);
+    result = file_meta->decodeFrom(file_meta_content.view());
     RETURN_AND_LOG_ON_ERROR(result);
 
     // parse index block
-    BlockContents index_block_contents;
     auto index_block_result = BlockReader::readBlock(fs, fd, footer.indexHandle());
     RETURN_AND_LOG_ON_ERROR(index_block_result);
-    index_block_contents = index_block_result.value();
 
-    auto index_block = std::make_shared<Block>(index_block_contents);
+    auto index_block = std::make_shared<Block>(std::move(index_block_result).value());
     auto table = std::unique_ptr<SSTable>(
         new SSTable(options, fd, fs, std::move(file_meta), std::move(index_block)));
 
-    table->readFilter(footer);
+    result = table->readFilter(footer);
+    RETURN_AND_LOG_ON_ERROR(result);
     return table;
 }
 
@@ -100,21 +93,26 @@ Result<Void> SSTable::readFilter(const Footer& footer) {
     auto filter_block_result = BlockReader::readBlock(reader_, fd_, filter_handle);
     RETURN_AND_LOG_ON_ERROR(filter_block_result);
 
-    BlockContents block = filter_block_result.value();
-
-    if (block.heap_allocated) {
-        filter_data_.reset(block.data.data());
+    BlockContents block = std::move(filter_block_result).value();
+    filter_data_ = std::move(block.owned_data);
+    const std::string_view filter_view =
+        filter_data_.empty() ? block.data : std::string_view(filter_data_);
+    if (filter_view.empty()) {
+        RETURN_VOID;
+    }
+    if (filter_view.size() < 5) {
+        return makeError(StatusCode::kDataCorruption, "invalid filter block");
     }
 
-    auto num_probes = decodeInt<uint8_t>(block.data.data() + (block.data.size() - 1));
+    auto num_probes = decodeInt<uint8_t>(filter_view.data() + (filter_view.size() - 1));
     switch (filter_type) {
         case FilterPolicyType::STANDARD_BLOOM_FILTER:
             filter_ = std::make_unique<StandardBloomFilterReader>(
-                block.data.data(), block.data.size(), num_probes);
+                filter_view.data(), filter_view.size(), num_probes);
             break;
         case pl::FilterPolicyType::BLOCKED_BLOOM_FILTER:
             filter_ = std::make_unique<BlockedBloomFilterReader>(
-                block.data.data(), block.data.size(), num_probes);
+                filter_view.data(), filter_view.size(), num_probes);
             break;
         default:
             assert(false);
@@ -138,8 +136,7 @@ IteratorPtr SSTable::blockReader(std::string_view index_value) {
         return nullptr;
     }
 
-    BlockContents contents = block_content_result.value();
-    auto block = std::make_shared<Block>(contents);
+    auto block = std::make_shared<Block>(std::move(block_content_result).value());
     auto iter = block->iterator(options_->comparator);
 
     return iter;

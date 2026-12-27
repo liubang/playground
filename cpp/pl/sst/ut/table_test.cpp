@@ -57,7 +57,7 @@ namespace {
 struct TestConfig {
     static constexpr int ROW_NUM = 2048 * 2;
     static constexpr int ROWKEY_LEN = 16;
-    static constexpr int COL_NUM = 8;
+    static constexpr int COL_NUM = 9;
     static constexpr int COL_LEN = 8;
     static constexpr int VAL_LEN = 32;
     static constexpr int QUERY_TEST_COUNT = 333;

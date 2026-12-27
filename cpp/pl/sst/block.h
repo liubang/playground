@@ -18,6 +18,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 
 #include "cpp/pl/sst/comparator.h"
 #include "cpp/pl/sst/iterator.h"
@@ -27,14 +28,14 @@ namespace pl {
 
 class Block : public std::enable_shared_from_this<Block> {
 public:
-    explicit Block(const BlockContents& content);
+    explicit Block(BlockContents content);
 
     Block(const Block&) = delete;
     Block& operator=(const Block&) = delete;
     Block(Block&& other) noexcept;
     Block& operator=(Block&& other) noexcept;
 
-    virtual ~Block();
+    virtual ~Block() = default;
 
     [[nodiscard]] bool valid() const { return size_ > 0; }
 
@@ -43,14 +44,14 @@ public:
 private:
     class BlockIterator;
 
-    void cleanup() noexcept;
+    void reset() noexcept;
 
 private:
+    std::string owned_data_;
     const char* data_{nullptr};
     std::size_t size_{0};
     std::size_t num_restarts_{0};
     uint32_t restart_offset_{0};
-    bool owned_{false};
 };
 
 using BlockRef = std::shared_ptr<Block>;
