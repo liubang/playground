@@ -28,11 +28,14 @@ struct ChatView: View {
     var archived = false
     var inspectorOverlaysContent = false
     var reviewRequest = 0
+    var gitChangeCount = 0
+    var onOpenFileDiff: ((String) -> Void)?
     @Binding var viewMode: SessionViewMode
     @State private var locateRequest: LocateRequest?
     @State private var traceTarget: TraceTarget?
     @State private var openedExecution = false
     @State private var editorFocused = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         sessionContent
@@ -40,20 +43,69 @@ struct ChatView: View {
             .allowsHitTesting(!inspectorOverlaysContent)
             .accessibilityHidden(inspectorOverlaysContent)
             .background(Theme.bg0)
-            .onChange(of: viewMode, initial: true) { _, mode in
+            .onChange(of: viewMode, initial: true) { oldMode, mode in
                 if mode != .chat {
                     openedExecution = true
+                } else if oldMode != .chat, !archived, !store.readOnly, !inspectorOverlaysContent {
+                    store.focusComposer()
                 }
             }
     }
 
+    @ViewBuilder private var connectionBanner: some View {
+        switch store.connection {
+        case let .offline(attempt):
+            connectionBannerStrip(
+                icon: "wifi.exclamationmark",
+                tint: Theme.warningText,
+                message: "连接中断，正在尝试第 \(attempt) 次重新连接…",
+            )
+        case .drained:
+            connectionBannerStrip(
+                icon: "wifi.slash",
+                tint: Theme.errorText,
+                message: "服务器已停止响应，会话暂时只读。",
+            )
+        case .live, .connecting:
+            EmptyView()
+        }
+    }
+
+    private func connectionBannerStrip(icon: String, tint: Color, message: String) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.system(size: Theme.textXs, weight: .medium))
+                    .foregroundStyle(Theme.fg)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                CompactActionButton(title: "立即重连", systemImage: "arrow.clockwise") {
+                    Task { await store.refresh() }
+                }
+            }
+            .padding(.horizontal, Theme.moduleInset)
+            .padding(.vertical, 6)
+            .background(tint.opacity(0.08))
+            Hairline(axis: .horizontal)
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+        .animation(reduceMotion ? nil : Theme.springSnappy, value: store.connection)
+    }
+
     private var sessionContent: some View {
         VStack(spacing: 0) {
+            connectionBanner
             ZStack {
                 // Keep the transcript mounted to preserve its scroll position across view switches.
                 TranscriptView(
                     store: store, locateRequest: $locateRequest, isReading: viewMode == .chat,
-                    gutter: gutter, archived: archived, reviewRequest: reviewRequest, editorFocused: editorFocused,
+                    gutter: gutter, archived: archived, reviewRequest: reviewRequest,
+                    editorFocused: editorFocused, gitChangeCount: gitChangeCount,
+                    onOpenFileDiff: onOpenFileDiff,
                 )
                 .opacity(viewMode == .chat ? 1 : 0)
                 .disabled(viewMode != .chat)
@@ -117,6 +169,8 @@ private struct SessionExecutionView: View {
 
     @State private var mazeStore: MazeStore
     @State private var observedActivity: Int
+    @Namespace private var modeNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(store: SessionStore, mode: Binding<SessionViewMode>, traceTarget: Binding<TraceTarget?>,
          locateInChat: @escaping (TraceConversationLocation) -> Void)
@@ -135,13 +189,24 @@ private struct SessionExecutionView: View {
         VStack(spacing: 0) {
             if isActive {
                 HStack(spacing: 4) {
-                    NavigationTab(selected: mode == .trace, action: { mode = .trace }) {
+                    NavigationTab(
+                        selected: mode == .trace,
+                        selectionNamespace: modeNamespace,
+                        selectionKey: "exec-mode",
+                        action: { mode = .trace },
+                    ) {
                         Label("时间线", systemImage: "list.bullet.rectangle")
                     }
-                    NavigationTab(selected: mode == .maze, action: { mode = .maze }) {
+                    NavigationTab(
+                        selected: mode == .maze,
+                        selectionNamespace: modeNamespace,
+                        selectionKey: "exec-mode",
+                        action: { mode = .maze },
+                    ) {
                         Label("执行图", systemImage: "point.3.connected.trianglepath.dotted")
                     }
                 }
+                .animation(reduceMotion ? nil : Theme.springSnappy, value: mode)
                 .padding(.horizontal, Theme.moduleInset)
                 .frame(maxWidth: .infinity, minHeight: Theme.paneToolbarHeight, alignment: .leading)
                 .background(Theme.panelSurface)
@@ -360,6 +425,8 @@ struct SessionToolbarItems: View {
     let onReviewRequests: () -> Void
 
     @State private var updatingShareLink = false
+    @Namespace private var toolbarTabNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 4) {
@@ -389,14 +456,27 @@ struct SessionToolbarItems: View {
 
     private var navigation: some View {
         HStack(spacing: 2) {
-            NavigationTab(selected: viewMode == .chat, placement: .window, action: { viewMode = .chat }) {
+            NavigationTab(
+                selected: viewMode == .chat,
+                placement: .window,
+                selectionNamespace: toolbarTabNamespace,
+                selectionKey: "session-mode",
+                action: { viewMode = .chat },
+            ) {
                 Text("会话")
             }
-            NavigationTab(selected: viewMode != .chat, placement: .window, action: { viewMode = lastExecutionMode }) {
+            NavigationTab(
+                selected: viewMode != .chat,
+                placement: .window,
+                selectionNamespace: toolbarTabNamespace,
+                selectionKey: "session-mode",
+                action: { viewMode = lastExecutionMode },
+            ) {
                 Text("执行")
             }
             .help("查看时间线和执行图")
         }
+        .animation(reduceMotion ? nil : Theme.springSnappy, value: viewMode == .chat)
         .padding(.horizontal, 2)
         .background(Theme.panelSurface, in: .rect(cornerRadius: Theme.radiusMd))
     }
@@ -598,6 +678,9 @@ private struct TranscriptView: View {
     var archived: Bool
     var reviewRequest: Int
     var editorFocused: Bool
+    var gitChangeCount = 0
+    var onOpenFileDiff: ((String) -> Void)?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var canInteract: Bool {
         !archived && !store.readOnly
     }
@@ -686,7 +769,9 @@ private struct TranscriptView: View {
         guard canInteract else { return nil }
         let visibleApproval = store.pendingApprovals.first.map { targetVisibility.contains(.approval($0.scrollId)) } == true
         return ToolApprovalActions(
-            shortcutsEnabled: isReading && visibleApproval && !editorFocused && store.pendingRequestCount == 1
+            shortcutsEnabled: isReading && visibleApproval && !editorFocused
+                && !WindowTextInputTracker.shared.isTextInputFocused
+                && store.pendingRequestCount == 1
                 && ConfirmCenter.shared.current == nil,
             resolvingIds: store.resolvingApprovalIds,
             resolve: { request, decision in
@@ -719,6 +804,12 @@ private struct TranscriptView: View {
     /// demand signal for growing the history window while the user
     /// reads upward (see the backfill loop).
     @State private var topSentinelMinY: CGFloat = 0
+    /// In-conversation find bar (⌘F).
+    @State private var searchOpen = false
+    @State private var searchFocusToken = 0
+    @State private var searchQuery = ""
+    @State private var debouncedSearchQuery = ""
+    @State private var searchMatchIndex = 0
 
     private func updateFollowingBottom() {
         if isReading {
@@ -785,10 +876,12 @@ private struct TranscriptView: View {
         let locating = locateTask != nil || progressScroll != nil
         let canFollowTail = !locating && (requestScroll == nil || tailRequest != nil)
         let preservesReadingPosition = isReading && awayFromBottom && requestScroll == nil && !locating
-        let progressTargetVisible = switch progressScroll?.target {
-        case let .process(id): visibleProgressID == id
-        case let .liveTool(id): targetVisibility.contains(.liveTool(id))
-        default: false
+        let searchMatches = searchOpen ? TranscriptSearchMatcher.matches(for: debouncedSearchQuery, in: store.transcript.rows) : []
+        let activeSearchMatch = searchMatches.isEmpty ? nil : searchMatches[min(searchMatchIndex, searchMatches.count - 1)]
+        let progressLiveToolVisible = if case let .liveTool(id) = progressScroll?.target {
+            targetVisibility.contains(.liveTool(id))
+        } else {
+            false
         }
         let progressTargetMissing = switch progressScroll?.target {
         case let .process(id): !store.projectedRows.contains { $0.id == id }
@@ -818,8 +911,23 @@ private struct TranscriptView: View {
                             topSentinelMinY = frame.minY
                         }
 
-                    ForEach(visibleRows) { row in
+                    ForEach(Array(visibleRows.enumerated()), id: \.element.id) { index, row in
+                        let isTurnBoundary = if case let .message(model) = row, model.message.opensTurn, index > 0 {
+                            true
+                        } else {
+                            false
+                        }
+                        let isSearchFocused = activeSearchMatch?.rowId == row.id
                         transcriptRow(row, proxy: proxy)
+                            .padding(.top, isTurnBoundary ? 10 : 0)
+                            .overlay {
+                                if isSearchFocused {
+                                    RoundedRectangle(cornerRadius: Theme.radiusLg)
+                                        .strokeBorder(Theme.focusRing, lineWidth: 1.5)
+                                        .padding(-4)
+                                        .allowsHitTesting(false)
+                                }
+                            }
                             .transformAnchorPreference(key: TranscriptRowBounds.self, value: .bounds) { anchors, bounds in
                                 if preservesReadingPosition {
                                     anchors[row.id] = bounds
@@ -953,11 +1061,11 @@ private struct TranscriptView: View {
                     // edge) poll slowly: resume latency doesn't
                     // matter, and a long read shouldn't keep a 24ms
                     // timer hot for the view's whole lifetime.
-                    let gated = isJumpingToTurn || (awayFromBottom && !nearRenderedTop)
+                    let gated = !isReading || isJumpingToTurn || (awayFromBottom && !nearRenderedTop)
                     try? await Task.sleep(for: .milliseconds(gated ? 200 : 24))
                     // Scrolling and snapshot updates can occur during the sleep.
                     guard !Task.isCancelled else { return }
-                    if !isJumpingToTurn, tailWindow < store.projectedRows.count, !awayFromBottom || nearRenderedTop {
+                    if isReading, !isJumpingToTurn, tailWindow < store.projectedRows.count, !awayFromBottom || nearRenderedTop {
                         tailWindow += Self.backfillBatch
                     }
                 }
@@ -967,6 +1075,22 @@ private struct TranscriptView: View {
             }
             .overlay(alignment: .top) { scrollFade(fromTop: true) }
             .overlay(alignment: .bottom) { scrollFade(fromTop: false) }
+            .overlay(alignment: .topTrailing) {
+                if isReading, searchOpen {
+                    TranscriptSearchBar(
+                        query: $searchQuery,
+                        focusToken: searchFocusToken,
+                        matchCount: searchMatches.count,
+                        currentIndex: min(searchMatchIndex, max(0, searchMatches.count - 1)),
+                        onPrevious: { stepSearch(by: -1, in: searchMatches, proxy: proxy) },
+                        onNext: { stepSearch(by: 1, in: searchMatches, proxy: proxy) },
+                        onClose: closeSearch,
+                    )
+                    .padding(.top, 10)
+                    .padding(.trailing, 16)
+                }
+            }
+            .animation(reduceMotion ? nil : Theme.springSnappy, value: searchOpen)
             .overlay { transcriptPlaceholder }
             .overlayPreferenceValue(TranscriptTurnBounds.self) { anchors in
                 if isReading, turns.count > 1 {
@@ -1033,8 +1157,15 @@ private struct TranscriptView: View {
                     clearTurnSelection()
                 }
             }
-            .onChange(of: progressTargetVisible) { _, visible in
-                if visible, let progressScroll {
+            .onChange(of: visibleProgressID) { _, visibleID in
+                // Only cancel when the user scrolls a previously off-screen process into view,
+                // not synchronously when expanding an already-visible process disclosure.
+                if let progressScroll, case let .process(id) = progressScroll.target, visibleID == id {
+                    finishProgressScroll(progressScroll)
+                }
+            }
+            .onChange(of: progressLiveToolVisible) { _, visible in
+                if visible, let progressScroll, case .liveTool = progressScroll.target {
                     finishProgressScroll(progressScroll)
                 }
             }
@@ -1050,6 +1181,24 @@ private struct TranscriptView: View {
                 cancelLocate()
                 toolRevealRequest = nil
                 draftRevealRequest = nil
+                closeSearch()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .loomActivePaneFind)) { _ in
+                guard isReading, ConfirmCenter.shared.current == nil else { return }
+                withAnimation(reduceMotion ? nil : Theme.springSnappy) {
+                    searchOpen = true
+                }
+                searchFocusToken &+= 1
+            }
+            .task(id: searchQuery) {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                debouncedSearchQuery = searchQuery
+                searchMatchIndex = 0
+                let updated = TranscriptSearchMatcher.matches(for: searchQuery, in: store.transcript.rows)
+                if let first = updated.first {
+                    jumpToSearchMatch(first, proxy: proxy)
+                }
             }
             .onAppear {
                 observesProcessInput = true
@@ -1091,6 +1240,7 @@ private struct TranscriptView: View {
             .id("chat-row-\(row.id)")
         case let .turnSummary(summary):
             closingReview(summary)
+                .id("chat-row-\(row.id)")
         }
     }
 
@@ -1159,12 +1309,22 @@ private struct TranscriptView: View {
         .id("chat-row-\(process.id)")
     }
 
+    private var lastNonSummaryRowID: String? {
+        store.transcript.rows.last {
+            if case .turnSummary = $0 {
+                return false
+            }
+            return true
+        }?.id
+    }
+
     private func messageRow(_ model: TranscriptModel.MessageRowModel, id: String) -> some View {
         // Streaming mutates only the draft; skip evaluation of unchanged rows.
         MessageRow(
             row: model,
             artifactLoader: { await store.artifactData($0) },
-            hidesInterruptedStatus: store.turnFeedback != nil && !store.isBusy && id == store.transcript.rows.last?.id,
+            hidesInterruptedStatus: store.turnFeedback != nil && !store.isBusy && id == lastNonSummaryRowID,
+            isLastRow: !store.isBusy && id == lastNonSummaryRowID,
             toolRevealRequest: toolRevealRequest?.rowId == id ? toolRevealRequest : nil,
             approvalActions: store.transcript.pendingApprovalRows.values.contains(id) ? approvalActions : nil,
         )
@@ -1190,6 +1350,7 @@ private struct TranscriptView: View {
             summary: summary,
             statsLoader: { runId, force in await store.runStats(runId: runId, forceRefresh: force) },
             reverter: canInteract && !store.isBusy ? { runId in try await store.revertRun(runId: runId) } : nil,
+            onOpenFileDiff: onOpenFileDiff,
         )
         .equatable()
     }
@@ -1219,7 +1380,7 @@ private struct TranscriptView: View {
     @ViewBuilder private var transcriptPlaceholder: some View {
         if !store.hasLoaded, store.transcript.rows.isEmpty {
             if let error = store.lastError {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Label("暂时无法载入会话", systemImage: "exclamationmark.circle")
                         .font(.system(size: Theme.textMd, weight: .semibold))
                     // Read-only sessions don't have a composer error card.
@@ -1229,6 +1390,9 @@ private struct TranscriptView: View {
                             .lineLimit(3)
                             .textSelection(.enabled)
                             .help(error)
+                    }
+                    CompactActionButton(title: "重试", systemImage: "arrow.clockwise") {
+                        Task { await store.refresh() }
                     }
                 }
                 .foregroundStyle(Theme.warningText)
@@ -1240,7 +1404,7 @@ private struct TranscriptView: View {
         } else if store.isEmptyConversation {
             if canInteract, store.acceptsPrompt {
                 LoomWelcomeViewport(gutter: gutter) {
-                    ConversationWelcomeView(store: store)
+                    ConversationWelcomeView(store: store, gitChangeCount: gitChangeCount)
                 }
             } else {
                 Label("此会话暂无消息", systemImage: "bubble.left")
@@ -1332,12 +1496,41 @@ private struct TranscriptView: View {
                 }) {
                     Image(systemName: "arrow.down")
                 }
-                .help("跳到最新消息")
+                .overlay(alignment: .topTrailing) {
+                    if store.isBusy {
+                        PulsingDot(color: Theme.success, size: 6)
+                            .offset(x: 1, y: -1)
+                    }
+                }
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                .help(store.isBusy ? "跳到最新流式输出" : "跳到最新消息")
                 .accessibilityLabel("跳到最新消息")
                 .accessibilityIdentifier("chat-jump-to-latest")
                 .modifier(ObserveProgressLayout(region: .latestShortcut))
             }
         }
+        .animation(reduceMotion ? nil : Theme.springSnappy, value: awayFromBottom)
+        .animation(reduceMotion ? nil : Theme.springSnappy, value: hiddenRequests.first?.title)
+    }
+
+    private func stepSearch(by delta: Int, in matches: [TranscriptSearchMatch], proxy: ScrollViewProxy) {
+        guard !matches.isEmpty else { return }
+        searchMatchIndex = (searchMatchIndex + delta + matches.count) % matches.count
+        jumpToSearchMatch(matches[searchMatchIndex], proxy: proxy)
+    }
+
+    private func jumpToSearchMatch(_ match: TranscriptSearchMatch, proxy: ScrollViewProxy) {
+        if let runId = match.runIdToExpand, store.transcript.processes[runId] != nil {
+            store.setProcessExpanded(runId: runId, expanded: true)
+        }
+        scrollToRow(match.rowId, proxy: proxy)
+    }
+
+    private func closeSearch() {
+        searchOpen = false
+        searchQuery = ""
+        debouncedSearchQuery = ""
+        searchMatchIndex = 0
     }
 
     /// The most recent opener above the reading edge still owns the visible
@@ -1720,6 +1913,7 @@ private struct TranscriptUnderflowAlignment: ViewModifier {
 
 private struct ConversationWelcomeView: View {
     let store: SessionStore
+    var gitChangeCount = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.sectionGap) {
@@ -1741,7 +1935,7 @@ private struct ConversationWelcomeView: View {
                 .padding(.horizontal, Theme.chromeInset)
                 .padding(.vertical, 8)
 
-                ForEach(ConversationStarter.all, id: \.title) { starter in
+                ForEach(ConversationStarter.starters(gitChangeCount: gitChangeCount), id: \.title) { starter in
                     Hairline(axis: .horizontal).padding(.horizontal, Theme.chromeInset)
                     ConversationStarterButton(starter: starter) {
                         if let editor = NSApp.keyWindow?.firstResponder as? ComposerNSTextView, editor.hasMarkedText() {
@@ -1753,7 +1947,7 @@ private struct ConversationWelcomeView: View {
                 }
             }
             .padding(4)
-            .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+            .outlinedSurface(Theme.cardSurface, radius: Theme.radiusLg, border: Theme.borderSubtle)
         }
     }
 }
@@ -1763,11 +1957,14 @@ private struct ConversationStarter {
     let icon: String
     let prompt: String
 
-    static let all = [
-        Self(title: "了解代码库", icon: "book.closed", prompt: "请介绍这个代码库的目录结构、核心模块，以及从哪里开始阅读比较合适。"),
-        Self(title: "审查变更", icon: "checkmark.bubble", prompt: "请审查当前工作区的变更，优先指出可能的回归、遗漏的测试，以及对应的文件位置。先不要修改代码。"),
-        Self(title: "拟定方案", icon: "list.bullet.rectangle", prompt: "请为下面的任务拟定实现方案，说明改动范围、取舍和验证方式。先不要修改代码。\n\n我的任务："),
-    ]
+    static func starters(gitChangeCount: Int) -> [Self] {
+        let reviewTitle = gitChangeCount > 0 ? "审查当前 \(gitChangeCount) 个未提交变更" : "审查变更"
+        return [
+            Self(title: "了解代码库", icon: "book.closed", prompt: "请介绍这个代码库的目录结构、核心模块，以及从哪里开始阅读比较合适。"),
+            Self(title: reviewTitle, icon: "checkmark.bubble", prompt: "请审查当前工作区的变更，优先指出可能的回归、遗漏的测试，以及对应的文件位置。先不要修改代码。"),
+            Self(title: "拟定方案", icon: "list.bullet.rectangle", prompt: "请为下面的任务拟定实现方案，说明改动范围、取舍和验证方式。先不要修改代码。\n\n我的任务："),
+        ]
+    }
 }
 
 private struct ConversationStarterButton: View {
@@ -2322,10 +2519,13 @@ private final class TranscriptInputEventView: NSView {
     func updateReadingLayout(_ layout: TranscriptReadingLayout) {
         guard enabled, layout != readingLayout else { return }
         readingLayout = layout
+        let backfillGrew = layout.tailWindow > previousReadingLayout.tailWindow
+        let activeReflow = layout.tailWindow == previousReadingLayout.tailWindow && (
+            layout.hasInlineApproval || previousReadingLayout.hasInlineApproval
+                || layout.currentProcessID != nil || previousReadingLayout.currentProcessID != nil
+        )
         guard !liveScrolling, let scroll = observedScroll, !layout.rows.isEmpty, !previousReadingLayout.rows.isEmpty,
-              layout.tailWindow == previousReadingLayout.tailWindow,
-              layout.hasInlineApproval || previousReadingLayout.hasInlineApproval
-              || layout.currentProcessID != nil || previousReadingLayout.currentProcessID != nil
+              backfillGrew || activeReflow
         else {
             resetReadingAnchor()
             return

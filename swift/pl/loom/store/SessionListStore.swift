@@ -230,8 +230,8 @@ final class SessionListStore {
     }
 
     /// Restores an archived session back to the active listing.
-    func unarchiveSession(_ sessionId: String) async -> Bool {
-        await setSessionArchived(sessionId, archived: false)
+    func unarchiveSession(_ sessionId: String, reload: Bool = true) async -> Bool {
+        await setSessionArchived(sessionId, archived: false, reload: reload)
     }
 
     func loadModels() async {
@@ -253,6 +253,55 @@ final class SessionListStore {
     /// Sessions belonging to a workspace, newest first.
     func sessions(for workspaceId: String) -> [SessionSummary] {
         sessions.filter { $0.workspaceId == workspaceId }
+    }
+
+    /// Session IDs in the sidebar's workspace-grouped hierarchy order (for ⌘[ / ⌘]).
+    func orderedSessionIds() -> [String] {
+        var result: [String] = []
+        let known = Set(workspaces.map(\.id))
+        func appendGrouped(_ groupSessions: [SessionSummary]) {
+            let ids = Set(groupSessions.map(\.id))
+            var children: [String: [SessionSummary]] = [:]
+            var roots: [SessionSummary] = []
+            for session in groupSessions {
+                if let parent = session.parentSessionId, ids.contains(parent), parent != session.id {
+                    children[parent, default: []].append(session)
+                } else {
+                    roots.append(session)
+                }
+            }
+            var visited = Set<String>()
+            func visit(_ session: SessionSummary) {
+                guard visited.insert(session.id).inserted else { return }
+                result.append(session.id)
+                for child in children[session.id] ?? [] {
+                    visit(child)
+                }
+            }
+            for root in roots {
+                visit(root)
+            }
+            for session in groupSessions where !visited.contains(session.id) {
+                visit(session)
+            }
+        }
+        for workspace in workspaces {
+            appendGrouped(sessions(for: workspace.id))
+        }
+        var orphanOrder: [String] = []
+        var orphanBuckets: [String: [SessionSummary]] = [:]
+        for session in sessions {
+            let key = session.workspaceId ?? ""
+            guard !known.contains(key) else { continue }
+            if orphanBuckets[key] == nil {
+                orphanOrder.append(key)
+            }
+            orphanBuckets[key, default: []].append(session)
+        }
+        for key in orphanOrder {
+            appendGrouped(orphanBuckets[key] ?? [])
+        }
+        return result
     }
 
     var defaultWorkspace: Workspace? {
@@ -415,7 +464,11 @@ final class SessionListStore {
     }
 
     @discardableResult
-    func deleteSession(_ sessionId: String) async -> Bool {
+    func deleteSession(
+        _ sessionId: String,
+        reload: Bool = true,
+        onDeleted: (@MainActor (Set<String>) -> Void)? = nil,
+    ) async -> Bool {
         guard !stopped else { return false }
         // The backend cascades the delete to every sub-agent session the
         // target spawned (directly or transitively); tear their live
@@ -424,12 +477,17 @@ final class SessionListStore {
         do {
             try await changeSessionMembership { try await api.deleteSession(sessionId) }
             guard !stopped else { return false }
+            // Detach UI selection AFTER DELETE succeeds and BEFORE stores are removed
+            // or loadSessions() suspends, preventing both zombie stores and lost selection on failure.
+            onDeleted?(doomed)
             knownEmptyRootIds.subtract(doomed)
             for id in doomed {
                 stores[id]?.stop()
                 stores[id] = nil
             }
-            await loadSessions()
+            if reload {
+                await loadSessions()
+            }
             return true
         } catch {
             if !stopped {
@@ -460,16 +518,18 @@ final class SessionListStore {
 
     /// Archives a session (it leaves the default listing; the WebUI's
     /// sidebar shows it only in the archived view).
-    func archiveSession(_ sessionId: String) async -> Bool {
-        await setSessionArchived(sessionId, archived: true)
+    func archiveSession(_ sessionId: String, reload: Bool = true) async -> Bool {
+        await setSessionArchived(sessionId, archived: true, reload: reload)
     }
 
-    private func setSessionArchived(_ sessionId: String, archived: Bool) async -> Bool {
+    private func setSessionArchived(_ sessionId: String, archived: Bool, reload: Bool = true) async -> Bool {
         guard !stopped else { return false }
         do {
             try await changeSessionMembership { try await api.archiveSession(sessionId, archived: archived) }
             guard !stopped else { return false }
-            await loadSessions()
+            if reload {
+                await loadSessions()
+            }
             return true
         } catch {
             if !stopped {

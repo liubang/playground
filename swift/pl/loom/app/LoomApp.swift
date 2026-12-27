@@ -37,7 +37,13 @@ struct LoomApp: App {
         // single-connection client.
         Window("Loom", id: "main") {
             let content = RootView(appState: appState)
-                .onAppear { delegate.appState = appState }
+                .onAppear {
+                    delegate.appState = appState
+                    NSApp.appearance = appearance.nsAppearance
+                }
+                .onChange(of: appearance) { _, next in
+                    NSApp.appearance = next.nsAppearance
+                }
                 .frame(minWidth: 780, minHeight: 560)
                 .preferredColorScheme(appearance.colorScheme)
                 .tint(Theme.primaryText)
@@ -94,6 +100,16 @@ struct LoomApp: App {
                 }
                 .keyboardShortcut("f", modifiers: [.option, .command])
                 .disabled(appState.sessionList == nil)
+                Button("在当前视图中查找") {
+                    NotificationCenter.default.post(name: .loomFindInCurrentView, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(appState.sessionList == nil)
+                Button("聚焦输入框") {
+                    NotificationCenter.default.post(name: .loomFocusComposer, object: nil)
+                }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(appState.sessionList == nil)
                 Button("上一个会话") {
                     NotificationCenter.default.post(name: .loomPrevSession, object: nil)
                 }
@@ -117,6 +133,8 @@ extension Notification.Name {
     static let loomNextSession = Notification.Name("loom.nextSession")
     static let loomOpenSettings = Notification.Name("loom.openSettings")
     static let loomSearchSessions = Notification.Name("loom.searchSessions")
+    static let loomFindInCurrentView = Notification.Name("loom.findInCurrentView")
+    static let loomFocusComposer = Notification.Name("loom.focusComposer")
 }
 
 /// Window dragging on a hiddenTitleBar window: macOS 15+ uses explicit

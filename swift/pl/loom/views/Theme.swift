@@ -25,8 +25,12 @@ enum Theme {
     static let panelSurface = bg1
     static let cardSurface = bg1
     static let bubbleUser = bg2
+    static let userBubbleSurface = Everforest.control.mixed(toward: Everforest.accent, by: 0.06).swiftUI
     static let fieldSurface = bg0
     static let codeSurface = Everforest.code.swiftUI
+    /// Dedicated well for code blocks and diffs: identical in dark mode, slightly
+    /// deeper warm stone in light mode so code clearly separates from card surfaces.
+    static let codeWellSurface = Everforest.codeWell.swiftUI
     static let inlineCodeBackground = bg2
     static let diffAdded = Everforest.code.mixed(toward: Everforest.greenInk, by: 0.09).swiftUI
     static let diffRemoved = Everforest.code.mixed(toward: Everforest.redInk, by: 0.09).swiftUI
@@ -35,6 +39,9 @@ enum Theme {
     static let controlHighlight = Everforest.control.mixed(toward: Everforest.edge, by: 0.12).swiftUI
     static let borderSubtle = Everforest.control.mixed(toward: Everforest.edge, by: 0.35).swiftUI
     static let borderStrong = bg3
+    /// Interactive control outline: keeps Everforest dark edge while adding
+    /// contrast in light mode so fields, buttons, and cards separate cleanly from bg0.
+    static let controlBorder = Everforest.controlBorder.swiftUI
 
     static let fg = Color(nsColor: AppKit.fg)
     static let muted = Color(nsColor: AppKit.muted)
@@ -43,6 +50,7 @@ enum Theme {
 
     static let primary = Everforest.accent.swiftUI
     static let primaryHover = Everforest.accent.mixed(toward: Everforest.darkInk, by: 0.12).swiftUI
+    static let errorHover = Everforest.redInk.mixed(toward: Everforest.darkInk, by: 0.12).swiftUI
     static let primaryText = Color(nsColor: AppKit.primary)
     static let onAccent = bg0
     static let focusRing = primaryText
@@ -70,12 +78,14 @@ enum Theme {
     static let textXs: CGFloat = 12
     static let textSm: CGFloat = 13
     static let textMd: CGFloat = 14
+    static let proseSize: CGFloat = 14.5
     static let textLg: CGFloat = 15.5
     static let displaySize: CGFloat = 40
     static let displayTracking: CGFloat = -1.2
     static let brandSize: CGFloat = 26
 
-    static let proseFont = Font.system(size: textLg)
+    static let proseFont = Font.system(size: proseSize)
+    static let springSnappy = Animation.spring(response: 0.24, dampingFraction: 0.88)
     static let navigationTitleFont = Font.system(size: textMd, weight: .medium)
     static let sectionTitleFont = Font.system(size: 16, weight: .medium)
     static let sectionLabelFont = Font.system(size: textXs, weight: .medium)
@@ -165,13 +175,20 @@ private struct ControlOutline<Outline: InsettableShape>: ViewModifier {
     let focused: Bool
     let border: Color?
     let focusTint: Color
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isEnabled) private var isEnabled
 
     func body(content: Content) -> some View {
         let showsFocus = focused && isEnabled
+        let resolvedBorder: Color? = if let border {
+            // Lift subtle light-mode control borders without altering Everforest base tokens.
+            colorScheme == .light && border == Theme.borderStrong ? Theme.controlBorder : border
+        } else {
+            nil
+        }
         return content.overlay {
-            if let color = showsFocus ? focusTint : border {
+            if let color = showsFocus ? focusTint : resolvedBorder {
                 shape.strokeBorder(color, lineWidth: showsFocus && contrast == .increased ? 2 : 1)
                     .allowsHitTesting(false)
             }
@@ -204,6 +221,14 @@ enum LoomAppearance: String, CaseIterable, Identifiable {
         case .dark: .dark
         }
     }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
 }
 
 /// One set of sRGB seeds. The dark base matches Pandora; the light base follows Loom's WebUI.
@@ -212,7 +237,9 @@ private enum Everforest {
     static let raised = PaletteColor(0x272E33, 0xF4F0D9)
     static let control = PaletteColor(0x2E383C, 0xEFEBD4)
     static let edge = PaletteColor(0x3D484D, 0xE2DCC4)
+    static let controlBorder = PaletteColor(0x3D484D, 0xABA48D)
     static let code = PaletteColor(0x141B1E, raised.light)
+    static let codeWell = PaletteColor(0x141B1E, 0xEBE5CB)
 
     static let foreground = PaletteColor(0xD3C6AA, 0x4F5B63)
     static let heading = PaletteColor(0xE4D9C0, 0x3F4E53)
@@ -740,10 +767,13 @@ struct NavigationTab<Label: View>: View {
 
     let selected: Bool
     var placement: Placement = .pane
+    var selectionNamespace: Namespace.ID?
+    var selectionKey = "nav-selection"
     let action: () -> Void
     @ViewBuilder let label: Label
 
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focused: Bool
     @State private var hovered = false
 
@@ -756,13 +786,25 @@ struct NavigationTab<Label: View>: View {
                 .foregroundStyle(selected ? Theme.primaryText : Theme.muted)
                 .padding(.horizontal, inWindowToolbar ? 9 : 10)
                 .frame(height: inWindowToolbar ? 24 : ControlDensity.inline.minHeight)
-                .background(selected ? Theme.selection : (hovered && isEnabled ? Theme.bg2 : .clear), in: shape)
+                .background {
+                    if selected {
+                        if let selectionNamespace, !reduceMotion {
+                            shape
+                                .fill(Theme.selection)
+                                .matchedGeometryEffect(id: selectionKey, in: selectionNamespace)
+                        } else {
+                            shape.fill(Theme.selection)
+                        }
+                    } else if hovered, isEnabled {
+                        shape.fill(Theme.bg2)
+                    }
+                }
                 .controlOutline(in: shape, focused: focused, border: selected ? Theme.borderStrong : nil)
                 .frame(minHeight: ControlDensity.toolbar.minHeight)
                 .contentShape(Rectangle())
                 .opacity(isEnabled ? 1 : 0.5)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressOpacityButtonStyle())
         .focused($focused)
         .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -789,8 +831,9 @@ struct RowButton<Label: View>: View {
                 .background(hovered && isEnabled ? hoverBackground : .clear, in: shape)
                 .controlOutline(in: shape, focused: focused, border: highlighted ? Theme.borderStrong : nil)
                 .contentShape(Rectangle())
+                .opacity(isEnabled ? 1 : 0.5)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressOpacityButtonStyle())
         .focused($focused)
         .onHover { hovered = $0 }
     }
@@ -849,10 +892,75 @@ struct CompactActionButton: View {
                 .contentShape(Rectangle())
                 .opacity(isEnabled ? 1 : 0.5)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressOpacityButtonStyle())
         .focused($focused)
         .onHover { hovered = $0 }
         .help(help ?? title)
+    }
+}
+
+/// Subtle pressed feedback for custom borderless buttons that manage their own hover/focus chrome.
+struct PressOpacityButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.72 : 1)
+    }
+}
+
+/// Reactively tracks whether the key window's first responder is any AppKit text input
+/// (TextField, SecureField, NSTextView, etc.) so window-wide shortcuts like Esc or ⌥⌫
+/// never hijack IME composition, search inputs, or standard macOS word deletion.
+@MainActor
+@Observable
+final class WindowTextInputTracker {
+    static let shared = WindowTextInputTracker()
+
+    private(set) var isTextInputFocused = false
+    private weak var observedWindow: NSWindow?
+    private var firstResponderObservation: NSKeyValueObservation?
+    private var observers: [NSObjectProtocol] = []
+
+    init() {
+        let center = NotificationCenter.default
+        observers.append(
+            center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
+                let window = note.object as? NSWindow
+                Task { @MainActor [weak self] in
+                    self?.attach(to: window)
+                }
+            },
+        )
+        observers.append(
+            center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.attach(to: NSApp?.keyWindow)
+                }
+            },
+        )
+        attach(to: NSApp?.keyWindow)
+    }
+
+    private func attach(to window: NSWindow?) {
+        if observedWindow !== window {
+            firstResponderObservation?.invalidate()
+            firstResponderObservation = nil
+            observedWindow = window
+            if let window {
+                firstResponderObservation = window.observe(\.firstResponder, options: [.initial, .new]) { [weak self, weak window] _, _ in
+                    DispatchQueue.main.async { [weak self, weak window] in
+                        self?.refresh(for: window)
+                    }
+                }
+            }
+        }
+        refresh(for: window)
+    }
+
+    private func refresh(for window: NSWindow?) {
+        let focused = window?.firstResponder is NSText
+        if isTextInputFocused != focused {
+            isTextInputFocused = focused
+        }
     }
 }
 
@@ -1032,8 +1140,16 @@ struct ConfirmDialogHost: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: center.current != nil)
-        .onAppear { hostId = center.registerHost() }
-        .onDisappear { center.unregisterHost(hostId) }
+        .onAppear {
+            guard hostId == 0 else { return }
+            hostId = center.registerHost()
+        }
+        .onDisappear {
+            if hostId != 0 {
+                center.unregisterHost(hostId)
+                hostId = 0
+            }
+        }
     }
 }
 
@@ -1049,12 +1165,14 @@ struct ConfirmDialogHost: View {
 struct ConfirmDialogView: View {
     let request: ConfirmRequest
     let dismiss: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var dialogFocused: Bool
 
     var body: some View {
         ZStack {
             // Backdrop: clicking it cancels (system behavior), and it
             // swallows every hit so the content below stays inert.
-            Color.black.opacity(0.35)
+            Color.black.opacity(colorScheme == .dark ? 0.38 : 0.22)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture { dismiss() }
@@ -1086,8 +1204,12 @@ struct ConfirmDialogView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 16)
             .frame(width: 340)
-            .outlinedSurface(radius: Theme.radiusLg)
-            .shadow(color: .black.opacity(0.4), radius: 16, y: 6)
+            .outlinedSurface(radius: Theme.radiusLg, border: Theme.borderStrong)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.42 : 0.16), radius: 16, y: 6)
+            .focusable()
+            .focusEffectDisabled()
+            .focused($dialogFocused)
+            .onAppear { dialogFocused = true }
             .background {
                 // Esc cancels without making confirmation the default action.
                 Button("取消") { dismiss() }
@@ -1149,7 +1271,7 @@ struct GhostButton<Label: View>: View {
                 .background(emphasized ? hoverBackground : .clear, in: shape)
                 .controlOutline(in: shape, focused: focused)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressOpacityButtonStyle())
         .focused($focused)
         .onHover { hovered = $0 }
     }
@@ -1163,6 +1285,7 @@ struct PrimaryButtonStyle: ButtonStyle {
         configuration.label.modifier(ActionButtonChrome(
             foreground: danger ? Theme.onDanger : Theme.onAccent,
             fill: danger ? Theme.errorText : Theme.primary,
+            hoverFill: danger ? Theme.errorHover : Theme.primaryHover,
             pressed: configuration.isPressed,
         ))
     }
@@ -1181,6 +1304,7 @@ struct OutlineButtonStyle: ButtonStyle {
 private struct ActionButtonChrome: ViewModifier {
     let foreground: Color
     var fill: Color?
+    var hoverFill: Color?
     var compact = false
     let pressed: Bool
 
@@ -1196,17 +1320,28 @@ private struct ActionButtonChrome: ViewModifier {
                 styled(content, in: Capsule())
             }
         }
-        .opacity(isEnabled ? 1 : 0.5)
+        // Keep solid fills opaque while pressed so label contrast does not drop.
+        .opacity(isEnabled ? (fill == nil && pressed ? 0.84 : 1) : 0.5)
         .onHover { hovered = $0 }
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled {
+                hovered = false
+            }
+        }
     }
 
     private func styled(_ content: Content, in shape: some InsettableShape) -> some View {
         let emphasized = isEnabled && (hovered || pressed)
         // Keep solid fills opaque while pressed so label contrast does not drop.
         let border: Color? = if fill != nil {
-            emphasized ? foreground.opacity(pressed ? 0.6 : 0.32) : nil
+            emphasized ? foreground.opacity(pressed ? 0.55 : 0.28) : nil
         } else {
             emphasized ? foreground.opacity(0.7) : Theme.borderStrong
+        }
+        let surface: Color = if let fill {
+            emphasized ? (hoverFill ?? fill) : fill
+        } else {
+            foreground.opacity(emphasized ? (pressed ? 0.14 : 0.07) : 0)
         }
         return content
             .font(.system(size: compact ? Theme.textSm : Theme.textMd, weight: .medium))
@@ -1214,7 +1349,7 @@ private struct ActionButtonChrome: ViewModifier {
             .padding(.horizontal, compact ? 10 : 14)
             .padding(.vertical, compact ? 4 : 7)
             .frame(minHeight: compact ? ControlDensity.compact.minHeight : ControlDensity.toolbar.minHeight)
-            .background(fill ?? foreground.opacity(emphasized ? (pressed ? 0.12 : 0.07) : 0), in: shape)
+            .background(surface, in: shape)
             .controlOutline(in: shape, focused: isFocused, border: border, focusTint: fill == nil ? Theme.focusRing : foreground)
             .contentShape(shape)
     }
@@ -1281,12 +1416,19 @@ final class ToastCenter {
     func post(_ msg: String, info: Bool = false, sticky: Bool = false) {
         let id = nextId
         nextId += 1
+        let ownerHost = activeHostId ?? 0
         items.append(ToastItem(
             id: id, msg: msg, info: info, sticky: sticky,
-            hostId: activeHostId ?? 0,
+            hostId: ownerHost,
         ))
-        if items.count > Self.maxToasts {
-            items = Array(items.suffix(Self.maxToasts))
+        // Enforce the cap per host so transient toasts in a modal sheet
+        // never evict a sticky error toast belonging to the main window.
+        let hostIndices = items.indices.filter { items[$0].hostId == ownerHost }
+        if hostIndices.count > Self.maxToasts {
+            let overflow = hostIndices.count - Self.maxToasts
+            let nonSticky = hostIndices.filter { !items[$0].sticky }
+            let toRemove = Set((nonSticky + hostIndices.filter { items[$0].sticky }).prefix(overflow))
+            items = items.enumerated().compactMap { toRemove.contains($0.offset) ? nil : $0.element }
         }
         if !sticky {
             Task { [weak self] in
@@ -1316,6 +1458,7 @@ final class ToastCenter {
 struct ToastHost: View {
     var center = ToastCenter.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hostId = 0
 
     var body: some View {
@@ -1323,7 +1466,7 @@ struct ToastHost: View {
             // Each host renders only the toasts it owns (see
             // ToastCenter): a sheet's toasts never leak into the
             // window underneath, and vice versa.
-            ForEach(center.items(for: hostId)) { item in
+            ForEach(hostId == 0 ? [] : center.items(for: hostId)) { item in
                 HStack(alignment: .top, spacing: 9) {
                     Image(systemName: item.info
                         ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -1346,14 +1489,26 @@ struct ToastHost: View {
                 .padding(.vertical, 10)
                 .frame(maxWidth: 380)
                 // Elevate above both the settings sheet and the conversation canvas.
-                .outlinedSurface(Theme.bg2, radius: Theme.radiusLg, border: Theme.borderStrong)
-                .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+                .outlinedSurface(
+                    Theme.bg2,
+                    radius: Theme.radiusLg,
+                    border: item.info ? Theme.borderStrong : Theme.errorText.opacity(0.6),
+                )
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.14), radius: 12, y: 4)
                 .transition(.opacity)
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: center.items)
-        .onAppear { hostId = center.registerHost() }
-        .onDisappear { center.unregisterHost(hostId) }
+        .onAppear {
+            guard hostId == 0 else { return }
+            hostId = center.registerHost()
+        }
+        .onDisappear {
+            if hostId != 0 {
+                center.unregisterHost(hostId)
+                hostId = 0
+            }
+        }
     }
 }
 
@@ -1536,6 +1691,13 @@ extension View {
     func windowDragSurface() -> some View {
         modifier(WindowDragSurfaceModifier())
     }
+}
+
+extension Notification.Name {
+    /// Broadcast by RootView when ⌘F is pressed and no modal blocks the active pane.
+    static let loomActivePaneFind = Notification.Name("loom.activePaneFind")
+    /// Broadcast by RootView when ⌘F is pressed while the settings sheet is active.
+    static let loomSettingsFind = Notification.Name("loom.settingsFind")
 }
 
 private struct WindowDragSurfaceModifier: ViewModifier {

@@ -141,6 +141,7 @@ struct SessionTraceView: View {
     @State private var debouncedQuery = ""
     @State private var expanded: Set<String> = []
     @State private var following = true
+    @State private var bottomMeasured = false
     @State private var locatedRow: String?
     @State private var seekTask: Task<Void, Never>?
     /// Arbitration for the bottom sentinel leaving the viewport (see its
@@ -152,12 +153,37 @@ struct SessionTraceView: View {
     private static let bottomId = "trace-bottom"
 
     var body: some View {
+        Group {
+            if isActive {
+                activeBody
+            } else {
+                // Skip all trace grouping, search scanning, and view diffing while
+                // hidden in Chat/Maze so streaming turns don't burn CPU in the background.
+                Color.clear
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .opacity(isActive ? 1 : 0)
+        .allowsHitTesting(isActive)
+        .disabled(!isActive)
+        .accessibilityHidden(!isActive)
+        .onChange(of: isActive) { _, active in
+            if !active {
+                searchFocused = false
+                cancelAutoScroll()
+                bottomMeasured = false
+            }
+        }
+        .onDisappear { cancelAutoScroll() }
+    }
+
+    private var activeBody: some View {
         let rawGroups = groups
         let visible = visibleGroups(from: rawGroups)
         let totalRows = rawGroups.reduce(0) { $0 + $1.rows.count }
         let m = computeMetrics(from: rawGroups)
         let hits = searching ? visible.reduce(0) { $0 + $1.rows.count } : -1
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             toolbar(metrics: m, hitCount: hits)
             Hairline(axis: .horizontal)
             if let maze = mazeStore.data, let lane = maze.lanes.first, lane.stats.steps > 0 {
@@ -180,14 +206,9 @@ struct SessionTraceView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg0)
-        .background {
-            // ⌘F focuses the trace search (browser convention).
-            if isActive {
-                Button("搜索时间线") { searchFocused = true }
-                    .keyboardShortcut("f", modifiers: .command)
-                    .opacity(0)
-                    .frame(width: 0, height: 0)
-            }
+        .onReceive(NotificationCenter.default.publisher(for: .loomActivePaneFind)) { _ in
+            guard isActive, ConfirmCenter.shared.current == nil else { return }
+            searchFocused = true
         }
         .task(id: query) {
             // Search debounce (TraceView.tsx 150ms): a tool row's haystack
@@ -196,17 +217,6 @@ struct SessionTraceView: View {
             guard !Task.isCancelled else { return }
             debouncedQuery = query
         }
-        .opacity(isActive ? 1 : 0)
-        .allowsHitTesting(isActive)
-        .disabled(!isActive)
-        .accessibilityHidden(!isActive)
-        .onChange(of: isActive) { _, active in
-            if !active {
-                searchFocused = false
-                cancelAutoScroll()
-            }
-        }
-        .onDisappear { cancelAutoScroll() }
     }
 
     private func cancelAutoScroll() {
@@ -269,6 +279,26 @@ struct SessionTraceView: View {
                             id: id, kind: .assistant, turn: turn, text: text,
                             ts: message.createdAt?.timeIntervalSince1970 ?? -1,
                         ))
+                    case let .answerMarkdown(blocks):
+                        let text = blocks.compactMap { block -> String? in
+                            switch block {
+                            case let .prose(s): s
+                            case let .heading(_, s): s
+                            case let .code(lang, code): "```\(lang ?? "")\n\(code)\n```"
+                            case let .quote(s): s
+                            case let .list(items): items.map(\.text).joined(separator: "\n")
+                            case let .table(headers, rows):
+                                ([headers.joined(separator: " | ")] + rows.map { $0.joined(separator: " | ") }).joined(separator: "\n")
+                            case let .answerImage(_, caption): caption.isEmpty ? "[图片]" : "[图片: \(caption)]"
+                            case .rule: nil
+                            }
+                        }.joined(separator: "\n\n")
+                        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            pushMessageRow(TraceRow(
+                                id: id, kind: .assistant, turn: turn, text: text,
+                                ts: message.createdAt?.timeIntervalSince1970 ?? -1,
+                            ))
+                        }
                     case let .reasoning(reasoning):
                         let text = reasoning.redacted == true ? LoomCopy.reasoningRedacted : (reasoning.text ?? "")
                         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -423,6 +453,12 @@ struct SessionTraceView: View {
             Spacer(minLength: 8)
             MiniSearchField(placeholder: "搜索时间线…", text: $query,
                             externalFocus: $searchFocused)
+                .onExitCommand {
+                    if !query.isEmpty {
+                        query = ""
+                    }
+                    searchFocused = false
+                }
                 .layoutPriority(1)
             if hitCount >= 0 {
                 Text(LoomCopy.matchCount(hitCount))
@@ -492,6 +528,7 @@ struct SessionTraceView: View {
                             guard isActive, seekTask == nil else { return }
                             detachArbiter?.cancel()
                             detachArbiter = nil
+                            bottomMeasured = true
                             following = true
                         }
                         .onDisappear {
@@ -504,6 +541,7 @@ struct SessionTraceView: View {
                             detachArbiter = Task { @MainActor in
                                 try? await Task.sleep(for: .milliseconds(100))
                                 guard !Task.isCancelled else { return }
+                                bottomMeasured = true
                                 following = false
                             }
                         }
@@ -511,6 +549,20 @@ struct SessionTraceView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onAppear {
+                // On a long idle trace starting at row 1, LazyVStack never realizes
+                // bottomId, so onAppear/onDisappear never fires; infer not-at-bottom
+                // after the first layout tick unless bottomId already appeared.
+                if !store.isBusy {
+                    Task { @MainActor in
+                        await Task.yield()
+                        if !bottomMeasured, !store.isBusy {
+                            following = false
+                            bottomMeasured = true
+                        }
+                    }
+                }
             }
             .overlay(alignment: .top) {
                 if groups.isEmpty, searching {
@@ -697,9 +749,11 @@ private struct RhythmStrip: View {
                         CGFloat(s / total) * size.width
                     }
                     func bar(_ s: Double, _ e: Double, lane: CGFloat) -> CGRect {
-                        let x0 = x(s)
+                        let rawX0 = x(s)
+                        let clampedX0 = min(max(rawX0, 0), max(0, size.width - 4))
+                        let width = min(max(x(e) - clampedX0, 4), max(0, size.width - clampedX0))
                         let y = lane * Self.laneHeight + (Self.laneHeight - Self.barHeight) / 2
-                        return CGRect(x: x0, y: y, width: max(x(e) - x0, 4), height: Self.barHeight)
+                        return CGRect(x: clampedX0, y: y, width: width, height: Self.barHeight)
                     }
                     for input in inputs {
                         let rect = bar(input.ts, input.ts + total * 0.004, lane: 0)
@@ -709,7 +763,8 @@ private struct RhythmStrip: View {
                         let rect = bar(node.s, node.e, lane: 1)
                         ctx.fill(Path(rect), with: .color(Theme.purple))
                         for tool in node.tools {
-                            let toolRect = bar(tool.s, tool.e ?? node.e, lane: 2)
+                            guard let span = tool.executionSpan(asOf: node.e) else { continue }
+                            let toolRect = bar(span.lowerBound, span.upperBound, lane: 2)
                             ctx.fill(Path(toolRect), with: .color(Theme.highlight))
                         }
                     }
@@ -916,7 +971,28 @@ private struct TraceRowDetail: View {
                         block(LoomCopy.toolArguments, text: target)
                     }
                     if let diff = tool.diff, !diff.isEmpty {
-                        block("文件变更", text: diff)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text("文件变更")
+                                    .font(.system(size: Theme.textXs))
+                                    .foregroundStyle(Theme.muted)
+                                Spacer()
+                                GhostButton(.compact) {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(diff, forType: .string)
+                                    ToastCenter.shared.post("已复制文件变更", info: true)
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                }
+                                .help("复制文件变更")
+                                .accessibilityLabel("复制文件变更")
+                            }
+                            let parsed = DiffParseCache.parse(diff)
+                            let scrolls = parsed.lines.count > 12
+                            DiffLines(lines: parsed.lines[...], scrollsVertically: scrolls)
+                                .frame(height: scrolls ? 240 : nil)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.radiusSm))
+                        }
                     }
                     if tool.status != .running {
                         VStack(alignment: .leading, spacing: 3) {
@@ -957,14 +1033,18 @@ private struct TraceRowDetail: View {
         }
     }
 
-    /// .trace-expand-pre: mono block on bg0, scrolls past 240px.
+    /// .trace-expand-pre: mono block on bg0, hugs short text and scrolls past 240px.
     private func pre(_ text: String) -> some View {
-        ScrollView {
-            Text(text)
-                .font(Theme.monoXs)
-                .foregroundStyle(Theme.fg)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        let content = Text(text)
+            .font(Theme.monoXs)
+            .foregroundStyle(Theme.fg)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        return ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                content.fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxHeight: 240)
         .padding(.horizontal, 8)

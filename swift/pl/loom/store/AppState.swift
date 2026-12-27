@@ -58,12 +58,33 @@ final class AppState {
         token = defaults.string(forKey: Self.tokenKey) ?? ServerManager.readServeToken() ?? ""
     }
 
-    /// Automatic startup, called once when the UI first appears: reuse a
-    /// healthy `loom serve` or spawn the bundled CLI, then connect. Any
-    /// failure lands on ConnectView, where the manual path still works.
+    /// Automatic startup, called once when the UI first appears: if the saved
+    /// server address is empty or points to the bundled localhost endpoint,
+    /// reuse/spawn the bundled CLI; otherwise honor the user's saved remote
+    /// endpoint without overwriting it.
     func start() {
         guard !didAutoStart, status == .disconnected else { return }
         didAutoStart = true
+        let trimmedAddress = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.isBundledLocalAddress(trimmedAddress) {
+            startLocalServer()
+        } else {
+            connect()
+        }
+    }
+
+    static func isBundledLocalAddress(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return true
+        }
+        let normalized = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        return normalized == ServerManager.defaultAddress
+    }
+
+    /// Reuses a healthy local `loom serve` or spawns the bundled CLI, then connects.
+    func startLocalServer() {
+        guard status != .connecting else { return }
         connectionGeneration &+= 1
         let generation = connectionGeneration
         status = .connecting
@@ -95,13 +116,29 @@ final class AppState {
     func connect() {
         guard status != .connecting else { return }
         connectionGeneration &+= 1
-        beginConnect(generation: connectionGeneration)
+        let managedLocally = if case .managed = server.mode, Self.isBundledLocalAddress(serverAddress) {
+            true
+        } else {
+            false
+        }
+        beginConnect(generation: connectionGeneration, prefersLocalWorkspacePicker: managedLocally)
+    }
+
+    func cancelConnect() {
+        guard status == .connecting else { return }
+        connectionGeneration &+= 1
+        statusDetail = nil
+        status = .disconnected
     }
 
     private func beginConnect(generation: UInt64, prefersLocalWorkspacePicker: Bool = false) {
-        guard let url = URL(string: serverAddress), url.host != nil else {
+        let trimmedAddress = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmedAddress), url.host != nil else {
             status = .failed("服务器地址无效。")
             return
+        }
+        if trimmedAddress != serverAddress {
+            serverAddress = trimmedAddress
         }
         status = .connecting
         let api = APIClient(baseURL: url, token: token.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -139,9 +176,12 @@ final class AppState {
         server.stop()
     }
 
-    func refetchTokenFromDisk() {
+    @discardableResult
+    func refetchTokenFromDisk() -> Bool {
         if let disk = ServerManager.readServeToken() {
             token = disk
+            return true
         }
+        return false
     }
 }

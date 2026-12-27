@@ -106,6 +106,8 @@ final class WorkspaceExplorerStore {
         searchQuery = ""
         searchResults = []
         searchTruncated = false
+        searchError = nil
+        revealedPath = nil
         git = nil
         gitError = nil
         rootError = nil
@@ -175,6 +177,7 @@ final class WorkspaceExplorerStore {
             await refreshGit()
             guard !Task.isCancelled, bindingGeneration == generation else { return }
             revalidateLoadedDirs()
+            ImageCache.shared.removeAllObjects()
         }
     }
 
@@ -186,6 +189,9 @@ final class WorkspaceExplorerStore {
         Task { [weak self] in
             guard let self, bindingGeneration == generation else { return }
             await refreshGit()
+            guard !Task.isCancelled, bindingGeneration == generation else { return }
+            revalidateLoadedDirs()
+            ImageCache.shared.removeAllObjects()
         }
     }
 
@@ -222,10 +228,14 @@ final class WorkspaceExplorerStore {
             expanded.remove(path)
         } else {
             expanded.insert(path)
-            if entries(for: path) == nil {
-                loadDir(path)
-            }
+            // Always ETag-revalidate on expand (304 is cheap and keeps cached trees fresh).
+            loadDir(path)
         }
+    }
+
+    func refreshFiles() {
+        guard workspaceId != nil else { return }
+        revalidateLoadedDirs()
     }
 
     /// Fetches a directory listing, conditional on the cached ETag when
@@ -235,7 +245,10 @@ final class WorkspaceExplorerStore {
         let key = dirKey(path)
         guard dirRequests[key] == nil, let request = nextRequest() else { return }
         dirRequests[key] = request
-        loadingDirs.insert(path)
+        let isInitialLoad = directories[key] == nil
+        if isInitialLoad {
+            loadingDirs.insert(path)
+        }
         if path.isEmpty {
             rootError = nil
         }
@@ -244,7 +257,9 @@ final class WorkspaceExplorerStore {
             defer {
                 if let self, isCurrent(request, dirRequests[key]) {
                     dirRequests.removeValue(forKey: key)
-                    loadingDirs.remove(path)
+                    if isInitialLoad {
+                        loadingDirs.remove(path)
+                    }
                 }
             }
             do {
@@ -266,9 +281,11 @@ final class WorkspaceExplorerStore {
                 guard let self, isCurrent(request, dirRequests[key]) else { return }
                 if path.isEmpty, directories[key] == nil {
                     rootError = error.localizedDescription
+                } else if !path.isEmpty, directories[key] == nil {
+                    // Collapse an unloaded subdirectory on error so it doesn't stay
+                    // stranded as "expanded with 0 rows" and skipped by revalidation.
+                    expanded.remove(path)
                 }
-                // A subdirectory deleted between expand and fetch collapses
-                // quietly; the next file-activity revalidation retries.
             }
         }
     }
@@ -318,7 +335,10 @@ final class WorkspaceExplorerStore {
 
     private(set) var searchResults: [WorkspaceFileMatch] = []
     private(set) var searchTruncated = false
+    private(set) var searchError: String?
     private(set) var searching = false
+    private(set) var revealedPath: String?
+    private(set) var revealToken = 0
     private var searchRequest: RequestIdentity?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
 
@@ -338,6 +358,7 @@ final class WorkspaceExplorerStore {
             return
         }
         searchRequest = request
+        searchError = nil
         searching = true
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
@@ -353,8 +374,10 @@ final class WorkspaceExplorerStore {
                 guard !Task.isCancelled, isCurrent(request, searchRequest) else { return }
                 searchResults = response.matches
                 searchTruncated = response.truncated ?? false
+                searchError = nil
             } catch {
-                // Keep the previous results; the tree stays usable.
+                guard !Task.isCancelled, isCurrent(request, searchRequest) else { return }
+                searchError = error.localizedDescription
             }
         }
     }
@@ -367,11 +390,17 @@ final class WorkspaceExplorerStore {
         var prefix = ""
         for component in match.path.split(separator: "/") {
             prefix = prefix.isEmpty ? String(component) : "\(prefix)/\(component)"
-            if expanded.insert(prefix).inserted, entries(for: prefix) == nil {
+            if expanded.insert(prefix).inserted || entries(for: prefix) == nil {
                 loadDir(prefix)
             }
         }
+        revealedPath = match.path
+        revealToken &+= 1
         searchQuery = ""
+    }
+
+    func clearRevealedPath() {
+        revealedPath = nil
     }
 
     // MARK: Detail (drill-down)
@@ -534,7 +563,8 @@ final class WorkspaceExplorerStore {
         imageRequest = request
         previewImageTask?.cancel()
         previewImageTask = nil
-        let key = "\(request.workspaceId)\n\(path)" as NSString
+        let sizeTag = preview?.path == path ? preview?.size ?? -1 : -1
+        let key = "\(request.workspaceId)\n\(path)\n\(sizeTag)" as NSString
         if let cached = ImageCache.shared.object(forKey: key) {
             previewImage = cached.image
             previewImageSize = cached.sourceSize

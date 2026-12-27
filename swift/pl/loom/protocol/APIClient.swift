@@ -585,6 +585,9 @@ struct APIClient: Sendable {
         var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty {
             components.queryItems = query
+            // URLComponents leaves '+' unencoded per RFC 3986, but Go's
+            // net/url.URL.Query() decodes '+' as a space (breaking paths like c++/main.cpp).
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         }
         var request = URLRequest(url: components.url!)
         request.httpMethod = method

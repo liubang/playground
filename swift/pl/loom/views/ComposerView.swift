@@ -42,7 +42,23 @@ struct ComposerView: View {
     @State private var approvalControlsOpen = false
     @State private var approvalConfirmationID: UUID?
     @State private var sendHovered = false
+    @State private var draggingImages = false
     @State private var choosingImages = false
+    // Prompt history recall (↑ / ↓).
+    @State private var historyIndex: Int?
+    @State private var historyAppliedText: String?
+    @State private var stashedDraft = ""
+    // `@file` and `/command` completion popover.
+    @State private var completionTrigger: ComposerCompletionTrigger?
+    @State private var dismissedCompletionRange: NSRange?
+    @State private var completionItems: [ComposerCompletionItem] = []
+    @State private var completionLoading = false
+    @State private var completionHighlightID: String?
+    @State private var completionScrollToken = 0
+    @State private var completionTask: Task<Void, Never>?
+    @State private var cachedSkills: [SkillsOverview.SkillInfo]?
+    @State private var selectionRequest: (location: Int, token: Int)?
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -56,12 +72,28 @@ struct ComposerView: View {
             }
 
             if let plan = store.plan, !plan.items.isEmpty {
-                PlanPanel(plan: plan, isActive: editorActive)
-                    .id(store.planIdentity)
+                PlanPanel(plan: plan, isActive: editorActive) { command in
+                    store.composerDraft = command
+                    historyIndex = nil
+                    historyAppliedText = nil
+                    focusToken += 1
+                }
+                .id(store.planIdentity)
             }
 
             if !store.pendingPrompts.isEmpty {
                 steerQueue
+            }
+            if editorActive, let trigger = completionTrigger {
+                ComposerCompletionPanel(
+                    kind: trigger.kind,
+                    items: completionItems,
+                    loading: completionLoading,
+                    highlightedID: $completionHighlightID,
+                    keyboardScrollToken: completionScrollToken,
+                    onSelect: applyCompletion,
+                    onDismiss: dismissCompletion,
+                )
             }
             if editorActive, let status = statusMessage {
                 Label(status, systemImage: "info.circle")
@@ -90,13 +122,35 @@ struct ComposerView: View {
         .onChange(of: editorActive) { _, active in
             if !active {
                 editorFocused = false
+                draggingImages = false
                 stopSelection = nil
                 modelControlsOpen = false
                 approvalControlsOpen = false
+                clearCompletion()
                 dismissApprovalConfirmation()
             }
         }
-        .onDisappear { dismissApprovalConfirmation() }
+        .onChange(of: store.composerDraft) { _, newValue in
+            if historyIndex != nil, newValue != historyAppliedText {
+                historyIndex = nil
+                historyAppliedText = nil
+            }
+            if newValue.isEmpty {
+                clearCompletion()
+                dismissedCompletionRange = nil
+            }
+        }
+        .onChange(of: store.sessionId) { _, _ in
+            cachedSkills = nil
+            historyIndex = nil
+            historyAppliedText = nil
+            clearCompletion()
+            dismissedCompletionRange = nil
+        }
+        .onDisappear {
+            clearCompletion()
+            dismissApprovalConfirmation()
+        }
         .onChange(of: store.approvalModeGeneration) { _, _ in dismissApprovalConfirmation() }
         .onChange(of: store.canPickApprovalMode(.fullAccess)) { _, canPick in
             if !canPick {
@@ -125,14 +179,17 @@ struct ComposerView: View {
             }
             ComposerTextView(
                 text: $store.composerDraft, fontSize: inputFontSize, placeholder: placeholder,
-                focusRequest: focusToken, isActive: editorActive, onFocusChange: { editorFocused = $0 },
-                onSubmit: send, onStop: stop, imageImportBlockReason: imageImportBlockReason, onImportImages: addImages,
+                focusRequest: focusToken, selectionRequest: selectionRequest, isActive: editorActive,
+                onFocusChange: { editorFocused = $0 }, onSubmit: send, onStop: stop,
+                onSelectionChange: handleSelectionChange, onCompletionKey: handleCompletionKey,
+                onHistoryNavigate: navigatePromptHistory, imageImportBlockReason: imageImportBlockReason,
+                onImportImages: addImages, onDragHoverChange: { draggingImages = $0 },
             )
             // TextKit clamps its own intrinsic size; this keeps the SwiftUI slot in agreement.
             .frame(minHeight: ComposerScrollView.minHeight, maxHeight: ComposerScrollView.maxHeight)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, Theme.chromeInset)
-            .padding(.top, store.composerImages.isEmpty ? 8 : 0)
+            .padding(.top, store.composerImages.isEmpty ? 8 : 4)
             .padding(.bottom, 5)
             .accessibilityLabel(LoomCopy.messageInput)
             .accessibilityHint(inputHint)
@@ -142,8 +199,17 @@ struct ComposerView: View {
             controlBar
         }
         .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
-        .controlOutline(in: .rect(cornerRadius: Theme.radiusLg), focused: editorFocused, border: Theme.borderStrong)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: editorFocused)
+        .controlOutline(
+            in: .rect(cornerRadius: Theme.radiusLg),
+            focused: editorFocused || draggingImages,
+            border: Theme.borderStrong,
+        )
+        .shadow(
+            color: .black.opacity(colorScheme == .dark ? 0.24 : 0.07),
+            radius: editorFocused ? 12 : 8,
+            y: 3,
+        )
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: editorFocused || draggingImages)
     }
 
     private var controlBar: some View {
@@ -196,28 +262,41 @@ struct ComposerView: View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
                 ForEach(store.composerImages) { attachment in
-                    Image(decorative: attachment.thumbnail, scale: 2)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 64, height: 52)
-                        .background(Theme.bg2, in: .rect(cornerRadius: Theme.radiusMd))
-                        .clipShape(.rect(cornerRadius: Theme.radiusMd))
-                        .help(attachment.name)
-                        .overlay(alignment: .topTrailing) {
-                            Button {
-                                store.removeComposerImage(attachment.id)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundStyle(Theme.fg)
-                                    .frame(width: 20, height: 20)
-                                    .background(Theme.cardSurface, in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(2)
-                            .accessibilityLabel("移除图片：\(attachment.name)")
-                            .help("移除图片：\(attachment.name)")
+                    Button {
+                        if let full = NSImage(data: attachment.image.data) {
+                            NotificationCenter.default.post(name: .loomZoomImage, object: full)
                         }
+                    } label: {
+                        Image(decorative: attachment.thumbnail, scale: 2)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 64, height: 52)
+                            .background(Theme.bg2, in: .rect(cornerRadius: Theme.radiusMd))
+                            .clipShape(.rect(cornerRadius: Theme.radiusMd))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: Theme.radiusMd)
+                                    .strokeBorder(Theme.borderSubtle)
+                                    .allowsHitTesting(false)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .help("预览图片：\(attachment.name)")
+                    .accessibilityLabel("预览图片：\(attachment.name)")
+                    .overlay(alignment: .topTrailing) {
+                        Button {
+                            store.removeComposerImage(attachment.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(Theme.fg)
+                                .frame(width: 20, height: 20)
+                                .outlinedSurface(Theme.cardSurface, in: Circle(), border: Theme.borderStrong)
+                        }
+                        .buttonStyle(PressOpacityButtonStyle())
+                        .padding(2)
+                        .accessibilityLabel("移除图片：\(attachment.name)")
+                        .help("移除图片：\(attachment.name)")
+                    }
                 }
             }
         }
@@ -327,7 +406,17 @@ struct ComposerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             GhostButton(.inline, hoverColor: Theme.errorText) {
                 guard editorActive else { return }
-                Task { await store.withdrawQueuedPrompt(prompt) }
+                let text = prompt.text
+                Task {
+                    let beforeCount = store.pendingPrompts.count
+                    await store.withdrawQueuedPrompt(prompt)
+                    if store.pendingPrompts.count < beforeCount,
+                       store.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    {
+                        store.composerDraft = text
+                        focusToken += 1
+                    }
+                }
             } label: {
                 HStack(spacing: 5) {
                     Group {
@@ -377,6 +466,7 @@ struct ComposerView: View {
 
     private func feedbackCard(message: String) -> some View {
         let summary = message.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        let hasDetails = summary.count > 1 || message.count > 120
         return HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.circle")
                 .font(.system(size: 15))
@@ -387,18 +477,22 @@ struct ComposerView: View {
                 Text(summary.first.map(String.init) ?? message)
                     .font(.system(size: Theme.textSm, weight: .medium))
                     .foregroundStyle(Theme.fg)
-                    .lineLimit(2)
-                DisclosureGroup(LoomCopy.errorDetails) {
-                    ScrollView {
-                        Text(message)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    .lineLimit(hasDetails ? 2 : nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if hasDetails {
+                    DisclosureGroup(LoomCopy.errorDetails) {
+                        ScrollView {
+                            Text(message)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 92)
+                        .padding(.top, 4)
                     }
-                    .frame(maxHeight: 92)
-                    .padding(.top, 4)
+                    .font(.system(size: Theme.textXs))
+                    .foregroundStyle(Theme.muted)
                 }
-                .font(.system(size: Theme.textXs))
-                .foregroundStyle(Theme.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             GhostButton(.compact, action: store.dismissError) {
@@ -636,6 +730,9 @@ struct ComposerView: View {
               store.canPickApprovalMode(mode) else { return }
         if mode != .fullAccess {
             Task { await store.pickApprovalMode(mode, expectedGeneration: generation) }
+            if editorActive, ConfirmCenter.shared.current == nil {
+                focusToken += 1
+            }
             return
         }
         let request = ConfirmRequest(
@@ -681,22 +778,188 @@ struct ComposerView: View {
     }
 
     private var windowShortcutsEnabled: Bool {
-        editorActive && !editorFocused && !modelControlsOpen && !approvalControlsOpen
+        editorActive && !editorFocused && !WindowTextInputTracker.shared.isTextInputFocused
+            && !modelControlsOpen && !approvalControlsOpen
             && stopSelection == nil && ConfirmCenter.shared.current == nil
     }
 
     private var canHandleComposerAction: Bool {
         guard editorActive, !modelControlsOpen, !approvalControlsOpen, ConfirmCenter.shared.current == nil else { return false }
-        let editor = NSApp.keyWindow?.firstResponder as? ComposerNSTextView
+        let editor = NSApp?.keyWindow?.firstResponder as? ComposerNSTextView
         return editor?.hasMarkedText() != true
     }
 
     private func send() -> Bool {
         guard canHandleComposerAction, stopSelection == nil else { return false }
+        clearCompletion()
+        historyIndex = nil
+        historyAppliedText = nil
         if store.changingModelSetting != nil || store.importingComposerImages || store.composerImageSendBlockReason != nil {
             return true
         }
-        return store.sendComposerDraft() != nil
+        _ = store.sendComposerDraft()
+        // Consume bare Return even when the draft is empty or temporarily blocked
+        // so tapping Return never inserts accidental blank lines (use ⇧Return for newlines).
+        return true
+    }
+
+    // MARK: Prompt history recall (↑ / ↓)
+
+    private func navigatePromptHistory(_ delta: Int) -> Bool {
+        guard editorActive, completionTrigger == nil, !modelControlsOpen, !approvalControlsOpen,
+              stopSelection == nil, ConfirmCenter.shared.current == nil else { return false }
+        let history = store.userPromptHistory
+        guard !history.isEmpty else { return false }
+
+        if delta < 0 {
+            if let index = historyIndex {
+                guard index > 0 else { return true }
+                applyHistoryDraft(history[index - 1], newIndex: index - 1)
+                return true
+            }
+            // Start recalling only when the composer is empty so multi-line editing keeps ↑ normal.
+            guard store.composerDraft.isEmpty else { return false }
+            stashedDraft = store.composerDraft
+            let last = history.count - 1
+            applyHistoryDraft(history[last], newIndex: last)
+            return true
+        } else {
+            guard let index = historyIndex else { return false }
+            if index + 1 < history.count {
+                applyHistoryDraft(history[index + 1], newIndex: index + 1)
+            } else {
+                applyHistoryDraft(stashedDraft, newIndex: nil)
+            }
+            return true
+        }
+    }
+
+    private func applyHistoryDraft(_ text: String, newIndex: Int?) {
+        historyIndex = newIndex
+        historyAppliedText = newIndex == nil ? nil : text
+        store.composerDraft = text
+    }
+
+    // MARK: `@file` & `/command` autocomplete
+
+    private func handleSelectionChange(_ text: String, caretUTF16: Int) {
+        guard editorActive, !modelControlsOpen, !approvalControlsOpen, stopSelection == nil else {
+            clearCompletion()
+            return
+        }
+        guard let trigger = ComposerCompletionTrigger.detect(in: text, caretUTF16: caretUTF16) else {
+            clearCompletion()
+            dismissedCompletionRange = nil
+            return
+        }
+        if let dismissed = dismissedCompletionRange, dismissed.location == trigger.replaceRange.location {
+            return
+        }
+        dismissedCompletionRange = nil
+        if trigger == completionTrigger {
+            return
+        }
+        completionTrigger = trigger
+        loadCompletions(for: trigger)
+    }
+
+    private func loadCompletions(for trigger: ComposerCompletionTrigger) {
+        completionTask?.cancel()
+        switch trigger.kind {
+        case .slash:
+            if let skills = cachedSkills {
+                let items = ComposerCompletionItem.slashItems(skills: skills, query: trigger.query)
+                completionItems = items
+                completionHighlightID = items.first?.id
+                completionLoading = false
+            } else {
+                let initial = ComposerCompletionItem.slashItems(skills: [], query: trigger.query)
+                completionItems = initial
+                completionHighlightID = initial.first?.id
+                completionLoading = true
+                completionTask = Task {
+                    let skills = await store.availableSkills()
+                    guard !Task.isCancelled else { return }
+                    cachedSkills = skills
+                    guard completionTrigger == trigger else { return }
+                    let items = ComposerCompletionItem.slashItems(skills: skills, query: trigger.query)
+                    completionItems = items
+                    completionHighlightID = items.first?.id
+                    completionLoading = false
+                }
+            }
+        case .file:
+            completionLoading = true
+            completionTask = Task {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, completionTrigger == trigger else { return }
+                let items: [ComposerCompletionItem]
+                if trigger.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let entries = await store.rootWorkspaceFiles()
+                    items = ComposerCompletionItem.fileItems(from: entries, query: "")
+                } else {
+                    let matches = await store.searchWorkspaceFiles(query: trigger.query)
+                    items = ComposerCompletionItem.fileItems(from: matches)
+                }
+                guard !Task.isCancelled, completionTrigger == trigger else { return }
+                completionItems = items
+                completionHighlightID = items.first?.id
+                completionLoading = false
+            }
+        }
+    }
+
+    private func handleCompletionKey(_ key: ComposerCompletionKey) -> Bool {
+        guard completionTrigger != nil else { return false }
+        switch key {
+        case .dismiss:
+            dismissCompletion()
+            return true
+        case .moveUp:
+            moveCompletionHighlight(-1)
+            return true
+        case .moveDown:
+            moveCompletionHighlight(1)
+            return true
+        case .commit:
+            guard let item = completionItems.first(where: { $0.id == completionHighlightID }) ?? completionItems.first
+            else { return false }
+            applyCompletion(item)
+            return true
+        }
+    }
+
+    private func moveCompletionHighlight(_ delta: Int) {
+        guard !completionItems.isEmpty else { return }
+        let current = completionItems.firstIndex { $0.id == completionHighlightID } ?? 0
+        let next = (current + delta + completionItems.count) % completionItems.count
+        completionHighlightID = completionItems[next].id
+        completionScrollToken &+= 1
+    }
+
+    private func applyCompletion(_ item: ComposerCompletionItem) {
+        guard let trigger = completionTrigger else { return }
+        let result = trigger.apply(insertion: item.insertion, to: store.composerDraft)
+        clearCompletion()
+        dismissedCompletionRange = trigger.replaceRange
+        let nextToken = (selectionRequest?.token ?? 0) &+ 1
+        selectionRequest = (location: result.caretUTF16, token: nextToken)
+        store.composerDraft = result.text
+        focusToken += 1
+    }
+
+    private func dismissCompletion() {
+        dismissedCompletionRange = completionTrigger?.replaceRange
+        clearCompletion()
+    }
+
+    private func clearCompletion() {
+        completionTask?.cancel()
+        completionTask = nil
+        completionTrigger = nil
+        completionItems = []
+        completionLoading = false
+        completionHighlightID = nil
     }
 
     private func stop() -> Bool {
@@ -1225,6 +1488,7 @@ private struct ComposerModelBrowser: View {
 
     @State private var query = ""
     @State private var highlightedID: String?
+    @State private var keyboardScrollToken = 0
     @FocusState private var searchFocused: Bool
 
     private var visibleModels: [MetaModels.ModelInfo] {
@@ -1318,8 +1582,8 @@ private struct ComposerModelBrowser: View {
                 }
             }
             .frame(height: min(250, CGFloat(results.count) * 43 - 3))
-            .onChange(of: highlightedID) { _, id in
-                if let id {
+            .onChange(of: keyboardScrollToken) { _, _ in
+                if let id = highlightedID {
                     proxy.scrollTo(id)
                 }
             }
@@ -1381,6 +1645,7 @@ private struct ComposerModelBrowser: View {
         guard !results.isEmpty else { return .handled }
         let current = results.firstIndex { $0.id == highlightedID } ?? 0
         highlightedID = results[min(max(current + delta, 0), results.count - 1)].id
+        keyboardScrollToken &+= 1
         return .handled
     }
 }
@@ -1532,6 +1797,7 @@ private struct PickerMenuItem: View {
 struct PlanPanel: View {
     let plan: PlanPayload
     let isActive: Bool
+    var onDraftCommand: ((String) -> Void)?
 
     @State private var expanded = false
     @FocusState private var headerFocused: Bool
@@ -1775,7 +2041,16 @@ struct PlanPanel: View {
                                 Text(reason)
                             }
                             if index == blockedIndex {
-                                Text("处理后发送 `/resume-task`。")
+                                HStack(spacing: 8) {
+                                    Text("处理后发送 `/resume-task`。")
+                                    if let onDraftCommand {
+                                        Button("填入 /resume-task") {
+                                            onDraftCommand("/resume-task")
+                                        }
+                                        .buttonStyle(.link)
+                                        .font(.system(size: Theme.textXs, weight: .medium))
+                                    }
+                                }
                             }
                         }
                         .font(.system(size: Theme.textXs))

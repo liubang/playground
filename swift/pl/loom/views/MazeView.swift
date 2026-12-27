@@ -137,6 +137,7 @@ private struct MazeScene {
                 for tool in node.tools {
                     if let span = tool.executionSpan(asOf: e) {
                         ranges.append((span.lowerBound, span.upperBound))
+                        tmax = max(tmax, span.upperBound)
                     }
                 }
             }
@@ -259,6 +260,36 @@ private func mazeFitText(_ s: String, budget: CGFloat, size: CGFloat,
     return String(s.prefix(lo)) + "…"
 }
 
+/// Throttles live hit-frame recomputation to match the 15fps TimelineView
+/// so onContinuousHover stays accurate with growing live capsules without
+/// rebuilding MazeScene on every 60-120 Hz pointer-move pixel.
+@MainActor
+private final class LiveMazeHitCache {
+    private var lastBuiltAt: Date = .distantPast
+    private var lastWidth: CGFloat = 0
+    private var lastWindow: ClosedRange<Double>?
+    private var lastFetchedAt: Date?
+    private var cached: (frames: [MazeHitFrame], liveElapsed: Double) = ([], 0)
+
+    func resolve(
+        width: CGFloat,
+        window: ClosedRange<Double>?,
+        fetchedAt: Date?,
+        build: () -> ([MazeHitFrame], Double),
+    ) -> (frames: [MazeHitFrame], liveElapsed: Double) {
+        let now = Date()
+        let inputsChanged = width != lastWidth || window != lastWindow || fetchedAt != lastFetchedAt
+        if inputsChanged || now.timeIntervalSince(lastBuiltAt) >= 1.0 / 15.0 {
+            cached = build()
+            lastBuiltAt = now
+            lastWidth = width
+            lastWindow = window
+            lastFetchedAt = fetchedAt
+        }
+        return cached
+    }
+}
+
 // MARK: - SessionMazeView
 
 @MainActor
@@ -279,6 +310,7 @@ struct SessionMazeView: View {
     @State private var dragState: DragState?
     @State private var pinchLast: CGFloat = 1
     @State private var hoverState = MazeHoverState()
+    @State private var liveHitCache = LiveMazeHitCache()
     /// Vertical scroll offset of the maze content (wheel-driven; the
     /// content is taller than the viewport only on dense maps).
     @State private var scrollY: CGFloat = 0
@@ -338,6 +370,23 @@ struct SessionMazeView: View {
                     )
                 } else {
                     toolbar(data)
+                    if let error = mazeStore.error {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .foregroundStyle(Theme.warningText)
+                            Text("刷新执行图失败：\(error)")
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("重试", action: refresh)
+                                .buttonStyle(.link)
+                        }
+                        .font(.system(size: Theme.textXs))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Theme.warning.opacity(0.08))
+                    }
                     Hairline(axis: .horizontal)
                     mazeBody(data)
                 }
@@ -396,6 +445,12 @@ struct SessionMazeView: View {
                 .layoutPriority(1)
             MiniSearchField(placeholder: "搜索命令或结果…", text: $query,
                             externalFocus: $searchFocused)
+                .onExitCommand {
+                    if !query.isEmpty {
+                        query = ""
+                    }
+                    searchFocused = false
+                }
                 .layoutPriority(1)
             if filtering {
                 let hits = hitCount(data)
@@ -406,6 +461,12 @@ struct SessionMazeView: View {
                         .layoutPriority(1)
                 }
             }
+            GhostButton(.compact, action: refresh) {
+                Image(systemName: "arrow.clockwise")
+            }
+            .help("刷新执行图")
+            .accessibilityLabel("刷新执行图")
+            .layoutPriority(1)
             CompactActionButton(
                 title: "显示全图",
                 systemImage: "arrow.up.left.and.arrow.down.right",
@@ -517,7 +578,7 @@ struct SessionMazeView: View {
                     }
                     MazeHoverOverlay(
                         hoverState: hoverState,
-                        sceneWidth: scene.width,
+                        sceneWidth: scene.width - (selected != nil ? 340 : 0),
                         viewportH: geo.size.height,
                         offsetY: offsetY,
                     )
@@ -533,10 +594,27 @@ struct SessionMazeView: View {
                     handleTap(point, frames: activeFrames)
                 }
                 .onContinuousHover(coordinateSpace: .local) { phase in
-                    let activeFrames = hasLive ? hitFrames(resolveScene()) : frames
-                    handleHover(phase, frames: activeFrames)
+                    if hasLive {
+                        let cached = liveHitCache.resolve(
+                            width: width,
+                            window: window,
+                            fetchedAt: mazeStore.fetchedAt,
+                            build: {
+                                let liveScene = resolveScene()
+                                return (hitFrames(liveScene), liveScene.liveElapsed)
+                            },
+                        )
+                        handleHover(phase, frames: cached.frames, liveElapsed: cached.liveElapsed)
+                    } else {
+                        handleHover(phase, frames: frames, liveElapsed: 0)
+                    }
                 }
                 .offset(y: -offsetY)
+                .onChange(of: overflow) { _, nextOverflow in
+                    if scrollY > nextOverflow {
+                        scrollY = max(0, nextOverflow)
+                    }
+                }
 
                 WheelCaptureView { event, point in
                     handleWheel(event, at: point, scene: resolveScene(), viewportH: geo.size.height)
@@ -557,15 +635,29 @@ struct SessionMazeView: View {
             .clipped()
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: selected?.step)
             .background {
-                // ⌘0 reset zoom / ⌘F focus search (browser conventions).
+                // ⌘0 reset zoom / ⌘+ & ⌘- zoom / ⌘F focus search (browser conventions).
                 Button("显示全图") { window = nil }
                     .keyboardShortcut("0", modifiers: .command)
                     .opacity(0)
                     .frame(width: 0, height: 0)
-                Button("搜索执行图") { searchFocused = true }
-                    .keyboardShortcut("f", modifiers: .command)
-                    .opacity(0)
-                    .frame(width: 0, height: 0)
+                Button("放大执行图") {
+                    let s = resolveScene()
+                    zoomWindow(scene: s, scale: 0.75, centerX: s.width / 2)
+                }
+                .keyboardShortcut("=", modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                Button("缩小执行图") {
+                    let s = resolveScene()
+                    zoomWindow(scene: s, scale: 1.33, centerX: s.width / 2)
+                }
+                .keyboardShortcut("-", modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .loomActivePaneFind)) { _ in
+                guard isActive, ConfirmCenter.shared.current == nil else { return }
+                searchFocused = true
             }
         }
     }
@@ -710,6 +802,7 @@ struct SessionMazeView: View {
             dStart: scene.dStart, dEnd: scene.dEnd,
             pxWidth: Double(scene.width - MazeMetrics.padX * 2),
         )
+        var lastLabelRight: CGFloat = -.greatestFiniteMagnitude
         for tick in ticks {
             let tx = scene.toX(tick.d)
             var line = Path()
@@ -717,11 +810,17 @@ struct SessionMazeView: View {
             line.addLine(to: CGPoint(x: tx, y: scene.totalH - MazeMetrics.axisH + 6))
             ctx.stroke(line, with: .color(Theme.bg2), lineWidth: 1)
             // Labels are centered on their tick: clamp the text (not the
-            // tick line) into the canvas so edge labels aren't clipped.
+            // tick line) into the canvas so edge labels aren't clipped, and
+            // skip labels that collide across folded idle seams.
             let hw = CGFloat(mazeEstTextWidth(tick.label)) / 2
             let lo = MazeMetrics.padX + hw
             let hi = scene.width - MazeMetrics.padX - hw
             let cx = lo <= hi ? min(max(tx, lo), hi) : scene.width / 2
+            let left = cx - hw
+            if left < lastLabelRight + 8 {
+                continue
+            }
+            lastLabelRight = cx + hw
             ctx.draw(
                 Text(tick.label).font(.system(size: 10)).foregroundStyle(Theme.muted),
                 at: CGPoint(x: cx, y: scene.totalH - 12),
@@ -802,7 +901,8 @@ struct SessionMazeView: View {
         }
         // Fit the longest label first, fall back to the step id, then
         // nothing (MazeView.tsx MainNode).
-        let full = "S\(node.step)·\(node.turn) \(formatElapsedTime(node.e - node.s))"
+        let duration = scene.effectiveEnd(node) - node.s
+        let full = "S\(node.step)·\(node.turn) \(formatElapsedTime(duration))"
         let short = "S\(node.step)"
         let label = w >= CGFloat(mazeEstTextWidth(full)) + 8 ? full : (w >= CGFloat(mazeEstTextWidth(short)) + 8 ? short : "")
         if !label.isEmpty {
@@ -956,9 +1056,7 @@ struct SessionMazeView: View {
                         startX: value.startLocation.x,
                         window: scene.dStart ... scene.dEnd,
                     )
-                    if !panning {
-                        hoverState.current = nil
-                    }
+                    hoverState.current = nil
                 }
                 guard let dragState else { return }
                 switch dragState.mode {
@@ -969,7 +1067,7 @@ struct SessionMazeView: View {
                     let span = dragState.window.upperBound - dragState.window.lowerBound
                     let w = max(scene.width - MazeMetrics.padX * 2, 1)
                     let dd = Double(value.location.x - dragState.startX) / Double(w) * span
-                    panWindow(start: dragState.window, delta: dd, total: scene.axis.total)
+                    panWindow(start: dragState.window, delta: dd, total: max(scene.axis.total, 1))
                 }
             }
             .onEnded { value in
@@ -991,6 +1089,7 @@ struct SessionMazeView: View {
     private func magnifyGesture(resolveScene: @escaping () -> MazeScene) -> some Gesture {
         MagnifyGesture()
             .onChanged { value in
+                hoverState.current = nil
                 let delta = value.magnification / pinchLast
                 pinchLast = value.magnification
                 guard delta != 1 else { return }
@@ -1003,13 +1102,15 @@ struct SessionMazeView: View {
     private func handleWheel(_ event: NSEvent, at point: CGPoint, scene: MazeScene,
                              viewportH: CGFloat)
     {
+        hoverState.current = nil
         let precise = event.hasPreciseScrollingDeltas
         let rawX = precise ? event.scrollingDeltaX : event.deltaX * 16
         let rawY = precise ? event.scrollingDeltaY : event.deltaY * 16
-        // Browser-sign normalization: AppKit's natural-scrolling deltas
-        // already match the browser when inverted; plain mice are opposite.
-        let dx = event.isDirectionInvertedFromDevice ? rawX : -rawX
-        let dy = event.isDirectionInvertedFromDevice ? rawY : -rawY
+        // AppKit's scrollingDeltaX/Y already incorporate the OS Natural Scrolling
+        // preference (scrolling down yields negative deltaY in both modes), so
+        // converting to positive-down/positive-right scroll offsets unconditionally negates.
+        let dx = -rawX
+        let dy = -rawY
         // ⌘+wheel always zooms — the browser/editor convention.
         if event.modifierFlags.contains(.command) {
             guard dy != 0 else { return }
@@ -1021,7 +1122,7 @@ struct SessionMazeView: View {
             let span = scene.dEnd - scene.dStart
             let w = max(scene.width - MazeMetrics.padX * 2, 1)
             panWindow(start: scene.dStart ... scene.dEnd, delta: -Double(dx / w) * span,
-                      total: scene.axis.total)
+                      total: max(scene.axis.total, 1))
             return
         }
         guard dy != 0 else { return }
@@ -1083,12 +1184,12 @@ struct SessionMazeView: View {
         }
     }
 
-    private func handleHover(_ phase: HoverPhase, frames: [MazeHitFrame]) {
+    private func handleHover(_ phase: HoverPhase, frames: [MazeHitFrame], liveElapsed: Double = 0) {
         switch phase {
         case let .active(point):
             guard brush == nil else { return } // no tooltip stuck under the selection
             if let hit = frames.last(where: { $0.rect.insetBy(dx: -3, dy: -3).contains(point) }) {
-                hoverState.current = (point: point, card: hoverCard(for: hit.node))
+                hoverState.current = (point: point, card: hoverCard(for: hit.node, liveElapsed: liveElapsed))
             } else if hoverState.current != nil {
                 hoverState.current = nil
             }
@@ -1101,12 +1202,13 @@ struct SessionMazeView: View {
 
     // MARK: Hover card (.maze-tip)
 
-    private func hoverCard(for node: MazeNode) -> MazeHoverCard {
+    private func hoverCard(for node: MazeNode, liveElapsed: Double = 0) -> MazeHoverCard {
+        let elapsed = (node.live == true ? node.e + liveElapsed : node.e) - node.s
         var lines: [String] = []
         if node.sub == true {
-            lines.append("子代理分支 · \(LoomCopy.toolCallCount(node.tools.count)) · \(formatElapsedTime(node.e - node.s))")
+            lines.append("子代理分支 · \(LoomCopy.toolCallCount(node.tools.count)) · \(formatElapsedTime(elapsed))")
         } else {
-            var took = "用时 \(formatElapsedTime(node.e - node.s))"
+            var took = "用时 \(formatElapsedTime(elapsed))"
             if let retries = node.retries, retries > 0 {
                 took += " · 等待重试 \(retries) 次"
             }
@@ -1233,12 +1335,16 @@ struct SessionMazeView: View {
         }
         summary += "）"
         return DisclosureGroup {
-            ScrollView {
-                Text(text)
-                    .font(Theme.monoXs)
-                    .foregroundStyle(Theme.muted)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            let content = Text(text)
+                .font(Theme.monoXs)
+                .foregroundStyle(Theme.muted)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            ViewThatFits(in: .vertical) {
+                content.fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    content.fixedSize(horizontal: false, vertical: true)
+                }
             }
             .frame(maxHeight: 180)
         } label: {
@@ -1348,6 +1454,7 @@ private struct MazeHoverOverlay: View {
                     Color.clear
                         .onAppear { cardSize = proxy.size }
                         .onChange(of: proxy.size) { _, size in cardSize = size }
+                        .onDisappear { cardSize = .zero }
                 },
             )
             .offset(x: x, y: y)
@@ -1489,12 +1596,16 @@ private struct MazeToolBlock: View {
                     .help("复制\(title)")
                     .accessibilityLabel("复制\(title)")
             }
-            ScrollView {
-                Text(text)
-                    .font(Theme.monoXs)
-                    .foregroundStyle(Theme.fg)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            let content = Text(text)
+                .font(Theme.monoXs)
+                .foregroundStyle(Theme.fg)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            ViewThatFits(in: .vertical) {
+                content.fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    content.fixedSize(horizontal: false, vertical: true)
+                }
             }
             .frame(maxHeight: 200)
             .padding(.horizontal, 8)

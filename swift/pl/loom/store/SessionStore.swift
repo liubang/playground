@@ -240,12 +240,18 @@ struct DraftTurn: Sendable {
     /// Either way the request's open segments are sealed.
     mutating func completeResponse(canonicalText: String?) {
         if let canonical = canonicalText, !canonical.isEmpty {
-            var text = DraftText()
-            text.text = canonical
-            text.live = false
-            if let id = liveTextId, let index = segmentIndex(of: id) {
-                segments[index] = .text(text)
+            if let id = liveTextId, let index = segmentIndex(of: id),
+               case var .text(existing) = segments[index]
+            {
+                // Mutate the existing DraftText in place so its UUID (and SwiftUI
+                // MarkdownText subtree identity / selection / scroll state) survives.
+                existing.text = canonical
+                existing.live = false
+                segments[index] = .text(existing)
             } else {
+                var text = DraftText()
+                text.text = canonical
+                text.live = false
                 segments.append(.text(text))
             }
             liveTextId = nil
@@ -1000,8 +1006,10 @@ final class SessionStore {
         }
         guard let entry = try? await api.fetchArtifact(artifact.id, size: artifact.size)
         else { return nil }
+        // Deduplicate LRU across reentrant concurrent fetches of the same key.
+        artifactLRU.removeAll { $0 == key }
         // LRU evict at 32 entries (WebUI ARTIFACT_CACHE_MAX).
-        if artifactLRU.count >= 32 {
+        if artifactCache[key] == nil, artifactLRU.count >= 32 {
             artifactCache.removeValue(forKey: artifactLRU.removeFirst())
         }
         artifactCache[key] = entry
@@ -1676,8 +1684,13 @@ final class SessionStore {
                 callId: approval.callId, argsHash: approval.argsHash, decision: decision,
             )
         } catch {
-            guard !stopped, epoch == loopEpoch, approvalSubmissions[approval.approvalId] == submission else { return }
-            approvalSubmissions.removeValue(forKey: approval.approvalId)
+            // Always release the submission lock if still owned, even after pause()
+            // bumps loopEpoch, so switching back never leaves the card permanently stuck.
+            let ownedSubmission = approvalSubmissions[approval.approvalId] == submission
+            if ownedSubmission {
+                approvalSubmissions.removeValue(forKey: approval.approvalId)
+            }
+            guard !stopped, epoch == loopEpoch, ownedSubmission else { return }
             lastError = error.localizedDescription
             await refresh()
         }
@@ -1787,6 +1800,46 @@ final class SessionStore {
         composerDraft = "Continue the unfinished task from where you left off. Review what has already been done and do not repeat completed actions."
         focusComposer()
         return true
+    }
+
+    /// Non-empty user prompts in chronological order (adjacent duplicates collapsed),
+    /// backing Up-arrow history recall in the composer.
+    var userPromptHistory: [String] {
+        var out: [String] = []
+        for message in messages where message.role == .user && !message.isInternalContinuation {
+            let text = message.copyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            if out.last != text {
+                out.append(text)
+            }
+        }
+        return out
+    }
+
+    /// Queries the session's workspace files for composer `@` mention completion.
+    func searchWorkspaceFiles(query: String) async -> [WorkspaceFileMatch] {
+        guard let workspaceId, !workspaceId.isEmpty else { return [] }
+        return await (try? api.searchWorkspaceFiles(workspaceId, query: query))?.matches ?? []
+    }
+
+    /// Lists top-level entries in the session's workspace for an empty `@` trigger.
+    func rootWorkspaceFiles() async -> [WorkspaceFileEntry] {
+        guard let workspaceId, !workspaceId.isEmpty else { return [] }
+        if case let .modified(response, _) = try? await api.workspaceFiles(workspaceId, path: "", ifNoneMatch: nil) {
+            return response.entries
+        }
+        return []
+    }
+
+    /// Lists skills scoped to this session's workspace (plus shared user skills) for `/` completion.
+    func availableSkills() async -> [SkillsOverview.SkillInfo] {
+        guard let overview = try? await api.listSkills() else { return [] }
+        return (overview.groups ?? []).flatMap { group -> [SkillsOverview.SkillInfo] in
+            if group.shared == true || group.workspaceId == workspaceId {
+                return group.skills ?? []
+            }
+            return []
+        }
     }
 
     private var lastUserPrompt: String? {
@@ -1975,12 +2028,27 @@ final class SessionStore {
             previousStartRunId = nil
             activeRunId = nil
         }
+        let previousTurnCount = turnCount
+        let previousTurnId = turnId
+        // A newer turn began while paused/disconnected (note: turn_count increments
+        // when the current turn finishes, so questionReceipts only clears on a new turnId).
+        let startedNewTurn = hasLoaded && snapshotTurn != nil && previousTurnId != nil && snapshotTurn != previousTurnId
+        let turnCountAdvanced = hasLoaded && snap.turnCount > previousTurnCount
         draft = nil
         setPlan(snap.plan)
         usage = snap.usage
         occupancy = snap.occupancy
         turnCount = snap.turnCount
         turnId = snapshotTurn
+        if startedNewTurn {
+            questionReceipts.removeAll()
+        }
+        if startedNewTurn || turnCountAdvanced {
+            uncertainPrompt = nil
+            if turnFeedback == .cancelled {
+                turnFeedback = nil
+            }
+        }
         if resetCursorOnSnapshot || snap.queueRevision == nil {
             acknowledgedQueueRevision = 0
         }
@@ -2033,11 +2101,13 @@ final class SessionStore {
             return pendingApprovals.contains { $0.hasSameBinding(as: next) }
         }
         pendingApprovals = approvals
-        let survivingQuestions = resetCursorOnSnapshot ? Set<String>() : Set(questions.filter { pendingQuestions.contains($0) }.map(\.id))
-        questionDrafts = questionDrafts.filter { survivingQuestions.contains($0.key) }
-        questionAnswerErrors = questionAnswerErrors.filter { survivingQuestions.contains($0.key) }
-        questionSubmissions = questionSubmissions.filter { survivingQuestions.contains($0.key) }
-        localAnswerSummaries = localAnswerSummaries.filter { survivingQuestions.contains($0.key) }
+        let matchingQuestions = Set(questions.filter { pendingQuestions.contains($0) }.map(\.id))
+        let survivingSubmissions = resetCursorOnSnapshot ? Set<String>() : matchingQuestions
+        // Unsent user drafts survive server.resync whenever the same question is still pending.
+        questionDrafts = questionDrafts.filter { matchingQuestions.contains($0.key) }
+        questionAnswerErrors = questionAnswerErrors.filter { survivingSubmissions.contains($0.key) }
+        questionSubmissions = questionSubmissions.filter { survivingSubmissions.contains($0.key) }
+        localAnswerSummaries = localAnswerSummaries.filter { survivingSubmissions.contains($0.key) }
         pendingQuestions = questions
         applyingSnapshot = false
         rebuildTranscript()

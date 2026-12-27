@@ -116,6 +116,7 @@ private struct ChangesListView: View {
                     ExplorerPlaceholder(
                         systemImage: "checkmark.circle", title: "暂无未提交的变更",
                         detail: git.branch.map { "当前分支：\($0)" },
+                        retryAction: { Task { await store.refreshGit() } },
                     )
                 } else {
                     changesList(git)
@@ -124,6 +125,7 @@ private struct ChangesListView: View {
                 ExplorerPlaceholder(
                     systemImage: "exclamationmark.triangle", title: "无法加载变更",
                     detail: error,
+                    retryAction: { Task { await store.refreshGit() } },
                 )
             } else {
                 ExplorerLoading(title: "正在加载变更…")
@@ -146,8 +148,13 @@ private struct ChangesListView: View {
                 GhostButton(.compact) {
                     Task { await store.refreshGit() }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    if store.gitLoading {
+                        ProgressView().controlSize(.mini).frame(width: 12, height: 12)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
                 }
+                .disabled(store.gitLoading)
                 .help("刷新变更")
                 .accessibilityLabel("刷新变更")
             }
@@ -155,6 +162,20 @@ private struct ChangesListView: View {
             .padding(.leading, Theme.chromeInset)
             .padding(.trailing, 6)
             .frame(minHeight: 32)
+            if let error = store.gitError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(Theme.warningText)
+                    Text(error)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.system(size: Theme.textXs))
+                .foregroundStyle(Theme.muted)
+                .padding(.horizontal, Theme.chromeInset)
+                .padding(.vertical, 5)
+                .background(Theme.warning.opacity(0.08))
+            }
             Hairline(axis: .horizontal)
             ScrollView {
                 LazyVStack(spacing: 1) {
@@ -236,11 +257,23 @@ private struct FilesListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            MiniSearchField(placeholder: "搜索文件", text: $store.searchQuery, width: nil)
-                .padding(.horizontal, Theme.chromeInset)
-                .padding(.vertical, 8)
+            HStack(spacing: 6) {
+                MiniSearchField(placeholder: "搜索文件", text: $store.searchQuery, width: nil)
+                    .disabled(store.workspaceId == nil)
+                GhostButton(.compact) {
+                    store.refreshFiles()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(store.workspaceId == nil)
+                .help("刷新文件列表")
+                .accessibilityLabel("刷新文件列表")
+            }
+            .padding(.leading, Theme.chromeInset)
+            .padding(.trailing, 6)
+            .padding(.vertical, 8)
             Hairline(axis: .horizontal)
-            if searching {
+            if store.workspaceId != nil, searching {
                 searchResultsList
             } else {
                 treeList
@@ -266,14 +299,33 @@ private struct FilesListView: View {
             if root.entries.isEmpty {
                 ExplorerPlaceholder(systemImage: "folder", title: "工作区为空")
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(store.visibleNodes) { node in
-                            TreeRow(store: store, node: node)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(store.visibleNodes) { node in
+                                TreeRow(store: store, node: node)
+                                    .id(node.id)
+                            }
+                            if root.truncated {
+                                Text("目录项过多，仅显示部分文件")
+                                    .font(.system(size: Theme.textXs))
+                                    .foregroundStyle(Theme.muted)
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .padding(.vertical, 8)
+                            }
                         }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
+                    .onChange(of: store.revealToken) { _, _ in
+                        scrollToRevealedIfVisible(proxy)
+                    }
+                    .onChange(of: store.visibleNodes) { _, _ in
+                        scrollToRevealedIfVisible(proxy)
+                    }
+                    .onAppear {
+                        scrollToRevealedIfVisible(proxy)
+                    }
                 }
             }
         } else if let error = store.rootError {
@@ -288,12 +340,25 @@ private struct FilesListView: View {
         }
     }
 
+    private func scrollToRevealedIfVisible(_ proxy: ScrollViewProxy) {
+        guard let path = store.revealedPath,
+              store.visibleNodes.contains(where: { $0.id == path })
+        else { return }
+        proxy.scrollTo(path, anchor: .center)
+        store.clearRevealedPath()
+    }
+
     // MARK: Search results
 
     @ViewBuilder
     private var searchResultsList: some View {
         if store.searching, store.searchResults.isEmpty {
             ExplorerLoading(title: "正在搜索文件…")
+        } else if let error = store.searchError, store.searchResults.isEmpty {
+            ExplorerPlaceholder(
+                systemImage: "exclamationmark.triangle", title: "搜索失败",
+                detail: error,
+            )
         } else if store.searchResults.isEmpty {
             ExplorerPlaceholder(
                 systemImage: "magnifyingglass", title: "没有匹配的文件",
@@ -475,6 +540,7 @@ private struct ExplorerDiffDetail: View {
             ExplorerPlaceholder(
                 systemImage: "exclamationmark.triangle", title: "无法加载文件差异",
                 detail: error,
+                retryAction: { store.openDiff(path) },
             )
         } else if let diff = store.diff {
             if diff.isDir == true {
@@ -497,9 +563,19 @@ private struct ExplorerDiffDetail: View {
                     .foregroundStyle(Theme.muted)
                 Spacer(minLength: 6)
                 DiffChangeCounts(added: parsed.adds, removed: parsed.dels)
+                GhostButton(.compact) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(store.diff?.diff ?? "", forType: .string)
+                    ToastCenter.shared.post("已复制差异内容", info: true)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .help("复制差异内容")
+                .accessibilityLabel("复制差异内容")
             }
             .font(Theme.monoXs)
-            .padding(.horizontal, 12)
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
             .frame(height: 26)
             Hairline(axis: .horizontal)
             DiffLines(lines: parsed.lines[...], scrollsVertically: true)
@@ -529,7 +605,7 @@ private struct ExplorerPreviewDetail: View {
                 subtitle: path,
                 onBack: { store.back() },
             ) {
-                if isMarkdown {
+                if isMarkdown, let preview = store.preview, preview.binary != true {
                     PreviewModeToggle(rendered: $renderMarkdown)
                 }
                 if let size = store.previewImageSize {
@@ -567,6 +643,7 @@ private struct ExplorerPreviewDetail: View {
             ExplorerPlaceholder(
                 systemImage: "exclamationmark.triangle", title: "无法读取文件",
                 detail: error,
+                retryAction: { store.openPreview(path) },
             )
         } else if let preview = store.preview {
             if preview.binary == true {

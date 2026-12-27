@@ -44,6 +44,7 @@ struct SidebarView: View {
     @State private var showsAddWorkspace = false
     @State private var addedWorkspace: Workspace?
     @State private var workspaceToReveal: String?
+    @State private var batchBusy = false
     @State private var revealedWorkspaceId: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -149,13 +150,13 @@ struct SidebarView: View {
             confirmTitle: "删除",
         ) {
             Task {
-                guard await list.deleteSession(target.id) else { return }
-                // The cascade also removes the open session when it is a
-                // descendant of the deleted one.
-                if let selected = selection, doomed.contains(selected) {
-                    selection = nil
+                await list.deleteSession(target.id) { liveDoomed in
+                    if let selected = selection, liveDoomed.contains(selected) {
+                        selection = nil
+                        list.setActive(nil)
+                    }
+                    markedSessions.subtract(liveDoomed)
                 }
-                markedSessions.subtract(doomed)
             }
         })
     }
@@ -303,10 +304,18 @@ struct SidebarView: View {
                 // WorkspaceGroup owns its bottom spacing, even while collapsed.
                 LazyVStack(spacing: 0) {
                     if let error = list.loadError {
-                        Label(error, systemImage: "exclamationmark.triangle")
-                            .font(.system(size: Theme.textXs))
-                            .foregroundStyle(Theme.errorText)
-                            .padding(8)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(error, systemImage: "exclamationmark.triangle")
+                                .font(.system(size: Theme.textXs))
+                                .foregroundStyle(Theme.errorText)
+                            if !showsGroups {
+                                CompactActionButton(title: "重试", systemImage: "arrow.clockwise") {
+                                    Task { await list.loadSessions() }
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
                     }
                     if loading {
                         ProgressView(LoomCopy.loadingSessions)
@@ -430,15 +439,15 @@ struct SidebarView: View {
         )
     }
 
-    /// Sessions whose workspace id is not in the registry, bucketed by
-    /// that id (the bucket order follows first appearance).
+    /// Sessions whose workspace id is not in the registry (including empty/nil),
+    /// bucketed by that id (the bucket order follows first appearance).
     private var orphanGroups: [(id: String, sessions: [SessionSummary])] {
         let known = Set(list.workspaces.map(\.id))
         var order: [String] = []
         var buckets: [String: [SessionSummary]] = [:]
         for session in list.sessions {
             let key = session.workspaceId ?? ""
-            guard !known.contains(key), !key.isEmpty else { continue }
+            guard !known.contains(key) else { continue }
             if filtering, !matchesFilter(session) {
                 continue
             }
@@ -483,26 +492,66 @@ struct SidebarView: View {
     }
 
     private func batchArchive() async {
-        let ids = markedSessions
+        guard !batchBusy else { return }
+        batchBusy = true
+        defer { batchBusy = false }
+        let ids = Array(markedSessions)
         let archived = list.sessionsAreArchived
-        markedSessions.removeAll()
+        var anyChanged = false
+        var failedCount = 0
         for id in ids {
-            await changeArchiveState(id, unarchive: archived)
+            let changed = archived
+                ? await list.unarchiveSession(id, reload: false)
+                : await list.archiveSession(id, reload: false)
+            if changed {
+                anyChanged = true
+                markedSessions.remove(id)
+                if selection == id {
+                    selection = nil
+                    list.setActive(nil)
+                }
+            } else {
+                failedCount += 1
+            }
+        }
+        if anyChanged {
+            await list.loadSessions()
+        }
+        if failedCount > 0 {
+            ToastCenter.shared.post("有 \(failedCount) 个会话\(archived ? "取消归档" : "归档")失败。")
         }
     }
 
     private func batchDelete() async {
-        let ids = markedSessions
-        for id in ids {
+        guard !batchBusy else { return }
+        batchBusy = true
+        defer { batchBusy = false }
+        var remaining = Set(markedSessions)
+        var anyDeleted = false
+        var failedCount = 0
+        for id in Array(markedSessions) {
             // An earlier delete in this loop may already have cascaded
             // over this session.
-            guard markedSessions.contains(id) else { continue }
-            let doomed = list.descendantIds(of: id)
-            guard await list.deleteSession(id) else { continue }
-            markedSessions.subtract(doomed)
-            if let selected = selection, doomed.contains(selected) {
-                selection = nil
+            guard remaining.contains(id) else { continue }
+            let deleted = await list.deleteSession(id, reload: false) { doomed in
+                if let selected = selection, doomed.contains(selected) {
+                    selection = nil
+                    list.setActive(nil)
+                }
+                remaining.subtract(doomed)
+                markedSessions.subtract(doomed)
             }
+            if deleted {
+                anyDeleted = true
+            } else {
+                failedCount += 1
+            }
+        }
+        if anyDeleted {
+            await list.loadSessions()
+        }
+        if failedCount > 0 {
+            ToastCenter.shared.post("有 \(failedCount) 个会话删除失败。")
         }
     }
 
@@ -583,13 +632,16 @@ struct SidebarView: View {
                 Task { await batchArchive() }
             }
             .buttonStyle(BatchActionStyle())
+            .disabled(batchBusy)
 
             Button("删除") { confirmBatchDelete() }
                 .buttonStyle(BatchActionStyle(danger: true))
+                .disabled(batchBusy)
 
             GhostButton(.inline) { markedSessions.removeAll() } label: {
                 Image(systemName: "xmark")
             }
+            .disabled(batchBusy)
             .help("清除选择")
             .accessibilityLabel("清除选择")
         }
@@ -609,25 +661,34 @@ struct WorkspaceRegistrationDraft: Equatable {
     var rootPath = ""
     private var customName: String?
 
+    var trimmedRootPath: String {
+        rootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Validate the path's shape only; existence and symlinks are server-owned.
     var pathError: String? {
-        guard !rootPath.isEmpty else { return nil }
-        guard rootPath.hasPrefix("/") else { return "请填写以 / 开头的绝对路径。" }
+        let path = trimmedRootPath
+        guard !path.isEmpty else { return nil }
+        guard path.hasPrefix("/") else { return "请填写以 / 开头的绝对路径。" }
         // The server cleans `..` before resolving symlinks, which can select
         // a different directory than the one the user intended.
-        if rootPath.split(separator: "/").contains("..") {
+        if path.split(separator: "/").contains("..") {
             return "请填写不含 .. 的实际目录路径。"
         }
         return nil
     }
 
     var canRegister: Bool {
-        !rootPath.isEmpty && pathError == nil
+        !trimmedRootPath.isEmpty && pathError == nil
     }
 
     var suggestedName: String {
         guard canRegister else { return "" }
-        return rootPath.split(separator: "/").last { $0 != "." }.map(String.init) ?? "/"
+        return trimmedRootPath.split(separator: "/").last { $0 != "." }.map(String.init) ?? "/"
+    }
+
+    mutating func resetCustomName() {
+        customName = nil
     }
 
     var displayName: String {
@@ -729,6 +790,10 @@ private struct AddWorkspaceView: View {
         .fileImporter(isPresented: $choosesFolder, allowedContentTypes: [.folder]) { result in
             switch result {
             case let .success(url):
+                // Only reset a custom display name when switching away from an already-picked folder.
+                if !localDraft.rootPath.isEmpty, localDraft.rootPath != url.path {
+                    localDraft.resetCustomName()
+                }
                 localDraft.rootPath = url.path
                 errorMessage = nil
                 focusedField = .name
@@ -798,6 +863,14 @@ private struct AddWorkspaceView: View {
                 .accessibilityLabel(path.isEmpty ? "选择本机文件夹" : "更改本机文件夹")
         }
         .padding(.leading, 10)
+        .padding(.trailing, 4)
+        .frame(minHeight: 34)
+        .background(Theme.fieldSurface, in: .rect(cornerRadius: Theme.radiusSm))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusSm)
+                .strokeBorder(Theme.borderStrong)
+                .allowsHitTesting(false)
+        }
     }
 
     private func fieldLabel(_ label: String) -> some View {
@@ -849,7 +922,7 @@ private struct AddWorkspaceView: View {
             defer { isSubmitting = false }
             do {
                 guard let workspace = try await list.addWorkspace(
-                    rootPath: input.rootPath, name: input.registrationName,
+                    rootPath: input.trimmedRootPath, name: input.registrationName,
                 ) else { return }
                 onAdded(workspace)
                 dismiss()
@@ -1247,14 +1320,17 @@ struct WorkspaceGroup: View {
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if actionRailWidth > 0 || showsCount {
+            if headerEngaged, actionRailWidth > 0 {
+                Color.clear
+                    .frame(width: actionRailWidth, height: 1)
+                    .padding(.trailing, SidebarRowLayout.horizontalInset)
+                    .accessibilityHidden(true)
+            } else if showsCount {
                 Text(sessions.count, format: .number)
                     .font(.system(size: Theme.textXs).monospacedDigit())
                     .foregroundStyle(Theme.muted)
                     .fixedSize()
                     .padding(.trailing, SidebarRowLayout.horizontalInset)
-                    .frame(minWidth: actionRailWidth, alignment: .trailing)
-                    .opacity(showsCount ? 1 : 0)
                     .accessibilityHidden(true)
             }
         }

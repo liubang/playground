@@ -57,8 +57,9 @@ struct QuestionCard: View {
             }
 
             let answerPrompt = Text("自定义回答（选填）").foregroundStyle(Theme.muted)
-            TextField("自定义回答（选填）", text: $answer.customText, prompt: answerPrompt)
+            TextField("自定义回答（选填）", text: $answer.customText, prompt: answerPrompt, axis: .vertical)
                 .textFieldStyle(.plain)
+                .lineLimit(1 ... 5)
                 .font(.system(size: inputFontSize))
                 .foregroundStyle(Theme.fg)
                 .focused($customFocused)
@@ -97,13 +98,13 @@ struct QuestionCard: View {
         }
         .padding(Theme.moduleInset)
         .frame(maxWidth: Theme.requestCardWidth, alignment: .leading)
-        .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+        .outlinedSurface(Theme.cardSurface, radius: Theme.radiusLg, border: Theme.borderStrong)
     }
 
     private var options: some View {
         VStack(alignment: .leading, spacing: 1) {
-            ForEach(question.options, id: \.label) { option in
-                if option.label != question.options.first?.label {
+            ForEach(Array(question.options.enumerated()), id: \.offset) { index, option in
+                if index > 0 {
                     Hairline(axis: .horizontal)
                 }
                 optionRow(option)

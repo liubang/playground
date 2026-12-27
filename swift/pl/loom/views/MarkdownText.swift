@@ -477,7 +477,10 @@ struct MarkdownText: View {
     /// thematic break reaches Text as the bare "⸻" glyph its intent
     /// carries, not the WebUI's full-width .md hr.
     static func splitBlocks(_ source: String) -> [Block] {
-        splitBlocks(source.components(separatedBy: "\n"), answerImages: [:])
+        let normalized = source
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return splitBlocks(normalized.components(separatedBy: "\n"), answerImages: [:])
     }
 
     private static func splitBlocks(_ lines: [String], answerImages: [Int: Block]) -> [Block] {
@@ -838,7 +841,7 @@ private struct StreamCursorGlyph: View {
 final class LiveInlineCache {
     private var last: (source: String, size: CGFloat, rendered: AttributedString)?
 
-    func render(_ markdown: String, size: CGFloat = Theme.textLg) -> AttributedString {
+    func render(_ markdown: String, size: CGFloat = Theme.proseSize) -> AttributedString {
         if let last, last.size == size, last.source.utf8.elementsEqual(markdown.utf8) {
             return last.rendered
         }
@@ -850,7 +853,7 @@ final class LiveInlineCache {
 
 /// Inline Markdown shared by prose, headings and table cells. Use the
 /// surrounding point size to keep inline code and strong emphasis in scale.
-func renderInlineMarkdown(_ source: String, size: CGFloat = Theme.textLg) -> AttributedString {
+func renderInlineMarkdown(_ source: String, size: CGFloat = Theme.proseSize) -> AttributedString {
     let key = "\(size)|\(source)" as NSString
     if let cached = MarkdownCache.inline.object(forKey: key) {
         return cached.value
@@ -953,8 +956,11 @@ private func parseInlineMarkdown(_ source: String, size: CGFloat) -> AttributedS
         if run.imageURL?.scheme == "loom-image" {
             parsed[run.range].imageURL = nil
         }
+        if run.link?.scheme == "loom-image" {
+            parsed[run.range].link = nil
+        }
         // A link stays recognizable without letting system blue dominate the response.
-        if run.link != nil {
+        if run.link != nil, run.link?.scheme != "loom-image" {
             parsed[run.range][SwiftUIAttrs.ForegroundColorAttribute.self] = Theme.primaryText
             parsed[run.range][SwiftUIAttrs.UnderlineStyleAttribute.self] = .single
         }
@@ -965,7 +971,7 @@ private func parseInlineMarkdown(_ source: String, size: CGFloat) -> AttributedS
                 parsed[run.range][SwiftUIAttrs.BackgroundColorAttribute.self] = Theme.inlineCodeBackground
             }
             parsed[run.range][SwiftUIAttrs.FontAttribute.self] =
-                Font.system(size: max(Theme.textSm, size - 1), design: .monospaced)
+                Font.system(size: max(Theme.textXs, size - 1.5), design: .monospaced)
             continue
         }
         if let intent = run.presentationIntent,
@@ -977,10 +983,10 @@ private func parseInlineMarkdown(_ source: String, size: CGFloat) -> AttributedS
                 Font.system(size: markdownHeadingSize(level), weight: .semibold)
             continue
         }
-        // Strong emphasis stays clearly above regular-weight prose.
-        if run.inlinePresentationIntent?.contains(.stronglyEmphasized) == true {
-            parsed[run.range][SwiftUIAttrs.FontAttribute.self] =
-                Font.system(size: size, weight: .semibold)
+        // Strong emphasis stays clearly above regular-weight prose while preserving italics.
+        if let intent = run.inlinePresentationIntent, intent.contains(.stronglyEmphasized) {
+            let font = Font.system(size: size, weight: .semibold)
+            parsed[run.range][SwiftUIAttrs.FontAttribute.self] = intent.contains(.emphasized) ? font.italic() : font
         }
     }
     return parsed
@@ -1232,18 +1238,19 @@ private struct MarkdownTableView: View {
     }
 
     private func tableRow(_ cells: [String], numeric: [Bool], isHeader: Bool) -> some View {
-        GridRow(alignment: .firstTextBaseline) {
+        let cellMaxWidth: CGFloat = numeric.count <= 2 ? 380 : 260
+        return GridRow(alignment: .firstTextBaseline) {
             ForEach(numeric.indices, id: \.self) { col in
                 cell(
                     text: col < cells.count ? cells[col] : "", numeric: numeric[col],
-                    isHeader: isHeader, isFirst: col == 0,
+                    isHeader: isHeader, isFirst: col == 0, maxWidth: cellMaxWidth,
                 )
             }
         }
     }
 
-    private func cell(text: String, numeric: Bool, isHeader: Bool, isFirst: Bool) -> some View {
-        let size = isHeader ? Theme.textSm : Theme.textLg
+    private func cell(text: String, numeric: Bool, isHeader: Bool, isFirst: Bool, maxWidth: CGFloat) -> some View {
+        let size = isHeader ? Theme.textSm : Theme.proseSize
         let weight: Font.Weight = isHeader || isFirst ? .medium : .regular
         let font = Font.system(size: size, weight: weight)
         let color = if isHeader {
@@ -1253,7 +1260,7 @@ private struct MarkdownTableView: View {
         } else {
             isFirst ? Theme.heading : Theme.fg
         }
-        return CellTextWidthLimit {
+        return CellTextWidthLimit(maxWidth: maxWidth) {
             Text(isHeader ? headerLabel(text) : renderInlineMarkdown(text.isEmpty ? " " : text, size: size))
                 .font(numeric && !isHeader ? font.monospacedDigit() : font)
                 .foregroundStyle(color)
@@ -1280,16 +1287,18 @@ private struct MarkdownTableView: View {
     /// Reserve each cell's readable width; Grid may propose less than its ideal width
     /// even when the table has room. Long text wraps at the cap, not at arbitrary column widths.
     private struct CellTextWidthLimit: Layout {
-        private static let maxWidth: CGFloat = 260
+        let maxWidth: CGFloat
 
-        private static let textProposal = ProposedViewSize(width: maxWidth, height: nil)
+        private var textProposal: ProposedViewSize {
+            ProposedViewSize(width: maxWidth, height: nil)
+        }
 
         func sizeThatFits(proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
-            subviews.first?.sizeThatFits(Self.textProposal) ?? .zero
+            subviews.first?.sizeThatFits(textProposal) ?? .zero
         }
 
         func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
-            subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: Self.textProposal)
+            subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: textProposal)
         }
 
         func explicitAlignment(
@@ -1297,7 +1306,7 @@ private struct MarkdownTableView: View {
             subviews: Subviews, cache _: inout (),
         ) -> CGFloat? {
             guard guide == .firstTextBaseline, let text = subviews.first else { return nil }
-            return text.dimensions(in: Self.textProposal)[guide]
+            return text.dimensions(in: textProposal)[guide]
         }
     }
 }
@@ -1327,7 +1336,7 @@ struct CodeBlockView: View {
         VStack(spacing: 0) {
             header
             Hairline(axis: .horizontal)
-            HScrollFade(color: Theme.codeSurface) {
+            HScrollFade(color: Theme.codeWellSurface) {
                 Text(highlightedCode)
                     .lineSpacing(5)
                     .textSelection(.enabled)
@@ -1335,7 +1344,7 @@ struct CodeBlockView: View {
                     .padding(.vertical, 14)
             }
         }
-        .outlinedSurface(Theme.codeSurface, radius: Theme.radiusLg, clipped: true)
+        .outlinedSurface(Theme.codeWellSurface, radius: Theme.radiusLg, clipped: true)
         .task(id: copyFeedbackID) {
             guard let feedbackID = copyFeedbackID else { return }
             try? await Task.sleep(for: .seconds(1.5))

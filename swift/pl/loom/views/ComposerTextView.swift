@@ -35,6 +35,13 @@ import UniformTypeIdentifiers
 ///
 /// The native editor grows with its content from 44 to 200pt, then scrolls.
 /// TextKit owns the insets and height so selection and caret stay aligned.
+enum ComposerCompletionKey: Equatable {
+    case moveUp
+    case moveDown
+    case commit
+    case dismiss
+}
+
 struct ComposerTextView: NSViewRepresentable {
     @Binding var text: String
     /// The @ScaledMetric-resolved point size (Dynamic Type aware).
@@ -45,6 +52,8 @@ struct ComposerTextView: NSViewRepresentable {
     /// reset to false by SwiftUI's focus engine on every re-render (the
     /// halo died on the first keystroke), so focus is driven explicitly.
     var focusRequest: Int
+    /// Optional explicit caret position requested by external insertion (e.g. `@file` / `/cmd` completion).
+    var selectionRequest: (location: Int, token: Int)?
     /// The editor is kept mounted in Activity but cannot take keyboard focus there.
     var isActive: Bool
     /// The text view's first-responder changes (drives the focus outline).
@@ -54,8 +63,12 @@ struct ComposerTextView: NSViewRepresentable {
     /// old onKeyPress's .ignored.
     var onSubmit: () -> Bool
     var onStop: () -> Bool
+    var onSelectionChange: ((String, Int) -> Void)?
+    var onCompletionKey: ((ComposerCompletionKey) -> Bool)?
+    var onHistoryNavigate: ((Int) -> Bool)?
     var imageImportBlockReason: String?
     var onImportImages: ([ComposerImageSource]) -> Void
+    var onDragHoverChange: ((Bool) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -123,8 +136,11 @@ struct ComposerTextView: NSViewRepresentable {
         context.coordinator.parent = self
         textView.onSubmit = onSubmit
         textView.onStop = onStop
+        textView.onCompletionKey = onCompletionKey
+        textView.onHistoryNavigate = onHistoryNavigate
         textView.onFocusChange = onFocusChange
         textView.onImportImages = onImportImages
+        textView.onDragHoverChange = onDragHoverChange
         textView.imageImportBlockReason = imageImportBlockReason
         textView.isActive = isActive
         if !isActive {
@@ -145,15 +161,40 @@ struct ComposerTextView: NSViewRepresentable {
             textView.contentFont = .systemFont(ofSize: fontSize)
             nsView.invalidateIntrinsicContentSize()
         }
-        if textView.string != text, !textView.hasMarkedText() {
-            // External edit: send cleared the draft, "continue unfinished
-            // task" seeded one, a queued steer appended to it. Replace
-            // wholesale and park the caret at the end.
-            textView.textStorage?.setAttributedString(
-                NSAttributedString(string: text, attributes: textView.contentAttributes),
-            )
-            textView.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
-            nsView.invalidateIntrinsicContentSize()
+        if textView.string != text {
+            if !textView.hasMarkedText() {
+                // External edit: send cleared the draft, "continue unfinished
+                // task" seeded one, a queued steer appended to it. Replace
+                // wholesale, clear stale undo history, and scroll caret into view.
+                context.coordinator.pendingExternalText = nil
+                context.coordinator.lastSyncedText = text
+                textView.textStorage?.setAttributedString(
+                    NSAttributedString(string: text, attributes: textView.contentAttributes),
+                )
+                textView.undoManager?.removeAllActions()
+                let desiredLocation: Int = if let req = selectionRequest, req.token != context.coordinator.lastSelectionToken {
+                    min(max(0, req.location), text.utf16.count)
+                } else {
+                    text.utf16.count
+                }
+                if let req = selectionRequest {
+                    context.coordinator.lastSelectionToken = req.token
+                }
+                let target = NSRange(location: desiredLocation, length: 0)
+                textView.setSelectedRange(target)
+                textView.scrollRangeToVisible(target)
+                nsView.invalidateIntrinsicContentSize()
+            } else if text != context.coordinator.lastSyncedText {
+                // Preserve an external draft restoration (e.g. failed send) that
+                // arrived mid-IME composition so committing preedit will not wipe it.
+                context.coordinator.pendingExternalText = text
+                context.coordinator.lastSyncedText = text
+            }
+        } else if let req = selectionRequest, req.token != context.coordinator.lastSelectionToken, !textView.hasMarkedText() {
+            context.coordinator.lastSelectionToken = req.token
+            let target = NSRange(location: min(max(0, req.location), textView.string.utf16.count), length: 0)
+            textView.setSelectedRange(target)
+            textView.scrollRangeToVisible(target)
         }
 
         if isActive, nsView.lastFocusRequest != focusRequest {
@@ -174,9 +215,13 @@ struct ComposerTextView: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerTextView
+        var lastSyncedText: String
+        var pendingExternalText: String?
+        var lastSelectionToken = 0
 
         init(_ parent: ComposerTextView) {
             self.parent = parent
+            lastSyncedText = parent.text
         }
 
         func textDidChange(_ notification: Notification) {
@@ -188,12 +233,44 @@ struct ComposerTextView: NSViewRepresentable {
             // composition keystroke, and could leak into a sent message.
             // The commit edit arrives unmarked and pushes in full.
             if !textView.hasMarkedText() {
+                if let pending = pendingExternalText {
+                    pendingExternalText = nil
+                    let committed = textView.string
+                    if !pending.isEmpty, !committed.hasPrefix(pending) {
+                        let merged = committed.isEmpty ? pending : "\(pending)\n\(committed)"
+                        textView.textStorage?.setAttributedString(
+                            NSAttributedString(string: merged, attributes: textView.contentAttributes),
+                        )
+                        textView.undoManager?.removeAllActions()
+                        let end = NSRange(location: merged.utf16.count, length: 0)
+                        textView.setSelectedRange(end)
+                        textView.scrollRangeToVisible(end)
+                        lastSyncedText = merged
+                        parent.text = merged
+                        parent.onSelectionChange?(merged, end.location)
+                        scrollView.invalidateIntrinsicContentSizeIfContentHeightChanged()
+                        return
+                    }
+                }
+                lastSyncedText = textView.string
                 parent.text = textView.string
+                parent.onSelectionChange?(textView.string, textView.selectedRange().location)
             }
             // SwiftUI layout is only needed when the content HEIGHT moved
             // — per-keystroke invalidation for same-line typing is pure
             // churn (the caret stuttered under it).
             scrollView.invalidateIntrinsicContentSizeIfContentHeightChanged()
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView = notification.object as? ComposerNSTextView,
+                  !textView.hasMarkedText()
+            else { return }
+            let text = textView.string
+            let location = textView.selectedRange().location
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onSelectionChange?(text, location)
+            }
         }
     }
 }
@@ -283,6 +360,8 @@ final class ComposerNSTextView: NSTextView {
     /// See ComposerTextView.onSubmit.
     var onSubmit: (() -> Bool)?
     var onStop: (() -> Bool)?
+    var onCompletionKey: ((ComposerCompletionKey) -> Bool)?
+    var onHistoryNavigate: ((Int) -> Bool)?
     var isActive = true
     var imageImportBlockReason: String?
     var onImportImages: (([ComposerImageSource]) -> Void)?
@@ -293,6 +372,7 @@ final class ComposerNSTextView: NSTextView {
 
     /// See ComposerTextView.onFocusChange.
     var onFocusChange: ((Bool) -> Void)?
+    var onDragHoverChange: ((Bool) -> Void)?
 
     var contentFont: NSFont = .systemFont(ofSize: 14) {
         didSet { applyContentAttributes() }
@@ -348,12 +428,32 @@ final class ComposerNSTextView: NSTextView {
         needsDisplay = true
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
+        center.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+        if let window {
+            center.addObserver(self, selector: #selector(windowKeyStateChanged), name: NSWindow.didBecomeKeyNotification, object: window)
+            center.addObserver(self, selector: #selector(windowKeyStateChanged), name: NSWindow.didResignKeyNotification, object: window)
+        }
+    }
+
+    @objc private func windowKeyStateChanged() {
+        let focused = window?.isKeyWindow == true && window?.firstResponder === self
+        let callback = onFocusChange
+        DispatchQueue.main.async {
+            callback?(focused)
+        }
+    }
+
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted {
+            let focused = window?.isKeyWindow ?? true
             let callback = onFocusChange
             DispatchQueue.main.async {
-                callback?(true)
+                callback?(focused)
             }
         }
         return accepted
@@ -508,11 +608,25 @@ final class ComposerNSTextView: NSTextView {
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        imageDragOperation(sender) ?? super.draggingEntered(sender)
+        if let operation = imageDragOperation(sender) {
+            onDragHoverChange?(operation == .copy)
+            return operation
+        }
+        return super.draggingEntered(sender)
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
         imageDragOperation(sender) ?? super.draggingUpdated(sender)
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        onDragHoverChange?(false)
+        super.draggingExited(sender)
+    }
+
+    override func concludeDragOperation(_ sender: (any NSDraggingInfo)?) {
+        onDragHoverChange?(false)
+        super.concludeDragOperation(sender)
     }
 
     override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
@@ -523,6 +637,7 @@ final class ComposerNSTextView: NSTextView {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        onDragHoverChange?(false)
         if let operation = imageDragOperation(sender) {
             return operation == .copy && importImages(from: sender.draggingPasteboard)
         }
@@ -573,8 +688,47 @@ final class ComposerNSTextView: NSTextView {
         guard isActive else { return }
         let isReturn = event.keyCode == 36 || event.keyCode == 76 // return + keypad enter
         let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
-        if event.keyCode == 53, modifiers.isEmpty, !hasMarkedText(), onStop?() == true {
-            return
+        if !hasMarkedText(), modifiers.isEmpty {
+            // Completion popup owns navigation, commit (Return/Tab), and Esc first.
+            switch event.keyCode {
+            case 126: // Up arrow
+                if onCompletionKey?(.moveUp) == true {
+                    return
+                }
+                let sel = selectedRange()
+                let ns = string as NSString
+                let onFirstLine = sel.location <= ns.length && !ns.substring(to: sel.location).contains("\n")
+                if sel.length == 0, onFirstLine || sel.location == ns.length, onHistoryNavigate?(-1) == true {
+                    return
+                }
+            case 125: // Down arrow
+                if onCompletionKey?(.moveDown) == true {
+                    return
+                }
+                let sel = selectedRange()
+                let ns = string as NSString
+                let onLastLine = sel.location <= ns.length && !ns.substring(from: sel.location).contains("\n")
+                if sel.length == 0, onLastLine, onHistoryNavigate?(1) == true {
+                    return
+                }
+            case 48: // Tab
+                if onCompletionKey?(.commit) == true {
+                    return
+                }
+            case 53: // Escape
+                if onCompletionKey?(.dismiss) == true {
+                    return
+                }
+                if onStop?() == true {
+                    return
+                }
+            case 36, 76: // Return / Keypad Enter
+                if onCompletionKey?(.commit) == true {
+                    return
+                }
+            default:
+                break
+            }
         }
         if isReturn, !hasMarkedText() {
             switch modifiers {
@@ -597,7 +751,7 @@ final class ComposerNSTextView: NSTextView {
 }
 
 @MainActor
-private enum ComposerImagePasteboard {
+enum ComposerImagePasteboard {
     private static let imageTypes = [UTType.png, .tiff, .jpeg, .gif, .webP, .heic, .heif, .bmp].map {
         NSPasteboard.PasteboardType($0.identifier)
     }
@@ -605,14 +759,19 @@ private enum ComposerImagePasteboard {
     static let dragTypes = [.fileURL] + imageTypes
 
     static func containsImages(_ pasteboard: NSPasteboard) -> Bool {
-        pasteboard.pasteboardItems?.contains { imageFile($0) != nil || imageType($0) != nil } == true
+        pasteboard.pasteboardItems?.contains { itemHasImage($0) } == true
     }
 
     static func sources(_ pasteboard: NSPasteboard) -> [ComposerImageSource] {
         var result: [ComposerImageSource] = []
         for item in pasteboard.pasteboardItems ?? [] {
-            if let url = imageFile(item) {
-                result.append(.file(url))
+            if item.types.contains(.fileURL) {
+                // Finder puts a public.tiff file-icon preview on every copied
+                // file/folder alongside .fileURL. Never treat a non-image
+                // file's Finder icon as a clipboard image.
+                if let url = imageFile(item) {
+                    result.append(.file(url))
+                }
             } else if let type = imageType(item), let data = item.data(forType: type) {
                 result.append(.clipboard(data))
             }
@@ -622,6 +781,13 @@ private enum ComposerImagePasteboard {
             }
         }
         return result
+    }
+
+    private static func itemHasImage(_ item: NSPasteboardItem) -> Bool {
+        if item.types.contains(.fileURL) {
+            return imageFile(item) != nil
+        }
+        return imageType(item) != nil
     }
 
     private static func imageFile(_ item: NSPasteboardItem) -> URL? {

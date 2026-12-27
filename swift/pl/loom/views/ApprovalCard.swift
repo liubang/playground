@@ -100,6 +100,7 @@ struct ApprovalCard: View {
             {
                 Label {
                     Text(askReason)
+                        .fixedSize(horizontal: false, vertical: true)
                 } icon: {
                     Image(systemName: "questionmark.circle")
                 }
@@ -134,6 +135,7 @@ struct ApprovalCard: View {
                     .font(.system(size: target == nil ? Theme.textMd : Theme.textSm))
                     .foregroundStyle(target == nil ? Theme.fg : Theme.muted)
                     .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, target == nil ? 6 : 0)
             }
 
@@ -175,13 +177,13 @@ struct ApprovalCard: View {
         let writes = approval.writePaths ?? []
         if !reads.isEmpty || !writes.isEmpty {
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(reads, id: \.self) { path in
+                ForEach(Array(reads.enumerated()), id: \.offset) { _, path in
                     Label(path, systemImage: "doc.text")
                         .font(Theme.monoXs)
                         .foregroundStyle(Theme.muted)
                         .accessibilityLabel("读取：\(path)")
                 }
-                ForEach(writes, id: \.self) { path in
+                ForEach(Array(writes.enumerated()), id: \.offset) { _, path in
                     Label(path, systemImage: "pencil.line")
                         .font(Theme.monoXs)
                         .foregroundStyle(Theme.highlightText)

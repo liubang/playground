@@ -27,6 +27,7 @@ struct MessageRow: View {
     /// artifact parts fall back to a plain label when absent.
     var artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
     var hidesInterruptedStatus = false
+    var isLastRow = false
     var toolRevealRequest: ToolRevealRequest?
     var approvalActions: ToolApprovalActions?
 
@@ -55,7 +56,7 @@ struct MessageRow: View {
                     case let .text(text) where !text.isEmpty:
                         Text(text)
                             .font(Theme.proseFont)
-                            .lineSpacing(5)
+                            .lineSpacing(5.5)
                             .foregroundStyle(Theme.fg)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
@@ -76,12 +77,20 @@ struct MessageRow: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(Theme.bubbleUser, in: .rect(
+            .background(Theme.userBubbleSurface, in: .rect(
                 topLeadingRadius: Theme.radiusXl, bottomLeadingRadius: Theme.radiusXl,
                 bottomTrailingRadius: Theme.radiusSm, topTrailingRadius: Theme.radiusXl,
             ))
+            .overlay {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: Theme.radiusXl, bottomLeadingRadius: Theme.radiusXl,
+                    bottomTrailingRadius: Theme.radiusSm, topTrailingRadius: Theme.radiusXl,
+                )
+                .strokeBorder(Theme.borderSubtle)
+                .allowsHitTesting(false)
+            }
 
-            MessageActionsView(text: message.copyText, createdAt: message.createdAt, timeOnLeft: true)
+            MessageActionsView(text: message.copyText, createdAt: message.createdAt, timeOnLeft: true, quiet: !isLastRow)
                 .padding(.trailing, 3)
         }
         .frame(maxWidth: Theme.userMessageWidth, alignment: .trailing)
@@ -148,6 +157,7 @@ struct MessageRow: View {
                     text: message.copyText,
                     createdAt: message.createdAt,
                     timeOnLeft: false,
+                    quiet: !isLastRow,
                 )
             }
         }
@@ -183,6 +193,7 @@ extension MessageRow: Equatable {
     /// flush re-evaluated every row in the transcript).
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.row == rhs.row && lhs.hidesInterruptedStatus == rhs.hidesInterruptedStatus
+            && lhs.isLastRow == rhs.isLastRow
             && lhs.toolRevealRequest == rhs.toolRevealRequest
             && lhs.approvalActions?.shortcutsEnabled == rhs.approvalActions?.shortcutsEnabled
             && lhs.approvalActions?.resolvingIds == rhs.approvalActions?.resolvingIds
@@ -287,6 +298,9 @@ struct MessageActionsView: View {
     let text: String
     let createdAt: Date?
     var timeOnLeft = false
+    var quiet = false
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if !text.isEmpty || createdAt != nil {
@@ -299,6 +313,9 @@ struct MessageActionsView: View {
                     timestamp
                 }
             }
+            .opacity(quiet && !hovered ? 0.44 : 1)
+            .onHover { hovered = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovered)
         }
     }
 
@@ -361,6 +378,7 @@ struct TranscriptDisclosureButton: View {
     let toggle: () -> Void
 
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focused: Bool
     @State private var hovered = false
 
@@ -370,6 +388,7 @@ struct TranscriptDisclosureButton: View {
                 Image(systemName: icon)
                     .font(.system(size: Theme.textXs, weight: .medium))
                     .foregroundStyle(active ? Theme.primaryText : Theme.muted)
+                    .symbolEffect(.pulse, isActive: active && !reduceMotion)
                     .accessibilityHidden(true)
                 Text(title)
                     .font(.system(size: Theme.textSm, weight: .medium))
@@ -381,9 +400,11 @@ struct TranscriptDisclosureButton: View {
                         .foregroundStyle(Theme.muted)
                         .fixedSize()
                 }
-                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Theme.muted)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .animation(reduceMotion ? nil : Theme.springSnappy, value: expanded)
                     .accessibilityHidden(true)
             }
             .lineLimit(1)
@@ -394,7 +415,7 @@ struct TranscriptDisclosureButton: View {
             .controlOutline(in: .rect(cornerRadius: Theme.radiusMd), focused: focused, border: Theme.borderSubtle)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressOpacityButtonStyle())
         .focused($focused)
         .onHover { hovered = $0 }
         .accessibilityValue(expanded ? LoomCopy.expanded : LoomCopy.collapsed)
@@ -419,7 +440,7 @@ struct ReasoningBlock: View {
                 icon: active ? "lightbulb.fill" : "lightbulb",
                 detail: durationMs.map(formatDuration), expanded: expanded, active: active,
             ) {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { expanded.toggle() }
+                withAnimation(reduceMotion ? nil : Theme.springSnappy) { expanded.toggle() }
             }
             .accessibilityHint(expanded ? "收起推理详情" : "查看推理详情")
 
@@ -440,6 +461,7 @@ struct ReasoningBlock: View {
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) { Hairline(axis: .vertical).allowsHitTesting(false) }
                 .padding(.leading, 8)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .frame(maxWidth: Theme.proseWidth, alignment: .leading)
@@ -463,7 +485,7 @@ struct ToolGroupView: View {
                 icon: "square.stack", detail: group.combinedDurationMs.map { "累计 \(formatDuration($0))" },
                 expanded: expanded,
             ) {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { expanded.toggle() }
+                withAnimation(reduceMotion ? nil : Theme.springSnappy) { expanded.toggle() }
             }
             .accessibilityHint(expanded ? "收起工具详情" : "展开工具详情")
 
@@ -479,6 +501,7 @@ struct ToolGroupView: View {
                     }
                 }
                 .background(Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .onChange(of: toolRevealRequest, initial: true) { _, request in
@@ -510,7 +533,9 @@ struct ToolBlock: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let pendingRisk = model.approvals.pending.map(\.risk).max()
+        let approvalAccent: Color? = pendingRisk.map { $0 >= 3 ? Theme.errorText : Theme.warningText }
+        return VStack(alignment: .leading, spacing: 8) {
             header.background {
                 // A running status lives in the header, not the potentially
                 // tall output/diff below it. Only live draft tools can run.
@@ -545,10 +570,38 @@ struct ToolBlock: View {
                 DiffView(diff: diff, target: model.target, revealRequest: toolRevealRequest)
             }
         }
-        .padding(.horizontal, Theme.chromeInset)
+        .padding(.leading, approvalAccent != nil ? Theme.chromeInset + 4 : Theme.chromeInset)
+        .padding(.trailing, Theme.chromeInset)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(grouped ? .clear : Theme.cardSurface, in: .rect(cornerRadius: Theme.radiusLg))
+        .background(
+            grouped ? .clear : Theme.cardSurface,
+            in: .rect(cornerRadius: Theme.radiusLg),
+        )
+        .overlay {
+            if let approvalAccent {
+                RoundedRectangle(cornerRadius: Theme.radiusLg)
+                    .fill(approvalAccent.opacity(0.04))
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .leading) {
+            if let approvalAccent {
+                Capsule()
+                    .fill(approvalAccent)
+                    .frame(width: 3)
+                    .padding(.vertical, 8)
+                    .padding(.leading, 4)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay {
+            if let approvalAccent {
+                RoundedRectangle(cornerRadius: Theme.radiusLg)
+                    .strokeBorder(approvalAccent.opacity(0.32))
+                    .allowsHitTesting(false)
+            }
+        }
         .onChange(of: toolRevealRequest, initial: true) { _, request in
             guard let request, request.callId == model.callId, model.needsAttention else { return }
             if model.displayStatus == .approvalDenied, !model.approvals.results.isEmpty {
@@ -780,11 +833,20 @@ private struct RunCmdAttachmentView: View {
     let artifact: ContentPart.Artifact
     let loader: (ContentPart.Artifact) async -> (data: Data, mediaType: String?)?
 
+    private enum PendingAction {
+        case copy, download
+    }
+
     @State private var data: Data?
     @State private var loading = false
     @State private var expanded = false
     @State private var failed = false
-    @State private var copied = false
+    @State private var copyFeedbackID: UUID?
+    @State private var pendingAction: PendingAction?
+
+    private var copied: Bool {
+        copyFeedbackID != nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -804,32 +866,31 @@ private struct RunCmdAttachmentView: View {
                 .buttonStyle(.plain)
                 Spacer()
                 Button(copied ? LoomCopy.copied : "复制完整输出") {
-                    load { bytes in
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(String(decoding: bytes, as: UTF8.self), forType: .string)
-                        copied = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.5))
-                            copied = false
-                        }
-                    }
+                    load(action: .copy)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressOpacityButtonStyle())
                 Button("下载") {
-                    load { bytes in
-                        let panel = NSSavePanel()
-                        panel.nameFieldStringValue = "\(name).txt"
-                        if panel.runModal() == .OK, let url = panel.url {
-                            try? bytes.write(to: url)
-                        }
-                    }
+                    load(action: .download)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressOpacityButtonStyle())
             }
             .font(.system(size: Theme.textXs))
             .foregroundStyle(Theme.muted)
+            if loading, expanded {
+                InlineProgressLabel(title: "正在加载输出…")
+            }
             if failed {
-                Text("无法加载输出附件").foregroundStyle(Theme.warningText)
+                HStack(spacing: 8) {
+                    Text("无法加载输出附件").foregroundStyle(Theme.warningText)
+                    Button("重试") {
+                        if pendingAction == nil {
+                            expanded = true
+                        }
+                        load(action: pendingAction)
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: Theme.textXs))
+                }
             }
             if expanded, let data {
                 let attachmentText = Text(String(decoding: data, as: UTF8.self).prefix(8000))
@@ -837,9 +898,9 @@ private struct RunCmdAttachmentView: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 ViewThatFits(in: .vertical) {
-                    attachmentText
+                    attachmentText.fixedSize(horizontal: false, vertical: true)
                     ScrollView {
-                        attachmentText
+                        attachmentText.fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .frame(maxHeight: 200)
@@ -848,11 +909,43 @@ private struct RunCmdAttachmentView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Theme.bg0, in: RoundedRectangle(cornerRadius: Theme.radiusSm))
+        .task(id: copyFeedbackID) {
+            guard let feedbackID = copyFeedbackID else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled, copyFeedbackID == feedbackID {
+                copyFeedbackID = nil
+            }
+        }
     }
 
-    private func load(_ onSuccess: ((Data) -> Void)? = nil) {
+    private func perform(_ action: PendingAction, on bytes: Data) {
+        switch action {
+        case .copy:
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(String(decoding: bytes, as: UTF8.self), forType: .string)
+            copyFeedbackID = UUID()
+        case .download:
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "\(name).txt"
+            if panel.runModal() == .OK, let url = panel.url {
+                do {
+                    try bytes.write(to: url)
+                } catch {
+                    ToastCenter.shared.post("保存输出失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func load(action: PendingAction? = nil) {
         if let data {
-            onSuccess?(data); return
+            if let action {
+                perform(action, on: data)
+            }
+            return
+        }
+        if let action {
+            pendingAction = action
         }
         guard !loading else { return }
         loading = true
@@ -862,7 +955,11 @@ private struct RunCmdAttachmentView: View {
             loading = false
             if let entry {
                 data = entry.data
-                onSuccess?(entry.data)
+                let queued = pendingAction
+                pendingAction = nil
+                if let queued {
+                    perform(queued, on: entry.data)
+                }
             } else {
                 failed = true
             }
@@ -1148,7 +1245,8 @@ struct ImageLightboxView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let imageSize = image.size.width > 1 ? image.size : NSSize(width: 800, height: 600)
+            let imageSize = image.size.width > 1 && image.size.height > 1
+                ? image.size : NSSize(width: 800, height: 600)
             let scale = min(
                 proxy.size.width * 0.86 / imageSize.width,
                 proxy.size.height * 0.86 / imageSize.height,
@@ -1228,6 +1326,7 @@ struct ImageLightboxView: View {
                             .padding(8)
                             .contentShape(Rectangle())
                     }
+                    .keyboardShortcut(ConfirmCenter.shared.current == nil ? KeyboardShortcut("c", modifiers: .command) : nil)
                     .help("复制图片（⌘C）")
                     .accessibilityLabel(copied ? LoomCopy.copied : "复制图片")
 
@@ -1237,6 +1336,7 @@ struct ImageLightboxView: View {
                             .padding(8)
                             .contentShape(Rectangle())
                     }
+                    .keyboardShortcut(ConfirmCenter.shared.current == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
                     .help("关闭图片预览（Esc）")
                     .accessibilityLabel("关闭图片预览")
                 }
@@ -1252,16 +1352,6 @@ struct ImageLightboxView: View {
         .focusEffectDisabled()
         .focused($focused)
         .onAppear { focused = true }
-        .onKeyPress(.escape) {
-            close()
-            return .handled
-        }
-        .onKeyPress(phases: .down) { press in
-            guard press.modifiers.contains(.command), press.key == .init("c")
-            else { return .ignored }
-            copy()
-            return .handled
-        }
     }
 
     private func copy() {
@@ -1399,23 +1489,25 @@ struct DiffLines: View {
             if scrollsVertically {
                 ScrollView([.horizontal, .vertical]) {
                     LazyVStack(alignment: .leading, spacing: 0) { rows }
+                        .frame(minWidth: viewportWidth, alignment: .leading)
                         .padding(.vertical, 4)
                 }
             } else {
-                HScrollFade(color: Theme.codeSurface) {
+                HScrollFade(color: Theme.codeWellSurface) {
                     VStack(alignment: .leading, spacing: 0) { rows }
+                        .frame(minWidth: viewportWidth, alignment: .leading)
                         .padding(.vertical, 4)
                 }
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
-        .background(Theme.codeSurface)
+        .background(Theme.codeWellSurface)
         .textSelection(.enabled)
     }
 
     private var rows: some View {
         ForEach(lines.indices, id: \.self) { index in
-            DiffLineView(line: lines[index], minWidth: viewportWidth)
+            DiffLineView(line: lines[index])
         }
     }
 }
@@ -1450,7 +1542,6 @@ struct DiffChangeCounts: View {
 /// emphasizes the sign and its background; code remains in the reading color.
 private struct DiffLineView: View {
     let line: ParsedDiff.Line
-    let minWidth: CGFloat
 
     var body: some View {
         Group {
@@ -1478,7 +1569,7 @@ private struct DiffLineView: View {
         .lineLimit(1)
         .fixedSize()
         .padding(.vertical, line.kind == .hunk ? 3 : 2)
-        .frame(minWidth: minWidth, maxWidth: .infinity, alignment: line.kind == .omitted ? .center : .leading)
+        .frame(maxWidth: .infinity, alignment: line.kind == .omitted ? .center : .leading)
         .background(background)
     }
 
@@ -1557,6 +1648,8 @@ struct TurnSummaryView: View {
     var statsLoader: ((_ runId: String, _ forceRefresh: Bool) async -> [RunFileStat]?)?
     /// Revert action (SessionStore.revertRun).
     var reverter: ((_ runId: String) async throws -> RevertOutcome)?
+    /// Opens the given workspace-relative path directly in the right Workspace Explorer diff view.
+    var onOpenFileDiff: ((String) -> Void)?
 
     @State private var open = false
     @State private var stats: [RunFileStat]?
@@ -1660,9 +1753,7 @@ struct TurnSummaryView: View {
 
     private var head: some View {
         Button {
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
-                open.toggle()
-            }
+            open.toggle()
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "square.and.pencil")
@@ -1683,9 +1774,11 @@ struct TurnSummaryView: View {
                         tint: Theme.warningText, border: Theme.warning.opacity(0.40))
                 }
                 Spacer(minLength: 0)
-                Image(systemName: open ? "chevron.down" : "chevron.right")
+                Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Theme.muted)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .animation(reduceMotion ? nil : Theme.springSnappy, value: open)
                     .accessibilityHidden(true)
             }
             .contentShape(Rectangle())
@@ -1718,6 +1811,7 @@ struct TurnSummaryView: View {
                     stat: stats[change.path],
                     expandable: expandable,
                     statsReady: statsReady,
+                    onOpenFileDiff: onOpenFileDiff,
                 )
             }
         }
@@ -1852,6 +1946,7 @@ extension TurnSummaryView: Equatable {
         lhs.summary == rhs.summary
             && (lhs.statsLoader != nil) == (rhs.statsLoader != nil)
             && (lhs.reverter != nil) == (rhs.reverter != nil)
+            && (lhs.onOpenFileDiff != nil) == (rhs.onOpenFileDiff != nil)
     }
 }
 
@@ -1894,9 +1989,11 @@ private struct TurnSummaryFileRow: View {
     let stat: RunFileStat?
     let expandable: Bool
     let statsReady: Bool
+    var onOpenFileDiff: ((String) -> Void)?
 
     @State private var isOpen = false
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var deleted: Bool {
         stat.map { $0.afterSize == -1 && ($0.notComparable ?? "").isEmpty } ?? false
@@ -1908,27 +2005,39 @@ private struct TurnSummaryFileRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                isOpen.toggle()
-            } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    badge
-                    names
-                    Spacer(minLength: 8)
-                    right
+            HStack(spacing: 4) {
+                Button {
+                    isOpen.toggle()
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        badge
+                        names
+                        Spacer(minLength: 8)
+                        right
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: Theme.radiusSm)
+                            .fill(hovering && expandable ? Theme.fg.opacity(0.06) : .clear),
+                    )
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: Theme.radiusSm)
-                        .fill(hovering && expandable ? Theme.fg.opacity(0.06) : .clear),
-                )
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .disabled(!expandable)
+                .accessibilityValue(expandable ? (isOpen ? LoomCopy.expanded : LoomCopy.collapsed) : "")
+                .modifier(ObserveTurnChangeLayout(region: .file(change.path)))
+
+                if let onOpenFileDiff {
+                    GhostButton(.compact) {
+                        onOpenFileDiff(change.path)
+                    } label: {
+                        Image(systemName: "sidebar.right")
+                    }
+                    .help("在右侧工作区面板中查看差异")
+                    .accessibilityLabel("在工作区面板中查看 \(change.path) 的差异")
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(!expandable)
-            .accessibilityValue(expandable ? (isOpen ? LoomCopy.expanded : LoomCopy.collapsed) : "")
-            .modifier(ObserveTurnChangeLayout(region: .file(change.path)))
             .onHover { hovering = $0 }
             if isOpen {
                 diffRegion
@@ -1990,8 +2099,10 @@ private struct TurnSummaryFileRow: View {
                 DiffChangeCounts(added: stat.added, removed: stat.removed)
             }
             if expandable {
-                Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(isOpen ? 90 : 0))
+                    .animation(reduceMotion ? nil : Theme.springSnappy, value: isOpen)
             }
         }
         .font(Theme.monoXs)

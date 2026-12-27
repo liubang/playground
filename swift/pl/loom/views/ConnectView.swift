@@ -49,10 +49,15 @@ struct ConnectView: View {
                 HStack(spacing: 8) {
                     input("连接令牌", prompt: "输入连接令牌", text: $appState.token, field: .token)
                     GhostButton {
-                        appState.refetchTokenFromDisk()
+                        if appState.refetchTokenFromDisk() {
+                            ToastCenter.shared.post("已读取本地 serve.token", info: true)
+                        } else {
+                            ToastCenter.shared.post("未找到本地 serve.token，请确认 loom serve 已启动。")
+                        }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
+                    .disabled(appState.status == .connecting)
                     .help("重新读取 Loom 数据目录中的 serve.token")
                     .accessibilityLabel("重新读取本地连接令牌")
                 }
@@ -64,21 +69,37 @@ struct ConnectView: View {
 
             Hairline(axis: .horizontal)
             if case .connecting = appState.status {
-                InlineProgressLabel(title: appState.statusDetail ?? LoomCopy.connecting)
-                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-            } else {
-                Button {
-                    appState.connect()
-                } label: {
-                    Label("连接", systemImage: "link")
-                        .frame(minHeight: 20)
+                HStack(spacing: 10) {
+                    InlineProgressLabel(title: appState.statusDetail ?? LoomCopy.connecting)
+                        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    Button("取消") {
+                        appState.cancelConnect()
+                    }
+                    .buttonStyle(OutlineButtonStyle())
                 }
-                .buttonStyle(PrimaryButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(
-                    appState.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || appState.serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                )
+            } else {
+                HStack(spacing: 10) {
+                    Button {
+                        appState.connect()
+                    } label: {
+                        Label("连接", systemImage: "link")
+                            .frame(minHeight: 20)
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(
+                        appState.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || appState.serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    )
+                    Button {
+                        appState.startLocalServer()
+                    } label: {
+                        Label("启动本地服务", systemImage: "bolt.horizontal")
+                            .frame(minHeight: 20)
+                    }
+                    .buttonStyle(OutlineButtonStyle())
+                    .help("自动复用或启动本机随附的 loom serve（\(ServerManager.defaultAddress)）")
+                }
             }
 
             Text("启动 `loom serve` 时会输出令牌，也可从 Loom 数据目录的 `serve.token` 读取。")
@@ -115,6 +136,7 @@ struct ConnectView: View {
         .font(.system(size: Theme.textMd))
         .foregroundStyle(Theme.fg)
         .focused($focusedField, equals: field)
+        .disabled(appState.status == .connecting)
         .padding(.horizontal, Theme.chromeInset)
         .padding(.vertical, 8)
         .background(Theme.fieldSurface, in: .rect(cornerRadius: Theme.radiusSm))

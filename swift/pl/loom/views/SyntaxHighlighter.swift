@@ -43,6 +43,10 @@ enum SyntaxHighlighter {
     static func plain(_ code: String) -> AttributedString {
         HighlightBridge.plain(code)
     }
+
+    static func normalizedLanguage(_ tag: String?) -> String? {
+        HighlightBridge.normalizedLanguage(tag)
+    }
 }
 
 // MARK: - JavaScriptCore bridge
@@ -102,9 +106,11 @@ private final class HighlightBridge {
 
     /// Fence tag → hljs language id (the common bundle's ids; aliases
     /// users habitually type). Unknown tags fall back to plain text.
-    private static func normalizedLanguage(_ tag: String?) -> String? {
-        guard let tag else { return nil }
-        let lower = tag.lowercased()
+    static func normalizedLanguage(_ tag: String?) -> String? {
+        guard let tag,
+              let token = tag.split(whereSeparator: { $0.isWhitespace || $0 == ":" }).first
+        else { return nil }
+        let lower = token.lowercased()
         switch lower {
         case "js", "jsx", "mjs", "cjs": return "javascript"
         case "ts", "tsx": return "typescript"

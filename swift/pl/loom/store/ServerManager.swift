@@ -100,21 +100,43 @@ final class ServerManager {
         self.process = process
         mode = .managed(pid: process.processIdentifier)
 
+        func cleanupSpawnedProcess() {
+            if process.isRunning {
+                process.terminate()
+            }
+            try? serverInput?.fileHandleForWriting.close()
+            serverInput = nil
+            self.process = nil
+            mode = nil
+        }
+
         // Wait for readiness. First-ever launch generates the token file
         // during startup, so re-read it on every poll.
-        for _ in 0 ..< 100 {
-            guard !stopped else { throw CancellationError() }
-            if !process.isRunning {
-                break
-            }
-            if let token = Self.readServeToken() {
-                let isHealthy = await healthy(address: Self.defaultAddress, token: token)
-                guard !stopped else { throw CancellationError() }
-                if isHealthy {
-                    return Endpoint(address: Self.defaultAddress, token: token)
+        do {
+            for _ in 0 ..< 100 {
+                guard !stopped else {
+                    cleanupSpawnedProcess()
+                    throw CancellationError()
                 }
+                if !process.isRunning {
+                    break
+                }
+                if let token = Self.readServeToken() {
+                    let isHealthy = await healthy(address: Self.defaultAddress, token: token)
+                    guard !stopped else {
+                        cleanupSpawnedProcess()
+                        throw CancellationError()
+                    }
+                    if isHealthy {
+                        return Endpoint(address: Self.defaultAddress, token: token)
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(150))
             }
-            try await Task.sleep(for: .milliseconds(150))
+        } catch {
+            // Task cancellation during polling must still tear down the spawned child.
+            cleanupSpawnedProcess()
+            throw error
         }
 
         // The child died (e.g. another loom holds the data dir lock) or
@@ -122,7 +144,10 @@ final class ServerManager {
         // instance won the race and is actually serving.
         if let token = Self.readServeToken() {
             let isHealthy = await healthy(address: Self.defaultAddress, token: token)
-            guard !stopped else { throw CancellationError() }
+            guard !stopped else {
+                cleanupSpawnedProcess()
+                throw CancellationError()
+            }
             if isHealthy {
                 // A healthy endpoint does not prove which process owns it.
                 // Keep our child if it is still alive so quit can terminate it.
@@ -137,13 +162,7 @@ final class ServerManager {
         }
         let status = process.isRunning ? -1 : process.terminationStatus
         // Do not leave an unhealthy child running after a failed startup.
-        if process.isRunning {
-            process.terminate()
-        }
-        try? serverInput?.fileHandleForWriting.close()
-        serverInput = nil
-        self.process = nil
-        mode = nil
+        cleanupSpawnedProcess()
         throw ServerError.startFailed(terminationStatus: status)
     }
 

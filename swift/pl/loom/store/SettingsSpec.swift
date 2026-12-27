@@ -649,7 +649,7 @@ let knownTopKeys: Set<String> = [
     "default", "providers", "limits", "context", "runaway", "prompt", "skills",
     "approval", "sandbox", "tracing", "share", "logging", "ui", "subagent",
     "memory", "sessions", "image", "browser", "web_search", "knowledge_base", "mcp_servers",
-    "workspaces",
+    "tools", "workspaces",
     "rules", // Removed: never preserve it as an unknown section.
 ]
 
@@ -924,7 +924,7 @@ func collectFields(_ specs: [FieldSpec], _ states: [String: ControlState], into 
 }
 
 private func lines(_ text: String) -> [String] {
-    text.split(separator: "\n", omittingEmptySubsequences: false)
+    text.components(separatedBy: .newlines)
         .map { $0.trimmingCharacters(in: .whitespaces) }
         .filter { !$0.isEmpty }
 }

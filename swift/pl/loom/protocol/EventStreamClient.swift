@@ -83,6 +83,21 @@ struct EventStreamClient: Sendable {
         return receivedAnyFrame ? .dropped : .failedBeforeOpen
     }
 
+    /// Only permanently disable WebSocket when an HTTP response proves the
+    /// server or proxy does not support WS upgrade (e.g. 200 plain SSE,
+    /// 405/426/501, or a 101 that yielded zero frames). Transient outages
+    /// (response == nil) and session/rate-limit statuses (404/429/5xx) must
+    /// keep WS enabled for subsequent reconnects.
+    static func shouldPermanentlyDisableWS(response: HTTPURLResponse?) -> Bool {
+        guard let response else { return false }
+        switch response.statusCode {
+        case 101, 200, 400, 405, 426, 501:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// The WS handshake request: same URL/auth as the SSE GET, scheme
     /// swapped to ws(s). Unlike the browser WebSocket API, a
     /// URLSessionWebSocketTask request can carry headers, so the bearer
@@ -111,7 +126,7 @@ struct EventStreamClient: Sendable {
         AsyncThrowingStream { continuation in
             let task = Task {
                 if wsUsability.usable {
-                    let outcome = await streamWS(sessionId: sessionId, after: after) { frame in
+                    let (outcome, disableWS) = await streamWS(sessionId: sessionId, after: after) { frame in
                         continuation.yield(frame)
                     }
                     switch outcome {
@@ -119,7 +134,9 @@ struct EventStreamClient: Sendable {
                         continuation.finish()
                         return
                     case .failedBeforeOpen:
-                        wsUsability.disable()
+                        if disableWS {
+                            wsUsability.disable()
+                        }
                     }
                 }
                 guard !Task.isCancelled else {
@@ -144,7 +161,7 @@ struct EventStreamClient: Sendable {
     private func streamWS(
         sessionId: String, after: UInt64,
         yield: @Sendable (SSEFrame) -> Void,
-    ) async -> WSStreamOutcome {
+    ) async -> (WSStreamOutcome, Bool) {
         let request = Self.webSocketRequest(baseURL: baseURL, token: token, sessionId: sessionId, after: after)
         let task = session.webSocketTask(with: request)
         // Server frames carry full RuntimeEvent JSON — tool results can be
@@ -177,11 +194,14 @@ struct EventStreamClient: Sendable {
                 for frame in parser.finish() {
                     yield(frame)
                 }
-                return Self.streamOutcome(
-                    response: task.response as? HTTPURLResponse,
+                let httpResponse = task.response as? HTTPURLResponse
+                let outcome = Self.streamOutcome(
+                    response: httpResponse,
                     receivedAnyFrame: receivedAny,
                     cancelled: Task.isCancelled,
                 )
+                let disable = outcome == .failedBeforeOpen && Self.shouldPermanentlyDisableWS(response: httpResponse)
+                return (outcome, disable)
             }
         } onCancel: {
             task.cancel(with: .normalClosure, reason: nil)

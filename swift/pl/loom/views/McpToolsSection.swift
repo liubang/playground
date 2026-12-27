@@ -46,6 +46,18 @@ struct McpToolsSection: View {
         Set(selectedNames)
     }
 
+    private var disabledSet: Set<String> {
+        Set(mcpListTextItems(card.common["disabled_tools"]?.textValue ?? ""))
+    }
+
+    private var isServerSaved: Bool {
+        store.isMcpServerSaved(serverName)
+    }
+
+    private var hasUnsavedServerConfig: Bool {
+        store.mcpServerConfigChangedFromSaved(card)
+    }
+
     private var isReconnecting: Bool {
         store.mcpReconnecting.contains(serverName)
     }
@@ -118,6 +130,16 @@ struct McpToolsSection: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .id("\(card.id.uuidString):tools")
+        .onAppear { revealManualEditorIfTargeted() }
+        .onChange(of: store.locateNonce) { _, _ in revealManualEditorIfTargeted() }
+        .onChange(of: store.searchHighlightNonce) { _, _ in revealManualEditorIfTargeted() }
+    }
+
+    private func revealManualEditorIfTargeted() {
+        let targetId = "\(card.id.uuidString):auto_review_tools"
+        if store.invalid == targetId || store.searchHighlightFieldId == targetId {
+            manualEditOpen = true
+        }
     }
 
     // MARK: Header + reconnect
@@ -141,6 +163,9 @@ struct McpToolsSection: View {
             if hasPendingChanges {
                 StatusPill(title: "待保存", foreground: Theme.warningText)
                     .help("auto_review_tools 有未保存修改，点击底部「保存设置」后生效")
+            } else if isServerSaved, hasUnsavedServerConfig {
+                StatusPill(title: "配置待保存", foreground: Theme.warningText)
+                    .help("服务器配置已修改，点击底部「保存设置」后再重连可按新配置生效")
             }
             Spacer(minLength: 8)
             Button {
@@ -158,8 +183,10 @@ struct McpToolsSection: View {
                 }
             }
             .buttonStyle(OutlineButtonStyle(compact: true))
-            .disabled(serverName.isEmpty || isReconnecting)
-            .help("按已保存的配置重新连接该服务器并刷新工具与 Schema（改名或新增后请先保存）")
+            .disabled(serverName.isEmpty || !isServerSaved || isReconnecting)
+            .help(isServerSaved
+                ? "按已保存的配置重新连接该服务器并刷新工具与 Schema"
+                : "新增或改名后请先点击底部「保存设置」，再重新连接")
             .accessibilityLabel("重新连接 MCP 服务器 \(serverName)")
         }
     }
@@ -175,7 +202,7 @@ struct McpToolsSection: View {
 
             if !tools.isEmpty {
                 autoReviewToolbar
-                if tools.count >= 5 {
+                if tools.count >= 5 || !query.isEmpty || onlySelected {
                     filterBar
                 }
                 if filteredTools.isEmpty {
@@ -210,12 +237,14 @@ struct McpToolsSection: View {
                 .font(.system(size: Theme.textXs, weight: .medium))
                 .foregroundStyle(Theme.fg)
             Spacer(minLength: 8)
+            let allEligibleSelected = eligibleLocalNames.allSatisfy { selectedSet.contains($0) }
             Button("全选可审工具") {
                 store.setMcpAutoReviewSelection(card.id, tools: eligibleLocalNames, enabled: true)
             }
             .buttonStyle(.borderless)
             .font(.system(size: Theme.textXs, weight: .medium))
-            .foregroundStyle(Theme.primaryText)
+            .foregroundStyle(allEligibleSelected ? Theme.muted : Theme.primaryText)
+            .disabled(allEligibleSelected)
             .help("选中所有支持自动审批的工具（自动排除声明破坏性或无描述的工具）")
             Button("清空") {
                 store.setMcpAutoReviewSelection(card.id, tools: [], enabled: false)
@@ -246,8 +275,16 @@ struct McpToolsSection: View {
             localName: local,
             cleanDescription: mcpToolCleanDescription(tool, serverName: serverName),
             isSelected: selectedSet.contains(local),
+            isDisabled: disabledSet.contains(local),
             onToggleAutoReview: { enabled in
                 store.setMcpToolAutoReview(card.id, tool: local, enabled: enabled)
+            },
+            onToggleDisabled: { disabled in
+                store.setMcpToolDisabled(card.id, tool: local, disabled: disabled)
+                ToastCenter.shared.post(
+                    disabled ? "已将 \(local) 加入拒绝列表（保存后生效）" : "已从拒绝列表移除 \(local)（保存后生效）",
+                    info: true,
+                )
             },
         )
     }
@@ -331,14 +368,17 @@ struct McpToolsSection: View {
     }
 
     private var manualEditor: some View {
-        DisclosureGroup(isExpanded: $manualEditOpen) {
+        let fieldId = "\(card.id.uuidString):auto_review_tools"
+        return DisclosureGroup(isExpanded: $manualEditOpen) {
             FieldRow(
                 spec: mcpAutoReviewField,
                 value: card.common["auto_review_tools"] ?? .text(""),
-                invalid: store.invalid == "\(card.id.uuidString):auto_review_tools",
+                invalid: store.invalid == fieldId,
+                errorMessage: store.invalid == fieldId ? store.invalidMessage : nil,
+                highlighted: store.searchHighlightFieldId == fieldId,
                 onChange: { store.patchMcpCommon(card.id, key: mcpAutoReviewField.key, $0) },
             )
-            .id("\(card.id.uuidString):auto_review_tools")
+            .id(fieldId)
             .padding(.top, 6)
         } label: {
             Text("手动编辑工具名列表（auto_review_tools）")
@@ -359,7 +399,9 @@ private struct McpToolRow: View {
     let localName: String
     let cleanDescription: String
     let isSelected: Bool
+    let isDisabled: Bool
     let onToggleAutoReview: (Bool) -> Void
+    let onToggleDisabled: (Bool) -> Void
 
     @State private var isExpanded = false
     @State private var detailTab: DetailTab = .params
@@ -411,6 +453,10 @@ private struct McpToolRow: View {
                                 if tool.destructive == true {
                                     StatusPill(title: "破坏性", foreground: Theme.errorText)
                                 }
+                                if isDisabled {
+                                    StatusPill(title: "待禁用", foreground: Theme.warningText)
+                                        .help("已加入 disabled_tools，保存设置后将不再注册该工具")
+                                }
                                 if blocker != nil {
                                     Image(systemName: "exclamationmark.circle")
                                         .font(.system(size: 11))
@@ -439,6 +485,17 @@ private struct McpToolRow: View {
                 .buttonStyle(.plain)
                 .help(isExpanded ? "收起参数与 Schema" : "展开查看参数列表与 JSON Schema")
 
+                GhostButton(
+                    .compact,
+                    hoverColor: isDisabled ? Theme.primaryText : Theme.errorText,
+                ) {
+                    onToggleDisabled(!isDisabled)
+                } label: {
+                    Image(systemName: isDisabled ? "arrow.uturn.backward" : "nosign")
+                }
+                .help(isDisabled ? "从工具拒绝列表移除 \(localName)（保存后生效）" : "将 \(localName) 加入工具拒绝列表（保存后生效）")
+                .accessibilityLabel(isDisabled ? "恢复工具 \(localName)" : "禁用工具 \(localName)")
+
                 Toggle("自动审批", isOn: Binding(
                     get: { isSelected },
                     set: { onToggleAutoReview($0) },
@@ -448,6 +505,7 @@ private struct McpToolRow: View {
                 .font(.system(size: Theme.textXs))
                 .foregroundStyle(Theme.muted)
                 .tint(Theme.primaryText)
+                .disabled(isDisabled)
                 .fixedSize()
                 .help(switchHelp)
                 .accessibilityLabel("允许 \(localName) 自动审批")

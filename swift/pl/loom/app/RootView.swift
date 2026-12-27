@@ -42,6 +42,14 @@ struct RootView: View {
     @State private var isFullScreen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var modalOverlayActive: Bool {
+        lightboxImage != nil || (settingsStore == nil && ConfirmCenter.shared.current != nil)
+    }
+
+    private var commandsBlocked: Bool {
+        settingsStore != nil || modalOverlayActive
+    }
+
     var body: some View {
         Group {
             switch appState.status {
@@ -55,6 +63,11 @@ struct RootView: View {
                 }
             default:
                 ConnectView(appState: appState)
+                    .overlay(alignment: .topTrailing) {
+                        ToastHost()
+                            .padding(.top, 16)
+                            .padding(.trailing, 16)
+                    }
             }
         }
         .background { Theme.bg0.ignoresSafeArea() }
@@ -72,21 +85,36 @@ struct RootView: View {
             lightboxImage = note.object as? NSImage
         }
         .onReceive(NotificationCenter.default.publisher(for: .loomNewSession)) { _ in
-            guard let list = appState.sessionList else { return }
+            guard !commandsBlocked, let list = appState.sessionList else { return }
             createSession(in: list, workspace: destination(in: list))
         }
         .onReceive(NotificationCenter.default.publisher(for: .loomOpenSettings)) { _ in
-            guard let list = appState.sessionList else { return }
+            guard !modalOverlayActive, let list = appState.sessionList else { return }
             openSettings(list: list)
         }
         .onReceive(NotificationCenter.default.publisher(for: .loomSearchSessions)) { _ in
-            guard appState.sessionList != nil else { return }
+            guard !commandsBlocked, appState.sessionList != nil else { return }
             focusSessionSearch()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .loomFindInCurrentView)) { _ in
+            if settingsStore != nil, !modalOverlayActive {
+                NotificationCenter.default.post(name: .loomSettingsFind, object: nil)
+                return
+            }
+            guard !commandsBlocked, appState.sessionList != nil, selection != nil else { return }
+            NotificationCenter.default.post(name: .loomActivePaneFind, object: nil)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .loomFocusComposer)) { _ in
+            guard !commandsBlocked, let list = appState.sessionList, let selection else { return }
+            viewMode = .chat
+            list.store(for: selection).focusComposer()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .loomPrevSession)) { _ in
+            guard !commandsBlocked else { return }
             moveSelection(by: -1)
         }
         .onReceive(NotificationCenter.default.publisher(for: .loomNextSession)) { _ in
+            guard !commandsBlocked else { return }
             moveSelection(by: 1)
         }
         .task { appState.start() }
@@ -176,10 +204,11 @@ struct RootView: View {
         settingsStore = store
     }
 
-    /// ⌘[ / ⌘]: step through the sidebar's session order (wrapping).
+    /// ⌘[ / ⌘]: step through the sidebar's workspace-grouped session order (wrapping).
     private func moveSelection(by delta: Int) {
-        guard let list = appState.sessionList, !list.sessions.isEmpty else { return }
-        let ids = list.sessions.map(\.id)
+        guard let list = appState.sessionList else { return }
+        let ids = list.orderedSessionIds()
+        guard !ids.isEmpty else { return }
         let current = selection.flatMap { ids.firstIndex(of: $0) } ?? (delta > 0 ? -1 : 0)
         let next = (current + delta + ids.count) % ids.count
         selectSession(ids[next], archived: list.sessionsAreArchived)
@@ -267,6 +296,7 @@ struct RootView: View {
         )) {
             if let store = settingsStore {
                 SettingsView(store: store) { settingsStore = nil }
+                    .preferredColorScheme(appearance.colorScheme)
             }
         }
     }
@@ -285,6 +315,7 @@ struct RootView: View {
             ? Theme.compactConversationGutter : Theme.conversationGutter
         let drawerWidth: CGFloat? = explorerVisible && !dockedExplorer ? min(explorerWidth, width * 0.45) : nil
         let store = selection.map(list.store(for:))
+        let overlayActive = modalOverlayActive
 
         return VStack(spacing: 0) {
             windowToolbar(
@@ -296,7 +327,11 @@ struct RootView: View {
                     sessionSidebar(list: list)
                         .frame(width: widths.sidebar)
                         .transition(.move(edge: .leading))
-                    PanelDivider(width: $sidebarWidth)
+                    PanelDivider(
+                        width: $sidebarWidth,
+                        renderedWidth: widths.sidebar,
+                        defaultWidth: Theme.sidebarWidth,
+                    )
                 }
 
                 sessionPane(list: list, store: store, version: version, gutter: gutter, drawerWidth: drawerWidth)
@@ -305,6 +340,8 @@ struct RootView: View {
                 if dockedExplorer {
                     PanelDivider(
                         width: $explorerWidth,
+                        renderedWidth: widths.explorer,
+                        defaultWidth: Theme.explorerWidth,
                         range: Theme.explorerMinWidth ... Theme.explorerMaxWidth,
                         inverted: true,
                     )
@@ -320,6 +357,9 @@ struct RootView: View {
                     .padding(.trailing, 16)
             }
         }
+        .disabled(overlayActive)
+        .allowsHitTesting(!overlayActive)
+        .accessibilityHidden(overlayActive)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: sidebarCollapsed)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: explorerCollapsed)
     }
@@ -349,7 +389,14 @@ struct RootView: View {
             if let store {
                 ChatView(
                     store: store, version: version, models: list.models, gutter: gutter, archived: selectedFromArchive,
-                    inspectorOverlaysContent: drawerWidth != nil, reviewRequest: reviewRequest, viewMode: $viewMode,
+                    inspectorOverlaysContent: drawerWidth != nil, reviewRequest: reviewRequest,
+                    gitChangeCount: list.explorer.changeCount,
+                    onOpenFileDiff: { path in
+                        explorerCollapsed = false
+                        list.explorer.tab = .changes
+                        list.explorer.openDiff(path)
+                    },
+                    viewMode: $viewMode,
                 )
                 .id(store.sessionId)
             } else {
@@ -368,14 +415,15 @@ struct RootView: View {
     }
 
     private func inspectorDrawer(list: SessionListStore, width: CGFloat) -> some View {
-        HStack(spacing: 0) {
+        let canCancelWithEscape = !modalOverlayActive && !WindowTextInputTracker.shared.isTextInputFocused
+        return HStack(spacing: 0) {
             Button { explorerCollapsed = true } label: {
                 Rectangle()
                     .fill(.black.opacity(0.16))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
+            .keyboardShortcut(canCancelWithEscape ? .cancelAction : nil)
             .accessibilityLabel("关闭工作区面板")
 
             WorkspaceExplorerView(store: list.explorer)
@@ -482,21 +530,34 @@ struct RootView: View {
 /// flips the drag direction for right-edge panels (drag left to widen).
 private struct PanelDivider: View {
     @Binding var width: Double
+    var renderedWidth: Double
+    var defaultWidth: Double
     var range: ClosedRange<Double> = Theme.sidebarMinWidth ... Theme.sidebarMaxWidth
     var inverted = false
     @GestureState private var dragStart: Double?
+    @State private var hovered = false
 
     var body: some View {
-        Hairline(axis: .vertical)
+        let active = hovered || dragStart != nil
+        Rectangle()
+            .fill(active ? Theme.primaryText.opacity(0.55) : Theme.borderSubtle)
+            .frame(width: 1)
+            .frame(maxHeight: .infinity)
             .overlay {
                 NonDraggableStrip()
                     .frame(width: 9)
                     .contentShape(Rectangle())
+                    .onHover { hovered = $0 }
+                    .onTapGesture(count: 2) {
+                        width = defaultWidth
+                    }
                     .gesture(
                         DragGesture(minimumDistance: 1, coordinateSpace: .global)
                             .updating($dragStart) { _, state, _ in
                                 if state == nil {
-                                    state = width
+                                    // Anchor to the currently displayed width so narrow-window
+                                    // scaling does not leave a dead drag zone before resizing starts.
+                                    state = renderedWidth
                                 }
                             }
                             .onChanged { value in

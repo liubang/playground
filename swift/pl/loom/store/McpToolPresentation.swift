@@ -91,7 +91,7 @@ func mcpSummaryMeta(_ card: McpDraft) -> String {
 func mcpListTextItems(_ text: String) -> [String] {
     var seen = Set<String>()
     var out: [String] = []
-    for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+    for line in text.components(separatedBy: .newlines) {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
         out.append(trimmed)

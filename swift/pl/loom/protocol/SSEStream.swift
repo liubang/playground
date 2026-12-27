@@ -197,7 +197,9 @@ struct SSEClient: Sendable {
                 components.queryItems = [URLQueryItem(name: "after", value: String(after))]
 
                 var request = URLRequest(url: components.url!)
-                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                if !token.isEmpty {
+                    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                }
                 request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                 // No timeout: SSE is a long-lived response (server §5.1).
                 request.timeoutInterval = .infinity
