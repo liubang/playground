@@ -91,10 +91,25 @@ func Load(home string, opts LoadOptions, lookup EnvLookup) (*ResolvedConfig, err
 // carries inline secrets and is readable by group/other. Advisory only —
 // inline keys are a supported configuration form (§5), not an error.
 func warnPlaintextKeyPermissions(path string, f File, logger *slog.Logger) {
-	hasInlineSecret := f.Tracing.PublicKey != "" || f.Tracing.SecretKey != ""
+	hasInlineSecret := f.Tracing.PublicKey != "" ||
+		f.Tracing.SecretKey != "" ||
+		f.KnowledgeBase.APIKey != "" ||
+		f.WebSearch.APIKey != ""
 	for _, p := range f.Providers {
 		if p.APIKey != "" {
 			hasInlineSecret = true
+		}
+	}
+	for _, srv := range f.MCPServers {
+		for _, v := range srv.Headers {
+			if v != "" && !headerEnvRef.MatchString(v) {
+				hasInlineSecret = true
+			}
+		}
+		for _, v := range srv.Env {
+			if v != "" {
+				hasInlineSecret = true
+			}
 		}
 	}
 	if !hasInlineSecret {

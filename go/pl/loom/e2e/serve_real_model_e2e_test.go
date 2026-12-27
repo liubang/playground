@@ -696,12 +696,16 @@ func TestServeRealModelOrphanRecoveryE2E(t *testing.T) {
 // Skipped unless LOOM_E2E_LLM=1 (real provider via the user's own config).
 func TestServeRealModelUsageAccountingE2E(t *testing.T) {
 	ctx := context.Background()
-	// Price tokens so the cost-accounting assertion is unconditional
-	// (the user's own tracing config may leave rates unset); the cache
-	// split then prices at the provider-family defaults.
+	// Price tokens on every configured model so the cost-accounting
+	// assertion is unconditional (the user's own config may leave pricing
+	// unset); the cache split then prices at the provider-family defaults.
 	env := harness.NewEnv(t, harness.WithAdjust(func(resolved *config.ResolvedConfig) {
-		resolved.Tracing.CostInputPerMTok = 3.0
-		resolved.Tracing.CostOutputPerMTok = 15.0
+		for i := range resolved.Providers {
+			for j := range resolved.Providers[i].Models {
+				resolved.Providers[i].Models[j].Pricing.InputPerMTok = 3.0
+				resolved.Providers[i].Models[j].Pricing.OutputPerMTok = 15.0
+			}
+		}
 	}))
 	workspace := env.Workspace
 	const codeWord = "loom-e2e-usage-quokka-77"

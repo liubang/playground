@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |------|------|
-| 状态 | v3.4（P1 已实现；v3.2 新增配置定位变量、headless 复用 Bootstrap；v3.3 删除废弃 env warn 机制与全部迁移叙述注释；v3.4 定位变量由 `LOOM_CONFIG`（文件路径）改为 `LOOM_HOME`（loom home 目录，配置/日志/记忆等全部派生其下）——开发期无历史用户） |
-| 日期 | 2026-07-26 |
+| 状态 | v4.0（多 Provider/模型、`openai` + `anthropic`、分级热加载、模型级 `pricing`、统一 Go duration 超时、`web_search` 迁入 YAML、`tracing.enabled` 开关、三端 schema 同步与递归模板防漂移锁） |
+| 日期 | 2026-12-27 |
 | 关联文档 | `DESIGN.md`（§4 总体架构）、`TUI_DESIGN.md`（Slash Command）、`SERVE_DESIGN.md`（§2.2 G8 装配逻辑两份） |
 | 目标读者 | loom 运行时与前端贡献者 |
 
@@ -28,10 +28,7 @@ loom 目前的全部配置都来自环境变量：模型接入只有一组 `LOOM
 
 **非目标（本期不做）**：
 
-- 配置热加载（启动时加载一次；改动需重启，见 §12 开放问题）；
-- 非 OpenAI-compatible 协议（Anthropic 原生等）。schema 以 `providers[].type` 留门，首版只有 `type: openai`；
-- `api_key_cmd`（执行外部命令取密钥，如 `gopass`/`vault`）。密钥引用首版仅支持环境变量（见 §5）；
-- 模型能力标记（reasoning / supports_tools / vision）。agent loop 当前假设模型均支持 tool call，接弱模型时再补；
+- `api_key_cmd`（执行外部命令取密钥，如 `gopass`/`vault`）。密钥引用仅支持明文或环境变量引用（见 §5）；
 - CLI flag（`--model` / `--provider`），后续按需再加；
 - env 兼容层/覆盖层（**明确删除而非废弃**：不读、不映射、不兜底）；
 - 项目层覆盖（P2 阶段，见 §11）。
@@ -145,18 +142,21 @@ default: deepseek/deepseek-chat
 
 providers:
   - name: deepseek
-    type: openai                            # 首版仅支持 openai（OpenAI-compatible）
+    type: openai                            # openai（兼容网关，默认）| anthropic（Messages API）
     base_url: https://api.deepseek.com/v1
-    # 密钥必填，二选一（互斥，同时填写会报错）：
+    # 密钥可选（本地端点如 Ollama 可省略），二选一（互斥，同时填写会报错）：
     #   api_key: <your-api-key>            # 明文；把 <your-api-key> 换成真实密钥
     #   api_key_env: DEEPSEEK_API_KEY      # 或只存环境变量名，启动时读取值（见 §5）
-    wire_api: chat                          # provider 级默认：chat | responses
+    wire_api: chat                          # provider 级默认：chat | responses（anthropic 固定 messages）
     max_retries: 2                          # 可选，默认 2
-    default_model: deepseek-chat            # 可选；缺省取 models[0]
+    max_request_bytes: 0                    # 可选，模型请求体字节上限（0 = 由网关决定）
     models:
       - name: deepseek-chat
         context_window: 65536
         max_output_tokens: 8192             # 可选
+        pricing:                            # 可选，模型单价（USD/Mtok），驱动成本预算与追踪计费
+          input_usd_per_mtok: 0.15
+          output_usd_per_mtok: 0.60
       - name: deepseek-reasoner
         context_window: 65536
         wire_api: responses                 # 模型级覆盖 provider 默认
@@ -197,22 +197,24 @@ skills:
   enabled: true                             # LOOM_SKILLS=0 ↔ false
   extra_roots: [/Users/me/skills]           # LOOM_SKILLS_EXTRA_ROOTS（列表，不再 ':' 分隔）
 
-rules:                                      # 各开关 ↔ LOOM_RULES*；true=加载/允许
-  enabled: true                             # LOOM_RULES=0 ↔ false
-  builtin: true                             # LOOM_BUILTIN_RULES=0 ↔ false
-  project: true                             # LOOM_PROJECT_RULES=0 ↔ false
-  project_allow: false                      # LOOM_PROJECT_RULES_ALLOW=1 ↔ true
-  persist_remembered: true                  # LOOM_RULES_PERSIST=0 ↔ false
+approval:                                   # 默认审批模式（full-access 只能在会话内显式开启）
+  mode: request-approval                    # request-approval（默认）| auto-review
+  review_model: ""                          # auto-review 模型（provider/model）；空 = 跟随运行所选模型
 
 tracing:                                    # Langfuse；密钥字段规则同 §5
+  enabled: true                             # 省略 = 自动（host + 双 key 齐全即启用）；false 保留凭据并关闭
   host: https://langfuse.internal
   public_key: pk-lf-xxxxxxxx
   secret_key: sk-lf-xxxxxxxx
   environment: dev
-  include_content: true                     # LOOM_TRACE_CONTENT=0 ↔ false
-  user: liubang                             # LOOM_TRACE_USER
-  cost_input_usd_per_mtok: 0.15
-  cost_output_usd_per_mtok: 0.60
+  include_content: true
+  user: liubang
+
+web_search:                                 # web_search 工具（默认关闭，修改需重启）
+  enabled: false
+  provider: ""                              # brave | tavily | duckduckgo（空 = 无密钥 DuckDuckGo）
+  # api_key: ""                             # brave / tavily 必填，与 api_key_env 互斥
+  # api_key_env: BRAVE_SEARCH_API_KEY
 
 ui:
   icons: nerd                               # LOOM_ICONS：nerd | plain
@@ -230,8 +232,9 @@ subagent:                                   # delegate_task 子 Agent（docs/SUB
 - **unknown 字段即错误**：yaml 解码开启 `KnownFields(true)`，拼写错误 fail fast；
 - **除 `providers` 外所有字段可选**（回退内置默认）；空文件（或仅注释）按无 provider 处理：agent 入口报"至少一个 provider"（内嵌示例，§9），离线命令按空配置继续；文件**缺失**则按 §3.1 的分流：默认 home 自动创建模板引导，显式 `LOOM_HOME` fail fast 内嵌示例；
 - **命名唯一性**：`providers[].name` 全局唯一；同一 provider 内 `models[].name` 唯一；跨 provider 允许同名模型（靠 `provider/model` 消歧）；
-- **`default` 解析**（按序）：① 含 `/` → `provider/model` 精确匹配；② 裸名 → 先按 provider 名匹配（取该 provider 的 `default_model`），再按模型名全局唯一匹配；③ 任一步歧义或不命中即报错并列出候选；
-- **`default` 缺省**：取 `providers[0]` 的 `default_model`（其再缺省取 `models[0]`）——单 provider 场景可以不写 `default`；
+- **`default` 解析**（按序）：① 含 `/` → `provider/model` 精确匹配；② 裸名 → 先按 provider 名匹配（取该 provider 的 `models[0]`），再按模型名全局唯一匹配；③ 任一步歧义或不命中即报错并列出候选；
+- **`default` 缺省**：取 `providers[0].models[0]`——单 provider 场景可以不写 `default`；
+- **全量时长统一 Go duration 语法**：所有超时/周期/TTL 字段（`response_header_timeout`、`stream_idle_timeout`、`attempt_timeout`、`stall_timeout`、`run_interval`、`min_session_idle`、`max_session_age`、`auto_archive_after`、`gc_archived_after`、`idle_ttl`、`nav_timeout`、`timeout`、`startup_timeout`、`tool_timeout`）均采用 Go duration 字符串（如 `30s`、`5m`、`720h`），不再混用 `_ms`/`_sec` 数值单位；
 - **`base_url` 必填**：`openai.New` 对空 `BaseURL` 静默回退官方端点（`provider.go` `defaultBaseURL`）——deepseek 配置漏写会把密钥与对话发往 `api.openai.com`。显式必填消除这整类静默错配；
 - **数据根目录（loom home）由定位器决定、不可在文件内配置**：即 `LOOM_HOME` 指定的目录（`config.HomeDir`；默认 `~/.loom`），配置文件固定为其下 `config.yaml`，不再自指数据根；所有数据位置由 `config.ResolvedStorage` 派生（sessions/sessions.db、logs/、memories/、rules/、skills/、LOOM.md），代码中不再出现其他 `~/.loom` 硬编码；
 - **duration / 数字**：duration 用 Go 字符串（`30m`、`1h`）；token/字节数用整数（不支持 `10k` 之类后缀，保持简单）。
@@ -248,7 +251,7 @@ subagent:                                   # delegate_task 子 Agent（docs/SUB
 | 环境变量引用 | `api_key_env: DEEPSEEK_API_KEY` | 配置里只存变量名，加载时 `os.LookupEnv` 解析；适合 CI、或配置文件需要分享/入仓的场景。变量未设置即报错（指名道姓） |
 
 - 同一字段两种形式互斥，同时出现即错误；
-- 适用字段：`providers[].api_key*`、`tracing.public_key*`、`tracing.secret_key*`（即 `*_key` / `*_key_env` 成对）；
+- 适用字段：`providers[].api_key*`、`tracing.public_key*`、`tracing.secret_key*`、`web_search.api_key*`（即 `*_key` / `*_key_env` 成对）；`knowledge_base.api_key` 与 `mcp_servers.*.headers`/`env` 同样纳入 `MaskSecrets`、`RestoreSecretsFrom`、`/v1/config/reveal` 与权限告警覆盖范围；
 - 含明文密钥且文件权限非 `0600` 时打一次 warn 日志提醒（**不阻断**）；
 - `api_key_env` 是运行时密钥解析，不是 env 配置面，不受“单一配置来源”约束；
 - 密钥解析只发生在 `config.Load` 内部，`ResolvedConfig` 持有解析后的值，不回流到任何日志/事件/trace payload；spawned 命令的 env allowlist 不因此扩大，密钥不进子进程；
@@ -320,8 +323,8 @@ Current  ProviderModelRef       // 启动默认，即 config.default 解析结�
 
 1. yaml 语法错误；unknown 字段；
 2. provider/model 重名；`default` 无法解析或歧义；
-3. `type` 非 `openai`；`wire_api` 非 `chat|responses`；
-4. provider 的 `models` 为空；`default_model` 不在其 `models` 列表中；`base_url` 为空（必填，理由见 §4.2）；
+3. `type` 非 `openai|anthropic`；`wire_api` 与协议族不匹配（openai 仅 `chat|responses`，anthropic 仅 `messages`）；
+4. provider 的 `models` 为空；`base_url` 为空或非 http(s) URL（必填，理由见 §4.2）；
 5. `api_key` 与 `api_key_env` 同时出现；`api_key_env` 指向的环境变量未设置；
 6. provider 装配失败（非法 `base_url` 等 `openai.New` 返回的错误）——与配置错误同级，fail fast，不允许“跳过坏 provider 继续跑”（部分可用状态会让 `default` 解析结果随失败集合变化，行为不可预期）；
 7. 项目层出现禁止字段（§3.3）；
@@ -399,6 +402,6 @@ Current  ProviderModelRef       // 启动默认，即 config.default 解析结�
 ## 12. 开放问题
 
 1. **项目层可否放宽 `limits`**？收紧无风险，放宽涉及额度。当前设计把 `limits.*` 整体放行给项目层（§3.3），是否应只允许收紧（逐项取 min/max）？倾向：P2 实现时加“只收紧”校验，schema 不变。
-2. **热加载**：`SIGHUP` 或文件监听？切换 provider 是运行时操作，但 limits/rules 热改涉及在途 turn 的一致性。倾向：不做，重启进程成本足够低。
+2. **热加载（已落地分级热应用）**：`PUT /v1/config` 经 `SessionService.ApplyConfig` 按节分档热生效（`immediate`：prompt/mcp_servers/share/tools.path_extra/skills.disabled/sandbox.require_isolation；`next_turn`：providers(含模型 pricing)/default/limits/context/runaway/approval/subagent.model/sessions；`restart`：tracing/memory/browser/web_search/knowledge_base/image/sandbox.network/logging/ui/workspaces），响应体向 UI 返回精确的分级报告。
 3. **同一 provider 多份 key**（如主备 key 轮换）：超纲，真实需求出现时以 `api_keys_env` 列表扩展，schema 暂不预留。
 4. ~~废弃 env 的 warn 检测是否长期保留~~（已裁决：开发期无历史用户，检测机制与变量名单一并删除，不保留过渡代码）。

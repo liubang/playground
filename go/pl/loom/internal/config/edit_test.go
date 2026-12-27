@@ -112,6 +112,28 @@ func TestMaskSecretsCoversMCPEnv(t *testing.T) {
 	}
 }
 
+func TestMaskSecretsCoversWebSearchAndKB(t *testing.T) {
+	cur := editTestFile()
+	cur.KnowledgeBase = KnowledgeBase{BaseURL: "http://127.0.0.1:8200", APIKey: "msk_kb_key", Collections: []KBCollection{{Name: "docs"}}}
+	cur.WebSearch = WebSearch{Enabled: new(true), Provider: "brave", APIKey: "bsa_ws_key"}
+
+	masked := *cur
+	masked.Providers = append([]Provider(nil), cur.Providers...)
+	masked.MaskSecrets()
+	if masked.KnowledgeBase.APIKey != SecretMask {
+		t.Fatalf("knowledge_base.api_key = %q, want mask", masked.KnowledgeBase.APIKey)
+	}
+	if masked.WebSearch.APIKey != SecretMask {
+		t.Fatalf("web_search.api_key = %q, want mask", masked.WebSearch.APIKey)
+	}
+	if err := masked.RestoreSecretsFrom(cur); err != nil {
+		t.Fatalf("RestoreSecretsFrom: %v", err)
+	}
+	if masked.KnowledgeBase.APIKey != "msk_kb_key" || masked.WebSearch.APIKey != "bsa_ws_key" {
+		t.Fatalf("restored keys = kb:%q ws:%q", masked.KnowledgeBase.APIKey, masked.WebSearch.APIKey)
+	}
+}
+
 func TestMaskSecretsLeavesEmptyFields(t *testing.T) {
 	f := &File{Providers: []Provider{{Name: "p", APIKeyEnv: "P_API_KEY"}}}
 	f.MaskSecrets()

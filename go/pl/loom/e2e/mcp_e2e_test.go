@@ -171,13 +171,13 @@ func TestE2EMCPConfigResolution(t *testing.T) {
 	home := t.TempDir()
 	writeMCPConfig(t, home, map[string]config.MCPServer{
 		"echo": {
-			Command:           cmd,
-			Args:              args,
-			Env:               env,
-			StartupTimeoutSec: 15,
-			ToolTimeoutSec:    60,
-			EnabledTools:      []string{"echo"},
-			AutoReviewTools:   []string{"echo"},
+			Command:         cmd,
+			Args:            args,
+			Env:             env,
+			StartupTimeout:  "15s",
+			ToolTimeout:     "60s",
+			EnabledTools:    []string{"echo"},
+			AutoReviewTools: []string{"echo"},
 		},
 	})
 	resolved, err := config.Load(home, config.LoadOptions{RequireProviders: true}, os.LookupEnv)
@@ -196,11 +196,11 @@ func TestE2EMCPConfigResolution(t *testing.T) {
 	if srv.Command != cmd {
 		t.Fatalf("command = %q, want %q", srv.Command, cmd)
 	}
-	if srv.StartupTimeoutSec != 15 {
-		t.Fatalf("startup_timeout_sec = %v, want 15", srv.StartupTimeoutSec)
+	if srv.StartupTimeout != "15s" {
+		t.Fatalf("startup_timeout = %q, want %q", srv.StartupTimeout, "15s")
 	}
-	if srv.ToolTimeoutSec != 60 {
-		t.Fatalf("tool_timeout_sec = %v, want 60", srv.ToolTimeoutSec)
+	if srv.ToolTimeout != "60s" {
+		t.Fatalf("tool_timeout = %q, want %q", srv.ToolTimeout, "60s")
 	}
 	if len(srv.EnabledTools) != 1 || srv.EnabledTools[0] != "echo" {
 		t.Fatalf("enabled_tools = %v, want [echo]", srv.EnabledTools)
@@ -228,16 +228,23 @@ func TestE2EMCPConfigValidationErrors(t *testing.T) {
 		{
 			name: "negative startup timeout",
 			servers: map[string]config.MCPServer{
-				"bad": {Command: "/bin/true", StartupTimeoutSec: -1},
+				"bad": {Command: "/bin/true", StartupTimeout: "-1s"},
 			},
-			wantErr: "startup_timeout_sec must be >= 0",
+			wantErr: "startup_timeout must be >= 0",
+		},
+		{
+			name: "invalid startup timeout",
+			servers: map[string]config.MCPServer{
+				"bad": {Command: "/bin/true", StartupTimeout: "soon"},
+			},
+			wantErr: "startup_timeout: expected a Go duration",
 		},
 		{
 			name: "negative tool timeout",
 			servers: map[string]config.MCPServer{
-				"bad": {Command: "/bin/true", ToolTimeoutSec: -0.5},
+				"bad": {Command: "/bin/true", ToolTimeout: "-500ms"},
 			},
-			wantErr: "tool_timeout_sec must be >= 0",
+			wantErr: "tool_timeout must be >= 0",
 		},
 	}
 	for _, tt := range tests {
@@ -265,11 +272,11 @@ func TestE2EMCPBootstrapIntegration(t *testing.T) {
 
 	writeMCPConfig(t, ws, map[string]config.MCPServer{
 		"echo": {
-			Command:           cmd,
-			Args:              args,
-			Env:               env,
-			StartupTimeoutSec: 15,
-			ToolTimeoutSec:    60,
+			Command:        cmd,
+			Args:           args,
+			Env:            env,
+			StartupTimeout: "15s",
+			ToolTimeout:    "60s",
 		},
 	})
 	resolved, err := config.Load(ws, config.LoadOptions{RequireProviders: true}, os.LookupEnv)
@@ -376,11 +383,11 @@ func TestE2EMCPToolFiltering(t *testing.T) {
 
 	writeMCPConfig(t, ws, map[string]config.MCPServer{
 		"echo": {
-			Command:           cmd,
-			Args:              args,
-			Env:               env,
-			StartupTimeoutSec: 15,
-			EnabledTools:      []string{"nonexistent_tool"},
+			Command:        cmd,
+			Args:           args,
+			Env:            env,
+			StartupTimeout: "15s",
+			EnabledTools:   []string{"nonexistent_tool"},
 		},
 	})
 	resolved, err := config.Load(ws, config.LoadOptions{RequireProviders: true}, os.LookupEnv)

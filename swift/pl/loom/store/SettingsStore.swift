@@ -973,7 +973,9 @@ final class SettingsStore {
             ("memory.max_session_age", "agent", "会话最大保留时长"),
             ("sessions.auto_archive_after", "agent", "自动归档"),
             ("sessions.gc_archived_after", "agent", "归档保留时长"),
+            ("knowledge_base.timeout", "kb", "请求超时"),
             ("browser.idle_ttl", "system", "空闲 TTL"),
+            ("browser.nav_timeout", "system", "导航超时"),
         ]
         for entry in globalDurationKeys {
             let value = draft.globals[entry.key]?.textValue ?? ""
@@ -995,6 +997,20 @@ final class SettingsStore {
                         tab: "providers",
                         fieldId: "\(card.id.uuidString):\(key)",
                         providerCardId: card.id,
+                    )
+                }
+            }
+        }
+        for card in draft.mcpServers {
+            for key in ["startup_timeout", "tool_timeout"] {
+                let value = card.common[key]?.textValue ?? ""
+                if !isValidGoDuration(value) {
+                    let label = mcpCommonFields.first { $0.key == key }?.label ?? key
+                    return InvalidTarget(
+                        msg: "\(label)：请输入合法的 Go 时长（如 30s、5m）",
+                        tab: "mcp",
+                        fieldId: "\(card.id.uuidString):\(key)",
+                        mcpCardId: card.id,
                     )
                 }
             }
@@ -1221,6 +1237,7 @@ final class SettingsStore {
             ("subagent.model", "子代理模型"),
             ("memory.extract_model", "记忆提取模型"),
             ("memory.consolidation_model", "记忆整理模型"),
+            ("sessions.title_model", "会话标题模型"),
         ]
         replacingDraft = true
         defer { replacingDraft = false }
@@ -1413,7 +1430,9 @@ final class SettingsStore {
     /// Reveal one stored secret (WebUI ctx.reveal): the plaintext is
     /// fetched on demand; failures surface on the footer status line.
     func reveal(_ ref: SecretRef) async -> String? {
-        if (ref.name ?? "").isEmpty, ref.kind == "provider" || ref.kind == "mcp_header" {
+        if (ref.name ?? "").isEmpty,
+           ref.kind == "provider" || ref.kind == "mcp_header" || ref.kind == "mcp_env"
+        {
             showMsg("请先填写名称并保存配置后再查看", isError: true)
             ToastCenter.shared.post("请先填写名称并保存配置后再查看")
             return nil

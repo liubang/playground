@@ -390,6 +390,19 @@ mcp_servers:
     url: https://mcp.example.com/mcp
     headers:
       Authorization: Bearer tok-abc
+  local:
+    command: /bin/true
+    env:
+      API_SECRET: env-secret-123
+knowledge_base:
+  base_url: http://127.0.0.1:8200
+  api_key: msk_kb_secret
+  collections:
+    - name: docs
+web_search:
+  enabled: true
+  provider: brave
+  api_key: bsa_search_secret
 `), 0o600); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
@@ -404,6 +417,9 @@ mcp_servers:
 		{"tracing public_key", `{"kind":"tracing","field":"public_key"}`, "pk-lf"},
 		{"tracing secret_key", `{"kind":"tracing","field":"secret_key"}`, "sk-lf"},
 		{"mcp header", `{"kind":"mcp_header","name":"ghost","field":"Authorization"}`, "Bearer tok-abc"},
+		{"mcp env", `{"kind":"mcp_env","name":"local","field":"API_SECRET"}`, "env-secret-123"},
+		{"knowledge_base api_key", `{"kind":"knowledge_base"}`, "msk_kb_secret"},
+		{"web_search api_key", `{"kind":"web_search"}`, "bsa_search_secret"},
 	}
 	for _, tc := range cases {
 		status, body := revealSecret(t, ts, tc.body)

@@ -24,7 +24,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
@@ -60,43 +59,42 @@ type searchProvider interface {
 	Search(ctx context.Context, client *http.Client, query string, count int) ([]searchResult, error)
 }
 
-// selectProvider picks the search backend: the explicit
-// LOOM_WEB_SEARCH_PROVIDER override wins, otherwise the first configured
-// API key (brave, then tavily), otherwise the keyless DuckDuckGo HTML
-// endpoint. Returns an error when the override names a provider whose
-// required key is missing.
-func selectProvider(getenv func(string) string) (searchProvider, error) {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	override := strings.ToLower(strings.TrimSpace(getenv("LOOM_WEB_SEARCH_PROVIDER")))
-	if override != "" {
-		switch override {
-		case providerBrave:
-			key := strings.TrimSpace(getenv("BRAVE_SEARCH_API_KEY"))
-			if key == "" {
-				return nil, domain.NewError(domain.ErrInvalidInput, "LOOM_WEB_SEARCH_PROVIDER=brave requires BRAVE_SEARCH_API_KEY")
-			}
-			return &braveProvider{endpoint: braveEndpoint, apiKey: key}, nil
-		case providerTavily:
-			key := strings.TrimSpace(getenv("TAVILY_API_KEY"))
-			if key == "" {
-				return nil, domain.NewError(domain.ErrInvalidInput, "LOOM_WEB_SEARCH_PROVIDER=tavily requires TAVILY_API_KEY")
-			}
-			return &tavilyProvider{endpoint: tavilyEndpoint, apiKey: key}, nil
-		case providerDuckDuckGo, "ddg":
-			return &duckDuckGoProvider{endpoint: duckDuckGoEndpoint}, nil
-		default:
-			return nil, domain.NewError(domain.ErrInvalidInput, fmt.Sprintf("unsupported LOOM_WEB_SEARCH_PROVIDER %q (want brave, tavily, or duckduckgo)", override))
+// Config selects and authenticates the web_search backend from loom's
+// resolved YAML configuration (no direct environment reads).
+type Config struct {
+	Provider string // "" (duckduckgo) | "brave" | "tavily" | "duckduckgo" | "ddg"
+	APIKey   string
+}
+
+// buildProvider constructs the configured search backend. Empty provider
+// without an API key selects the keyless DuckDuckGo HTML endpoint.
+func buildProvider(cfg Config) (searchProvider, error) {
+	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	switch provider {
+	case "":
+		if apiKey != "" {
+			return nil, domain.NewError(domain.ErrInvalidInput, "web_search: provider (brave or tavily) is required when api_key is set")
 		}
+		return &duckDuckGoProvider{endpoint: duckDuckGoEndpoint}, nil
+	case providerBrave:
+		if apiKey == "" {
+			return nil, domain.NewError(domain.ErrInvalidInput, "web_search: provider brave requires api_key")
+		}
+		return &braveProvider{endpoint: braveEndpoint, apiKey: apiKey}, nil
+	case providerTavily:
+		if apiKey == "" {
+			return nil, domain.NewError(domain.ErrInvalidInput, "web_search: provider tavily requires api_key")
+		}
+		return &tavilyProvider{endpoint: tavilyEndpoint, apiKey: apiKey}, nil
+	case providerDuckDuckGo, "ddg":
+		if apiKey != "" {
+			return nil, domain.NewError(domain.ErrInvalidInput, "web_search: duckduckgo does not accept api_key")
+		}
+		return &duckDuckGoProvider{endpoint: duckDuckGoEndpoint}, nil
+	default:
+		return nil, domain.NewError(domain.ErrInvalidInput, fmt.Sprintf("unsupported web_search provider %q (want brave, tavily, or duckduckgo)", cfg.Provider))
 	}
-	if key := strings.TrimSpace(getenv("BRAVE_SEARCH_API_KEY")); key != "" {
-		return &braveProvider{endpoint: braveEndpoint, apiKey: key}, nil
-	}
-	if key := strings.TrimSpace(getenv("TAVILY_API_KEY")); key != "" {
-		return &tavilyProvider{endpoint: tavilyEndpoint, apiKey: key}, nil
-	}
-	return &duckDuckGoProvider{endpoint: duckDuckGoEndpoint}, nil
 }
 
 // readResponseBody bounds and validates a provider HTTP response.
@@ -269,7 +267,7 @@ func (p *duckDuckGoProvider) Search(ctx context.Context, client *http.Client, qu
 		// actionable hint rather than a parse failure.
 		resp.Body.Close()
 		return nil, domain.NewError(domain.ErrRateLimited,
-			"duckduckgo keyless endpoint answered with an anti-bot challenge (status 202); set BRAVE_SEARCH_API_KEY or TAVILY_API_KEY for a reliable backend",
+			"duckduckgo keyless endpoint answered with an anti-bot challenge (status 202); configure web_search.provider (brave or tavily) and api_key in config.yaml for a reliable backend",
 			domain.WithRetryable(true))
 	}
 	data, err := readResponseBody(resp)
@@ -278,7 +276,7 @@ func (p *duckDuckGoProvider) Search(ctx context.Context, client *http.Client, qu
 	}
 	results := parseDuckDuckGoHTML(data, count)
 	if len(results) == 0 {
-		return nil, domain.NewError(domain.ErrUnavailable, "no results parsed from duckduckgo response (anti-bot page or markup change); set BRAVE_SEARCH_API_KEY or TAVILY_API_KEY for a reliable backend")
+		return nil, domain.NewError(domain.ErrUnavailable, "no results parsed from duckduckgo response (anti-bot page or markup change); configure web_search.provider (brave or tavily) and api_key in config.yaml for a reliable backend")
 	}
 	for i := range results {
 		results[i].Snippet = clipSnippet(results[i].Snippet)

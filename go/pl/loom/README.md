@@ -91,9 +91,8 @@ loom gc                           # 回收无引用的 artifact
 |------|------|------|
 | `LOOM_HOME` | `~/.loom` | loom home（数据根目录）：配置文件 `<loom home>/config.yaml`、会话库、日志、记忆、规则、技能均派生其下 |
 | `LOOM_LANGFUSE_PUBLIC_KEY` / `LOOM_LANGFUSE_SECRET_KEY` | — | Langfuse 追踪密钥，经 config.yaml 的 `public_key_env` / `secret_key_env` 引用（默认关闭） |
-| `LOOM_WEB_SEARCH_PROVIDER` | 自动探测 | web_search 工具后端：`brave` / `tavily` / `ddg`（需对应 API key；未显式指定时按已配置 key 探测，再否则无 key DuckDuckGo） |
 
-其余配置（`base_url`、`wire_api`、`api_key` / `api_key_env`、`context_window` 等）均在 `~/.loom/config.yaml` 中；无环境变量覆盖层。
+其余配置（`base_url`、`wire_api`、`api_key` / `api_key_env`、`context_window`、模型 `pricing`、`web_search` 后端与密钥等）均在 `~/.loom/config.yaml` 中；无环境变量覆盖层。
 
 ## 架构
 

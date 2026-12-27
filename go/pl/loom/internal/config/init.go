@@ -159,12 +159,18 @@ providers:
 #     modalities: [text]        # 加入 "image" 才允许图片输入，如 [text, image]
 #     window_utilization: 0     # 覆盖 context.utilization（网关虚报窗口时用），(0, 1]
 #     reasoning: {}             # 同 provider 级，覆盖之
+#     reasoning_levels: []      # 限制模型可用固定推理档位（off/low/medium/high）；省略 = 适配器默认
+#     pricing:                  # 模型单价（USD/Mtok），驱动 limits.max_cost_usd 与追踪成本统计
+#       input_usd_per_mtok: 0
+#       output_usd_per_mtok: 0
+#       cache_read_usd_per_mtok: 0   # 0 = 按 provider 默认折算
+#       cache_write_usd_per_mtok: 0  # 0 = 按 provider 默认折算
 
 # 运行预算（0 = 不限；超限先收尾再中止当前 run）：
 # limits:
 #   max_input_tokens: 200000      # 默认 200000，模型未声明 context_window 时的回退窗口
 #   max_output_tokens: 16384      # 默认 16384，单次输出上限
-#   max_cost_usd: 5.0             # 默认 5.0，会话级成本上限 USD（需配置 tracing 费率）
+#   max_cost_usd: 5.0             # 默认 5.0，会话级成本上限 USD（需配置模型 pricing 费率）
 #   max_tokens: 0                 # 默认 0，会话级累计 token 预算
 #   max_tool_output_bytes: 49152  # 默认 49152，单条工具结果保留字节（超出转存 artifact）
 #   max_artifact_bytes: 104857600 # 默认 100MiB，单个 artifact 最大字节
@@ -218,18 +224,17 @@ providers:
 #     deny_private: false         # 默认 false；true 时代理拒绝直连私网（RFC1918/CGNAT/ULA），
 #                                 # 显式 allow 的 IP 字面量规则仍豁免
 
-# Langfuse 追踪（host 与两个 key 都填写才启用；key 也支持 *_env 引用环境变量）：
+# Langfuse 追踪（缺省时 host 与两个 key 都填写即自动启用；enabled: false 可保留配置并临时关闭；key 支持 *_env）：
 # tracing:
+#   enabled: true                 # 省略 = 自动；false 显式关闭
 #   host: ""
 #   public_key: ""
+#   # public_key_env: LOOM_LANGFUSE_PUBLIC_KEY
 #   secret_key: ""
+#   # secret_key_env: LOOM_LANGFUSE_SECRET_KEY
 #   environment: dev              # 默认 dev
 #   include_content: true         # 默认 true；false 不上送对话原文
 #   user: ""                      # 空则取 git user.email / $USER
-#   cost_input_usd_per_mtok: 0    # 输入费率 USD/Mtok，0 = 不计成本
-#   cost_output_usd_per_mtok: 0
-#   cost_cache_read_usd_per_mtok: 0   # 缓存读费率，0 = 按 provider 默认折算
-#   cost_cache_write_usd_per_mtok: 0  # 缓存写费率，0 = 按 provider 默认折算
 
 # 局域网分享（loom-desktop；固定端口使链接跨重启存活，只暴露只读页面，保存即热应用）：
 # share:
@@ -274,6 +279,7 @@ providers:
 
 # 文生图（generate_image；provider 与 model 都设置即启用，复用 openai 类型 provider 凭据）：
 # image:
+#   enabled: true                 # 省略 = 自动；false 显式关闭
 #   provider: ""
 #   model: ""
 #   size: ""                      # 1024x1024 等；空 = auto
@@ -281,7 +287,10 @@ providers:
 
 # 网页搜索（web_search，默认关闭；修改后需重启）：
 # web_search:
-#   enabled: false                # 开启后沿用 LOOM_WEB_SEARCH_PROVIDER 与搜索 API key；无 key 时使用 DDG（可能被反爬拦截）
+#   enabled: false                # 默认 false
+#   provider: ""                  # brave | tavily | duckduckgo（空 = 无密钥 DuckDuckGo，可能被反爬拦截）
+#   # api_key: ""                 # brave / tavily 必填，与 api_key_env 互斥
+#   # api_key_env: BRAVE_SEARCH_API_KEY
 
 # 无头浏览器（默认启用，本地启动 Chrome）：
 # browser:
@@ -289,7 +298,7 @@ providers:
 #   chrome_path: ""               # 空 = 自动探测
 #   cdp_url: ""                   # 设置后连接远程 Chrome（ws:// 或 http://），不再本地启动
 #   idle_ttl: 5m                  # 默认 5m，空闲回收
-#   nav_timeout_ms: 30000         # 默认 30000（5000-120000）
+#   nav_timeout: 30s              # 默认 30s（5s–2m）
 #   screenshot_quality: 80        # 默认 80（10-100）
 #   viewport_width: 1280          # 默认 1280（320-4096）
 #   viewport_height: 720          # 默认 720（320-4096）
@@ -301,8 +310,13 @@ providers:
 #   filesystem:
 #     command: npx
 #     args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
-#     # startup_timeout_sec: 30
-#     # tool_timeout_sec: 300
+#     # env: {}
+#     # cwd: ""
+#     # startup_timeout: 30s
+#     # tool_timeout: 5m
+#     # enabled_tools: []
+#     # disabled_tools: []
+#     # auto_review_tools: []
 #   remote:
 #     url: https://mcp.example.com/mcp
 #     headers:
@@ -313,7 +327,7 @@ providers:
 #   enabled: true
 #   base_url: http://127.0.0.1:8200
 #   api_key: msk_xxxxxxxxxxxxxxxx     # --auth=off 时留空
-#   timeout_ms: 10000                 # 默认 10000（1000-60000）
+#   timeout: 10s                      # 默认 10s（1s–60s）
 #   default_top_k: 5                  # 默认 5（1-20）
 #   default_collection: loom-kb       # 省略取 collections 第一项
 #   collections:                      # 至少一个；description 帮助模型路由

@@ -30,36 +30,35 @@ import (
 	"github.com/liubang/playground/go/pl/loom/internal/domain"
 )
 
-func getenvFrom(env map[string]string) func(string) string {
-	return func(key string) string { return env[key] }
-}
-
-func TestSelectProvider(t *testing.T) {
+func TestBuildProvider(t *testing.T) {
 	tests := []struct {
 		name     string
-		env      map[string]string
+		cfg      Config
 		wantName string
 		wantErr  bool
 	}{
-		{"default duckduckgo", map[string]string{}, providerDuckDuckGo, false},
-		{"brave key wins", map[string]string{"BRAVE_SEARCH_API_KEY": "k", "TAVILY_API_KEY": "k2"}, providerBrave, false},
-		{"tavily key", map[string]string{"TAVILY_API_KEY": "k2"}, providerTavily, false},
-		{"override ddg", map[string]string{"LOOM_WEB_SEARCH_PROVIDER": "duckduckgo", "BRAVE_SEARCH_API_KEY": "k"}, providerDuckDuckGo, false},
-		{"override brave without key", map[string]string{"LOOM_WEB_SEARCH_PROVIDER": "brave"}, "", true},
-		{"override tavily without key", map[string]string{"LOOM_WEB_SEARCH_PROVIDER": "tavily"}, "", true},
-		{"override unknown", map[string]string{"LOOM_WEB_SEARCH_PROVIDER": "bing"}, "", true},
+		{"default duckduckgo", Config{}, providerDuckDuckGo, false},
+		{"brave with key", Config{Provider: "brave", APIKey: "k"}, providerBrave, false},
+		{"tavily with key", Config{Provider: "tavily", APIKey: "k2"}, providerTavily, false},
+		{"explicit ddg", Config{Provider: "ddg"}, providerDuckDuckGo, false},
+		{"explicit duckduckgo", Config{Provider: "duckduckgo"}, providerDuckDuckGo, false},
+		{"key without provider", Config{APIKey: "k"}, "", true},
+		{"ddg with key", Config{Provider: "duckduckgo", APIKey: "k"}, "", true},
+		{"brave without key", Config{Provider: "brave"}, "", true},
+		{"tavily without key", Config{Provider: "tavily"}, "", true},
+		{"unknown provider", Config{Provider: "bing"}, "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			provider, err := selectProvider(getenvFrom(tt.env))
+			provider, err := buildProvider(tt.cfg)
 			if tt.wantErr {
 				if err == nil {
-					t.Fatalf("selectProvider() expected error, got %v", provider.Name())
+					t.Fatalf("buildProvider() expected error, got %v", provider.Name())
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("selectProvider() error = %v", err)
+				t.Fatalf("buildProvider() error = %v", err)
 			}
 			if provider.Name() != tt.wantName {
 				t.Fatalf("provider = %q, want %q", provider.Name(), tt.wantName)
@@ -290,7 +289,7 @@ func TestDuckDuckGoProviderChallenge202(t *testing.T) {
 	if agentErr.Code != domain.ErrRateLimited {
 		t.Fatalf("error code = %q, want %q", agentErr.Code, domain.ErrRateLimited)
 	}
-	if !strings.Contains(agentErr.Message, "202") || !strings.Contains(agentErr.Message, "BRAVE_SEARCH_API_KEY") {
-		t.Fatalf("error message should mention 202 and API key hint: %q", agentErr.Message)
+	if !strings.Contains(agentErr.Message, "202") || !strings.Contains(agentErr.Message, "web_search.provider") {
+		t.Fatalf("error message should mention 202 and config hint: %q", agentErr.Message)
 	}
 }

@@ -32,6 +32,7 @@ export const KNOWN_TOP_KEYS = new Set([
   'runaway',
   'prompt',
   'skills',
+  'tools',
   'rules', // Removed; do not carry it back as an unmanaged section.
   'approval',
   'sandbox',

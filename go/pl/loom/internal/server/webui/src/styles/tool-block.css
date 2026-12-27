@@ -1,6 +1,52 @@
-/* ============================== Tool-block kind icons / approval picker ============================== */
+/* ============================== Tool-block kind icons / timeline / approval picker ============================== */
+/* Left-edge vertical timeline rail for process steps (Scheme A, matches Swift ProcessTimelineItem) */
+.process-timeline-item {
+  position: relative;
+  padding-left: 20px;
+}
+.process-timeline-item::before {
+  content: '';
+  position: absolute;
+  left: 5px;
+  top: 2px;
+  bottom: 2px;
+  width: 1.5px;
+  background: color-mix(in srgb, var(--fg) 14%, transparent);
+  pointer-events: none;
+}
+.process-timeline-item::after {
+  content: '';
+  position: absolute;
+  left: 2.75px;
+  top: 13px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  pointer-events: none;
+}
+.process-timeline-item.is-compact::after {
+  top: 9px;
+}
+.process-timeline-item.is-primary::after {
+  background: var(--primary);
+}
+.process-timeline-item.is-info::after {
+  background: color-mix(in srgb, var(--info-text) 85%, transparent);
+}
+.process-timeline-item.is-warn::after {
+  background: var(--warning-text);
+}
+.process-timeline-item.is-error::after {
+  background: var(--error-text);
+}
+.process-timeline-item.is-pulsing::after {
+  animation: pulse 1.4s ease-in-out infinite;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 24%, transparent);
+}
+
 .tool-group {
-  border-top: 1px solid var(--line-soft);
+  border-top: none;
 }
 .tool-group-toggle {
   display: flex;
@@ -8,15 +54,21 @@
   flex-wrap: wrap;
   gap: 8px;
   width: 100%;
-  min-height: 44px;
-  padding: 10px 0;
+  min-height: 30px;
+  padding: 4px 6px;
+  margin-left: -6px;
   border: none;
+  border-radius: var(--radius-md);
   background: transparent;
   color: var(--fg);
   font: inherit;
   font-size: var(--text-sm);
   text-align: left;
   cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.tool-group-toggle:hover {
+  background: var(--bg1);
 }
 .tool-group-toggle:focus-visible {
   outline: 2px solid var(--primary);
@@ -26,11 +78,26 @@
 .tool-group-caret {
   flex: none;
   width: 12px;
+  color: var(--muted);
+}
+.tool-group-title {
+  font-weight: 500;
+  color: color-mix(in srgb, var(--muted) 45%, var(--fg));
+}
+.tool-group-verbs {
+  color: var(--muted);
+  font-size: var(--text-xs);
 }
 .tool-group-duration {
   margin-left: auto;
   color: var(--muted);
   font-size: var(--text-xs);
+}
+.tool-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 2px;
 }
 
 .tool-review-toggle {

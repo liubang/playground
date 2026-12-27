@@ -264,7 +264,7 @@ func NewWorkspaceBootstrap(ctx context.Context, proc *ProcessRuntime, cfg Bootst
 			sessionManager.Close()
 		}
 	}()
-	if err := registerBuiltinTools(registry, validator, runner, proc.Artifact, resolved.Limits.MaxToolOutputBytes, goalCell, planCell, proc.Questioner, book, sessionManager, resolved.Image, proc.webSearchEnabled, runCmdOpts...); err != nil {
+	if err := registerBuiltinTools(registry, validator, runner, proc.Artifact, resolved.Limits.MaxToolOutputBytes, goalCell, planCell, proc.Questioner, book, sessionManager, resolved.Image, proc.webSearch, runCmdOpts...); err != nil {
 		return nil, fmt.Errorf("register tools: %w", err)
 	}
 
@@ -367,7 +367,7 @@ func NewWorkspaceBootstrap(ctx context.Context, proc *ProcessRuntime, cfg Bootst
 				return nil, fmt.Errorf("sub-agent assembly: %w", err)
 			}
 		}
-		researcherRegistry, err := buildSubagentRegistry(validator, runner, proc.Artifact, book, proc.webSearchEnabled)
+		researcherRegistry, err := buildSubagentRegistry(validator, runner, proc.Artifact, book, proc.webSearch)
 		if err != nil {
 			return nil, fmt.Errorf("build sub-agent registry: %w", err)
 		}
@@ -406,7 +406,7 @@ func NewWorkspaceBootstrap(ctx context.Context, proc *ProcessRuntime, cfg Bootst
 			Risk:     domain.R1,
 		}
 
-		coderRegistry, err := buildCoderRegistry(validator, runner, proc.Artifact, book, int(resolved.Limits.MaxToolOutputBytes), proc.webSearchEnabled, runCmdOpts...)
+		coderRegistry, err := buildCoderRegistry(validator, runner, proc.Artifact, book, int(resolved.Limits.MaxToolOutputBytes), proc.webSearch, runCmdOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("build coder registry: %w", err)
 		}
@@ -438,21 +438,17 @@ func NewWorkspaceBootstrap(ctx context.Context, proc *ProcessRuntime, cfg Bootst
 		}
 
 		factory := &subagent.Factory{
-			Store:                    proc.Store,
-			Artifacts:                proc.Artifact,
-			Recorder:                 proc.Recorder,
-			Logger:                   logger,
-			Registry:                 researcherRegistry,
-			Prompt:                   researcherPrompt,
-			Workspace:                cfg.WorkspaceRoot,
-			WorkspaceID:              cfg.WorkspaceID,
-			Limits:                   childLimits,
-			Runaway:                  resolved.Runaway,
-			Models:                   subagentModels,
-			CostInputUSDPerMTok:      resolved.Tracing.CostInputPerMTok,
-			CostOutputUSDPerMTok:     resolved.Tracing.CostOutputPerMTok,
-			CostCacheReadUSDPerMTok:  resolved.Tracing.CostCacheReadPerMTok,
-			CostCacheWriteUSDPerMTok: resolved.Tracing.CostCacheWritePerMTok,
+			Store:       proc.Store,
+			Artifacts:   proc.Artifact,
+			Recorder:    proc.Recorder,
+			Logger:      logger,
+			Registry:    researcherRegistry,
+			Prompt:      researcherPrompt,
+			Workspace:   cfg.WorkspaceRoot,
+			WorkspaceID: cfg.WorkspaceID,
+			Limits:      childLimits,
+			Runaway:     resolved.Runaway,
+			Models:      subagentModels,
 		}
 
 		// V2 Manager: async spawn/wait/resume for both roles.
@@ -679,6 +675,7 @@ func PublishSubagentSnapshot(src *subagent.ModelSource, resolved *config.Resolve
 		ModelName:     current.Model,
 		Window:        agent.NewWindowModel(meta.ContextWindow, resolved.Limits.MaxInputTokens, contextCfg),
 		Reasoning:     reasoning,
+		Pricing:       meta.Pricing.DomainRates(),
 		ParentSession: parentSession,
 	}
 	if pinned := resolved.Subagent.Model; pinned != nil {
@@ -692,6 +689,7 @@ func PublishSubagentSnapshot(src *subagent.ModelSource, resolved *config.Resolve
 			snap.ModelName = pinned.Model
 			snap.Window = agent.NewWindowModel(pinMeta.ContextWindow, resolved.Limits.MaxInputTokens, pinContextCfg)
 			snap.Reasoning = pinMeta.DefaultReasoning()
+			snap.Pricing = pinMeta.Pricing.DomainRates()
 		}
 	}
 	src.Set(snap)
@@ -733,7 +731,7 @@ func registerToolFactories(registry *agent.ToolRegistry, tools []toolFactory) er
 // channel delegated runs (researcher/coder) do not own — so it is registered
 // only on the main agent (registerBuiltinTools). view_image stays in the
 // shared set and is filtered per model at request time (SupportsImages).
-func readOnlyToolFactories(validator *workspace.PathValidator, runner *process.Runner, artStore domain.ArtifactStore, book *workspace.FileStateBook, webSearchEnabled bool) []toolFactory {
+func readOnlyToolFactories(validator *workspace.PathValidator, runner *process.Runner, artStore domain.ArtifactStore, book *workspace.FileStateBook, webSearch config.ResolvedWebSearch) []toolFactory {
 	tools := []toolFactory{
 		{"read_file", func() (domain.Tool, error) { return builtin.NewReadFileTool(validator, book) }},
 		{"grep", func() (domain.Tool, error) { return builtin.NewSearchTool(validator, runner) }},
@@ -741,10 +739,10 @@ func readOnlyToolFactories(validator *workspace.PathValidator, runner *process.R
 		{"view_image", func() (domain.Tool, error) { return builtin.NewViewImageTool(validator, artStore) }},
 		{"web_fetch", func() (domain.Tool, error) { return webfetch.NewWebFetchTool(validator, artStore) }},
 	}
-	// Do not construct a disabled tool: even explicit invalid provider
-	// environment settings must be ignored until web search is enabled.
-	if webSearchEnabled {
-		tools = append(tools, toolFactory{"web_search", func() (domain.Tool, error) { return websearch.NewWebSearchTool() }})
+	// Do not construct a disabled tool.
+	if webSearch.Enabled {
+		wsCfg := websearch.Config{Provider: webSearch.Provider, APIKey: webSearch.APIKey}
+		tools = append(tools, toolFactory{"web_search", func() (domain.Tool, error) { return websearch.NewWebSearchTool(wsCfg) }})
 	}
 	return tools
 }
@@ -794,9 +792,9 @@ func registerKBTools(registry *agent.ToolRegistry, kb config.ResolvedKnowledgeBa
 	return nil
 }
 
-func registerBuiltinTools(registry *agent.ToolRegistry, validator *workspace.PathValidator, runner *process.Runner, artStore domain.ArtifactStore, maxOutputBytes int64, goalCell *agent.GoalCell, planCell *agent.PlanCell, questioner domain.Questioner, book *workspace.FileStateBook, sessionManager *exsession.Manager, imageCfg config.ResolvedImage, webSearchEnabled bool, runCmdOpts ...command.RunCmdToolOption) error {
+func registerBuiltinTools(registry *agent.ToolRegistry, validator *workspace.PathValidator, runner *process.Runner, artStore domain.ArtifactStore, maxOutputBytes int64, goalCell *agent.GoalCell, planCell *agent.PlanCell, questioner domain.Questioner, book *workspace.FileStateBook, sessionManager *exsession.Manager, imageCfg config.ResolvedImage, webSearch config.ResolvedWebSearch, runCmdOpts ...command.RunCmdToolOption) error {
 	tools := append(
-		readOnlyToolFactories(validator, runner, artStore, book, webSearchEnabled),
+		readOnlyToolFactories(validator, runner, artStore, book, webSearch),
 		toolFactory{"edit", func() (domain.Tool, error) { return edit.NewEditTool(validator, book) }},
 		toolFactory{"write", func() (domain.Tool, error) { return edit.NewWriteTool(validator) }},
 	)
@@ -871,9 +869,9 @@ func registerBuiltinTools(registry *agent.ToolRegistry, validator *workspace.Pat
 // update_task (parent-run state), ask_user (no one to
 // answer), and delegate_task itself — recursion depth stays 1 by
 // construction.
-func buildSubagentRegistry(validator *workspace.PathValidator, runner *process.Runner, artStore domain.ArtifactStore, book *workspace.FileStateBook, webSearchEnabled bool) (*agent.ToolRegistry, error) {
+func buildSubagentRegistry(validator *workspace.PathValidator, runner *process.Runner, artStore domain.ArtifactStore, book *workspace.FileStateBook, webSearch config.ResolvedWebSearch) (*agent.ToolRegistry, error) {
 	registry := agent.NewToolRegistry()
-	if err := registerToolFactories(registry, readOnlyToolFactories(validator, runner, artStore, book, webSearchEnabled)); err != nil {
+	if err := registerToolFactories(registry, readOnlyToolFactories(validator, runner, artStore, book, webSearch)); err != nil {
 		return nil, err
 	}
 	return registry, nil
@@ -885,11 +883,11 @@ func buildSubagentRegistry(validator *workspace.PathValidator, runner *process.R
 // design: update_task (parent-run state), ask_user (no one
 // to answer), exec_session (interactive sessions), and
 // delegate_task itself (no recursion).
-func buildCoderRegistry(validator *workspace.PathValidator, runner *process.Runner, artStore domain.ArtifactStore, book *workspace.FileStateBook, maxOutputBytes int, webSearchEnabled bool, runCmdOpts ...command.RunCmdToolOption) (*agent.ToolRegistry, error) {
+func buildCoderRegistry(validator *workspace.PathValidator, runner *process.Runner, artStore domain.ArtifactStore, book *workspace.FileStateBook, maxOutputBytes int, webSearch config.ResolvedWebSearch, runCmdOpts ...command.RunCmdToolOption) (*agent.ToolRegistry, error) {
 	// Start from the researcher (read-only) set and add the writable tools.
 	registry := agent.NewToolRegistry()
 	tools := append(
-		readOnlyToolFactories(validator, runner, artStore, book, webSearchEnabled),
+		readOnlyToolFactories(validator, runner, artStore, book, webSearch),
 		toolFactory{"edit", func() (domain.Tool, error) { return edit.NewEditTool(validator, book) }},
 		toolFactory{"write", func() (domain.Tool, error) { return edit.NewWriteTool(validator) }},
 	)

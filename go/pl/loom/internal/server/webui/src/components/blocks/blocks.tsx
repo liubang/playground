@@ -212,15 +212,20 @@ export function ThinkingBlock() {
 
 // --- reasoning (collapsible block) ---
 
-// Takes the first/last non-empty line as the summary (finished) or streaming tail
-// preview (in progress), truncated to ~96 chars.
+// Takes the first non-empty line for the collapsed finished summary, or the
+// trailing 3 non-empty lines (capped at 260 chars) for the top-faded live
+// streaming preview (matching Swift ReasoningBlock.livePreviewExcerpt).
 function reasoningExcerpt(text: string, fromEnd: boolean): string {
   const lines = (text || '')
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)
   if (!lines.length) return ''
-  const line = fromEnd ? lines[lines.length - 1] : lines[0]
+  if (fromEnd) {
+    const tail = lines.slice(-3).join('\n')
+    return tail.length > 260 ? '…' + tail.slice(-260) : tail
+  }
+  const line = lines[0]
   return line.length > 96 ? line.slice(0, 96) + '…' : line
 }
 

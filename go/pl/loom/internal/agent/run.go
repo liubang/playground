@@ -4049,6 +4049,12 @@ func (l *Loop) recordGeneration(ctx context.Context, rec trace.GenerationRecord)
 			rec.PromptName, rec.PromptVersion = name, version
 		}
 	}
+	rec.CostRates = domain.CostRates{
+		InputPerMTok:      l.CostInputUSDPerMTok,
+		OutputPerMTok:     l.CostOutputUSDPerMTok,
+		CacheReadPerMTok:  l.CostCacheReadUSDPerMTok,
+		CacheWritePerMTok: l.CostCacheWriteUSDPerMTok,
+	}
 	if l.traceRun != nil {
 		l.traceRun.RecordGeneration(ctx, rec)
 	}

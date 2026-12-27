@@ -188,7 +188,7 @@ func TestOTelRecorderEmitsRunSpans(t *testing.T) {
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
 	recorder := &otelRecorder{
 		tracer: tp.Tracer("test"), content: true,
-		userID: "dev@example.com", release: "0.2.0-dev", costIn: 0.5, costOut: 2.0,
+		userID: "dev@example.com", release: "0.2.0-dev",
 	}
 
 	ctx := context.Background()
@@ -208,6 +208,7 @@ func TestOTelRecorderEmitsRunSpans(t *testing.T) {
 			Parts: []domain.ContentPart{{Kind: domain.PartText, Text: "hi there"}},
 		},
 		StopReason: "end_turn", InputTokens: 10, OutputTokens: 5,
+		CostRates: domain.CostRates{InputPerMTok: 0.5, OutputPerMTok: 2.0},
 		StartTime: started, EndTime: started.Add(100 * time.Millisecond),
 	})
 	run.RecordTool(ctx, ToolRecord{

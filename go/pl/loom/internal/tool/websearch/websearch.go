@@ -76,11 +76,9 @@ type WebSearchTool struct {
 	allowPrivate bool
 }
 
-// NewWebSearchTool creates the web_search tool, selecting the backend from
-// the environment (LOOM_WEB_SEARCH_PROVIDER, else the first configured API
-// key, else keyless DuckDuckGo).
-func NewWebSearchTool() (*WebSearchTool, error) {
-	provider, err := selectProvider(nil)
+// NewWebSearchTool creates the web_search tool for the configured backend.
+func NewWebSearchTool(cfg Config) (*WebSearchTool, error) {
+	provider, err := buildProvider(cfg)
 	if err != nil {
 		return nil, err
 	}

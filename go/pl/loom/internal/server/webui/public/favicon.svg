@@ -1,1 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#7fbbb3" d="M16 2 30 16 16 30 2 16Z"/><path fill="#1e2326" d="M16 8l8 8-8 8-8-8Z"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2E383E"/>
+      <stop offset="100%" stop-color="#1A2023"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="green" x1="12.8" y1="10.24" x2="51.2" y2="53.76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C2D99A"/>
+      <stop offset="50%" stop-color="#A7C080"/>
+      <stop offset="100%" stop-color="#769454"/>
+    </linearGradient>
+    <linearGradient id="aqua" x1="12.8" y1="10.24" x2="51.2" y2="53.76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A6DFD5"/>
+      <stop offset="50%" stop-color="#7FBBB3"/>
+      <stop offset="100%" stop-color="#528983"/>
+    </linearGradient>
+    <rect id="ribbon" x="-19.84" y="-12.16" width="39.68" height="24.32" rx="3.97" ry="3.97"/>
+    <clipPath id="ns">
+      <circle cx="32" cy="14.8" r="5.91"/>
+      <circle cx="32" cy="49.2" r="5.91"/>
+    </clipPath>
+    <clipPath id="ew">
+      <circle cx="49.2" cy="32" r="5.91"/>
+      <circle cx="14.8" cy="32" r="5.91"/>
+    </clipPath>
+  </defs>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.3" ry="14.3" fill="url(#bg)" stroke="url(#rim)" stroke-width="1.5"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#ribbon" transform="translate(32 32) rotate(-45)" stroke="url(#green)" stroke-width="5.63"/>
+    <g clip-path="url(#ns)">
+      <use href="#ribbon" transform="translate(32 32) rotate(45)" stroke="#000000" stroke-opacity="0.34" stroke-width="7"/>
+    </g>
+    <use href="#ribbon" transform="translate(32 32) rotate(45)" stroke="url(#aqua)" stroke-width="5.63"/>
+    <g clip-path="url(#ew)">
+      <use href="#ribbon" transform="translate(32 32) rotate(-45)" stroke="#000000" stroke-opacity="0.34" stroke-width="7"/>
+      <use href="#ribbon" transform="translate(32 32) rotate(-45)" stroke="url(#green)" stroke-width="5.63"/>
+    </g>
+  </g>
+</svg>

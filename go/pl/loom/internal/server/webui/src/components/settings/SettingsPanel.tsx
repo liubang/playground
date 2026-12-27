@@ -120,7 +120,9 @@ export function SettingsPanel({ controller }: { controller: AppController }) {
   // Fetch the plaintext of a stored secret on demand; failures are already toasted, returns null.
   const reveal = useCallback(
     async (ref: SecretRef): Promise<string | null> => {
-      if (!ref || (ref.name === '' && ref.kind !== 'tracing')) {
+      const singletonKind =
+        ref?.kind === 'tracing' || ref?.kind === 'knowledge_base' || ref?.kind === 'web_search'
+      if (!ref || (ref.name === '' && !singletonKind)) {
         toast('先填写名称并保存配置后才能查看')
         return null
       }

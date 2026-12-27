@@ -176,6 +176,11 @@ let providerAdvFields: [FieldSpec] = [
     FieldSpec("api_version", label: "API 版本头", hint: "仅 anthropic 类型；留空 = 内置版本"),
     FieldSpec("max_retries", label: "最大重试次数", ph: "2", type: .number),
     FieldSpec(
+        "max_request_bytes", label: "请求体字节上限",
+        hint: "模型请求体字节上限，0 = 由网关决定",
+        ph: "0", type: .number,
+    ),
+    FieldSpec(
         "response_header_timeout", label: "响应头超时",
         hint: "使用 Go 时长格式；等待响应头的上限，0 = 关闭",
         ph: "60s",
@@ -216,7 +221,22 @@ let modelFields: [FieldSpec] = [
         hint: "每行一个：off、low、medium、high。留空沿用适配器默认；只填 off 表示不指定推理。自动需要同时支持 low 与 high。",
         type: .listText, rows: 2,
     ),
-] + reasoningFields
+] + reasoningFields + [
+    FieldSpec(
+        "pricing.input_usd_per_mtok", label: "输入单价（USD/Mtok）",
+        hint: "驱动会话成本预算与追踪费用统计；0 = 不计成本",
+        ph: "0", type: .number,
+    ),
+    FieldSpec("pricing.output_usd_per_mtok", label: "输出单价（USD/Mtok）", ph: "0", type: .number),
+    FieldSpec(
+        "pricing.cache_read_usd_per_mtok", label: "缓存读单价（USD/Mtok）",
+        hint: "留空 = 按提供方的默认比例折算（Anthropic 0.1x 输入价）", ph: "0", type: .number,
+    ),
+    FieldSpec(
+        "pricing.cache_write_usd_per_mtok", label: "缓存写单价（USD/Mtok）",
+        hint: "留空 = 按提供方的默认比例折算（Anthropic 1.25x 输入价）", ph: "0", type: .number,
+    ),
+]
 
 let mcpStdioFields: [FieldSpec] = [
     FieldSpec("command", label: "命令", ph: "如 npx", required: true),
@@ -243,8 +263,8 @@ let mcpAutoReviewField = FieldSpec(
 )
 
 let mcpCommonFields: [FieldSpec] = [
-    FieldSpec("startup_timeout_sec", label: "启动超时（秒）", ph: "30", type: .number),
-    FieldSpec("tool_timeout_sec", label: "工具调用超时（秒）", ph: "300", type: .number),
+    FieldSpec("startup_timeout", label: "启动超时", hint: "使用 Go 时长格式（如 30s）", ph: "30s"),
+    FieldSpec("tool_timeout", label: "工具调用超时", hint: "使用 Go 时长格式（如 5m）", ph: "5m"),
     FieldSpec("enabled_tools", label: "工具允许列表", hint: "每行一个服务器端工具名（展开上方工具行可复制）。留空 = 注册全部工具", type: .listText),
     FieldSpec("disabled_tools", label: "工具拒绝列表", hint: "每行一个服务器端工具名", type: .listText),
     mcpAutoReviewField,
@@ -297,7 +317,7 @@ let settingsTabs: [TabSpec] = [
             FieldSpec("limits.max_output_tokens", label: "最大输出 Token 数", ph: "16384", type: .number),
             FieldSpec(
                 "limits.max_cost_usd", label: "费用上限（USD）",
-                hint: "单会话累计预估费用；0 = 不限（需要费用速率追踪）",
+                hint: "单会话累计预估费用；0 = 不限（需配置模型单价）",
                 ph: "5.0", type: .number,
             ),
             FieldSpec(
@@ -416,7 +436,12 @@ let settingsTabs: [TabSpec] = [
             FieldSpec("memory.min_session_idle", label: "会话空闲阈值", ph: "1h"),
             FieldSpec("memory.max_session_age", label: "会话最大保留时长", ph: "720h"),
         ]),
-        ("会话归档", [
+        ("会话", [
+            FieldSpec(
+                "sessions.title_model", label: "标题生成模型",
+                hint: "首轮后运行一次生成会话标题；留空 = 跟随会话自身模型，建议使用便宜快速的模型",
+                ph: "provider/model",
+            ),
             FieldSpec(
                 "sessions.auto_archive_after", label: "自动归档",
                 hint: "空闲超过该时长的会话会自动归档（只读，可随时取消归档）；留空或 0 = 关闭",
@@ -467,9 +492,9 @@ let settingsTabs: [TabSpec] = [
                 revealRef: SecretRef(kind: "knowledge_base"),
             ),
             FieldSpec(
-                "knowledge_base.timeout_ms", label: "请求超时（毫秒）",
-                hint: "范围 1000–60000",
-                ph: "10000", type: .number,
+                "knowledge_base.timeout", label: "请求超时",
+                hint: "使用 Go 时长格式，范围 1s–60s",
+                ph: "10s",
             ),
         ]),
         ("检索", [
@@ -500,6 +525,12 @@ let settingsTabs: [TabSpec] = [
             ),
         ]),
         ("Langfuse 追踪", [
+            FieldSpec(
+                "tracing.enabled", label: "启用追踪",
+                hint: "自动 = 填齐服务地址与公钥/密钥后启用；关闭可保留凭据并临时停用",
+                type: .tristate,
+                def: "自动",
+            ),
             FieldSpec("tracing.host", label: "服务地址", ph: "https://langfuse.internal"),
             FieldSpec(
                 "tracing.public_key", label: "公钥", type: .password,
@@ -514,16 +545,6 @@ let settingsTabs: [TabSpec] = [
             FieldSpec("tracing.environment", label: "环境标签", ph: "dev"),
             FieldSpec("tracing.include_content", label: "发送对话内容", type: .tristate),
             FieldSpec("tracing.user", label: "归属用户", hint: "留空 = 依次尝试 git user.email、$USER"),
-            FieldSpec("tracing.cost_input_usd_per_mtok", label: "输入费率（USD/Mtok）", ph: "0", type: .number),
-            FieldSpec("tracing.cost_output_usd_per_mtok", label: "输出费率（USD/Mtok）", ph: "0", type: .number),
-            FieldSpec(
-                "tracing.cost_cache_read_usd_per_mtok", label: "缓存读费率（USD/Mtok）",
-                hint: "留空 = 按提供方的默认比例折算（Anthropic 0.1x 输入价）", ph: "0", type: .number,
-            ),
-            FieldSpec(
-                "tracing.cost_cache_write_usd_per_mtok", label: "缓存写费率（USD/Mtok）",
-                hint: "留空 = 按提供方的默认比例折算（Anthropic 1.25x 输入价）", ph: "0", type: .number,
-            ),
         ]),
         ("局域网分享", [
             FieldSpec(
@@ -545,9 +566,30 @@ let settingsTabs: [TabSpec] = [
         ("网页搜索（可选）", [
             FieldSpec(
                 "web_search.enabled", label: "启用网页搜索（默认关，需重启）",
-                hint: "启用后沿用环境变量选择的 Brave/Tavily/DDG 后端；DDG 可能因反爬失败。修改需重启 loom 生效。",
+                hint: "修改需重启 loom 生效；未指定后端时使用无密钥 DuckDuckGo（可能因反爬失败）。",
                 type: .tristate,
                 def: "关",
+            ),
+            FieldSpec(
+                "web_search.provider", label: "搜索后端",
+                type: .select,
+                options: [
+                    ("", "默认（duckduckgo · 无密钥）"),
+                    ("brave", "brave（需要 API 密钥）"),
+                    ("tavily", "tavily（需要 API 密钥）"),
+                    ("duckduckgo", "duckduckgo（无密钥）"),
+                ],
+            ),
+            FieldSpec(
+                "web_search.api_key", label: "API 密钥",
+                hint: "brave / tavily 必填，与「密钥环境变量」互斥",
+                type: .password,
+                revealRef: SecretRef(kind: "web_search"),
+            ),
+            FieldSpec(
+                "web_search.api_key_env", label: "密钥环境变量",
+                hint: "只保存变量名，变量值在启动时读取",
+                ph: "如 BRAVE_SEARCH_API_KEY",
             ),
         ]),
         ("浏览器", [
@@ -573,9 +615,9 @@ let settingsTabs: [TabSpec] = [
                 ph: "5m",
             ),
             FieldSpec(
-                "browser.nav_timeout_ms", label: "导航超时（毫秒）",
-                hint: "页面导航超时，范围 5000–120000",
-                ph: "30000", type: .number,
+                "browser.nav_timeout", label: "导航超时",
+                hint: "页面导航超时（使用 Go 时长格式），范围 5s–2m",
+                ph: "30s",
             ),
             FieldSpec(
                 "browser.screenshot_quality", label: "截图质量",

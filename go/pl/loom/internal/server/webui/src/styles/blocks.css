@@ -89,7 +89,7 @@
   font-weight: 600;
   line-height: 1.4;
   margin: 22px 0 10px;
-  color: var(--fg);
+  color: var(--heading);
 }
 .md h1 {
   font-size: 22px;
@@ -135,11 +135,11 @@
   border-radius: 4px;
   padding: 1px 5px;
   font-size: var(--text-sm);
-  color: var(--highlight);
+  color: var(--highlight-text);
 }
 .md pre {
-  background: var(--bg1);
-  border: 1px solid var(--bg2);
+  background: var(--code-well);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: 12px 14px;
   margin: 10px 0;
@@ -156,21 +156,38 @@
    aligned with the transcript content column instead of overflowing the whole session area. */
 .md table {
   display: block;
+  width: max-content;
   max-width: 100%;
   overflow-x: auto;
-  border-collapse: collapse;
-  margin: 10px 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 12px 0;
   font-size: var(--text-md);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
 }
 .md th,
 .md td {
-  border: 1px solid var(--bg2);
-  padding: 5px 12px;
+  border-right: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
+  padding: 6px 12px;
   text-align: left;
+}
+.md th:last-child,
+.md td:last-child {
+  border-right: none;
+}
+.md tr:last-child td {
+  border-bottom: none;
 }
 .md th {
   background: var(--bg1);
+  color: var(--heading);
   font-weight: 600;
+  border-bottom-color: var(--border-subtle);
+}
+.md tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--bg1) 45%, transparent);
 }
 .md blockquote {
   border-left: 3px solid var(--bg2);
@@ -395,17 +412,22 @@
   white-space: nowrap;
   font-style: italic;
 }
-/* Streaming tail preview: shows the last line while collapsed, hidden when expanded.
-   No animation on purpose — the text itself changes with each delta, which already
-   signals activity; layering a blink on top of churning text just flickers. */
+/* Streaming tail preview: 2–3 trailing non-empty lines with a soft top fade while
+   collapsed (matches Swift ReasoningBlock.livePreviewExcerpt), hidden when expanded. */
 .block-reasoning .reasoning-tail {
   margin-top: 4px;
-  margin-left: 24px;
+  margin-left: 18px;
+  padding-left: 10px;
+  border-left: 1.5px solid color-mix(in srgb, var(--primary) 35%, transparent);
   font-size: 12px;
-  font-style: italic;
+  line-height: 1.5;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 56px;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 38%, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 38%, #000 100%);
 }
 .block-reasoning[open] .reasoning-tail {
   display: none;
@@ -424,25 +446,101 @@
   overflow-y: auto;
 }
 
-/* Tool block: flat rows, preserving output and status affordances. */
+/* Tool block: Scheme A tiered rendering (matches Swift MessageViews.swift).
+   - .is-compact: borderless lightweight row for read-only exploration & grouped tools
+   - .is-command / .is-edit / .is-card: subtle outlined card surface
+   - .has-accent: 3px left accent bar + subtle tint for approvals & failures */
 .block-tool {
+  background: var(--bg1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: 8px 12px;
+  position: relative;
+}
+.block-tool.is-compact {
   background: transparent;
-  border: none;
-  border-top: 1px solid var(--line-soft);
-  border-radius: 0;
-  padding: 10px 0;
+  border-color: transparent;
+  border-radius: var(--radius-md);
+  padding: 4px 6px;
+  margin-left: -6px;
+  transition: background-color 0.12s ease;
+}
+.block-tool.is-compact:hover {
+  background: var(--bg1);
+}
+.block-tool.has-accent {
+  padding-left: 16px;
+  overflow: hidden;
+}
+.block-tool.has-accent::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+}
+.block-tool.is-accent-warn {
+  border-color: color-mix(in srgb, var(--warning-text) 32%, transparent);
+  background: color-mix(in srgb, var(--warning) 6%, var(--bg1));
+}
+.block-tool.is-accent-warn::before {
+  background: var(--warning-text);
+}
+.block-tool.is-accent-error {
+  border-color: color-mix(in srgb, var(--error-text) 32%, transparent);
+  background: color-mix(in srgb, var(--error) 6%, var(--bg1));
+}
+.block-tool.is-accent-error::before {
+  background: var(--error-text);
 }
 .block-tool .tool-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   font-size: var(--text-sm);
   min-width: 0;
+}
+.block-tool .tool-prompt {
+  color: var(--primary-text);
+  font-weight: 700;
+  flex: none;
+  user-select: none;
 }
 .block-tool .tool-name {
   font-weight: 500;
   color: var(--fg);
   flex: none;
+}
+.block-tool.is-compact .tool-name {
+  color: color-mix(in srgb, var(--muted) 60%, var(--fg));
+}
+.block-tool .tool-diff-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.block-tool .diff-pill.is-add {
+  color: var(--success-text);
+}
+.block-tool .diff-pill.is-del {
+  color: var(--error-text);
+}
+.block-tool .tool-exit-pill {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+}
+.block-tool .tool-exit-pill.is-ok {
+  color: var(--success-text);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+}
+.block-tool .tool-exit-pill.is-err {
+  color: var(--error-text);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
 }
 .block-tool .tool-target {
   color: var(--muted);
@@ -481,20 +579,20 @@
   flex: none;
 }
 .tool-status.ok {
-  color: var(--success);
+  color: var(--success-text);
 }
 .tool-status.err {
-  color: var(--error);
+  color: var(--error-text);
 }
 .tool-status.canceled,
 .tool-status.unknown {
   color: var(--muted);
 }
 .tool-status.running {
-  color: var(--success);
+  color: var(--success-text);
 }
 .tool-status.awaiting {
-  color: var(--warning);
+  color: var(--warning-text);
 }
 .tool-status.running::before {
   content: '●';
@@ -525,7 +623,8 @@
   margin-top: 6px;
   font-size: var(--text-sm);
   line-height: 1.55;
-  background: var(--bg1);
+  background: var(--code-well);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   padding: 8px 12px;
   white-space: pre-wrap;
@@ -608,7 +707,8 @@
   margin-top: 6px;
   font-size: var(--text-sm);
   line-height: 1.55;
-  background: var(--bg0);
+  background: var(--code-well);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   padding: 8px 12px;
   white-space: pre-wrap;
@@ -643,17 +743,25 @@ body.lightbox-open {
 /* diff */
 .diff {
   margin-top: 8px;
-  border: 1px solid var(--bg2);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   overflow: hidden;
+  background: var(--code-well);
   font-size: var(--text-sm);
   line-height: 1.55;
 }
 .diff .d-head {
   background: var(--bg2);
   color: var(--muted);
-  padding: 4px 12px;
+  padding: 5px 12px;
   font-size: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.diff summary.d-head {
+  border-bottom: none;
+}
+.diff[open] summary.d-head {
+  border-bottom: 1px solid var(--border-subtle);
 }
 .diff summary.d-head .d-stat {
   margin-left: auto;
@@ -674,22 +782,22 @@ body.lightbox-open {
   user-select: none;
 }
 .diff .d-add {
-  background: color-mix(in srgb, var(--success) 12%, transparent);
+  background: var(--diff-add);
 }
 .diff .d-add .d-sign {
-  color: var(--success);
+  color: var(--success-text);
 }
 .diff .d-del {
-  background: color-mix(in srgb, var(--error) 12%, transparent);
+  background: var(--diff-del);
 }
 .diff .d-del .d-sign {
-  color: var(--error);
+  color: var(--error-text);
 }
 .diff .d-ctx .d-sign {
   color: var(--muted);
 }
 .diff .d-hunk {
-  color: var(--purple);
+  color: var(--purple-text);
   padding: 0 12px;
   background: var(--bg1);
 }
@@ -1064,7 +1172,8 @@ body.lightbox-open {
 /* No vertical padding: the +/- stripes must run edge-to-edge inside the
    rounded box (padding read as dark bars above/below the changed rows). */
 .block-turn-summary .tsm-diff {
-  background: var(--bg0);
+  background: var(--code-well);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
   overflow: hidden;
   line-height: 1.55;
@@ -1124,7 +1233,8 @@ body.lightbox-open {
   padding: 6px 12px;
   color: var(--muted);
   font-size: 11px;
-  background: var(--bg0);
+  background: var(--code-well);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
 }
 .block-turn-summary .tsm-note {

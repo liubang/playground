@@ -470,6 +470,7 @@ export function runCmdResult(text: string): {
   text: string
   truncated: boolean
   failed: boolean
+  exitCode?: number
   attachments: { name: 'stdout' | 'stderr'; id: string }[]
 } | null {
   try {
@@ -519,6 +520,7 @@ export function runCmdResult(text: string): {
         !!signal ||
         r.timed_out === true ||
         r.cancelled === true,
+      exitCode,
       attachments,
     }
   } catch {

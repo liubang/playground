@@ -79,6 +79,8 @@ type ModelSnapshot struct {
 	ModelName string
 	Window    agent.WindowModel
 	Reasoning domain.ReasoningSpec
+	// Pricing carries per-model token cost rates for the selected model.
+	Pricing domain.CostRates
 	// ParentSession is the session that owns the delegating turn; it is
 	// recorded on the child run's delegation edge.
 	ParentSession domain.SessionID
@@ -161,12 +163,6 @@ type Factory struct {
 	Limits  domain.Limits
 	Runaway domain.RunawayConfig
 	Models  *ModelSource
-	// Cost rates mirror the parent loop's so the child's own cost
-	// accounting matches what the fold-back adds to the parent.
-	CostInputUSDPerMTok      float64
-	CostOutputUSDPerMTok     float64
-	CostCacheReadUSDPerMTok  float64
-	CostCacheWriteUSDPerMTok float64
 	// Manager is the V2 asynchronous delegation runtime; nil when only
 	// V1 synchronous delegation is configured.
 	Manager *Manager
@@ -437,10 +433,10 @@ func (t *DelegateTaskTool) executeSync(ctx context.Context, prepared domain.Prep
 		Reasoning: snap.Reasoning,
 		// No GoalCell/PlanCell/SteerCell: the child is single-purpose —
 		// it answers the task and stops.
-		CostInputUSDPerMTok:      t.f.CostInputUSDPerMTok,
-		CostOutputUSDPerMTok:     t.f.CostOutputUSDPerMTok,
-		CostCacheReadUSDPerMTok:  t.f.CostCacheReadUSDPerMTok,
-		CostCacheWriteUSDPerMTok: t.f.CostCacheWriteUSDPerMTok,
+		CostInputUSDPerMTok:      snap.Pricing.InputPerMTok,
+		CostOutputUSDPerMTok:     snap.Pricing.OutputPerMTok,
+		CostCacheReadUSDPerMTok:  snap.Pricing.CacheReadPerMTok,
+		CostCacheWriteUSDPerMTok: snap.Pricing.CacheWritePerMTok,
 		// The delegation edge binds this child's model calls to their own
 		// record/replay fixture shard.
 		ParentToolCallID: prepared.Call.ID,

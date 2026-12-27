@@ -212,32 +212,51 @@ func TestLoadRelativeHomeResolvesAgainstCwd(t *testing.T) {
 
 func TestLoadWebSearchDefaultsAndOverrides(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		yaml string
-		want *bool
+		name         string
+		yaml         string
+		env          map[string]string
+		wantEnabled  *bool
+		wantProvider string
+		wantKey      string
+		wantErr      string
 	}{
-		{"missing", "", nil},
-		{"empty", "web_search: {}\n", nil},
-		{"null", "web_search: null\n", nil},
-		{"nil enabled", "web_search: {enabled: null}\n", nil},
-		{"false", "web_search: {enabled: false}\n", new(false)},
-		{"true", "web_search: {enabled: true}\n", new(true)},
+		{"missing", "", nil, nil, "", "", ""},
+		{"empty", "web_search: {}\n", nil, nil, "", "", ""},
+		{"null", "web_search: null\n", nil, nil, "", "", ""},
+		{"nil enabled", "web_search: {enabled: null}\n", nil, nil, "", "", ""},
+		{"false", "web_search: {enabled: false}\n", nil, new(false), "", "", ""},
+		{"true default ddg", "web_search: {enabled: true}\n", nil, new(true), "duckduckgo", "", ""},
+		{"true explicit ddg alias", "web_search: {enabled: true, provider: ddg}\n", nil, new(true), "duckduckgo", "", ""},
+		{"true brave inline", "web_search: {enabled: true, provider: brave, api_key: bsa-123}\n", nil, new(true), "brave", "bsa-123", ""},
+		{"true tavily env", "web_search: {enabled: true, provider: tavily, api_key_env: TAVILY_KEY}\n", map[string]string{"TAVILY_KEY": "tvly-456"}, new(true), "tavily", "tvly-456", ""},
+		{"disabled keeps unset env", "web_search: {enabled: false, provider: brave, api_key_env: MISSING_KEY}\n", nil, new(false), "", "", ""},
+		{"invalid provider", "web_search: {enabled: true, provider: bing}\n", nil, new(true), "", "", "web_search.provider must be"},
+		{"mutual exclusive keys", "web_search: {enabled: true, provider: brave, api_key: a, api_key_env: B}\n", nil, new(true), "", "", "mutually exclusive"},
+		{"brave missing key", "web_search: {enabled: true, provider: brave}\n", nil, new(true), "", "", "requires api_key"},
+		{"key without provider", "web_search: {enabled: true, api_key: secret}\n", nil, new(true), "", "", "provider (brave or tavily) is required"},
+		{"ddg with key", "web_search: {enabled: true, provider: duckduckgo, api_key: secret}\n", nil, new(true), "", "", "duckduckgo does not accept api_key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, err := ParseFile([]byte(tc.yaml))
 			if err != nil {
 				t.Fatalf("ParseFile() error = %v", err)
 			}
-			if !reflect.DeepEqual(f.WebSearch.Enabled, tc.want) {
-				t.Fatalf("web_search.enabled = %v, want %v", f.WebSearch.Enabled, tc.want)
+			if !reflect.DeepEqual(f.WebSearch.Enabled, tc.wantEnabled) {
+				t.Fatalf("web_search.enabled = %v, want %v", f.WebSearch.Enabled, tc.wantEnabled)
 			}
-			cfg, err := Load(writeConfig(t, tc.yaml), LoadOptions{}, noEnv)
+			cfg, err := Load(writeConfig(t, tc.yaml), LoadOptions{}, envWith(tc.env))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load() error = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("Load() error = %v", err)
 			}
-			want := tc.want != nil && *tc.want
-			if cfg.WebSearch.Enabled != want {
-				t.Fatalf("resolved web_search.enabled = %v, want %v", cfg.WebSearch.Enabled, want)
+			want := tc.wantEnabled != nil && *tc.wantEnabled
+			if cfg.WebSearch.Enabled != want || cfg.WebSearch.Provider != tc.wantProvider || cfg.WebSearch.APIKey != tc.wantKey {
+				t.Fatalf("resolved web_search = %+v, want enabled=%v provider=%q key=%q", cfg.WebSearch, want, tc.wantProvider, tc.wantKey)
 			}
 		})
 	}
@@ -1151,14 +1170,12 @@ func TestResolveTracing(t *testing.T) {
 		t.Fatal("tracing should be disabled without host and keys")
 	}
 
+	// Auto-enabled when host + both keys are present.
 	cfg := loadFile(t, twoProviderYAML+`
 tracing:
   host: https://langfuse.example.com/
   public_key: pk
   secret_key_env: LF_SECRET
-  cost_input_usd_per_mtok: 0.15
-  cost_cache_read_usd_per_mtok: 0.02
-  cost_cache_write_usd_per_mtok: 0.19
 `, envWith(map[string]string{"OPENAI_API_KEY": "sk", "LF_SECRET": "sk-lf"}))
 	tr := cfg.Tracing
 	if !tr.Enabled || tr.Host != "https://langfuse.example.com" || tr.SecretKey != "sk-lf" {
@@ -1167,11 +1184,119 @@ tracing:
 	if tr.Environment != "dev" || !tr.IncludeContent {
 		t.Fatalf("tracing defaults = %+v", tr)
 	}
-	if tr.CostInputPerMTok != 0.15 {
-		t.Fatalf("cost rate = %v", tr.CostInputPerMTok)
+
+	// Explicit enabled: false disables tracing even when credentials are saved
+	// (and does not fail on unset *_env).
+	off := loadFile(t, twoProviderYAML+`
+tracing:
+  enabled: false
+  host: https://langfuse.example.com/
+  public_key: pk
+  secret_key_env: UNSET_LF_SECRET
+`, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
+	if off.Tracing.Enabled {
+		t.Fatalf("tracing should be disabled when enabled: false: %+v", off.Tracing)
 	}
-	if tr.CostCacheReadPerMTok != 0.02 || tr.CostCacheWritePerMTok != 0.19 {
-		t.Fatalf("cache cost rates = %v/%v, want 0.02/0.19", tr.CostCacheReadPerMTok, tr.CostCacheWritePerMTok)
+
+	// Explicit enabled: true without required host/keys fails fast.
+	_, err := Load(writeConfig(t, twoProviderYAML+`
+tracing:
+  enabled: true
+  host: https://langfuse.example.com
+`), LoadOptions{RequireProviders: true}, envWith(map[string]string{"OPENAI_API_KEY": "sk"}))
+	if err == nil || !strings.Contains(err.Error(), "host, public_key, and secret_key are required") {
+		t.Fatalf("enabled tracing without keys error = %v", err)
+	}
+}
+
+func TestResolveModelPricing(t *testing.T) {
+	cfg := loadFile(t, `
+providers:
+  - name: p
+    base_url: https://api.example.com/v1
+    api_key: sk
+    models:
+      - name: m1
+        pricing:
+          input_usd_per_mtok: 0.15
+          output_usd_per_mtok: 0.60
+          cache_read_usd_per_mtok: 0.02
+          cache_write_usd_per_mtok: 0.19
+      - name: m2
+`, noEnv)
+	m1, ok := cfg.ModelMeta(ProviderModelRef{Provider: "p", Model: "m1"})
+	if !ok {
+		t.Fatal("m1 not found")
+	}
+	want := Pricing{InputPerMTok: 0.15, OutputPerMTok: 0.60, CacheReadPerMTok: 0.02, CacheWritePerMTok: 0.19}
+	if m1.Pricing != want {
+		t.Fatalf("m1.Pricing = %+v, want %+v", m1.Pricing, want)
+	}
+	m2, _ := cfg.ModelMeta(ProviderModelRef{Provider: "p", Model: "m2"})
+	if m2.Pricing != (Pricing{}) {
+		t.Fatalf("m2.Pricing = %+v, want zero", m2.Pricing)
+	}
+	_, err := Load(writeConfig(t, `
+providers:
+  - name: p
+    base_url: https://api.example.com/v1
+    api_key: sk
+    models:
+      - name: bad
+        pricing:
+          input_usd_per_mtok: -1
+`), LoadOptions{RequireProviders: true}, noEnv)
+	if err == nil || !strings.Contains(err.Error(), "pricing rates must be >= 0") {
+		t.Fatalf("negative pricing error = %v", err)
+	}
+}
+
+func TestResolveDurationTimeouts(t *testing.T) {
+	cfg := loadFile(t, `
+providers:
+  - name: p
+    base_url: https://api.example.com/v1
+    api_key: sk
+    models:
+      - name: m
+browser:
+  nav_timeout: 45s
+knowledge_base:
+  base_url: http://127.0.0.1:8200
+  timeout: 15s
+  collections:
+    - name: docs
+`, noEnv)
+	if cfg.Browser.NavTimeout != 45*time.Second {
+		t.Fatalf("browser.NavTimeout = %v, want 45s", cfg.Browser.NavTimeout)
+	}
+	if cfg.KnowledgeBase.Timeout != 15*time.Second {
+		t.Fatalf("knowledge_base.Timeout = %v, want 15s", cfg.KnowledgeBase.Timeout)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"browser nav_timeout invalid", "browser:\n  nav_timeout: abc\n", "browser.nav_timeout: expected a Go duration"},
+		{"browser nav_timeout out of range", "browser:\n  nav_timeout: 1s\n", "browser.nav_timeout must be between"},
+		{"kb timeout invalid", "knowledge_base:\n  base_url: http://127.0.0.1:8200\n  timeout: bad\n  collections:\n    - name: docs\n", "knowledge_base.timeout: expected a Go duration"},
+		{"kb timeout out of range", "knowledge_base:\n  base_url: http://127.0.0.1:8200\n  timeout: 2m\n  collections:\n    - name: docs\n", "knowledge_base.timeout must be between"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, `
+providers:
+  - name: p
+    base_url: https://api.example.com/v1
+    api_key: sk
+    models:
+      - name: m
+`+tc.extra), LoadOptions{RequireProviders: true}, noEnv)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -1221,29 +1346,44 @@ func TestTemplateCoversSchemaSections(t *testing.T) {
 			t.Fatalf("template section %q must stay commented (reference only), not active", key)
 		}
 	}
-	// Every File yaml key must head some template line (active or
-	// commented) — substring matching would let prose accidentally
-	// satisfy a short key like "ui". Reflecting over the schema struct
-	// keeps this lock in sync automatically: a new section fails here
-	// until the template documents it.
-	schema := reflect.TypeOf(File{})
-	for i := 0; i < schema.NumField(); i++ {
-		tag := strings.Split(schema.Field(i).Tag.Get("yaml"), ",")[0]
-		if tag == "" || tag == "-" {
-			continue
+	// Every File yaml key — recursively across every nested struct — must
+	// head some template line (active or commented). Reflecting recursively
+	// over the schema prevents nested field drift (such as reasoning_levels
+	// or pricing) from silently bypassing the template reference.
+	var checkStruct func(prefix string, typ reflect.Type)
+	checkStruct = func(prefix string, typ reflect.Type) {
+		for typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Map {
+			typ = typ.Elem()
 		}
-		documented := false
-		for line := range strings.Lines(template) {
-			text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "#"))
-			if strings.HasPrefix(text, tag+":") {
-				documented = true
-				break
+		if typ.Kind() != reflect.Struct {
+			return
+		}
+		for i := 0; i < typ.NumField(); i++ {
+			field := typ.Field(i)
+			tag := strings.Split(field.Tag.Get("yaml"), ",")[0]
+			if tag == "" || tag == "-" {
+				continue
 			}
-		}
-		if !documented {
-			t.Fatalf("template does not document schema key %q", tag)
+			full := tag
+			if prefix != "" {
+				full = prefix + "." + tag
+			}
+			documented := false
+			for line := range strings.Lines(template) {
+				text := strings.TrimLeft(strings.TrimSpace(line), "# ")
+				text = strings.TrimSpace(strings.TrimPrefix(text, "-"))
+				if strings.HasPrefix(text, tag+":") {
+					documented = true
+					break
+				}
+			}
+			if !documented {
+				t.Fatalf("template does not document schema key %q", full)
+			}
+			checkStruct(full, field.Type)
 		}
 	}
+	checkStruct("", reflect.TypeOf(File{}))
 
 	// The template loads as shipped (the api_key stays a comment) and
 	// every resolved value equals the built-in default its reference
@@ -1362,12 +1502,23 @@ func TestResolveSandboxProxyDenyPrivate(t *testing.T) {
 	// Opt-in resolves through, independent of the unmatched posture.
 	got, err = resolveSandbox(Sandbox{
 		Network: "proxy",
-		Proxy:   SandboxProxy{Unmatched: "deny", DenyPrivate: true},
+		Proxy:   SandboxProxy{Unmatched: "deny", DenyPrivate: new(true)},
 	})
 	if err != nil {
 		t.Fatalf("resolveSandbox: %v", err)
 	}
 	if !got.ProxyDenyPrivate || got.ProxyUnmatchedAllow {
 		t.Fatalf("sandbox = %+v, want deny_private with the allowlist posture", got)
+	}
+	// Explicit false keeps false and round-trips distinctly from unset.
+	got, err = resolveSandbox(Sandbox{
+		Network: "proxy",
+		Proxy:   SandboxProxy{Unmatched: "deny", DenyPrivate: new(false)},
+	})
+	if err != nil {
+		t.Fatalf("resolveSandbox: %v", err)
+	}
+	if got.ProxyDenyPrivate || got.ProxyUnmatchedAllow {
+		t.Fatalf("sandbox = %+v, want explicit false deny_private", got)
 	}
 }

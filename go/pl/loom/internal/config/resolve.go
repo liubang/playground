@@ -141,7 +141,51 @@ type ResolvedWorkspace struct {
 
 // ResolvedWebSearch is the opt-in web_search tool configuration.
 type ResolvedWebSearch struct {
-	Enabled bool
+	Enabled  bool
+	Provider string // "brave" | "tavily" | "duckduckgo" when Enabled
+	APIKey   string
+}
+
+func resolveWebSearch(in WebSearch, lookup EnvLookup) (ResolvedWebSearch, error) {
+	provider := strings.ToLower(strings.TrimSpace(in.Provider))
+	if provider == "ddg" {
+		provider = "duckduckgo"
+	}
+	switch provider {
+	case "", "brave", "tavily", "duckduckgo":
+	default:
+		return ResolvedWebSearch{}, fmt.Errorf("config: web_search.provider must be brave, tavily, or duckduckgo, got %q", in.Provider)
+	}
+	if in.APIKey != "" && in.APIKeyEnv != "" {
+		return ResolvedWebSearch{}, fmt.Errorf("config: web_search: api_key and api_key_env are mutually exclusive")
+	}
+	if in.Enabled == nil || !*in.Enabled {
+		return ResolvedWebSearch{}, nil
+	}
+	apiKey, err := resolveSecret("web_search", "api_key", in.APIKey, in.APIKeyEnv, lookup)
+	if err != nil {
+		return ResolvedWebSearch{}, err
+	}
+	switch provider {
+	case "":
+		if apiKey != "" {
+			return ResolvedWebSearch{}, fmt.Errorf("config: web_search: provider (brave or tavily) is required when api_key is set")
+		}
+		provider = "duckduckgo"
+	case "duckduckgo":
+		if apiKey != "" {
+			return ResolvedWebSearch{}, fmt.Errorf("config: web_search: duckduckgo does not accept api_key")
+		}
+	case "brave", "tavily":
+		if apiKey == "" {
+			return ResolvedWebSearch{}, fmt.Errorf("config: web_search: provider %q requires api_key or api_key_env", provider)
+		}
+	}
+	return ResolvedWebSearch{
+		Enabled:  true,
+		Provider: provider,
+		APIKey:   apiKey,
+	}, nil
 }
 
 // ResolvedShare is the share section with defaults applied.
@@ -385,8 +429,8 @@ const (
 	defaultBrowserScreenshotQ = 80
 	defaultBrowserViewportW   = 1280
 	defaultBrowserViewportH   = 720
-	minBrowserNavTimeoutMs    = 5000
-	maxBrowserNavTimeoutMs    = 120000
+	minBrowserNavTimeout      = 5 * time.Second
+	maxBrowserNavTimeout      = 2 * time.Minute
 	minBrowserScreenshotQ     = 10
 	maxBrowserScreenshotQ     = 100
 	minBrowserViewportDim     = 320
@@ -428,11 +472,15 @@ func resolveBrowser(in Browser) (ResolvedBrowser, error) {
 		}
 		out.IdleTTL = v
 	}
-	if in.NavTimeoutMs != 0 {
-		if in.NavTimeoutMs < minBrowserNavTimeoutMs || in.NavTimeoutMs > maxBrowserNavTimeoutMs {
-			return ResolvedBrowser{}, fmt.Errorf("config: browser.nav_timeout_ms must be between %d and %d", minBrowserNavTimeoutMs, maxBrowserNavTimeoutMs)
+	if nav := strings.TrimSpace(in.NavTimeout); nav != "" {
+		v, err := time.ParseDuration(nav)
+		if err != nil {
+			return ResolvedBrowser{}, fmt.Errorf("config: browser.nav_timeout: expected a Go duration (e.g. \"30s\"), got %q", in.NavTimeout)
 		}
-		out.NavTimeout = time.Duration(in.NavTimeoutMs) * time.Millisecond
+		if v < minBrowserNavTimeout || v > maxBrowserNavTimeout {
+			return ResolvedBrowser{}, fmt.Errorf("config: browser.nav_timeout must be between %s and %s", minBrowserNavTimeout, maxBrowserNavTimeout)
+		}
+		out.NavTimeout = v
 	}
 	if in.ScreenshotQ != 0 {
 		if in.ScreenshotQ < minBrowserScreenshotQ || in.ScreenshotQ > maxBrowserScreenshotQ {
@@ -532,7 +580,7 @@ func resolveSandbox(s Sandbox) (ResolvedSandbox, error) {
 		Network:             SandboxNetworkOff,
 		RequireIsolation:    s.RequireIsolation,
 		ProxyUnmatchedAllow: true,
-		ProxyDenyPrivate:    s.Proxy.DenyPrivate,
+		ProxyDenyPrivate:    s.Proxy.DenyPrivate != nil && *s.Proxy.DenyPrivate,
 	}
 	switch s.Network {
 	case "", string(SandboxNetworkOff):
@@ -781,7 +829,11 @@ func resolve(f *File, baseDir string, lookup EnvLookup) (*ResolvedConfig, error)
 		return nil, err
 	}
 	out.Browser = browser
-	out.WebSearch = ResolvedWebSearch{Enabled: f.WebSearch.Enabled != nil && *f.WebSearch.Enabled}
+	webSearch, err := resolveWebSearch(f.WebSearch, lookup)
+	if err != nil {
+		return nil, err
+	}
+	out.WebSearch = webSearch
 
 	// MCP servers: validate config-level constraints; runtime startup
 	// (process spawning, tool discovery) happens in bootstrap.go.
@@ -941,6 +993,10 @@ func resolveProviderList(in []Provider, lookup EnvLookup, auths map[string]provi
 			if err := validateReasoningLevels(mctx, *m); err != nil {
 				return nil, err
 			}
+			if m.Pricing.InputPerMTok < 0 || m.Pricing.OutputPerMTok < 0 ||
+				m.Pricing.CacheReadPerMTok < 0 || m.Pricing.CacheWritePerMTok < 0 {
+				return nil, fmt.Errorf("config: %s: pricing rates must be >= 0", mctx)
+			}
 			m.ReasoningLevels = slices.Clone(m.ReasoningLevels)
 			// Same expansion for reasoning: a model without an opinion
 			// inherits the provider-level default.
@@ -1053,11 +1109,11 @@ type ResolvedKBCollection struct {
 }
 
 const (
-	defaultKBTimeoutMs = 10000
-	minKBTimeoutMs     = 1000
-	maxKBTimeoutMs     = 60000
-	defaultKBTopK      = 5
-	maxKBTopK          = 20
+	defaultKBTimeout = 10 * time.Second
+	minKBTimeout     = 1 * time.Second
+	maxKBTimeout     = 60 * time.Second
+	defaultKBTopK    = 5
+	maxKBTopK        = 20
 )
 
 // resolveKnowledgeBase validates the knowledge_base section and applies
@@ -1073,7 +1129,7 @@ func resolveKnowledgeBase(in KnowledgeBase) (ResolvedKnowledgeBase, error) {
 		if in.Enabled != nil {
 			return ResolvedKnowledgeBase{}, fmt.Errorf("config: knowledge_base.base_url is required when enabled")
 		}
-		if in.APIKey != "" || in.TimeoutMs != 0 || in.DefaultTopK != 0 || in.DefaultCollection != "" || len(in.Collections) > 0 {
+		if in.APIKey != "" || strings.TrimSpace(in.Timeout) != "" || in.DefaultTopK != 0 || in.DefaultCollection != "" || len(in.Collections) > 0 {
 			return ResolvedKnowledgeBase{}, fmt.Errorf("config: knowledge_base: base_url is required to enable the section")
 		}
 		return ResolvedKnowledgeBase{}, nil
@@ -1082,12 +1138,16 @@ func resolveKnowledgeBase(in KnowledgeBase) (ResolvedKnowledgeBase, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return ResolvedKnowledgeBase{}, fmt.Errorf("config: knowledge_base.base_url: must be a valid http(s) URL, got %q", baseURL)
 	}
-	timeoutMs := in.TimeoutMs
-	if timeoutMs == 0 {
-		timeoutMs = defaultKBTimeoutMs
-	}
-	if timeoutMs < minKBTimeoutMs || timeoutMs > maxKBTimeoutMs {
-		return ResolvedKnowledgeBase{}, fmt.Errorf("config: knowledge_base.timeout_ms must be between %d and %d", minKBTimeoutMs, maxKBTimeoutMs)
+	timeout := defaultKBTimeout
+	if raw := strings.TrimSpace(in.Timeout); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return ResolvedKnowledgeBase{}, fmt.Errorf("config: knowledge_base.timeout: expected a Go duration (e.g. \"10s\"), got %q", in.Timeout)
+		}
+		if d < minKBTimeout || d > maxKBTimeout {
+			return ResolvedKnowledgeBase{}, fmt.Errorf("config: knowledge_base.timeout must be between %s and %s", minKBTimeout, maxKBTimeout)
+		}
+		timeout = d
 	}
 	topK := in.DefaultTopK
 	if topK == 0 {
@@ -1122,7 +1182,7 @@ func resolveKnowledgeBase(in KnowledgeBase) (ResolvedKnowledgeBase, error) {
 		Enabled:           true,
 		BaseURL:           baseURL,
 		APIKey:            in.APIKey,
-		Timeout:           time.Duration(timeoutMs) * time.Millisecond,
+		Timeout:           timeout,
 		DefaultTopK:       topK,
 		DefaultCollection: defaultCol,
 		Collections:       cols,
@@ -1531,9 +1591,19 @@ func resolveLogging(in Logging) ResolvedLogging {
 	return out
 }
 
-// resolveTracing builds trace.Config; tracing is enabled only when host
-// and both keys are present.
+// resolveTracing builds trace.Config; absent enabled auto-enables when host
+// and both keys are present, explicit false disables while keeping saved
+// credentials intact, and explicit true requires host and both keys.
 func resolveTracing(in Tracing, lookup EnvLookup) (trace.Config, error) {
+	if in.PublicKey != "" && in.PublicKeyEnv != "" {
+		return trace.Config{}, fmt.Errorf("config: tracing: public_key and public_key_env are mutually exclusive")
+	}
+	if in.SecretKey != "" && in.SecretKeyEnv != "" {
+		return trace.Config{}, fmt.Errorf("config: tracing: secret_key and secret_key_env are mutually exclusive")
+	}
+	if in.Enabled != nil && !*in.Enabled {
+		return trace.Config{}, nil
+	}
 	publicKey, err := resolveSecret("tracing", "public_key", in.PublicKey, in.PublicKeyEnv, lookup)
 	if err != nil {
 		return trace.Config{}, err
@@ -1542,26 +1612,23 @@ func resolveTracing(in Tracing, lookup EnvLookup) (trace.Config, error) {
 	if err != nil {
 		return trace.Config{}, err
 	}
-	if in.CostInputPerMTok < 0 || in.CostOutputPerMTok < 0 ||
-		in.CostCacheReadPerMTok < 0 || in.CostCacheWritePerMTok < 0 {
-		return trace.Config{}, fmt.Errorf("config: tracing cost rates must be >= 0")
+	host := strings.TrimRight(strings.TrimSpace(in.Host), "/")
+	complete := host != "" && publicKey != "" && secretKey != ""
+	if in.Enabled != nil && *in.Enabled && !complete {
+		return trace.Config{}, fmt.Errorf("config: tracing: host, public_key, and secret_key are required when enabled")
 	}
 	env := in.Environment
 	if env == "" {
 		env = "dev"
 	}
 	return trace.Config{
-		Host:                  strings.TrimRight(in.Host, "/"),
-		PublicKey:             publicKey,
-		SecretKey:             secretKey,
-		Environment:           env,
-		IncludeContent:        in.IncludeContent == nil || *in.IncludeContent,
-		UserID:                in.User, // empty → trace.Setup derives git email / $USER
-		CostInputPerMTok:      in.CostInputPerMTok,
-		CostOutputPerMTok:     in.CostOutputPerMTok,
-		CostCacheReadPerMTok:  in.CostCacheReadPerMTok,
-		CostCacheWritePerMTok: in.CostCacheWritePerMTok,
-		Enabled:               in.Host != "" && publicKey != "" && secretKey != "",
+		Host:           host,
+		PublicKey:      publicKey,
+		SecretKey:      secretKey,
+		Environment:    env,
+		IncludeContent: in.IncludeContent == nil || *in.IncludeContent,
+		UserID:         in.User, // empty → trace.Setup derives git email / $USER
+		Enabled:        complete,
 	}, nil
 }
 
@@ -1621,11 +1688,29 @@ func resolveMCP(in map[string]MCPServer, lookup EnvLookup) (ResolvedMCP, error) 
 		} else if len(srv.Headers) > 0 {
 			return ResolvedMCP{}, fmt.Errorf("config: %s: headers only apply to url (streamable HTTP) servers", ctx)
 		}
-		if srv.StartupTimeoutSec < 0 {
-			return ResolvedMCP{}, fmt.Errorf("config: %s: startup_timeout_sec must be >= 0", ctx)
+		if raw := strings.TrimSpace(srv.StartupTimeout); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				return ResolvedMCP{}, fmt.Errorf("config: %s: startup_timeout: expected a Go duration (e.g. \"30s\"), got %q", ctx, srv.StartupTimeout)
+			}
+			if d < 0 {
+				return ResolvedMCP{}, fmt.Errorf("config: %s: startup_timeout must be >= 0", ctx)
+			}
+			srv.StartupTimeout = raw
+		} else {
+			srv.StartupTimeout = ""
 		}
-		if srv.ToolTimeoutSec < 0 {
-			return ResolvedMCP{}, fmt.Errorf("config: %s: tool_timeout_sec must be >= 0", ctx)
+		if raw := strings.TrimSpace(srv.ToolTimeout); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				return ResolvedMCP{}, fmt.Errorf("config: %s: tool_timeout: expected a Go duration (e.g. \"5m\"), got %q", ctx, srv.ToolTimeout)
+			}
+			if d < 0 {
+				return ResolvedMCP{}, fmt.Errorf("config: %s: tool_timeout must be >= 0", ctx)
+			}
+			srv.ToolTimeout = raw
+		} else {
+			srv.ToolTimeout = ""
 		}
 		out[name] = srv
 	}

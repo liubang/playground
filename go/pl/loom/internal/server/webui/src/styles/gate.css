@@ -3,19 +3,22 @@
   min-height: 100vh;
   display: grid;
   place-items: center;
-  background: var(--bg0);
+  background-color: var(--bg0);
+  background-image:
+    linear-gradient(to right, var(--drafting-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--drafting-line) 1px, transparent 1px);
+  background-size: 24px 24px;
 }
 .gate {
   width: min(400px, 90%);
   padding: 40px 36px;
   background: var(--bg1);
-  border: 1px solid var(--bg2);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
 }
 .gate .brand {
-  font-size: 20px;
-  font-weight: 700;
-  color: var(--primary);
+  font-size: 24px;
   margin-bottom: 4px;
 }
 .gate p {

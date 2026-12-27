@@ -12,6 +12,7 @@ import { MazeView } from './components/maze/MazeView'
 import { TraceView } from './components/trace/TraceView'
 import { BlocksIOContext, type ArtifactEntry } from './components/blocks/context'
 import { Icon } from './lib/icons'
+import { LoomBrand } from './components/ui/LoomMark'
 import { seekToAnchor } from './lib/jump'
 import type { MazeData, MazeNode, SharedView } from './protocol/types'
 
@@ -60,10 +61,19 @@ function fmtTime(iso?: string): string {
 // Back-to-top button: shows once scrolled past a threshold from the top, smooth-scrolls to top on click.
 const TOP_BTN_SHOW_PX = 400
 
+function readSavedTheme(): 'dark' | 'light' {
+  try {
+    return localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark'
+  } catch {
+    return 'dark'
+  }
+}
+
 function ShareApp() {
   const [view, setView] = useState<SharedView | null>(null)
   const [error, setError] = useState('')
   const [showTop, setShowTop] = useState(false)
+  const [theme, setTheme] = useState<'dark' | 'light'>(readSavedTheme)
   // Tab rides the URL hash (replaceState: no history spam) so a copied
   // link opens on the same view.
   const [tab, setTabState] = useState<ShareTab>(tabFromHash)
@@ -95,15 +105,16 @@ function ShareApp() {
   const blocksIO = useMemo(() => ({ fetchArtifactURL: makeArtifactFetcher(token) }), [token])
 
   useEffect(() => {
-    // Theme matches the main app: dark by default, light only when "light" is
-    // explicitly stored. (share.html's head already presets data-theme before the first frame; this is only a fallback sync)
-    let saved = ''
+    document.documentElement.dataset.theme = theme
     try {
-      saved = localStorage.getItem(THEME_KEY) || ''
+      localStorage.setItem(THEME_KEY, theme)
     } catch {
-      /* private mode: default dark */
+      /* private mode */
     }
-    document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark'
+  }, [theme])
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
   }, [])
 
   useEffect(() => {
@@ -179,7 +190,9 @@ function ShareApp() {
   return (
     <>
       <header className="share-header">
-        <span className="brand">◆ loom</span>
+        <span className="brand">
+          <LoomBrand size={22} />
+        </span>
         <span id="share-title" className="share-title" title={view?.session_id || ''}>
           {error ? '' : view?.title || ''}
         </span>
@@ -187,6 +200,15 @@ function ShareApp() {
         <span id="share-meta" className="share-meta">
           {!error && view?.updated_at ? `Updated ${fmtTime(view.updated_at)}` : ''}
         </span>
+        <button
+          id="share-theme"
+          className="icon-btn"
+          type="button"
+          title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+          onClick={toggleTheme}
+        >
+          <Icon name="circle-half-stroke" />
+        </button>
       </header>
 
       <div className="share-main">
@@ -220,7 +242,9 @@ function ShareApp() {
               scrollerOut={scrollerRef.current}
             >
               <div id="share-error" className="share-error" hidden={!error}>
-                <div className="brand">◆ loom</div>
+                <div className="brand">
+                  <LoomBrand size={32} />
+                </div>
                 <p id="share-error-text">{error || 'This link is invalid or has been revoked.'}</p>
               </div>
             </TranscriptView>

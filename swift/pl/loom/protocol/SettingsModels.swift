@@ -50,11 +50,11 @@ struct PutConfigResult: Decodable, Sendable {
 /// secret by its structural location. The GET response only carries
 /// SecretMask placeholders; plaintext is served on demand only.
 struct SecretRef: Encodable, Sendable, Equatable {
-    /// provider | tracing | mcp_header | knowledge_base
+    /// provider | tracing | mcp_header | mcp_env | knowledge_base | web_search
     var kind: String
-    /// provider name / MCP server name; empty for tracing/knowledge_base.
+    /// provider name / MCP server name; empty for tracing/knowledge_base/web_search.
     var name: String?
-    /// tracing: public_key|secret_key; mcp_header: header name.
+    /// tracing: public_key|secret_key; mcp_header/mcp_env: key name.
     var field: String?
 }
 

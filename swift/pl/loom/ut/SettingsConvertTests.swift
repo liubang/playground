@@ -1000,6 +1000,42 @@ final class SettingsConvertTests: XCTestCase {
         XCTAssertTrue(knownTopKeys.contains("web_search"))
     }
 
+    func testSchemaOptimizationFieldsPresentAndLegacyFieldsRemoved() {
+        let globalKeys = Set(globalFieldSpecs().map(\.key))
+        for required in [
+            "sessions.title_model",
+            "tracing.enabled",
+            "web_search.provider",
+            "web_search.api_key",
+            "web_search.api_key_env",
+            "browser.nav_timeout",
+            "knowledge_base.timeout",
+        ] {
+            XCTAssertTrue(globalKeys.contains(required), "global spec missing \(required)")
+        }
+        for removed in [
+            "tracing.cost_input_usd_per_mtok",
+            "tracing.cost_output_usd_per_mtok",
+            "browser.nav_timeout_ms",
+            "knowledge_base.timeout_ms",
+        ] {
+            XCTAssertFalse(globalKeys.contains(removed), "legacy global spec should be removed: \(removed)")
+        }
+        XCTAssertTrue(providerAdvFields.contains { $0.key == "max_request_bytes" })
+        for pricingKey in [
+            "pricing.input_usd_per_mtok",
+            "pricing.output_usd_per_mtok",
+            "pricing.cache_read_usd_per_mtok",
+            "pricing.cache_write_usd_per_mtok",
+        ] {
+            XCTAssertTrue(modelFields.contains { $0.key == pricingKey }, "model spec missing \(pricingKey)")
+        }
+        XCTAssertTrue(mcpCommonFields.contains { $0.key == "startup_timeout" })
+        XCTAssertTrue(mcpCommonFields.contains { $0.key == "tool_timeout" })
+        XCTAssertFalse(mcpCommonFields.contains { $0.key == "startup_timeout_sec" })
+        XCTAssertFalse(mcpCommonFields.contains { $0.key == "tool_timeout_sec" })
+    }
+
     @MainActor
     func testWebSearchAbsentFalseTrueDraftConversionAndSerialization() throws {
         let spec = try XCTUnwrap(globalFieldSpecs().first { $0.key == "web_search.enabled" })

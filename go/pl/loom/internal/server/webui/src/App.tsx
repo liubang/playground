@@ -43,6 +43,7 @@ import { ToastHost } from './components/ui/Toast'
 import { ConfirmHost, isConfirmOpen } from './components/ui/Confirm'
 import { BlocksIOContext } from './components/blocks/context'
 import { Icon } from './lib/icons'
+import { LoomBrand } from './components/ui/LoomMark'
 
 export function App({ controller }: { controller: AppController }) {
   const view = useStore(controller.store, (s) => s.view)
@@ -247,7 +248,9 @@ export function App({ controller }: { controller: AppController }) {
             {noWorkspace ? (
               <div id="no-workspace" className="no-workspace">
                 <div className="no-workspace-card">
-                  <div className="brand">◆ loom</div>
+                  <div className="brand">
+                    <LoomBrand size={32} />
+                  </div>
                   <h2>Add your first workspace</h2>
                   <p className="no-workspace-desc">
                     A workspace is Loom's code-context root — pick a project directory to start

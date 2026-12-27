@@ -100,9 +100,9 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 // (e.g. the settings UI's reveal button) so it never has to ride the
 // whole-config response.
 type secretReveal struct {
-	Kind  string `json:"kind"`  // provider | tracing | mcp_header
+	Kind  string `json:"kind"`  // provider | tracing | mcp_header | mcp_env | knowledge_base | web_search
 	Name  string `json:"name"`  // provider name / MCP server name
-	Field string `json:"field"` // tracing: public_key|secret_key; mcp_header: header name
+	Field string `json:"field"` // tracing: public_key|secret_key; mcp_header/mcp_env: key name
 }
 
 var errSecretNotFound = &statusError{
@@ -175,10 +175,16 @@ func lookupSecret(f *config.File, req secretReveal) (string, error) {
 		if srv, ok := f.MCPServers[req.Name]; ok {
 			value = srv.Headers[req.Field]
 		}
+	case "mcp_env":
+		if srv, ok := f.MCPServers[req.Name]; ok {
+			value = srv.Env[req.Field]
+		}
 	case "knowledge_base":
 		value = f.KnowledgeBase.APIKey
+	case "web_search":
+		value = f.WebSearch.APIKey
 	default:
-		return "", invalidInput("kind must be provider, tracing, mcp_header, or knowledge_base")
+		return "", invalidInput("kind must be provider, tracing, mcp_header, mcp_env, knowledge_base, or web_search")
 	}
 	if value == "" {
 		return "", errSecretNotFound

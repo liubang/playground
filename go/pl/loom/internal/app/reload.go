@@ -116,12 +116,8 @@ func classifyConfigChanges(prev, next *config.ResolvedConfig) ConfigApplyReport 
 		prev.Subagent.MaxOutputTokens != next.Subagent.MaxOutputTokens {
 		r.Restart = append(r.Restart, "subagent budgets")
 	}
-	// Tracing cost rates feed the per-turn budget loop; the provider
-	// connection itself is process-level.
-	if prev.Tracing.CostInputPerMTok != next.Tracing.CostInputPerMTok ||
-		prev.Tracing.CostOutputPerMTok != next.Tracing.CostOutputPerMTok {
-		r.NextTurn = append(r.NextTurn, "tracing cost rates")
-	}
+	// Tracing is a process-level exporter connection (per-model pricing lives
+	// on providers[].models[].pricing and reloads via the providers diff above).
 	if prev.Tracing.Host != next.Tracing.Host ||
 		prev.Tracing.PublicKey != next.Tracing.PublicKey ||
 		prev.Tracing.SecretKey != next.Tracing.SecretKey ||

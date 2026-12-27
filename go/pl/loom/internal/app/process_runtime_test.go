@@ -64,7 +64,6 @@ func newWebSearchTestProcess(t *testing.T, enabled, subagents bool) *ProcessRunt
 }
 
 func TestToolRegistriesWebSearchGate(t *testing.T) {
-	t.Setenv("LOOM_WEB_SEARCH_PROVIDER", "invalid-provider")
 	proc := newWebSearchTestProcess(t, false, false)
 	b, err := NewWorkspaceBootstrap(t.Context(), proc, BootstrapConfig{WorkspaceRoot: t.TempDir()})
 	if err != nil {
@@ -74,28 +73,27 @@ func TestToolRegistriesWebSearchGate(t *testing.T) {
 
 	assemblies := []struct {
 		name  string
-		build func(bool) (*agent.ToolRegistry, error)
+		build func(config.ResolvedWebSearch) (*agent.ToolRegistry, error)
 	}{
-		{"main", func(enabled bool) (*agent.ToolRegistry, error) {
+		{"main", func(ws config.ResolvedWebSearch) (*agent.ToolRegistry, error) {
 			r := agent.NewToolRegistry()
-			return r, registerBuiltinTools(r, b.Validator, b.Runner, proc.Artifact, proc.Resolved().Limits.MaxToolOutputBytes, b.GoalCell, b.PlanCell, proc.Questioner, b.FileStateBook, b.SessionManager, proc.Resolved().Image, enabled)
+			return r, registerBuiltinTools(r, b.Validator, b.Runner, proc.Artifact, proc.Resolved().Limits.MaxToolOutputBytes, b.GoalCell, b.PlanCell, proc.Questioner, b.FileStateBook, b.SessionManager, proc.Resolved().Image, ws)
 		}},
-		{"researcher", func(enabled bool) (*agent.ToolRegistry, error) {
-			return buildSubagentRegistry(b.Validator, b.Runner, proc.Artifact, b.FileStateBook, enabled)
+		{"researcher", func(ws config.ResolvedWebSearch) (*agent.ToolRegistry, error) {
+			return buildSubagentRegistry(b.Validator, b.Runner, proc.Artifact, b.FileStateBook, ws)
 		}},
-		{"coder", func(enabled bool) (*agent.ToolRegistry, error) {
-			return buildCoderRegistry(b.Validator, b.Runner, proc.Artifact, b.FileStateBook, int(proc.Resolved().Limits.MaxToolOutputBytes), enabled)
+		{"coder", func(ws config.ResolvedWebSearch) (*agent.ToolRegistry, error) {
+			return buildCoderRegistry(b.Validator, b.Runner, proc.Artifact, b.FileStateBook, int(proc.Resolved().Limits.MaxToolOutputBytes), ws)
 		}},
 	}
 	for _, assembly := range assemblies {
 		for _, enabled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/enabled=%v", assembly.name, enabled), func(t *testing.T) {
-				provider := "invalid-provider"
+				ws := config.ResolvedWebSearch{Enabled: enabled, Provider: "invalid-provider"}
 				if enabled {
-					provider = "duckduckgo"
+					ws.Provider = "duckduckgo"
 				}
-				t.Setenv("LOOM_WEB_SEARCH_PROVIDER", provider)
-				r, err := assembly.build(enabled)
+				r, err := assembly.build(ws)
 				if err != nil {
 					t.Fatalf("assembly error = %v", err)
 				}
@@ -119,14 +117,12 @@ func TestWorkspaceBootstrapWebSearchGate(t *testing.T) {
 		{"default disabled", "", "", false},
 		{"enabled keyless", "", "", true},
 		{"disabled invalid provider", "invalid-provider", "", false},
-		{"enabled invalid provider", "invalid-provider", "unsupported LOOM_WEB_SEARCH_PROVIDER", true},
+		{"enabled invalid provider", "invalid-provider", "unsupported web_search provider", true},
 	} {
 		for _, subagents := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/subagents=%v", tc.name, subagents), func(t *testing.T) {
-				t.Setenv("LOOM_WEB_SEARCH_PROVIDER", tc.provider)
-				t.Setenv("BRAVE_SEARCH_API_KEY", "")
-				t.Setenv("TAVILY_API_KEY", "")
 				proc := newWebSearchTestProcess(t, tc.enabled, subagents)
+				proc.webSearch.Provider = tc.provider
 				b, err := NewWorkspaceBootstrap(t.Context(), proc, BootstrapConfig{WorkspaceRoot: t.TempDir()})
 				if tc.wantErr != "" {
 					if b != nil || err == nil || !strings.Contains(err.Error(), "register tools: web_search:") || !strings.Contains(err.Error(), tc.wantErr) {

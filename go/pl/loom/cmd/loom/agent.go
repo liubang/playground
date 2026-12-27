@@ -122,10 +122,10 @@ func runAgent(ctx context.Context, userPrompt string, resumeSessionID *domain.Se
 		Window:  agent.NewWindowModel(meta.ContextWindow, resolved.Limits.MaxInputTokens, contextCfg),
 		Runaway: resolved.Runaway, Reasoning: reasoning,
 		GoalCell: bootstrap.GoalCell, PlanCell: bootstrap.PlanCell,
-		CostInputUSDPerMTok:      resolved.Tracing.CostInputPerMTok,
-		CostOutputUSDPerMTok:     resolved.Tracing.CostOutputPerMTok,
-		CostCacheReadUSDPerMTok:  resolved.Tracing.CostCacheReadPerMTok,
-		CostCacheWriteUSDPerMTok: resolved.Tracing.CostCacheWritePerMTok,
+		CostInputUSDPerMTok:      meta.Pricing.InputPerMTok,
+		CostOutputUSDPerMTok:     meta.Pricing.OutputPerMTok,
+		CostCacheReadUSDPerMTok:  meta.Pricing.CacheReadPerMTok,
+		CostCacheWriteUSDPerMTok: meta.Pricing.CacheWritePerMTok,
 	}
 	fmt.Fprintf(os.Stderr, "loom: session %s\n", run.SessionID)
 	executeErr := loop.Execute(ctx)

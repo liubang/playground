@@ -149,6 +149,30 @@ type Model struct {
 	// ReasoningLevels restricts the model's fixed efforts; omit it for the
 	// adapter defaults, or use [off] for a model that takes no reasoning knob.
 	ReasoningLevels []domain.ReasoningEffort `yaml:"reasoning_levels,omitempty"`
+	// Pricing configures USD-per-million-token rates for this model,
+	// feeding both session cost budgets (limits.max_cost_usd) and trace
+	// cost attribution. Zero disables cost accounting for this model.
+	Pricing Pricing `yaml:"pricing,omitempty"`
+}
+
+// Pricing holds per-model token cost rates (USD per million tokens).
+// CacheReadPerMTok / CacheWritePerMTok price the prompt-cache split; zero
+// derives the provider-family default (domain.CallCostUSD).
+type Pricing struct {
+	InputPerMTok      float64 `yaml:"input_usd_per_mtok,omitempty"`
+	OutputPerMTok     float64 `yaml:"output_usd_per_mtok,omitempty"`
+	CacheReadPerMTok  float64 `yaml:"cache_read_usd_per_mtok,omitempty"`
+	CacheWritePerMTok float64 `yaml:"cache_write_usd_per_mtok,omitempty"`
+}
+
+// DomainRates converts the YAML pricing struct into domain.CostRates.
+func (p Pricing) DomainRates() domain.CostRates {
+	return domain.CostRates{
+		InputPerMTok:      p.InputPerMTok,
+		OutputPerMTok:     p.OutputPerMTok,
+		CacheReadPerMTok:  p.CacheReadPerMTok,
+		CacheWritePerMTok: p.CacheWritePerMTok,
+	}
 }
 
 // fixedReasoningLevels is the adapter vocabulary in display order.
@@ -358,12 +382,16 @@ type Sandbox struct {
 // literals stay exempt either way.
 type SandboxProxy struct {
 	Unmatched   string `yaml:"unmatched,omitempty"`
-	DenyPrivate bool   `yaml:"deny_private,omitempty"`
+	DenyPrivate *bool  `yaml:"deny_private,omitempty"`
 }
 
 // Tracing configures Langfuse observability. Keys follow the same
-// inline-or-env-reference rule as provider API keys.
+// inline-or-env-reference rule as provider API keys. Enabled is nil-typed:
+// absent means "enabled when host, public_key, and secret_key are all set";
+// an explicit false always disables without requiring credentials to be
+// deleted, and an explicit true requires host and both keys.
 type Tracing struct {
+	Enabled        *bool  `yaml:"enabled,omitempty"`
 	Host           string `yaml:"host,omitempty"`
 	PublicKey      string `yaml:"public_key,omitempty"`
 	PublicKeyEnv   string `yaml:"public_key_env,omitempty"`
@@ -372,13 +400,6 @@ type Tracing struct {
 	Environment    string `yaml:"environment,omitempty"`
 	IncludeContent *bool  `yaml:"include_content,omitempty"`
 	User           string `yaml:"user,omitempty"`
-	// Cost rates are USD per million tokens; non-positive disables cost
-	// attribution. The cache rates price the prompt-cache split; zero
-	// derives the provider-family default (domain.CallCostUSD).
-	CostInputPerMTok      float64 `yaml:"cost_input_usd_per_mtok,omitempty"`
-	CostOutputPerMTok     float64 `yaml:"cost_output_usd_per_mtok,omitempty"`
-	CostCacheReadPerMTok  float64 `yaml:"cost_cache_read_usd_per_mtok,omitempty"`
-	CostCacheWritePerMTok float64 `yaml:"cost_cache_write_usd_per_mtok,omitempty"`
 }
 
 // Share is the persistent preference for the optional LAN share
@@ -508,10 +529,16 @@ type Sessions struct {
 	TitleModel string `yaml:"title_model,omitempty"`
 }
 
-// WebSearch gates the built-in web_search tool. Absent or false means
-// disabled; provider selection happens only when the tool is enabled.
+// WebSearch configures the built-in web_search tool. Absent or false
+// means disabled. Provider selects the backend ("brave", "tavily",
+// "duckduckgo"/"ddg", or empty = keyless duckduckgo). APIKey and
+// APIKeyEnv follow the same inline-or-env-reference rule as provider keys
+// and are required for brave/tavily.
 type WebSearch struct {
-	Enabled *bool `yaml:"enabled,omitempty"`
+	Enabled   *bool  `yaml:"enabled,omitempty"`
+	Provider  string `yaml:"provider,omitempty"`
+	APIKey    string `yaml:"api_key,omitempty"`
+	APIKeyEnv string `yaml:"api_key_env,omitempty"`
 }
 
 // Browser configures the headless Chrome browser tool. Enabled is
@@ -525,9 +552,10 @@ type Browser struct {
 	// Chrome instead of launching a local process — letting users point
 	// loom at an externally managed Chrome (e.g. one with a real profile
 	// or anti-detection extensions). Empty means "launch locally".
-	CdpURL         string `yaml:"cdp_url,omitempty"`
+	CdpURL string `yaml:"cdp_url,omitempty"`
+	// IdleTTL and NavTimeout use Go duration syntax (e.g. "5m", "30s").
 	IdleTTL        string `yaml:"idle_ttl,omitempty"`
-	NavTimeoutMs   int    `yaml:"nav_timeout_ms,omitempty"`
+	NavTimeout     string `yaml:"nav_timeout,omitempty"`
 	ScreenshotQ    int    `yaml:"screenshot_quality,omitempty"`
 	ViewportWidth  int    `yaml:"viewport_width,omitempty"`
 	ViewportHeight int    `yaml:"viewport_height,omitempty"`
@@ -545,8 +573,9 @@ type KnowledgeBase struct {
 	// APIKey is the minisearch bearer token (msk_…). Optional: a
 	// minisearch deployment running with --auth=off needs none.
 	APIKey string `yaml:"api_key,omitempty"`
-	// TimeoutMs bounds each request; 0 keeps the default (10000).
-	TimeoutMs int `yaml:"timeout_ms,omitempty"`
+	// Timeout bounds each request in Go duration syntax (e.g. "10s");
+	// empty keeps the default (10s).
+	Timeout string `yaml:"timeout,omitempty"`
 	// DefaultTopK is the default result count; 0 keeps the default (5).
 	DefaultTopK int `yaml:"default_top_k,omitempty"`
 	// Collections lists the searchable collections. At least one is

@@ -12,7 +12,7 @@ import {
   type ToolModel,
 } from '../../lib/toolGroups'
 import { fmtDuration, copyText } from '../../lib/format'
-import { diffForToolCall } from '../../lib/diff'
+import { diffForToolCall, parseDiff } from '../../lib/diff'
 import { Icon, type IconName } from '../../lib/icons'
 import { DiffView } from './DiffView'
 import { ArtifactBlock, InlineImage, RunCmdAttachment } from './images'
@@ -77,6 +77,36 @@ export function toolGroupSummary(tools: readonly ToolModel[]) {
 // the right panel).
 const FILE_PATH_TOOLS = new Set(['read_file', 'edit', 'write'])
 
+// Tiered Scheme A tool classification (matches Swift TranscriptModel.swift):
+// - Read-only exploration: compact borderless timeline rows
+// - Commands: terminal-styled cards with $ prefix & exit pill
+// - File edits: structured cards with +N/-M counts & inline diff
+export const READ_ONLY_TOOLS = new Set([
+  'read_file',
+  'list_dir',
+  'glob',
+  'grep',
+  'search',
+  'search_text',
+  'web_fetch',
+  'web_search',
+  'kb_search',
+  'kb_read',
+  'read_skill',
+  'view_image',
+])
+export const COMMAND_TOOLS = new Set(['run_cmd', 'exec_session', 'write_stdin'])
+export const EDIT_TOOLS = new Set(['edit', 'write'])
+
+export function riskLevel(risk?: string | number): number {
+  if (typeof risk === 'number') return Number.isFinite(risk) ? risk : 0
+  if (typeof risk === 'string') {
+    const n = parseInt(risk.replace(/^R/i, ''), 10)
+    return Number.isFinite(n) ? n : 0
+  }
+  return 0
+}
+
 // pathFromArgs reads the canonical file path out of edit/write args (snapshot
 // rebuilds carry args; the live path carries target).
 function pathFromArgs(args: unknown): string {
@@ -103,6 +133,7 @@ export interface ToolBlockProps {
   fetchToolOutput?: () => Promise<string>
   presentation?: 'process' | 'delivery'
   review?: boolean
+  grouped?: boolean
   onShowProcess?: () => void
 }
 
@@ -119,6 +150,7 @@ export const ToolBlock = memo(function ToolBlock({
   fetchToolOutput,
   presentation = 'process',
   review = false,
+  grouped = false,
   onShowProcess,
 }: ToolBlockProps) {
   const [targetExpanded, setTargetExpanded] = useState(false)
@@ -179,9 +211,36 @@ export const ToolBlock = memo(function ToolBlock({
     () => toolDelivery({ toolName, completion }),
     [toolName, completion],
   )
+  const diffStats = useMemo(() => {
+    if (!diffText) return null
+    const parsed = parseDiff(diffText)
+    return parsed.adds > 0 || parsed.dels > 0 ? { adds: parsed.adds, dels: parsed.dels } : null
+  }, [diffText])
   const commandPreview =
     command?.text && command.text.length > 600 ? command.text.slice(0, 600) + '\n…' : command?.text
   const [icon, verb] = toolMeta(toolName)
+  const needsAttention = awaitingApproval || outcome === 'failed' || outcome === 'cancelled'
+  const isCompact = !needsAttention && (grouped || READ_ONLY_TOOLS.has(toolName))
+  const isCommand = !isCompact && COMMAND_TOOLS.has(toolName)
+  const isEdit = !isCompact && EDIT_TOOLS.has(toolName)
+  const pendingRisk = approvals?.reduce(
+    (max, a) => (a.kind === 'pending' ? Math.max(max, riskLevel(a.payload.risk)) : max),
+    0,
+  )
+  const accentCls = awaitingApproval
+    ? (pendingRisk ?? 0) >= 3
+      ? ' has-accent is-accent-error'
+      : ' has-accent is-accent-warn'
+    : outcome === 'failed'
+      ? ' has-accent is-accent-error'
+      : ''
+  const tierCls = isCompact
+    ? ' is-compact'
+    : isCommand
+      ? ' is-command'
+      : isEdit
+        ? ' is-edit'
+        : ' is-card'
   const mediaEl =
     images.length > 0
       ? images.map((img, i) => <InlineImage key={i} mediaType={img.media_type} data={img.data} />)
@@ -204,12 +263,18 @@ export const ToolBlock = memo(function ToolBlock({
     )
   }
   return (
-    <div className="block block-tool" data-call-id={callId || undefined}>
+    <div className={'block block-tool' + tierCls + accentCls} data-call-id={callId || undefined}>
       <div className="tool-head">
-        <span className="tool-kind" title={toolName || 'tool'}>
-          <Icon name={icon} />
-        </span>
-        <span className="tool-name mono">{verb}</span>
+        {isCommand ? (
+          <span className="tool-prompt mono" title={toolName || 'tool'} aria-hidden="true">
+            $
+          </span>
+        ) : (
+          <span className="tool-kind" title={toolName || 'tool'}>
+            <Icon name={icon} />
+          </span>
+        )}
+        {!isCommand && <span className="tool-name mono">{verb}</span>}
         {target &&
           (canReveal ? (
             <button
@@ -237,6 +302,20 @@ export const ToolBlock = memo(function ToolBlock({
               {target}
             </span>
           ))}
+        {isEdit && diffStats && (
+          <span className="tool-diff-pills mono">
+            {diffStats.adds > 0 && <span className="diff-pill is-add">+{diffStats.adds}</span>}
+            {diffStats.dels > 0 && <span className="diff-pill is-del">−{diffStats.dels}</span>}
+          </span>
+        )}
+        {isCommand && command?.exitCode != null && (
+          <span
+            className={'tool-exit-pill mono' + (command.exitCode === 0 ? ' is-ok' : ' is-err')}
+            title={`Exit code ${command.exitCode}`}
+          >
+            exit {command.exitCode}
+          </span>
+        )}
         {statusEl}
         {!!approvals?.length && (
           <button

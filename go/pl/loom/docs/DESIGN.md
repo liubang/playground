@@ -450,7 +450,7 @@ type Tool interface {
 | `edit` | R2 | `old_string`/`new_string` 精确替换（唯一匹配或 `replace_all`）；陈旧检测内部化（文件自上次读取后被外部修改则报可行动错误）；`expected_hash` 仅作可选高级校验 |
 | `run_cmd` | R2/R3 | 沙箱内执行程序；仅 `program` 必填，其余参数均有默认值；shell 语法用 `sh -c`（R3）；`sandbox_permissions=require_escalated` + `justification` 提权到沙箱外执行（R3，审批展示理由），沙箱失败（外网/DNS/写权限）时的标准出路 |
 | `web_fetch` | R3 | HTTP/HTTPS GET 抓取网页：HTML 转 markdown（可 text/raw），SSRF 拨号时防护（默认拒绝私网/环回），重定向限 5 跳，大小截断走 artifact 溢出，成功响应进程内缓存 15 分钟 |
-| `web_search` | R3 | 网页检索（brave/tavily/ddg 后端：`LOOM_WEB_SEARCH_PROVIDER` 显式选择，否则按已配置的 API key 探测，再否则无 key DuckDuckGo），进程内缓存 |
+| `web_search` | R3 | 网页检索（brave/tavily/duckduckgo 后端：在 `config.yaml` 的 `web_search` 节配置 `enabled`/`provider`/`api_key` 或 `api_key_env`，默认关闭，启用且未指定后端时用无 key DuckDuckGo），进程内缓存 |
 | `read_skill` | R1 | 按名称读取已发现技能的 SKILL.md 或其目录内文件（白名单寻址：技能目录内路径解析 + 复验 fail-closed，offset/limit 分页，256KB 上限）；技能发现/注入机制见 SKILL_DESIGN.md |
 
 分工边界（写入 system prompt）：找文件用 `glob`，找内容用 `grep`，读文件用 `read_file`，新建/覆写用 `write`，局部修改用 `edit`，构建/测试/代码诊断/仓库信息/任意程序用 `run_cmd`，网页内容用 `web_fetch`，网页搜索用 `web_search`，技能正文与其目录内引用用 `read_skill`。
@@ -1103,7 +1103,7 @@ CLI 的 TTY、非 TTY 和 JSONL 行为必须版本化：stdout 仅承载结果/�
 
 ### 36.1 配置文件（唯一配置来源）
 
-配置统一存放在 `<loom home>/config.yaml`（默认 `~/.loom/config.yaml`），**无环境变量覆盖层、无静默默认值**（详见 CONFIG_DESIGN.md）。模型接入（`providers[]` / `default`）、预算（`limits.*`）、上下文（`context.*`）、系统提示词（`prompt.*`）、技能（`skills.*`）、权限规则（`rules.*`）、追踪（`tracing.*`）、UI 偏好（`ui.*`）、子代理（`subagent.*`）、停滞检测（`runaway.*`）等均在该文件内配置；密钥用 `api_key` 明文或 `api_key_env` 环境变量名引用（Langfuse 密钥同理为 `public_key_env` / `secret_key_env`）。
+配置统一存放在 `<loom home>/config.yaml`（默认 `~/.loom/config.yaml`），**无环境变量覆盖层、无静默默认值**（详见 CONFIG_DESIGN.md）。模型接入与单价（`providers[]` / `default`）、预算（`limits.*`）、上下文（`context.*`）、系统提示词（`prompt.*`）、技能（`skills.*`）、审批与沙箱（`approval.*`/`sandbox.*`）、追踪（`tracing.*`）、网页搜索（`web_search.*`）、UI 偏好（`ui.*`）、子代理（`subagent.*`）、停滞检测（`runaway.*`）等均在该文件内配置；密钥用 `api_key` 明文或 `api_key_env` 环境变量名引用（Langfuse 密钥同理为 `public_key_env` / `secret_key_env`）。
 
 ### 36.2 真实存在的环境变量（仅这些）
 
@@ -1111,7 +1111,6 @@ CLI 的 TTY、非 TTY 和 JSONL 行为必须版本化：stdout 仅承载结果/�
 |---|---|---|
 | `LOOM_HOME` | `~/.loom` | loom home（数据根目录）定位器；配置文件 `<loom home>/config.yaml`、会话库、日志、记忆、规则、技能均派生其下 |
 | `LOOM_LANGFUSE_PUBLIC_KEY` / `LOOM_LANGFUSE_SECRET_KEY` | — | Langfuse 追踪密钥，经 config.yaml 的 `public_key_env` / `secret_key_env` 引用（默认关闭，见 §33） |
-| `LOOM_WEB_SEARCH_PROVIDER` | 自动探测 | `web_search` 工具后端：`brave` / `tavily` / `ddg`；显式指定时要求对应 API key（`BRAVE_SEARCH_API_KEY` / `TAVILY_API_KEY`）已配置，否则按已配置 key 探测，再否则无 key DuckDuckGo |
 
 已随配置系统迁移删除、文档不再使用的 `LOOM_*` 配置变量（`LOOM_MODEL`/`LOOM_BASE_URL`/`LOOM_API_KEY`/`LOOM_WIRE_API`/`LOOM_CONTEXT_WINDOW`/`LOOM_SESSION_DB`/`LOOM_SYSTEM_PROMPT_EXTRA`/`LOOM_DISABLE_SYSTEM_PROMPT`/`LOOM_PROMPT_NAME`/`LOOM_PROMPT_LABEL`/`LOOM_SKILLS`/`LOOM_SKILLS_EXTRA_ROOTS`/`LOOM_RULES*`/`LOOM_MAX_*`/`LOOM_LANGFUSE_HOST`/`LOOM_LANGFUSE_ENVIRONMENT`/`LOOM_TRACE_CONTENT`/`LOOM_TRACE_USER`/`LOOM_COST_*`/`LOOM_ICONS`/`LOOM_ALT_SCREEN`/`LOOM_VERSION`/`XDG_STATE_HOME`）不再被读取；对应能力见 config.yaml 同名 section（§36.1）。测试专用变量（`LOOM_E2E_LLM`、`LOOM_SNAPSHOT`、`LOOM_REPLAY_STRICT`、`LOOM_E2E_VISION_MODEL`、`LOOM_MCP_TEST_HELPER`）只出现在测试代码中，不属于产品配置面。loom 注入子进程的 `LOOM_SESSION_ID`/`LOOM_AGENT_NAME`/`LOOM_AGENT_VERSION` 是运行时**输出**，非输入配置。
 

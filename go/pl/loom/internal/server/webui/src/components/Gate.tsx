@@ -3,6 +3,7 @@
 import { memo, useState } from 'react'
 import type { AppController } from '../app/controller'
 import { useStore } from '../store/store'
+import { LoomBrand } from './ui/LoomMark'
 
 export const Gate = memo(function Gate({ controller }: { controller: AppController }) {
   const gateError = useStore(controller.store, (s) => s.gateError)
@@ -21,7 +22,9 @@ export const Gate = memo(function Gate({ controller }: { controller: AppControll
           controller.submitGateToken(t)
         }}
       >
-        <div className="brand">◆ loom</div>
+        <div className="brand">
+          <LoomBrand size={28} />
+        </div>
         <p>Enter the serve token to connect.</p>
         <input
           id="gate-token"

@@ -67,6 +67,10 @@ type GenerationRecord struct {
 	// not managed).
 	PromptName    string
 	PromptVersion int
+	// CostRates carries per-model token pricing (USD per million tokens);
+	// when both input and output rates are positive the exporter attaches
+	// cost_details to the generation span.
+	CostRates domain.CostRates
 }
 
 // ToolRecord captures one completed tool execution.

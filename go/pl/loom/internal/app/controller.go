@@ -1609,14 +1609,13 @@ func (c *Controller) runTurn(ctx context.Context, prompt string, imageRefs []dom
 		PlanCell:          c.runtime.PlanCell,
 		ResumeBlockedPlan: resumeTask,
 		ClaimSteers:       c.claimSteers,
-		// Reuse the tracing cost rates for the cost budget; zero when the
-		// user never configured pricing, which disables cost accounting.
-		// The cache rates price the prompt-cache split; zero derives the
-		// provider-family default (domain.CallCostUSD).
-		CostInputUSDPerMTok:      c.bootstrap.Resolved().Tracing.CostInputPerMTok,
-		CostOutputUSDPerMTok:     c.bootstrap.Resolved().Tracing.CostOutputPerMTok,
-		CostCacheReadUSDPerMTok:  c.bootstrap.Resolved().Tracing.CostCacheReadPerMTok,
-		CostCacheWriteUSDPerMTok: c.bootstrap.Resolved().Tracing.CostCacheWritePerMTok,
+		// Per-model token pricing feeds both the cost budget and generation
+		// trace cost_details; zero disables cost accounting for this model.
+		// Cache rates default per provider family in domain.CallCostUSD.
+		CostInputUSDPerMTok:      modelMeta.Pricing.InputPerMTok,
+		CostOutputUSDPerMTok:     modelMeta.Pricing.OutputPerMTok,
+		CostCacheReadUSDPerMTok:  modelMeta.Pricing.CacheReadPerMTok,
+		CostCacheWriteUSDPerMTok: modelMeta.Pricing.CacheWritePerMTok,
 		OnToolActivity: func(id domain.ToolCallID, name string, running bool) {
 			c.recordMazeToolActivity(sessionID, run.ID, id, running)
 			c.publishEphemeral(sessionID, run.ID, turnCounter, runtimeevent.KindToolActivity, runtimeevent.ToolActivityPayload{

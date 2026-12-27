@@ -1,9 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
-import { TABS, globalFieldSpecs } from '../components/settings/spec.ts'
+import {
+  TABS,
+  PROVIDER_ADV_FIELDS,
+  MODEL_FIELDS,
+  MCP_COMMON_FIELDS,
+  globalFieldSpecs,
+} from '../components/settings/spec.ts'
 import { ApiError, createApi } from '../protocol/api.ts'
 import { getPath, KNOWN_TOP_KEYS, preserveUnmanaged } from '../components/settings/cfgpath.ts'
+import { compactSessionDate, fullSessionTimestamp } from '../lib/format.ts'
 
 // Match toolGroups.test.mjs: resolve production bundler-style imports to
 // their source files while loading real modules under Node's TS runner.
@@ -235,3 +242,63 @@ for (const enabled of [false, true]) {
     assert.equal(fillValue(webSearchSpec, getPath(serialized, webSearchSpec.key)), '')
   })
 }
+
+test('clearing tools.path_extra drops tools instead of preserving it as unknown', () => {
+  assert.ok(KNOWN_TOP_KEYS.has('tools'))
+  const original = { tools: { path_extra: ['/opt/custom/bin'] } }
+  const cleared = {}
+  collectFields(specs, { 'tools.path_extra': '' }, cleared)
+  preserveUnmanaged(cleared, original)
+  assert.ok(!Object.hasOwn(cleared, 'tools'))
+})
+
+test('spec covers sessions.title_model, provider max_request_bytes, model pricing, tracing.enabled, web_search credentials, and duration timeouts', () => {
+  const keys = new Set(specs.map((s) => s.key))
+  for (const required of [
+    'sessions.title_model',
+    'tracing.enabled',
+    'web_search.provider',
+    'web_search.api_key',
+    'web_search.api_key_env',
+    'browser.nav_timeout',
+    'knowledge_base.timeout',
+  ]) {
+    assert.ok(keys.has(required), `missing global spec ${required}`)
+  }
+  for (const removed of [
+    'tracing.cost_input_usd_per_mtok',
+    'tracing.cost_output_usd_per_mtok',
+    'browser.nav_timeout_ms',
+    'knowledge_base.timeout_ms',
+  ]) {
+    assert.ok(!keys.has(removed), `legacy spec ${removed} should be removed`)
+  }
+  assert.ok(PROVIDER_ADV_FIELDS.some((s) => s.key === 'max_request_bytes'))
+  for (const key of [
+    'pricing.input_usd_per_mtok',
+    'pricing.output_usd_per_mtok',
+    'pricing.cache_read_usd_per_mtok',
+    'pricing.cache_write_usd_per_mtok',
+  ]) {
+    assert.ok(
+      MODEL_FIELDS.some((s) => s.key === key),
+      `missing model spec ${key}`,
+    )
+  }
+  assert.ok(MCP_COMMON_FIELDS.some((s) => s.key === 'startup_timeout'))
+  assert.ok(MCP_COMMON_FIELDS.some((s) => s.key === 'tool_timeout'))
+  assert.ok(!MCP_COMMON_FIELDS.some((s) => s.key === 'startup_timeout_sec'))
+  assert.ok(!MCP_COMMON_FIELDS.some((s) => s.key === 'tool_timeout_sec'))
+})
+
+test('compactSessionDate matches Swift sidebar formatting across buckets', () => {
+  const now = new Date(2026, 11, 27, 19, 30, 0).getTime()
+  const iso = (y, m, d, hh, mm, ss = 0) => new Date(y, m - 1, d, hh, mm, ss).toISOString()
+
+  assert.equal(compactSessionDate(iso(2026, 12, 27, 19, 29, 30), now), '刚刚')
+  assert.equal(compactSessionDate(iso(2026, 12, 27, 14, 5), now), '14:05')
+  assert.equal(compactSessionDate(iso(2026, 12, 26, 22, 10), now), '昨天')
+  assert.equal(compactSessionDate(iso(2026, 12, 24, 9, 0), now), '12/24')
+  assert.equal(compactSessionDate(iso(2025, 11, 8, 9, 0), now), '25/11')
+  assert.equal(fullSessionTimestamp(iso(2026, 12, 27, 14, 5)), '2026-12-27 14:05')
+})

@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,10 +44,11 @@ type ServerConfig struct {
 	// carries static per-request headers such as Authorization.
 	URL     string            `yaml:"url,omitempty"`
 	Headers map[string]string `yaml:"headers,omitempty"`
-	// StartupTimeoutSec bounds spawn+initialize (default 30s);
-	// ToolTimeoutSec bounds one tools/call (default 300s).
-	StartupTimeoutSec float64 `yaml:"startup_timeout_sec,omitempty"`
-	ToolTimeoutSec    float64 `yaml:"tool_timeout_sec,omitempty"`
+	// StartupTimeout bounds spawn+initialize in Go duration syntax
+	// (e.g. "30s"; default 30s); ToolTimeout bounds one tools/call
+	// (e.g. "5m"; default 5m).
+	StartupTimeout string `yaml:"startup_timeout,omitempty"`
+	ToolTimeout    string `yaml:"tool_timeout,omitempty"`
 	// EnabledTools/DisabledTools filter the discovered catalog by the
 	// server-local tool names. EnabledTools nil means "all".
 	EnabledTools  []string `yaml:"enabled_tools,omitempty"`
@@ -66,18 +68,23 @@ func (c ServerConfig) clientConfig(name string, logger *slog.Logger) ClientConfi
 		Cwd:            c.Cwd,
 		URL:            c.URL,
 		Headers:        c.Headers,
-		StartupTimeout: secondsOr(c.StartupTimeoutSec, defaultStartupTimeout),
-		ToolTimeout:    secondsOr(c.ToolTimeoutSec, defaultToolTimeout),
+		StartupTimeout: durationOr(c.StartupTimeout, defaultStartupTimeout),
+		ToolTimeout:    durationOr(c.ToolTimeout, defaultToolTimeout),
 		Logger:         logger,
 		name:           name,
 	}
 }
 
-func secondsOr(sec float64, fallback time.Duration) time.Duration {
-	if sec <= 0 {
+func durationOr(raw string, fallback time.Duration) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
 		return fallback
 	}
-	return time.Duration(sec * float64(time.Second))
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
 }
 
 func (c ServerConfig) allows(tool string) bool {

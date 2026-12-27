@@ -27,6 +27,41 @@ export function relTime(iso?: string, now: number = Date.now()): string {
   return t.toLocaleDateString()
 }
 
+// Compact fixed-width-friendly timestamp for sidebar session rows (matches Swift compactSessionDate):
+// - < 60s: "刚刚"
+// - Same day: "HH:mm"
+// - Yesterday: "昨天"
+// - Same year: "MM/dd"
+// - Other year: "yy/MM"
+export function compactSessionDate(iso?: string, now: number = Date.now()): string {
+  const t = new Date(iso || '')
+  if (isNaN(t.getTime())) return ''
+  const elapsedSec = (now - t.getTime()) / 1000
+  if (elapsedSec > -60 && elapsedSec < 60) return '刚刚'
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const nowDate = new Date(now)
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  if (sameDay(t, nowDate)) return `${pad(t.getHours())}:${pad(t.getMinutes())}`
+  const yesterday = new Date(nowDate)
+  yesterday.setDate(nowDate.getDate() - 1)
+  if (sameDay(t, yesterday)) return '昨天'
+  if (t.getFullYear() === nowDate.getFullYear()) {
+    return `${pad(t.getMonth() + 1)}/${pad(t.getDate())}`
+  }
+  return `${pad(Math.abs(t.getFullYear()) % 100)}/${pad(t.getMonth() + 1)}`
+}
+
+// Full local timestamp for sidebar session hover tooltips (yyyy-MM-dd HH:mm).
+export function fullSessionTimestamp(iso?: string): string {
+  const t = new Date(iso || '')
+  if (isNaN(t.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())} ${pad(t.getHours())}:${pad(t.getMinutes())}`
+}
+
 // Message time display (e.g. "Aug 6, 14:34"). Hand-rolled month names keep
 // the output locale-independent.
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']

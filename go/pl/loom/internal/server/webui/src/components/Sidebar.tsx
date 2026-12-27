@@ -9,8 +9,9 @@ import type { AppController } from '../app/controller'
 import type { SessionSummary, Workspace } from '../protocol/types'
 import { useStore } from '../store/store'
 import { Icon } from '../lib/icons'
-import { relTime, shortId } from '../lib/format'
+import { compactSessionDate, fullSessionTimestamp, shortId } from '../lib/format'
 import { useRafScroll } from '../lib/rafScroll'
+import { LoomBrand } from './ui/LoomMark'
 
 const COLLAPSE_KEY = 'loom_ws_collapsed'
 
@@ -242,7 +243,9 @@ export const Sidebar = memo(function Sidebar({
         >
           <Icon name="layer-group" /> Compare
         </button>
-        <span className="sidebar-foot-brand">◆ loom</span>
+        <span className="sidebar-foot-brand">
+          <LoomBrand size={16} />
+        </span>
       </div>
     </>
   )
@@ -410,12 +413,17 @@ const SessionItem = memo(function SessionItem({
 }) {
   const st = s.state || ''
   const showDot = st === 'awaiting_approval' || st === 'running' || st === 'cancelling'
+  const dateSource = s.updated_at || s.created_at
+  const fullTs = fullSessionTimestamp(dateSource)
+  const titleParts = [s.title || shortId(s.id)]
+  if (s.model_name) titleParts.push(s.model_name)
+  if (fullTs) titleParts.push(fullTs)
   return (
     <button
       type="button"
       className={'sess-item' + (active ? ' is-active' : '') + (isChild ? ' is-child' : '')}
       data-id={s.id}
-      title={(s.title || shortId(s.id)) + (s.model_name ? ` · ${s.model_name}` : '')}
+      title={titleParts.join(' · ')}
       onClick={() => controller.onSelectSession(s.id)}
     >
       {isChild && (
@@ -433,7 +441,9 @@ const SessionItem = memo(function SessionItem({
         />
       )}
       <span className="t">{s.title || shortId(s.id)}</span>
-      <span className="rt">{relTime(s.created_at, nowMs)}</span>
+      <span className="rt" title={fullTs || undefined}>
+        {compactSessionDate(dateSource, nowMs)}
+      </span>
       {/* Hover actions: archive/unarchive + delete (take no resting width; they
           replace the timestamp on hover) */}
       <span className="acts">

@@ -127,6 +127,7 @@
 .sess-item .rt {
   flex: none;
   font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
   color: var(--muted);
   white-space: nowrap;
 }
@@ -213,9 +214,13 @@
   margin-top: 6px;
 }
 .sidebar-foot-brand {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--primary);
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  font-size: 13px;
+}
+.sidebar-foot-brand .loom-brand {
+  gap: 6px;
 }
 
 /* Workspace tree sidebar: top level is workspace folder nodes; each group holds that workspace's sessions */

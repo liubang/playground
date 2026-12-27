@@ -153,7 +153,7 @@ func TestManagerReconcile(t *testing.T) {
 	m.Add(ctx, "remove-me", helperServerConfig(t))
 
 	changed := helperServerConfig(t)
-	changed.StartupTimeoutSec = 60 // force a config diff → reconnect
+	changed.StartupTimeout = "60s" // force a config diff → reconnect
 	m.Add(ctx, "change-me", helperServerConfig(t))
 
 	m.Reconcile(ctx, map[string]ServerConfig{

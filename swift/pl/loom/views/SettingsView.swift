@@ -656,6 +656,7 @@ struct SectionsTabView: View {
         "subagent.model",
         "memory.extract_model",
         "memory.consolidation_model",
+        "sessions.title_model",
     ]
 
     private func text(_ key: String) -> String {
@@ -703,6 +704,12 @@ struct SectionsTabView: View {
         }
         if key.hasPrefix("browser."), key != "browser.enabled", text("browser.enabled") == "false" {
             return "浏览器工具已关闭，此项当前不生效"
+        }
+        if key.hasPrefix("tracing."), key != "tracing.enabled", text("tracing.enabled") == "false" {
+            return "Langfuse 追踪已关闭，此项当前不生效"
+        }
+        if key.hasPrefix("web_search."), key != "web_search.enabled", text("web_search.enabled") != "true" {
+            return "网页搜索未开启，此项当前不生效"
         }
         return nil
     }
@@ -777,6 +784,14 @@ enum SettingsQuickChips {
             [("7天 (168h)", "168h"), ("30天 (720h)", "720h"), ("90天 (2160h)", "2160h"), ("关闭", "0")]
         case "browser.idle_ttl":
             [("3m", "3m"), ("5m", "5m"), ("15m", "15m")]
+        case "browser.nav_timeout":
+            [("15s", "15s"), ("30s", "30s"), ("60s", "60s"), ("2m", "2m")]
+        case "knowledge_base.timeout":
+            [("5s", "5s"), ("10s", "10s"), ("30s", "30s"), ("60s", "60s")]
+        case "startup_timeout":
+            [("15s", "15s"), ("30s", "30s"), ("60s", "60s")]
+        case "tool_timeout":
+            [("1m", "1m"), ("5m", "5m"), ("10m", "10m")]
         default:
             []
         }
@@ -1054,6 +1069,12 @@ struct SystemAdvancedSectionsView: View {
             }
         }
         switch title {
+        case "Langfuse 追踪":
+            let v = store.draft.globals["tracing.enabled"]?.textValue ?? ""
+            if v == "false" {
+                return (("已关闭", Theme.warningText), "")
+            }
+            return (nil, configuredCount > 0 ? "已配置 \(configuredCount) 项" : "沿用默认")
         case "局域网分享":
             let v = store.draft.globals["share.enabled"]?.textValue ?? ""
             if v == "true" {

@@ -1,5 +1,5 @@
 /* ============================== highlight.js token mapping ============================== */
-/* hljs output span classes → palette variables; adapts to dark/light themes automatically. */
+/* hljs output span classes → contrast-safe Everforest ink tokens; adapts to dark/light themes automatically. */
 .hljs-comment,
 .hljs-quote {
   color: var(--muted);
@@ -8,41 +8,41 @@
 .hljs-keyword,
 .hljs-selector-tag,
 .hljs-meta {
-  color: var(--purple);
+  color: var(--purple-text);
 }
 .hljs-string,
 .hljs-regexp {
-  color: var(--success);
+  color: var(--success-text);
 }
 .hljs-number,
 .hljs-literal {
-  color: var(--highlight);
+  color: var(--highlight-text);
 }
 .hljs-title,
 .hljs-title.function_,
 .hljs-section {
-  color: var(--primary);
+  color: var(--primary-text);
 }
 .hljs-title.class_,
 .hljs-type {
-  color: var(--warning);
+  color: var(--warning-text);
 }
 .hljs-built_in,
 .hljs-attr,
 .hljs-attribute,
 .hljs-variable,
 .hljs-template-variable {
-  color: var(--info);
+  color: var(--info-text);
 }
 .hljs-name,
 .hljs-selector-id,
 .hljs-selector-class {
-  color: var(--error);
+  color: var(--error-text);
 }
 .hljs-symbol,
 .hljs-bullet,
 .hljs-link {
-  color: var(--info);
+  color: var(--info-text);
 }
 .hljs-emphasis {
   font-style: italic;

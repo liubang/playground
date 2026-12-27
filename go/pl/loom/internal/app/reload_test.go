@@ -41,7 +41,6 @@ import (
 func TestApplyConfigWebSearchKeepsAllWorkspacesAtStartupValue(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("startup_enabled=%v", enabled), func(t *testing.T) {
-			t.Setenv("LOOM_WEB_SEARCH_PROVIDER", "duckduckgo")
 			proc := newWebSearchTestProcess(t, enabled, true)
 			reg, err := NewWorkspaceRegistry(proc)
 			if err != nil {
@@ -94,7 +93,7 @@ func TestApplyConfigWebSearchKeepsAllWorkspacesAtStartupValue(t *testing.T) {
 			if !slices.Contains(report.Restart, "web_search") || !slices.Contains(report.Immediate, "prompt") {
 				t.Fatalf("reload report = %+v, want restart web_search and immediate prompt", report)
 			}
-			if proc.Resolved() != next || proc.webSearchEnabled != enabled {
+			if proc.Resolved() != next || proc.webSearch.Enabled != enabled {
 				t.Fatal("live config must change without changing the startup-frozen flag")
 			}
 			check(first, enabled, next.Prompt.Extra)
@@ -121,7 +120,7 @@ func TestApplyConfigWebSearchKeepsAllWorkspacesAtStartupValue(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(fresh.Close)
-			if fresh.webSearchEnabled != next.WebSearch.Enabled {
+			if fresh.webSearch.Enabled != next.WebSearch.Enabled {
 				t.Fatal("new process did not capture the changed web search setting")
 			}
 			restarted, err := NewWorkspaceBootstrap(t.Context(), fresh, BootstrapConfig{WorkspaceRoot: t.TempDir()})
@@ -147,7 +146,6 @@ func TestApplyConfigWebSearchPromptKeepsRegisteredTools(t *testing.T) {
 		{"disabled with same-named MCP", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("LOOM_WEB_SEARCH_PROVIDER", "duckduckgo")
 			proc := newWebSearchTestProcess(t, tc.enabled, false)
 			b, err := NewWorkspaceBootstrap(t.Context(), proc, BootstrapConfig{WorkspaceRoot: t.TempDir()})
 			if err != nil {
@@ -270,7 +268,12 @@ func TestClassifyConfigChanges(t *testing.T) {
 			c.Subagent.Model = &config.ProviderModelRef{Provider: "test", Model: "model-a"}
 		}, "", "subagent.model", ""},
 		{"subagent enabled", func(c *config.ResolvedConfig) { c.Subagent.Enabled = true }, "", "", "subagent.enabled"},
-		{"tracing cost", func(c *config.ResolvedConfig) { c.Tracing.CostInputPerMTok = 1.5 }, "", "tracing cost rates", ""},
+		{"model pricing", func(c *config.ResolvedConfig) {
+			c.Providers = append([]config.ResolvedProvider(nil), c.Providers...)
+			c.Providers[0].Models = append([]config.Model(nil), c.Providers[0].Models...)
+			c.Providers[0].Models[0].Pricing.InputPerMTok = 1.5
+		}, "", "providers", ""},
+		{"tracing enabled", func(c *config.ResolvedConfig) { c.Tracing.Enabled = true }, "", "", "tracing"},
 		{"tracing host", func(c *config.ResolvedConfig) { c.Tracing.Host = "https://lf" }, "", "", "tracing"},
 		{"memory", func(c *config.ResolvedConfig) { c.Memory.MaxJobsPerRun = 4 }, "", "", "memory"},
 		{"sessions", func(c *config.ResolvedConfig) { c.Sessions.AutoArchiveAfter = time.Hour }, "", "sessions", ""},

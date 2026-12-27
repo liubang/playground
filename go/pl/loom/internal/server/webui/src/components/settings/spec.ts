@@ -135,6 +135,13 @@ export const PROVIDER_ADV_FIELDS: FieldSpec[] = [
   },
   { key: 'max_retries', label: '失败重试次数', type: 'number', ph: '2' },
   {
+    key: 'max_request_bytes',
+    label: '请求体字节上限',
+    type: 'number',
+    ph: '0',
+    hint: '模型请求体字节上限，0 = 由网关决定',
+  },
+  {
     key: 'response_header_timeout',
     label: '响应头超时',
     ph: '60s',
@@ -201,6 +208,37 @@ export const MODEL_FIELDS: FieldSpec[] = [
     hint: '每行一个：off、low、medium、high。留空沿用适配器默认；只填 off 表示不指定推理。自动需要同时支持 low 与 high。',
   },
   ...REASONING_FIELDS,
+  {
+    key: 'pricing.input_usd_per_mtok',
+    label: '输入单价 (USD/Mtok)',
+    type: 'number',
+    step: 0.01,
+    ph: '0',
+    hint: '驱动会话成本预算与追踪费用统计；0 = 不计成本',
+  },
+  {
+    key: 'pricing.output_usd_per_mtok',
+    label: '输出单价 (USD/Mtok)',
+    type: 'number',
+    step: 0.01,
+    ph: '0',
+  },
+  {
+    key: 'pricing.cache_read_usd_per_mtok',
+    label: '缓存读单价 (USD/Mtok)',
+    type: 'number',
+    step: 0.01,
+    ph: '0',
+    hint: '留空按 provider 默认比例折算（Anthropic 0.1x 输入价）',
+  },
+  {
+    key: 'pricing.cache_write_usd_per_mtok',
+    label: '缓存写单价 (USD/Mtok)',
+    type: 'number',
+    step: 0.01,
+    ph: '0',
+    hint: '留空按 provider 默认比例折算（Anthropic 1.25x 输入价）',
+  },
 ]
 
 export const MCP_STDIO_FIELDS: FieldSpec[] = [
@@ -232,16 +270,16 @@ export const MCP_HTTP_FIELDS: FieldSpec[] = [
 
 export const MCP_COMMON_FIELDS: FieldSpec[] = [
   {
-    key: 'startup_timeout_sec',
-    label: '启动超时 (秒)',
-    type: 'number',
-    ph: '30',
+    key: 'startup_timeout',
+    label: '启动超时',
+    ph: '30s',
+    hint: 'Go duration 语法（如 30s）',
   },
   {
-    key: 'tool_timeout_sec',
-    label: '工具调用超时 (秒)',
-    type: 'number',
-    ph: '300',
+    key: 'tool_timeout',
+    label: '工具调用超时',
+    ph: '5m',
+    hint: 'Go duration 语法（如 5m）',
   },
   {
     key: 'enabled_tools',
@@ -287,7 +325,7 @@ export const TABS: TabSpec[] = [
             type: 'number',
             step: 0.01,
             ph: '5.0',
-            hint: '会话级累计估算成本，0 = 不限（需配置追踪成本费率）',
+            hint: '会话级累计估算成本，0 = 不限（需配置模型单价）',
           },
           {
             key: 'limits.max_tokens',
@@ -551,8 +589,14 @@ export const TABS: TabSpec[] = [
         ],
       ],
       [
-        '会话归档',
+        '会话',
         [
+          {
+            key: 'sessions.title_model',
+            label: '标题生成模型',
+            ph: 'provider/model',
+            hint: '首轮后运行一次生成会话标题；留空跟随会话自身模型，建议用便宜快速模型',
+          },
           {
             key: 'sessions.auto_archive_after',
             label: '自动归档阈值',
@@ -631,11 +675,10 @@ export const TABS: TabSpec[] = [
             hint: 'minisearch bearer token（msk_…）；--auth=off 时留空',
           },
           {
-            key: 'knowledge_base.timeout_ms',
-            label: '请求超时 (ms)',
-            type: 'number',
-            ph: '10000',
-            hint: '范围 1000–60000',
+            key: 'knowledge_base.timeout',
+            label: '请求超时',
+            ph: '10s',
+            hint: 'Go duration 语法，范围 1s–60s',
           },
         ],
       ],
@@ -689,6 +732,13 @@ export const TABS: TabSpec[] = [
         'Langfuse 追踪',
         [
           {
+            key: 'tracing.enabled',
+            label: '启用追踪',
+            type: 'tristate',
+            def: '自动',
+            hint: '自动 = 填齐服务地址与公钥/密钥后启用；关闭可保留凭据并临时停用',
+          },
+          {
             key: 'tracing.host',
             label: '服务地址',
             ph: 'https://langfuse.internal',
@@ -717,36 +767,6 @@ export const TABS: TabSpec[] = [
             key: 'tracing.user',
             label: '归属用户',
             hint: '留空依次取 git user.email、$USER',
-          },
-          {
-            key: 'tracing.cost_input_usd_per_mtok',
-            label: '输入费率 (USD/Mtok)',
-            type: 'number',
-            step: 0.01,
-            ph: '0',
-          },
-          {
-            key: 'tracing.cost_output_usd_per_mtok',
-            label: '输出费率 (USD/Mtok)',
-            type: 'number',
-            step: 0.01,
-            ph: '0',
-          },
-          {
-            key: 'tracing.cost_cache_read_usd_per_mtok',
-            label: '缓存读费率 (USD/Mtok)',
-            type: 'number',
-            step: 0.01,
-            ph: '0',
-            hint: '留空按 provider 默认折算（Anthropic 0.1x 输入价）',
-          },
-          {
-            key: 'tracing.cost_cache_write_usd_per_mtok',
-            label: '缓存写费率 (USD/Mtok)',
-            type: 'number',
-            step: 0.01,
-            ph: '0',
-            hint: '留空按 provider 默认折算（Anthropic 1.25x 输入价）',
           },
         ],
       ],
@@ -793,7 +813,31 @@ export const TABS: TabSpec[] = [
             label: '启用网页搜索（默认关，需重启）',
             type: 'tristate',
             def: '关',
-            hint: '启用后沿用环境变量选择的 Brave/Tavily/DDG 后端；DDG 可能因反爬失败。修改需重启 loom 生效。',
+            hint: '修改需重启 loom 生效；未指定后端时使用无密钥 DuckDuckGo（可能被反爬拦截）',
+          },
+          {
+            key: 'web_search.provider',
+            label: '搜索后端',
+            type: 'select',
+            options: [
+              ['', '默认（duckduckgo · 无密钥）'],
+              ['brave', 'brave（需要 API Key）'],
+              ['tavily', 'tavily（需要 API Key）'],
+              ['duckduckgo', 'duckduckgo（无密钥）'],
+            ],
+          },
+          {
+            key: 'web_search.api_key',
+            label: 'API 密钥',
+            type: 'password',
+            revealRef: { kind: 'web_search' },
+            hint: 'brave / tavily 必填，与「密钥环境变量」互斥',
+          },
+          {
+            key: 'web_search.api_key_env',
+            label: '密钥环境变量',
+            ph: '如 BRAVE_SEARCH_API_KEY',
+            hint: '只存变量名，启动时读取值',
           },
         ],
       ],
@@ -826,11 +870,10 @@ export const TABS: TabSpec[] = [
             hint: '浏览器实例空闲超过此时间后自动关闭（Go 时长语法）',
           },
           {
-            key: 'browser.nav_timeout_ms',
-            label: '导航超时 (ms)',
-            type: 'number',
-            ph: '30000',
-            hint: '页面导航超时，范围 5000–120000',
+            key: 'browser.nav_timeout',
+            label: '导航超时',
+            ph: '30s',
+            hint: 'Go duration 语法，范围 5s–2m',
           },
           {
             key: 'browser.screenshot_quality',

@@ -116,7 +116,7 @@ func validateOptions(opts Options) error {
 		return domain.NewError(domain.ErrInvalidInput, "knowledge_base.base_url is required")
 	}
 	if opts.Timeout <= 0 {
-		return domain.NewError(domain.ErrInvalidInput, "knowledge_base.timeout_ms must be positive")
+		return domain.NewError(domain.ErrInvalidInput, "knowledge_base.timeout must be positive")
 	}
 	if len(opts.Collections) == 0 {
 		return domain.NewError(domain.ErrInvalidInput, "knowledge_base.collections is required (at least one)")

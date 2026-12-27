@@ -35,7 +35,15 @@ import {
   TurnSummaryBlock,
   UserBlock,
 } from './blocks/blocks'
-import { ToolBlock, toolGroupSummary } from './blocks/ToolBlock'
+import {
+  COMMAND_TOOLS,
+  EDIT_TOOLS,
+  READ_ONLY_TOOLS,
+  ToolBlock,
+  riskLevel,
+  toolGroupSummary,
+} from './blocks/ToolBlock'
+import { LoomBrand } from './ui/LoomMark'
 import {
   lowerBound,
   projectRenderItems,
@@ -141,11 +149,13 @@ const BlockView = memo(
     io,
     searchHit,
     answerMarkdown,
+    grouped = false,
   }: {
     block: BlockModel
     io: TranscriptViewIO
     searchHit?: boolean
     answerMarkdown?: readonly AnswerMarkdownPart[]
+    grouped?: boolean
   }) {
     switch (block.kind) {
       case 'user':
@@ -177,6 +187,7 @@ const BlockView = memo(
             onResolveApproval={io.onResolveApproval}
             revealApproval={searchHit}
             completion={block.completion}
+            grouped={grouped}
             fetchToolOutput={
               io.fetchToolOutput && block.callId
                 ? () => io.fetchToolOutput!(block.callId!)
@@ -258,8 +269,59 @@ const BlockView = memo(
     prev.block === next.block &&
     prev.io === next.io &&
     prev.searchHit === next.searchHit &&
-    prev.answerMarkdown === next.answerMarkdown,
+    prev.answerMarkdown === next.answerMarkdown &&
+    prev.grouped === next.grouped,
 )
+
+function timelineNodeInfo(
+  item: RenderItem,
+): { tone: string; pulsing: boolean; compact: boolean } | null {
+  if (item.kind === 'tool-group') {
+    return { tone: 'is-info', pulsing: false, compact: true }
+  }
+  if (item.kind !== 'block') return null
+  const b = item.block
+  if (b.kind === 'reasoning') {
+    const active = !!b.live && b.durationMs == null
+    return { tone: active ? 'is-primary' : 'is-muted', pulsing: active, compact: true }
+  }
+  if (b.kind === 'tool') {
+    const pendingRisk = b.approvals?.reduce(
+      (max, a) => (a.kind === 'pending' ? Math.max(max, riskLevel(a.payload.risk)) : max),
+      0,
+    )
+    if (b.approvals?.some((a) => a.kind === 'pending')) {
+      return {
+        tone: (pendingRisk ?? 0) >= 3 ? 'is-error' : 'is-warn',
+        pulsing: false,
+        compact: false,
+      }
+    }
+    const status = b.completion?.status
+    if (status === 'failed' || status === 'error') {
+      return { tone: 'is-error', pulsing: false, compact: false }
+    }
+    if (status === 'cancelled') {
+      return { tone: 'is-warn', pulsing: false, compact: false }
+    }
+    const running = !b.completion
+    if (running || COMMAND_TOOLS.has(b.toolName)) {
+      return {
+        tone: 'is-primary',
+        pulsing: running,
+        compact: READ_ONLY_TOOLS.has(b.toolName) && !running,
+      }
+    }
+    if (EDIT_TOOLS.has(b.toolName)) {
+      return { tone: 'is-warn', pulsing: false, compact: false }
+    }
+    if (READ_ONLY_TOOLS.has(b.toolName)) {
+      return { tone: 'is-info', pulsing: false, compact: true }
+    }
+    return { tone: 'is-muted', pulsing: false, compact: false }
+  }
+  return null
+}
 
 function ToolGroupView({
   item,
@@ -286,18 +348,17 @@ function ToolGroupView({
         <span className="tool-group-caret" aria-hidden="true">
           {open ? '▾' : '▸'}
         </span>
-        <span>
-          {item.tools.length} successful tools · {verbs}
-        </span>
+        <span className="tool-group-title">{item.tools.length} successful tools</span>
+        <span className="tool-group-verbs">{verbs}</span>
         {duration != null && (
-          <span className="tool-group-duration">Combined tool time · {fmtDuration(duration)}</span>
+          <span className="tool-group-duration mono">{fmtDuration(duration)}</span>
         )}
       </button>
-      <div id={contentId} hidden={!open}>
+      <div id={contentId} className="tool-group-body" hidden={!open}>
         {open &&
           item.tools.map((tool) => (
             <div key={tool.callId} data-block-id={tool.id}>
-              <BlockView block={tool} io={io} />
+              <BlockView block={tool} io={io} grouped />
             </div>
           ))}
       </div>
@@ -1252,14 +1313,10 @@ export function TranscriptView({
           </div>
         )}
         {topPad > 0 && <div style={{ height: topPad }} aria-hidden="true" />}
-        {visible.map((b) => (
-          <MeasuredBlock
-            key={b.id}
-            id={layoutKey(b)}
-            measure={measure}
-            seenIds={seenIdsRef.current}
-          >
-            {b.kind === 'block' ? (
+        {visible.map((b) => {
+          const timeline = timelineNodeInfo(b)
+          const body =
+            b.kind === 'block' ? (
               <BlockView
                 block={b.block}
                 io={io}
@@ -1298,15 +1355,39 @@ export function TranscriptView({
                   })
                 }
               />
-            )}
-          </MeasuredBlock>
-        ))}
+            )
+          return (
+            <MeasuredBlock
+              key={b.id}
+              id={layoutKey(b)}
+              measure={measure}
+              seenIds={seenIdsRef.current}
+            >
+              {timeline ? (
+                <div
+                  className={
+                    'process-timeline-item ' +
+                    timeline.tone +
+                    (timeline.pulsing ? ' is-pulsing' : '') +
+                    (timeline.compact ? ' is-compact' : '')
+                  }
+                >
+                  {body}
+                </div>
+              ) : (
+                body
+              )}
+            </MeasuredBlock>
+          )
+        })}
         {bottomPad > 0 && <div style={{ height: bottomPad }} aria-hidden="true" />}
       </div>
       {children}
       {empty && (
         <div id="empty-state" className="empty-state" hidden={empty.hidden}>
-          <div className="brand">◆ loom</div>
+          <div className="brand">
+            <LoomBrand size={32} />
+          </div>
           <p id="empty-hint">{empty.hint}</p>
           <p>
             <button

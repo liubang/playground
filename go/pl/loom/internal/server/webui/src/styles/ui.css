@@ -1,3 +1,24 @@
+/* ============================== Loom Brand Emblem (Woven Diamond) ============================== */
+.loom-mark {
+  display: inline-block;
+  flex: none;
+  border-radius: 22.37%;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.22));
+}
+.loom-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 1;
+}
+.loom-brand-name {
+  font-family: Georgia, 'Iowan Old Style', 'Times New Roman', serif;
+  font-style: italic;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  color: var(--heading);
+}
+
 /* ============================== Icon base class (js/icons.js, FA solid inline SVG) ============================== */
 /* fill=currentColor inherits text color; 1em inherits the surrounding font size for consistent cross-platform rendering. */
 .icon {

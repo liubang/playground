@@ -182,15 +182,11 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 	return &Provider{
 		tp: tp,
 		recorder: &otelRecorder{
-			tracer:         tp.Tracer("loom.agent"),
-			content:        cfg.IncludeContent,
-			userID:         cfg.UserID,
-			release:        cfg.Release,
-			costIn:         cfg.CostInputPerMTok,
-			costOut:        cfg.CostOutputPerMTok,
-			costCacheRead:  cfg.CostCacheReadPerMTok,
-			costCacheWrite: cfg.CostCacheWritePerMTok,
-			scores:         scores,
+			tracer:  tp.Tracer("loom.agent"),
+			content: cfg.IncludeContent,
+			userID:  cfg.UserID,
+			release: cfg.Release,
+			scores:  scores,
 		},
 		scores:         scores,
 		unregExportErr: unregExportErr,
@@ -219,15 +215,11 @@ func (p *Provider) Shutdown(ctx context.Context) error {
 // created post-hoc with backdated timestamps — the loop reports completed
 // operations, which keeps instrumentation off the hot path.
 type otelRecorder struct {
-	tracer         oteltrace.Tracer
-	content        bool
-	userID         string
-	release        string
-	costIn         float64
-	costOut        float64
-	costCacheRead  float64
-	costCacheWrite float64
-	scores         *scoreClient
+	tracer  oteltrace.Tracer
+	content bool
+	userID  string
+	release string
+	scores  *scoreClient
 }
 
 type otelRun struct {
@@ -325,19 +317,13 @@ func (run *otelRun) RecordGeneration(ctx context.Context, rec GenerationRecord) 
 			attribute.Int(attrObservationPromptVersion, rec.PromptVersion),
 		)
 	}
-	if run.rec.costIn > 0 && run.rec.costOut > 0 && (rec.InputTokens > 0 || rec.OutputTokens > 0) {
-		rates := domain.CostRates{
-			InputPerMTok:      run.rec.costIn,
-			OutputPerMTok:     run.rec.costOut,
-			CacheReadPerMTok:  run.rec.costCacheRead,
-			CacheWritePerMTok: run.rec.costCacheWrite,
-		}
+	if rec.CostRates.InputPerMTok > 0 && rec.CostRates.OutputPerMTok > 0 && (rec.InputTokens > 0 || rec.OutputTokens > 0) {
 		// The cache-aware total prices the prompt-cache split at its own
 		// rate (domain.CallCostUSD); "input" carries every input-side
 		// component (fresh input + cache reads + cache writes) so the
 		// input/output split still sums to the total.
-		total := domain.CallCostUSD(rec.InputTokens, rec.OutputTokens, rec.CachedInputTokens, rec.ContextTokens, rates)
-		outputCost := float64(rec.OutputTokens) * run.rec.costOut / 1e6
+		total := domain.CallCostUSD(rec.InputTokens, rec.OutputTokens, rec.CachedInputTokens, rec.ContextTokens, rec.CostRates)
+		outputCost := float64(rec.OutputTokens) * rec.CostRates.OutputPerMTok / 1e6
 		attrs = append(attrs, attribute.String(attrObservationCost, mustJSON(map[string]float64{
 			"input":  total - outputCost,
 			"output": outputCost,
