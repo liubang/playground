@@ -46,6 +46,8 @@ struct SidebarView: View {
     @State private var workspaceToReveal: String?
     @State private var batchBusy = false
     @State private var revealedWorkspaceId: String?
+    /// Periodic clock reference so "刚刚" / "HH:mm" / "昨天" roll over automatically.
+    @State private var dateReference = Date()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var filterQuery: String {
@@ -107,6 +109,17 @@ struct SidebarView: View {
             guard searchFocusRequested else { return }
             filterFocused = true
             searchFocusRequested = false
+        }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                if !Task.isCancelled {
+                    dateReference = Date()
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            dateReference = Date()
         }
         .onExitCommand {
             if filterFocused {
@@ -412,6 +425,7 @@ struct SidebarView: View {
             onToggleMark: toggleMark,
             onMarkAll: { mark in markAll(sessions, mark) },
             onClearMarks: { markedSessions.removeAll() },
+            now: dateReference,
         )
     }
 
@@ -436,6 +450,7 @@ struct SidebarView: View {
             onToggleMark: toggleMark,
             onMarkAll: { mark in markAll(group.sessions, mark) },
             onClearMarks: { markedSessions.removeAll() },
+            now: dateReference,
         )
     }
 
@@ -1069,6 +1084,7 @@ struct WorkspaceGroup: View {
     let onToggleMark: (SessionSummary) -> Void
     let onMarkAll: (Bool) -> Void
     let onClearMarks: () -> Void
+    var now: Date = .now
 
     @State private var headerHovered = false
     @State private var newSessionHovered = false
@@ -1169,6 +1185,7 @@ struct WorkspaceGroup: View {
                                 selection = item.session.id
                                 onClearMarks()
                             },
+                            now: now,
                         )
                     }
                 }
@@ -1417,6 +1434,7 @@ struct SessionRow: View {
     let onDelete: () -> Void
     let onToggleMark: () -> Void
     let onSelect: () -> Void
+    var now: Date = .now
 
     @State private var hovered = false
     @FocusState private var focusedControl: RowControl?
@@ -1424,8 +1442,19 @@ struct SessionRow: View {
 
     private enum RowControl: Hashable { case session, more }
 
+    private var activityDate: Date? {
+        // Match the order of the sidebar list, which sorts by last update.
+        session.updatedAt ?? session.createdAt
+    }
+
+    private var compactDate: String? {
+        compactSessionDate(activityDate, now: now)
+    }
+
     private var showsMenu: Bool {
-        isActive || hovered || focusedControl != nil || accessibilityFocusedControl != nil
+        // Keep the trailing compact date visible at rest (including the selected row);
+        // swap cleanly to the overflow menu on hover/focus, or when no date is present.
+        (isActive && compactDate == nil) || hovered || focusedControl != nil || accessibilityFocusedControl != nil
     }
 
     private var toggleActionTitle: String {
@@ -1447,8 +1476,7 @@ struct SessionRow: View {
     }
 
     private var lastActivityTime: String? {
-        // Match the order of the sidebar list, which sorts by last update.
-        (session.updatedAt ?? session.createdAt).map { relativeTime($0) }
+        activityDate.map { relativeTime($0) }
     }
 
     private var rowAccessibilityValue: String {
@@ -1457,11 +1485,11 @@ struct SessionRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
+        ZStack(alignment: .trailing) {
             rowButton
             rowMenu
+                .padding(.trailing, SidebarRowLayout.horizontalInset)
         }
-        .padding(.trailing, SidebarRowLayout.horizontalInset)
         .background(
             isMarked || isActive ? Theme.selection : (hovered ? Theme.bg2 : .clear),
             in: .rect(cornerRadius: Theme.radiusMd),
@@ -1567,8 +1595,25 @@ struct SessionRow: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            // Reserve stable trailing space so swapping compactDate ↔ overflow menu on hover never shifts the title.
+            Group {
+                if let compactDate {
+                    Text(compactDate)
+                        .font(.system(size: Theme.textXs).monospacedDigit())
+                        .foregroundStyle(isActive ? Theme.hint : Theme.muted)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .opacity(showsMenu ? 0 : 1)
+                } else {
+                    Color.clear
+                        .frame(width: SidebarRowLayout.actionSize, height: 1)
+                }
+            }
+            .frame(minWidth: SidebarRowLayout.actionSize, alignment: .trailing)
+            .accessibilityHidden(true)
         }
-        .padding(.leading, SidebarRowLayout.horizontalInset)
+        .padding(.horizontal, SidebarRowLayout.horizontalInset)
         .frame(minHeight: SidebarRowLayout.minHeight)
     }
 
@@ -1592,8 +1637,13 @@ struct SessionRow: View {
         if let activity {
             extras.append(activity.title)
         }
-        if let lastActivityTime {
-            extras.append("更新：\(lastActivityTime)")
+        if let updated = session.updatedAt {
+            extras.append("更新：\(fullSessionTimestamp(updated))")
+        }
+        if let created = session.createdAt,
+           session.updatedAt.map({ abs($0.timeIntervalSince(created)) >= 60 }) ?? true
+        {
+            extras.append("创建：\(fullSessionTimestamp(created))")
         }
         return extras.isEmpty ? title : "\(title) · \(extras.joined(separator: " · "))"
     }

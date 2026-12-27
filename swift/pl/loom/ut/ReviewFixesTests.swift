@@ -1150,4 +1150,70 @@ final class ReviewFixesTests: XCTestCase {
         XCTAssertGreaterThan(host.fittingSize.width, 0)
         XCTAssertGreaterThan(host.fittingSize.height, 260)
     }
+
+    // MARK: - 29. Sidebar: compact session dates & SessionRow hosting
+
+    func testSidebarCompactSessionDateFormattingAndRowLayout() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3600))
+        func date(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int, _ s: Int = 0) throws -> Date {
+            try XCTUnwrap(calendar.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min, second: s)))
+        }
+
+        let now = try date(2026, 12, 27, 18, 40, 0)
+        XCTAssertNil(compactSessionDate(nil, now: now, calendar: calendar))
+        XCTAssertEqual(try compactSessionDate(date(2026, 12, 27, 18, 39, 30), now: now, calendar: calendar), "刚刚")
+        XCTAssertEqual(try compactSessionDate(date(2026, 12, 27, 18, 40, 15), now: now, calendar: calendar), "刚刚")
+        XCTAssertEqual(try compactSessionDate(date(2026, 12, 27, 9, 5, 0), now: now, calendar: calendar), "09:05")
+        XCTAssertEqual(try compactSessionDate(date(2026, 12, 26, 23, 55, 0), now: now, calendar: calendar), "昨天")
+        XCTAssertEqual(try compactSessionDate(date(2026, 3, 8, 14, 0, 0), now: now, calendar: calendar), "03/08")
+        XCTAssertEqual(try compactSessionDate(date(2025, 11, 19, 9, 42, 0), now: now, calendar: calendar), "25/11")
+        XCTAssertEqual(try fullSessionTimestamp(date(2026, 12, 27, 9, 5, 0), calendar: calendar), "2026-12-27 09:05")
+
+        // Verify SessionRow hosts cleanly with timestamps across active/inactive/child states.
+        let s1 = try LoomJSON.decoder.decode(
+            SessionSummary.self,
+            from: Data(#"{"id":"s1","title":"Active session","updated_at":"2026-12-27T10:30:00Z","created_at":"2026-12-26T08:00:00Z"}"#.utf8),
+        )
+        let s2 = try LoomJSON.decoder.decode(
+            SessionSummary.self,
+            from: Data(#"{"id":"s2","title":"Yesterday session","updated_at":"2026-12-26T10:30:00Z"}"#.utf8),
+        )
+        let view = VStack(spacing: 2) {
+            SessionRow(session: s1, isActive: true, onArchive: {}, onDelete: {}, onToggleMark: {}, onSelect: {}, now: now)
+            SessionRow(session: s2, isActive: false, isChild: true, onArchive: {}, onDelete: {}, onToggleMark: {}, onSelect: {}, now: now)
+        }
+        .frame(width: 256)
+
+        let host = NSHostingView(rootView: view)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.width, 0)
+        XCTAssertGreaterThan(host.fittingSize.height, 50)
+    }
+
+    // MARK: - 30. Brand: Woven Diamond LoomMark & LoomWelcomeHeading rendering
+
+    func testWovenDiamondLoomMarkRendersAcrossSizesAndThemes() {
+        for scheme in [ColorScheme.dark, ColorScheme.light] {
+            let markHost = NSHostingView(
+                rootView: HStack(spacing: 12) {
+                    LoomMark(size: 24)
+                    LoomMark(size: 30)
+                    LoomMark(size: 64)
+                }
+                .environment(\.colorScheme, scheme),
+            )
+            markHost.layoutSubtreeIfNeeded()
+            XCTAssertEqual(markHost.fittingSize.width, 24 + 30 + 64 + 24, accuracy: 1)
+            XCTAssertEqual(markHost.fittingSize.height, 64, accuracy: 1)
+
+            let welcomeHost = NSHostingView(
+                rootView: LoomWelcomeHeading(title: "你好", message: "开始新对话")
+                    .frame(width: 480)
+                    .environment(\.colorScheme, scheme),
+            )
+            welcomeHost.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(welcomeHost.fittingSize.height, 80)
+        }
+    }
 }

@@ -37,15 +37,12 @@ chmod +x "$STAGE/$APP_NAME.app/Contents/Resources/loom" 2>/dev/null || true
 pkill -x "$APP_NAME" 2>/dev/null || true
 rm -rf "$DEST/$APP_NAME.app"
 mv "$STAGE/$APP_NAME.app" "$DEST/"
-# Bazel zips carry normalized (1980) mtimes; without a fresh bundle
-# mtime LaunchServices never invalidates its icon cache and Finder/Dock
-# keep showing the previous install's icon.
-touch "$DEST/$APP_NAME.app"
-
-LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
-if [ -x "$LSREGISTER" ]; then
-    "$LSREGISTER" -f "$DEST/$APP_NAME.app" || true
-fi
+# Bazel zips carry normalized (1980) mtimes; refresh mtimes on the icon,
+# Info.plist, and bundle so macOS IconServices / LaunchServices actually
+# detect that AppIcon.icns changed.
+touch "$DEST/$APP_NAME.app/Contents/Resources/AppIcon.icns" \
+    "$DEST/$APP_NAME.app/Contents/Info.plist" \
+    "$DEST/$APP_NAME.app" 2>/dev/null || true
 
 if [ -z "$IDENTITY" ] && has_identity; then
     IDENTITY="$CN"
@@ -75,6 +72,18 @@ else
     echo "!! WARNING: no codesigning identity found — installed with an"
     echo "   ad-hoc signature. Run once to fix:"
     echo "   bazel run //swift/pl/loom:make-signing-cert"
+fi
+
+# Re-register the final signed bundle with LaunchServices and drop the
+# Dock's per-user icon cache so Finder/Dock pick up updated icons.
+touch "$DEST/$APP_NAME.app"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -f "$DEST/$APP_NAME.app" || true
+fi
+CACHE_DIR="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+if [ -n "$CACHE_DIR" ]; then
+    rm -f "${CACHE_DIR%/}/com.apple.dock.iconcache" 2>/dev/null || true
 fi
 
 echo "==> installed: $DEST/$APP_NAME.app"

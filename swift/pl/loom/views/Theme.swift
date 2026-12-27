@@ -321,16 +321,107 @@ extension Theme {
     }
 }
 
+/// Brand emblem matching `AppIcon.icns` (Direction A: Woven Diamond):
+/// two interlocking Everforest sage-green and aqua ribbons rotated ±45° with
+/// true alternating over-under crossings over a dark pine-slate continuous squircle.
 struct LoomMark: View {
     var size: CGFloat = 24
 
+    private static func srgb(_ hex: Int) -> Color {
+        Color(
+            .sRGB,
+            red: Double((hex >> 16) & 0xFF) / 255.0,
+            green: Double((hex >> 8) & 0xFF) / 255.0,
+            blue: Double(hex & 0xFF) / 255.0,
+            opacity: 1,
+        )
+    }
+
     var body: some View {
-        Image(systemName: "square.stack.3d.up")
-            .font(.system(size: size * 0.52, weight: .medium))
-            .foregroundStyle(Theme.primaryText)
-            .frame(width: size, height: size)
-            .outlinedSurface(in: .rect(cornerRadius: size * 0.24), border: Theme.borderStrong)
-            .accessibilityHidden(true)
+        let shape = RoundedRectangle(cornerRadius: size * 0.2237, style: .continuous)
+        Canvas(opaque: false, rendersAsynchronously: false) { context, canvasSize in
+            let s = min(canvasSize.width, canvasSize.height)
+            let center = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+
+            let longAxis = s * 0.62
+            let shortAxis = s * 0.38
+            let cornerRadius = s * 0.062
+            let strokeWidth = max(1.5, s * 0.088)
+            let strokeStyle = StrokeStyle(lineWidth: strokeWidth, lineCap: .round, lineJoin: .round)
+
+            let baseRect = CGRect(x: -longAxis * 0.5, y: -shortAxis * 0.5, width: longAxis, height: shortAxis)
+            let basePath = Path(roundedRect: baseRect, cornerRadius: cornerRadius, style: .circular)
+
+            let greenTransform = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: -.pi / 4)
+            let aquaTransform = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: .pi / 4)
+            let greenPath = basePath.applying(greenTransform)
+            let aquaPath = basePath.applying(aquaTransform)
+
+            let gradStart = CGPoint(x: center.x - s * 0.3, y: center.y - s * 0.34)
+            let gradEnd = CGPoint(x: center.x + s * 0.3, y: center.y + s * 0.34)
+            let greenShading = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [Self.srgb(0xC2D99A), Self.srgb(0xA7C080), Self.srgb(0x769454)]),
+                startPoint: gradStart,
+                endPoint: gradEnd,
+            )
+            let aquaShading = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [Self.srgb(0xA6DFD5), Self.srgb(0x7FBBB3), Self.srgb(0x528983)]),
+                startPoint: gradStart,
+                endPoint: gradEnd,
+            )
+
+            let crossDist = shortAxis * 0.5 * sqrt(2.0)
+            let crossRadius = strokeWidth * 1.05
+            let eastCross = CGPoint(x: center.x + crossDist, y: center.y)
+            let westCross = CGPoint(x: center.x - crossDist, y: center.y)
+            let northCross = CGPoint(x: center.x, y: center.y - crossDist)
+            let southCross = CGPoint(x: center.x, y: center.y + crossDist)
+
+            // Pass 1: Full sage-green ribbon.
+            context.stroke(greenPath, with: greenShading, style: strokeStyle)
+
+            // Pass 2: Subtle dark separation under North & South crossings (aqua over green), then full aqua ribbon.
+            let shadowStyle = StrokeStyle(lineWidth: strokeWidth * 1.24, lineCap: .round, lineJoin: .round)
+            for pt in [northCross, southCross] {
+                context.drawLayer { layer in
+                    let clipRect = CGRect(x: pt.x - crossRadius, y: pt.y - crossRadius, width: crossRadius * 2, height: crossRadius * 2)
+                    layer.clip(to: Path(ellipseIn: clipRect))
+                    layer.stroke(aquaPath, with: .color(.black.opacity(0.32)), style: shadowStyle)
+                }
+            }
+            context.stroke(aquaPath, with: aquaShading, style: strokeStyle)
+
+            // Pass 3: Over-under weave at East & West crossings (green over aqua).
+            for pt in [eastCross, westCross] {
+                context.drawLayer { layer in
+                    let clipRect = CGRect(x: pt.x - crossRadius, y: pt.y - crossRadius, width: crossRadius * 2, height: crossRadius * 2)
+                    layer.clip(to: Path(ellipseIn: clipRect))
+                    layer.stroke(greenPath, with: .color(.black.opacity(0.32)), style: shadowStyle)
+                    layer.stroke(greenPath, with: greenShading, style: strokeStyle)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .background(
+            LinearGradient(
+                colors: [Self.srgb(0x2E383E), Self.srgb(0x1A2023)],
+                startPoint: .top,
+                endPoint: .bottom,
+            ),
+            in: shape,
+        )
+        .overlay(
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.18), Color.white.opacity(0.04)],
+                    startPoint: .top,
+                    endPoint: .bottom,
+                ),
+                lineWidth: 0.75,
+            ),
+        )
+        .shadow(color: Color.black.opacity(0.18), radius: size * 0.08, y: size * 0.04)
+        .accessibilityHidden(true)
     }
 }
 
@@ -524,6 +615,45 @@ func relativeTime(_ date: Date?) -> String {
         return "\(seconds / (7 * 86400)) 周前"
     }
     return "\(seconds / (30 * 86400)) 个月前"
+}
+
+/// Compact fixed-width-friendly timestamp for sidebar session rows:
+/// - `< 60s`: `"刚刚"`
+/// - Same day: `"HH:mm"` (e.g. `"18:20"`)
+/// - Yesterday: `"昨天"`
+/// - Same year: `"MM/dd"` (e.g. `"12/24"`)
+/// - Other year: `"yy/MM"` (e.g. `"25/11"`)
+func compactSessionDate(_ date: Date?, now: Date = .now, calendar: Calendar = .current) -> String? {
+    guard let date else { return nil }
+    let elapsed = now.timeIntervalSince(date)
+    if elapsed > -60, elapsed < 60 {
+        return "刚刚"
+    }
+    if calendar.isDate(date, inSameDayAs: now) {
+        let comps = calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
+    }
+    if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+       calendar.isDate(date, inSameDayAs: yesterday)
+    {
+        return "昨天"
+    }
+    let comps = calendar.dateComponents([.year, .month, .day], from: date)
+    let nowYear = calendar.component(.year, from: now)
+    if comps.year == nowYear {
+        return String(format: "%02d/%02d", comps.month ?? 1, comps.day ?? 1)
+    }
+    let shortYear = abs(comps.year ?? 0) % 100
+    return String(format: "%02d/%02d", shortYear, comps.month ?? 1)
+}
+
+/// Full local timestamp for sidebar session hover tooltips (`yyyy-MM-dd HH:mm`).
+func fullSessionTimestamp(_ date: Date, calendar: Calendar = .current) -> String {
+    let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+    return String(
+        format: "%04d-%02d-%02d %02d:%02d",
+        comps.year ?? 0, comps.month ?? 1, comps.day ?? 1, comps.hour ?? 0, comps.minute ?? 0,
+    )
 }
 
 func formatTokenCount(_ value: Int64?) -> String {
