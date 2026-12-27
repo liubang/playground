@@ -28,6 +28,11 @@ import SwiftUI
 enum SyntaxHighlighter {
     private static let bridge = HighlightBridge()
 
+    /// Upper size bound for live streaming code highlighting so giant
+    /// generated files (>24 KB) stay instant while streaming and highlight
+    /// once on completion.
+    static let liveHighlightMaxBytes = 24_000
+
     /// `code` as attributed text: hljs-highlighted when the language
     /// is known, plain mono otherwise. Results are memoized — SwiftUI
     /// re-invokes body on every transcript frame while most blocks
@@ -36,10 +41,16 @@ enum SyntaxHighlighter {
         bridge.attributed(code, language: language)
     }
 
-    /// The unhighlighted rendering (mono + fg). Used by live streaming
-    /// code blocks, where the growing unterminated block would
-    /// otherwise re-run the JS highlighter every frame on the main
-    /// thread.
+    /// Uncached highlighting for a growing streaming code block. Shares the
+    /// same JavaScriptCore context without evicting finalized history blocks
+    /// from the shared NSCache.
+    static func attributedUncached(_ code: String, language: String?) -> AttributedString {
+        bridge.attributedUncached(code, language: language)
+    }
+
+    /// The unhighlighted rendering (mono + fg). Used when the language is
+    /// unknown, when a streaming block exceeds `liveHighlightMaxBytes`, or for
+    /// the tiny uncolored suffix appended between throttled live highlights.
     static func plain(_ code: String) -> AttributedString {
         HighlightBridge.plain(code)
     }
@@ -91,6 +102,17 @@ private final class HighlightBridge {
         let cost = code.utf8.count + highlighted.length * 8
         cache.setObject(highlighted, forKey: key, cost: cost)
         return AttributedString(highlighted)
+    }
+
+    func attributedUncached(_ code: String, language: String?) -> AttributedString {
+        guard code.utf8.count <= SyntaxHighlighter.liveHighlightMaxBytes,
+              let context,
+              let language = Self.normalizedLanguage(language),
+              let html = highlight(code, language: language, in: context)
+        else {
+            return Self.plain(code)
+        }
+        return AttributedString(HLJSHTMLConverter.convert(html))
     }
 
     private func highlight(_ code: String, language: String, in context: JSContext) -> String? {

@@ -113,11 +113,11 @@ marked.use({
       return false
     },
     code({ text, lang }: { text: string; lang?: string }) {
-      const language = (lang || '').trim().split(/\s+/)[0]
+      const language = normalizeFenceLanguage(lang)
       if (language && hljs.getLanguage(language)) {
         try {
-          const html = hljs.highlight(text, { language }).value
-          return `<pre><code class="hljs language-${language}">${html}</code></pre>`
+          const html = hljs.highlight(text, { language, ignoreIllegals: true }).value
+          return `<pre><code class="hljs language-${escapeHtml(language)}">${html}</code></pre>`
         } catch {
           // hljs may throw on some incomplete fragments; fall back to plain text
         }
@@ -327,16 +327,78 @@ export function renderMarkdown(text: string): string {
   return out
 }
 
-// renderStreamTail renders the LIVE, still-growing tail of a streaming message
-// (everything after markdownStableBoundary). The hot case is a model writing a
-// long code block: hljs re-highlights the entire growing fence body on every
-// 60ms tick — O(n²) total work per code block. Instead, an unclosed fence's
-// opening line is split off and its body is emitted as plain escaped text
-// (escaped, then DOMPurify-sanitized like everything else); highlighting
-// arrives for free once the fence closes and the stable boundary passes it.
-// The final turn-end render is a full renderMarkdown, which is the visual
-// ground truth — this is a transient streaming optimization only.
-export function renderStreamTail(tail: string): string {
+// Extract the hljs language token from a fence info string (e.g. "ts:linenos",
+// "swift title=\"Demo.swift\"" → "ts", "swift"). Unknown / plain tags return "".
+export function normalizeFenceLanguage(info?: string): string {
+  const token = (info || '').trim().split(/[\s:]/)[0].toLowerCase()
+  if (!token || token === 'plain' || token === 'text' || token === 'txt' || token === 'plaintext') {
+    return ''
+  }
+  return token
+}
+
+export const STREAM_HL_MAX_CHARS = 24_000
+export const STREAM_HL_SAME_LINE_MS = 120
+export const STREAM_HL_NEWLINE_MS = 50
+
+export interface StreamHighlightCache {
+  language: string
+  code: string
+  html: string
+  at: number
+}
+
+// highlightStreamCode highlights a growing unclosed code block with trailing
+// throttle + prefix reuse:
+// - First chunk and chunks after the throttle window (50ms on newline, 120ms
+//   mid-line) run hljs immediately.
+// - Between highlights, newly streamed characters append as plain escaped text
+//   after the already-highlighted balanced HTML prefix, returning pendingMs so
+//   the caller can schedule a trailing refresh if the stream pauses mid-line.
+// - Very large blocks (>24k chars) degrade to plain escaped text while streaming.
+export function highlightStreamCode(
+  code: string,
+  language: string,
+  cache?: StreamHighlightCache,
+  now: number = Date.now(),
+): { html: string; cache: StreamHighlightCache | undefined; pendingMs: number } {
+  if (!language || !hljs.getLanguage(language) || !code || code.length > STREAM_HL_MAX_CHARS) {
+    return { html: escapeHtml(code), cache: undefined, pendingMs: 0 }
+  }
+  if (cache && cache.language === language) {
+    if (code === cache.code) {
+      return { html: cache.html, cache, pendingMs: 0 }
+    }
+    if (code.startsWith(cache.code)) {
+      const suffix = code.slice(cache.code.length)
+      const interval = suffix.includes('\n') ? STREAM_HL_NEWLINE_MS : STREAM_HL_SAME_LINE_MS
+      const elapsed = now - cache.at
+      if (elapsed >= 0 && elapsed < interval) {
+        return {
+          html: cache.html + escapeHtml(suffix),
+          cache,
+          pendingMs: Math.max(1, interval - elapsed),
+        }
+      }
+    }
+  }
+  try {
+    const html = hljs.highlight(code, { language, ignoreIllegals: true }).value
+    return { html, cache: { language, code, html, at: now }, pendingMs: 0 }
+  } catch {
+    return { html: escapeHtml(code), cache: undefined, pendingMs: 0 }
+  }
+}
+
+// renderStreamTailWithState renders the LIVE, still-growing tail of a streaming
+// message (everything after markdownStableBoundary). An unclosed fenced code
+// block is highlighted live via highlightStreamCode (throttled + prefix-reused,
+// capped at 24k chars) and passed through DOMPurify's single whitelist boundary.
+export function renderStreamTailWithState(
+  tail: string,
+  cache?: StreamHighlightCache,
+  now: number = Date.now(),
+): { html: string; cache: StreamHighlightCache | undefined; pendingMs: number } {
   // Scan fence lines with the same tolerance as markdownStableBoundary: the first
   // fence line in the tail is an opener; a second one closes it (or a later fence's
   // own opener — either way, nothing unclosed remains for us to special-case).
@@ -348,24 +410,35 @@ export function renderStreamTail(tail: string): string {
     const trimmed = tail.slice(idx, end).trim()
     if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
       if (openFenceAt < 0) openFenceAt = idx
-      else return renderMarkdown(tail) // fence closed again inside the tail: normal path
+      else return { html: renderMarkdown(tail), cache: undefined, pendingMs: 0 }
     }
     if (nl < 0) break
     idx = nl + 1
   }
-  if (openFenceAt < 0) return renderMarkdown(tail)
+  if (openFenceAt < 0) return { html: renderMarkdown(tail), cache: undefined, pendingMs: 0 }
   const fenceEnd = tail.indexOf('\n', openFenceAt)
   const head = tail.slice(0, openFenceAt)
-  const lang = tail
+  const fenceInfo = tail
     .slice(openFenceAt, fenceEnd < 0 ? tail.length : fenceEnd)
-    .replaceAll(/[`~]/g, '')
+    .replace(/^\s*(?:`{3,}|~{3,})/, '')
     .trim()
+  const language = normalizeFenceLanguage(fenceInfo)
   const code = fenceEnd < 0 ? '' : tail.slice(fenceEnd + 1)
-  const cls = lang && hljs.getLanguage(lang) ? ` class="hljs language-${escapeHtml(lang)}"` : ''
-  const codeHtml = `<pre><code${cls}>${escapeHtml(code)}</code></pre>`
+  const knownLang = language && hljs.getLanguage(language) ? language : ''
+  const cls = knownLang ? ` class="hljs language-${escapeHtml(knownLang)}"` : ''
+  const hl = highlightStreamCode(code, knownLang, cache, now)
+  const codeHtml = `<pre><code${cls}>${hl.html}</code></pre>`
   // Concatenating the two fragments before one sanitize pass keeps the safety
   // contract identical to renderMarkdown (single whitelist boundary).
-  return DOMPurify.sanitize(renderMarkdown(head) + codeHtml, PURIFY_OPTS)
+  return {
+    html: DOMPurify.sanitize(renderMarkdown(head) + codeHtml, PURIFY_OPTS),
+    cache: hl.cache,
+    pendingMs: hl.pendingMs,
+  }
+}
+
+export function renderStreamTail(tail: string): string {
+  return renderStreamTailWithState(tail).html
 }
 
 // markdownStableBoundary returns the byte offset of the longest prefix of text

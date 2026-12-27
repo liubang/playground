@@ -1019,4 +1019,65 @@ final class MarkdownBlocksTests: XCTestCase {
             XCTAssertNotNil(run[AttributeScopes.SwiftUIAttributes.FontAttribute.self], "cache hit dropped font on \(label)")
         }
     }
+
+    @MainActor
+    func testLiveCodeHighlighterHighlightsImmediatelyAndThrottlesMidLineDeltas() throws {
+        var now = ContinuousClock.now
+        var highlightCalls: [String] = []
+        let highlighter = LiveCodeHighlighter(
+            now: { now },
+            highlight: { code, _ in
+                highlightCalls.append(code)
+                return AttributedString(NSAttributedString(string: code, attributes: [
+                    .foregroundColor: Theme.AppKit.purple,
+                ]))
+            },
+        )
+        defer { highlighter.cancel() }
+
+        // First chunk highlights immediately.
+        let first = highlighter.render(code: "let a = 1", language: "swift") {}
+        XCTAssertEqual(highlightCalls, ["let a = 1"])
+        XCTAssertEqual(String(first.characters), "let a = 1")
+        XCTAssertEqual(first.runs.first?.appKit.foregroundColor, Theme.AppKit.purple)
+
+        // Identical redraw hits cache with zero extra highlight calls.
+        _ = highlighter.render(code: "let a = 1", language: "swift") {}
+        XCTAssertEqual(highlightCalls.count, 1)
+
+        // Rapid same-line append within <120ms reuses highlighted prefix + plain suffix.
+        now = now.advanced(by: .milliseconds(20))
+        let mid = highlighter.render(code: "let a = 123", language: "swift") {}
+        XCTAssertEqual(highlightCalls.count, 1)
+        XCTAssertEqual(String(mid.characters), "let a = 123")
+        let midRuns = Array(mid.runs)
+        XCTAssertEqual(midRuns.count, 2)
+        XCTAssertEqual(String(mid[midRuns[0].range].characters), "let a = 1")
+        XCTAssertEqual(midRuns[0].appKit.foregroundColor, Theme.AppKit.purple)
+        XCTAssertEqual(String(mid[midRuns[1].range].characters), "23")
+        XCTAssertEqual(midRuns[1].appKit.foregroundColor, Theme.AppKit.fg)
+
+        // Newline arriving after >=50ms re-highlights immediately.
+        now = now.advanced(by: .milliseconds(35))
+        let nextLine = highlighter.render(code: "let a = 123\nlet b = 2", language: "swift") {}
+        XCTAssertEqual(highlightCalls.count, 2)
+        XCTAssertEqual(String(nextLine.characters), "let a = 123\nlet b = 2")
+        XCTAssertEqual(nextLine.runs.first?.appKit.foregroundColor, Theme.AppKit.purple)
+
+        // Same-line append after >=120ms also re-highlights immediately.
+        now = now.advanced(by: .milliseconds(120))
+        let settled = highlighter.render(code: "let a = 123\nlet b = 20", language: "swift") {}
+        XCTAssertEqual(highlightCalls.count, 3)
+        XCTAssertEqual(String(settled.characters), "let a = 123\nlet b = 20")
+
+        // Plain/unknown language or oversized blocks bypass highlighting cleanly.
+        let plain = highlighter.render(code: "raw text", language: "plain") {}
+        XCTAssertEqual(highlightCalls.count, 3)
+        XCTAssertEqual(plain.runs.first?.appKit.foregroundColor, Theme.AppKit.fg)
+
+        let huge = String(repeating: "x", count: SyntaxHighlighter.liveHighlightMaxBytes + 1)
+        let degraded = highlighter.render(code: huge, language: "swift") {}
+        XCTAssertEqual(highlightCalls.count, 3)
+        XCTAssertEqual(degraded.runs.first?.appKit.foregroundColor, Theme.AppKit.fg)
+    }
 }

@@ -208,10 +208,10 @@ struct MarkdownText: View {
     private let source: String
     private let answerBlocks: [Block]?
     private let artifactLoader: ((ContentPart.Artifact) async -> (data: Data, mediaType: String?)?)?
-    /// Live (still-streaming) text: code blocks render unhighlighted —
-    /// an unterminated fence grows with every flush, and re-running the
-    /// JS highlighter on the whole block each frame would hog the main
-    /// thread. Highlighting pops in when the segment seals.
+    /// Live (still-streaming) text: closed code blocks highlight immediately
+    /// via the shared cache, while the trailing growing code block highlights
+    /// incrementally through a throttled live highlighter so syntax colors
+    /// appear during streaming without re-running hljs on every token frame.
     private let live: Bool
     /// A single accent cursor rides the end of the streaming segment.
     private let streamCursor: Bool
@@ -284,7 +284,8 @@ struct MarkdownText: View {
         let blocks = resolvedBlocks
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                blockView(block, cursor: streamCursor && index == blocks.count - 1)
+                let isTail = index == blocks.count - 1
+                blockView(block, cursor: streamCursor && isTail, isLiveTail: live && isTail)
                     .padding(.top, index == 0 ? 0 : blockGap(before: block, after: blocks[index - 1]))
             }
             // A non-prose tail (a growing code block) can't carry the
@@ -298,7 +299,7 @@ struct MarkdownText: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private func blockView(_ block: Block, cursor: Bool) -> some View {
+    @ViewBuilder private func blockView(_ block: Block, cursor: Bool, isLiveTail: Bool) -> some View {
         switch block {
         case let .prose(markdown):
             ProseText(markdown: markdown, cursor: cursor, live: live)
@@ -322,7 +323,7 @@ struct MarkdownText: View {
             MarkdownListView(items: items)
                 .frame(maxWidth: Theme.proseWidth, alignment: .leading)
         case let .code(language, code):
-            CodeBlockView(language: language, code: code, deferHighlight: live)
+            CodeBlockView(language: language, code: code, streaming: isLiveTail)
         case let .table(header, rows):
             MarkdownTableView(header: header, rows: rows)
         case let .quote(text):
@@ -1313,23 +1314,116 @@ private struct MarkdownTableView: View {
 
 // MARK: - Code block (.md pre)
 
+/// Throttled live syntax highlighter for a growing streaming code block.
+/// Highlights immediately on the first chunk and after each short throttle
+/// window (50ms after a newline, 120ms mid-line). Between highlights, newly
+/// streamed characters append seamlessly as plain mono to the already-colored
+/// prefix, with a trailing refresh task ensuring mid-line pauses still color.
+@MainActor
+final class LiveCodeHighlighter {
+    static let sameLineInterval: Duration = .milliseconds(120)
+    static let newlineInterval: Duration = .milliseconds(50)
+
+    private var lastLanguage: String?
+    private var lastCode = ""
+    private var lastHighlighted: AttributedString?
+    private var lastRunAt: ContinuousClock.Instant?
+    private var pendingRefresh: Task<Void, Never>?
+    private let nowProvider: () -> ContinuousClock.Instant
+    private let highlightFn: @MainActor (String, String?) -> AttributedString
+
+    init(
+        now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
+        highlight: @escaping @MainActor (String, String?) -> AttributedString = {
+            SyntaxHighlighter.attributedUncached($0, language: $1)
+        },
+    ) {
+        nowProvider = now
+        highlightFn = highlight
+    }
+
+    func render(
+        code: String,
+        language: String?,
+        onRefresh: @escaping @MainActor () -> Void,
+    ) -> AttributedString {
+        guard SyntaxHighlighter.normalizedLanguage(language) != nil,
+              code.utf8.count <= SyntaxHighlighter.liveHighlightMaxBytes
+        else {
+            cancel()
+            lastLanguage = language
+            lastCode = code
+            lastHighlighted = nil
+            lastRunAt = nil
+            return SyntaxHighlighter.plain(code)
+        }
+        if language == lastLanguage, code == lastCode, let cached = lastHighlighted {
+            return cached
+        }
+        let now = nowProvider()
+        let isAppend = language == lastLanguage
+            && !lastCode.isEmpty
+            && code.utf8.starts(with: lastCode.utf8)
+        if isAppend, let prefix = lastHighlighted, let lastRunAt {
+            let split = code.utf8.index(code.utf8.startIndex, offsetBy: lastCode.utf8.count)
+            let suffix = String(decoding: code.utf8[split...], as: UTF8.self)
+            let interval = suffix.contains("\n") ? Self.newlineInterval : Self.sameLineInterval
+            let elapsed = now - lastRunAt
+            if elapsed < interval {
+                scheduleRefresh(after: interval - elapsed, onRefresh: onRefresh)
+                var combined = prefix
+                combined.append(SyntaxHighlighter.plain(suffix))
+                return combined
+            }
+        }
+        cancel()
+        let highlighted = highlightFn(code, language)
+        lastLanguage = language
+        lastCode = code
+        lastHighlighted = highlighted
+        lastRunAt = now
+        return highlighted
+    }
+
+    func cancel() {
+        pendingRefresh?.cancel()
+        pendingRefresh = nil
+    }
+
+    private func scheduleRefresh(after delay: Duration, onRefresh: @escaping @MainActor () -> Void) {
+        guard pendingRefresh == nil else { return }
+        pendingRefresh = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingRefresh = nil
+            onRefresh()
+        }
+    }
+}
+
 struct CodeBlockView: View {
     let language: String?
     let code: String
-    /// Skip hljs (live streaming blocks); renders plain mono instead.
-    var deferHighlight = false
+    /// Active streaming tail code block: uses throttled uncached highlighting.
+    var streaming = false
 
     @State private var copyFeedbackID: UUID?
+    @State private var liveHighlighter = LiveCodeHighlighter()
+    @State private var liveHighlightTick = 0
 
     private var copied: Bool {
         copyFeedbackID != nil
     }
 
-    /// Plain monospace when the language is unknown or the block is still streaming.
     private var highlightedCode: AttributedString {
-        deferHighlight
-            ? SyntaxHighlighter.plain(code.isEmpty ? " " : code)
-            : SyntaxHighlighter.attributed(code.isEmpty ? " " : code, language: language)
+        let displayCode = code.isEmpty ? " " : code
+        if streaming {
+            _ = liveHighlightTick
+            return liveHighlighter.render(code: displayCode, language: language) {
+                liveHighlightTick &+= 1
+            }
+        }
+        return SyntaxHighlighter.attributed(displayCode, language: language)
     }
 
     var body: some View {
@@ -1345,6 +1439,14 @@ struct CodeBlockView: View {
             }
         }
         .outlinedSurface(Theme.codeWellSurface, radius: Theme.radiusLg, clipped: true)
+        .onChange(of: streaming) { _, isStreaming in
+            if !isStreaming {
+                liveHighlighter.cancel()
+            }
+        }
+        .onDisappear {
+            liveHighlighter.cancel()
+        }
         .task(id: copyFeedbackID) {
             guard let feedbackID = copyFeedbackID else { return }
             try? await Task.sleep(for: .seconds(1.5))

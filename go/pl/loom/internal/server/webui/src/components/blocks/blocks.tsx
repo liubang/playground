@@ -15,9 +15,10 @@ import { Icon } from '../../lib/icons'
 import {
   markdownStableBoundaryCached,
   renderMarkdown,
-  renderStreamTail,
+  renderStreamTailWithState,
   type AnswerMarkdownPart,
   type BoundaryCache,
+  type StreamHighlightCache,
 } from '../../lib/markdown'
 import { MarkdownView } from './MarkdownView'
 import { MessageActions } from './MessageActions'
@@ -124,6 +125,7 @@ export const AssistantBlock = memo(function AssistantBlock({
 export const StreamBlock = memo(function StreamBlock({ text }: { text: string }) {
   const mdRef = useRef<HTMLDivElement>(null)
   const tailRef = useRef<HTMLDivElement>(null)
+  const [hlTick, setHlTick] = useState(0)
   // Incremental rendering cache: the closed prefix is rendered once and its
   // HTML string is cached; React's dangerouslySetInnerHTML diff skips the
   // innerHTML write when the string is unchanged, so the prefix DOM is not
@@ -134,7 +136,8 @@ export const StreamBlock = memo(function StreamBlock({ text }: { text: string })
     // Boundary scan cache: append-only streaming makes the full re-scan
     // incremental — see markdownStableBoundaryCached in lib/markdown.
     boundary: BoundaryCache | undefined
-  }>({ stableText: '', stableHtml: '', boundary: undefined })
+    streamHl: StreamHighlightCache | undefined
+  }>({ stableText: '', stableHtml: '', boundary: undefined, streamHl: undefined })
 
   const scanned = markdownStableBoundaryCached(text, cacheRef.current.boundary)
   const cache = cacheRef.current
@@ -158,9 +161,19 @@ export const StreamBlock = memo(function StreamBlock({ text }: { text: string })
     cache.stableText = stableText
     cache.stableHtml = stableHtml
   }
-  // An unclosed code fence's growing body is rendered as plain text this tick (see
-  // renderStreamTail); full highlighting kicks in the moment the fence closes.
-  const tailHtml = renderStreamTail(text.slice(end))
+  // An unclosed code fence highlights live via throttled prefix reuse (see
+  // renderStreamTailWithState); if a mid-line delta fell inside the throttle
+  // window, schedule a trailing tick so pauses never leave uncolored trailing text.
+  const tailResult = renderStreamTailWithState(text.slice(end), cache.streamHl)
+  cache.streamHl = tailResult.cache
+  const tailHtml = tailResult.html
+  const pendingHlMs = tailResult.pendingMs
+
+  useEffect(() => {
+    if (pendingHlMs <= 0) return
+    const timer = window.setTimeout(() => setHlTick((n) => n + 1), pendingHlMs)
+    return () => window.clearTimeout(timer)
+  }, [pendingHlMs, text, hlTick])
 
   useEffect(() => {
     const md = mdRef.current
