@@ -1021,7 +1021,7 @@ final class MarkdownBlocksTests: XCTestCase {
     }
 
     @MainActor
-    func testLiveCodeHighlighterHighlightsImmediatelyAndThrottlesMidLineDeltas() throws {
+    func testLiveCodeHighlighterHighlightsImmediatelyAndThrottlesMidLineDeltas() {
         var now = ContinuousClock.now
         var highlightCalls: [String] = []
         let highlighter = LiveCodeHighlighter(

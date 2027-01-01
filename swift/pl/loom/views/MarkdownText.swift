@@ -1395,7 +1395,7 @@ final class LiveCodeHighlighter {
         pendingRefresh = Task { @MainActor [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self else { return }
-            self.pendingRefresh = nil
+            pendingRefresh = nil
             onRefresh()
         }
     }

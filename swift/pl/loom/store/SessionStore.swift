@@ -137,6 +137,12 @@ struct DraftTurn: Sendable {
     var requestId: String?
     var runId: String?
 
+    init(turnIndex: Int? = nil, requestId: String? = nil, runId: String? = nil) {
+        self.turnIndex = turnIndex
+        self.requestId = requestId
+        self.runId = runId
+    }
+
     private(set) var segments: [DraftSegment] = []
     private(set) var toolModels: [String: ToolRenderModel] = [:]
 

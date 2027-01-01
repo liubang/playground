@@ -31,7 +31,7 @@ enum SyntaxHighlighter {
     /// Upper size bound for live streaming code highlighting so giant
     /// generated files (>24 KB) stay instant while streaming and highlight
     /// once on completion.
-    static let liveHighlightMaxBytes = 24_000
+    static let liveHighlightMaxBytes = 24000
 
     /// `code` as attributed text: hljs-highlighted when the language
     /// is known, plain mono otherwise. Results are memoized — SwiftUI

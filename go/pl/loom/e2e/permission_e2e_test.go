@@ -56,7 +56,7 @@ func newPermissionFixture(t *testing.T) *permissionFixture {
 	// confined. Redirect $TMPDIR into a private scratch and make HOME a
 	// SIBLING of that scratch: HOME then lies genuinely outside the
 	// writable roots while the workspace still sits under scratch.
-	base := t.TempDir()
+	base := nonScratchTempDir(t)
 	scratch := filepath.Join(base, "tmp")
 	home := filepath.Join(base, "home")
 	ws := filepath.Join(base, "ws")

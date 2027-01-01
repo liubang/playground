@@ -41,6 +41,7 @@ import (
 	"github.com/liubang/playground/go/pl/loom/internal/prompt"
 	"github.com/liubang/playground/go/pl/loom/internal/runtimeevent"
 	"github.com/liubang/playground/go/pl/loom/internal/server"
+	workspacepkg "github.com/liubang/playground/go/pl/loom/internal/workspace"
 )
 
 type fakeApprovalStack struct {
@@ -57,12 +58,50 @@ type fakeApprovalStack struct {
 	svc         *app.SessionService
 }
 
+// nonScratchTempDir returns a test-owned temp directory outside /tmp.
+// workspace.ScratchDirs unconditionally treats /tmp as a writable scratch
+// root; on Linux where $TMPDIR is often unset, t.TempDir() lands under /tmp,
+// causing "outside workspace" test paths to be classified as scratch-confined.
+func nonScratchTempDir(t *testing.T) string {
+	t.Helper()
+	sysTmp := workspacepkg.Canonicalize(string(filepath.Separator) + "tmp")
+	isUnderSysTmp := func(p string) bool {
+		c := workspacepkg.Canonicalize(p)
+		return c == sysTmp || strings.HasPrefix(c, sysTmp+string(filepath.Separator))
+	}
+	if !isUnderSysTmp(os.TempDir()) {
+		return t.TempDir()
+	}
+
+	var candidates []string
+	if d := os.Getenv("TEST_TMPDIR"); d != "" {
+		candidates = append(candidates, d)
+	}
+	candidates = append(candidates, "/var/tmp")
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		candidates = append(candidates, h)
+	}
+	for _, parent := range candidates {
+		if isUnderSysTmp(parent) {
+			continue
+		}
+		dir, err := os.MkdirTemp(parent, "loom-e2e-*")
+		if err != nil {
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+	t.Fatalf("unable to create temp dir outside %s", sysTmp)
+	return ""
+}
+
 // newFakeApprovalStack assembles the real serve-path stack on a synthetic
 // config whose provider instances are FakeModels. No network, process
 // sandbox, or production app is involved.
 func newFakeApprovalStack(t *testing.T, mode permission.ApprovalMode, requireIsolation bool, mainScript, reviewScript []fakes.ScriptEntry) *fakeApprovalStack {
 	t.Helper()
-	return newFakeApprovalStackAt(t, t.TempDir(), mode, requireIsolation, mainScript, reviewScript)
+	return newFakeApprovalStackAt(t, nonScratchTempDir(t), mode, requireIsolation, mainScript, reviewScript)
 }
 
 func newFakeApprovalStackAt(t *testing.T, base string, mode permission.ApprovalMode, requireIsolation bool, mainScript, reviewScript []fakes.ScriptEntry, adjust ...func(*config.ResolvedConfig)) *fakeApprovalStack {
@@ -386,7 +425,7 @@ func toolResultContains(messages []domain.Message, needle string) bool {
 // TestApprovalModeSettingsAndBusyRejection exercises the client and HTTP
 // session approval-mode contract plus the busy-session guard.
 func TestApprovalModeSettingsAndBusyRejection(t *testing.T) {
-	base := t.TempDir()
+	base := nonScratchTempDir(t)
 	outside := filepath.Join(base, "home", "outside", "a.txt")
 	f := newFakeApprovalStackAt(t, base, permission.ModeRequestApproval, false, []fakes.ScriptEntry{
 		{ToolCalls: []domain.ToolCall{toolCall(t, "write", map[string]any{
@@ -453,7 +492,7 @@ func TestApprovalModeSettingsAndBusyRejection(t *testing.T) {
 }
 
 func TestSessionApprovalModeHTTPContract(t *testing.T) {
-	base := t.TempDir()
+	base := nonScratchTempDir(t)
 	outside := filepath.Join(base, "home", "outside", "a.txt")
 	f := newFakeApprovalStackAt(t, base, permission.ModeRequestApproval, false, []fakes.ScriptEntry{
 		{ToolCalls: []domain.ToolCall{toolCall(t, "write", map[string]any{
@@ -607,7 +646,7 @@ func TestSessionApprovalModeRequireIsolation(t *testing.T) {
 }
 
 func TestFullAccessSessionFlow(t *testing.T) {
-	base := t.TempDir()
+	base := nonScratchTempDir(t)
 	outside := filepath.Join(base, "home", "outside", "a.txt")
 	f := newFakeApprovalStackAt(t, base, permission.ModeRequestApproval, false, []fakes.ScriptEntry{
 		{ToolCalls: []domain.ToolCall{toolCall(t, "write", map[string]any{
@@ -790,7 +829,7 @@ func TestAutoReviewFakeModelFlow(t *testing.T) {
 	})
 
 	t.Run("reviewer denies an eligible write", func(t *testing.T) {
-		base := t.TempDir()
+		base := nonScratchTempDir(t)
 		outside := filepath.Join(base, "home", "outside", "a.txt")
 		f := newFakeApprovalStackAt(t, base, permission.ModeAutoReview, false, []fakes.ScriptEntry{
 			{ToolCalls: []domain.ToolCall{toolCall(t, "write", map[string]any{
@@ -833,7 +872,7 @@ func TestAutoReviewFakeModelFlow(t *testing.T) {
 			{"provider error", fakes.ScriptEntry{Error: "reviewer unavailable", StopReason: domain.StopEndTurn}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				base := t.TempDir()
+				base := nonScratchTempDir(t)
 				outside := filepath.Join(base, "home", "outside", "a.txt")
 				f := newFakeApprovalStackAt(t, base, permission.ModeAutoReview, false, []fakes.ScriptEntry{
 					{ToolCalls: []domain.ToolCall{toolCall(t, "write", map[string]any{
@@ -1036,7 +1075,7 @@ func TestScopedExecAutoReviewFakeModelFlow(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const userPrompt = "Run the local report and write only to its log folder"
-			base := t.TempDir()
+			base := nonScratchTempDir(t)
 			logs := filepath.Join(base, "home", "report-logs")
 			call := toolCall(t, "run_cmd", map[string]any{
 				"command":        tc.command,
@@ -1122,7 +1161,7 @@ func TestScopedExecAutoReviewFakeModelFlow(t *testing.T) {
 
 func TestAutoReviewDeniedExecRetry(t *testing.T) {
 	const command = `node ./report.js status && node ./report.js export; echo "EXIT=$?"`
-	base := t.TempDir()
+	base := nonScratchTempDir(t)
 	logs := filepath.Join(base, "home", "report-logs")
 	state := filepath.Join(base, "home", "report-state")
 	call := func(extra map[string]any) domain.ToolCall {
