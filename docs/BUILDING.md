@@ -8,7 +8,7 @@
 
 | 依赖                                               | 最低版本             | 说明                                                          |
 | -------------------------------------------------- | -------------------- | ------------------------------------------------------------- |
-| [Bazelisk](https://github.com/bazelbuild/bazelisk) | —                    | Bazel 版本管理器，项目通过 .bazelversion 锁定 Bazel 9.3.3     |
+| [Bazelisk](https://github.com/bazelbuild/bazelisk) | —                    | Bazel 版本管理器，项目通过 .bazelversion 锁定 Bazel 9.4.0     |
 | C++ 编译器                                         | Clang 16+ 或 GCC 13+ | 需支持 C++20；macOS 推荐 Homebrew LLVM，Linux 推荐 GCC-14     |
 | nasm                                               | 2.15+                | 仅 Linux，ISA-L 汇编优化需要                                  |
 | libomp                                             | —                    | OpenMP 支持，macOS 和 Linux 均需要                            |
