@@ -51,14 +51,21 @@ PUBLIC_BIND_ADDR 对应 MySQL、Doris SQL、Grafana、Hermes Dashboard 等有认
 | Hive Metastore | apache/hive:4.0.0 | 9083 |
 | HiveServer2（可选，profile hive） | apache/hive:4.0.0 | 10000 (Thrift), 10002 (Web UI) |
 | Spark Master | apache/spark:4.0.2-scala2.13-java17-python3-r-ubuntu | 8080 (Web UI), 7077 (RPC), 4040 (App UI) |
-| Spark Worker | apache/spark:4.0.2-scala2.13-java17-python3-r-ubuntu | 8081 (Web UI) |
+| Spark Worker 1 | apache/spark:4.0.2-scala2.13-java17-python3-r-ubuntu | 8081 (Web UI) |
+| Spark Worker 2（可选，profile multi-worker） | apache/spark:4.0.2-scala2.13-java17-python3-r-ubuntu | 8082 (Web UI) |
+| Spark Thrift Server（可选，profile thrift） | apache/spark:4.0.2-scala2.13-java17-python3-r-ubuntu | 10001 (JDBC), 4041 (App UI) |
 | Spark History Server | apache/spark:4.0.2-scala2.13-java17-python3-r-ubuntu | 18080 (Web UI) |
 | Trino Coordinator | trinodb/trino:468 | 8099 |
-| Trino Worker | trinodb/trino:468 | 8199 |
+| Trino Worker 1 | trinodb/trino:468 | 8199 |
+| Trino Worker 2（可选，profile multi-worker） | trinodb/trino:468 | 8299 |
 
 ### 资源需求
 
-deploy.resources.limits 配置的资源上限总计约 29 GB 内存和 20 CPU 核心（不是启动后的固定占用，可按本机资源调整）。如平时仅使用 Spark / Trino / Iceberg，可在 .env 中清空 COMPOSE_PROFILES= 以关闭 HiveServer2，节省约 1-2 GB 内存。
+默认配置（含 hive profile）的 deploy.resources.limits 上限总计约 29 GB 内存和 20 CPU 核心（空载实测约 5.7 GB，可按本机资源调整）。支持按需组合 Compose profiles（修改 .env 中的 COMPOSE_PROFILES 或命令行传 --profile）：
+
+- hive（默认启用）：启动 HiveServer2；清空 COMPOSE_PROFILES= 可关闭以省约 1-2 GB 内存。
+- thrift（可选）：启动常驻 Spark Thrift Server（JDBC 端口 10001、实时 App UI 4041），方便 DBeaver / DataGrip 直连并与 Trino 对比执行计划。
+- multi-worker（可选）：追加 spark-worker-2（:8082）与 trino-worker-2（:8299），便于观察跨节点 Shuffle、Broadcast 与数据倾斜。
 
 ### 启动步骤
 
@@ -115,10 +122,11 @@ docker compose ps
 | HDFS NameNode | http://localhost:9870 |
 | HiveServer2 | http://localhost:10002 |
 | Spark Master | http://localhost:8080 |
-| Spark Worker | http://localhost:8081 |
-| Spark App UI（活跃任务时） | http://localhost:4040 |
+| Spark Worker | http://localhost:8081（multi-worker 另含 8082） |
+| Spark App UI（活跃任务时） | http://localhost:4040（thrift profile 为 4041） |
 | Spark History Server | http://localhost:18080 |
 | Trino Coordinator | http://localhost:8099 |
+| Prometheus / Grafana | http://localhost:9090 / http://localhost:3000（自动拉起 monitor 模块采集 Spark 指标） |
 
 ### 连接方式
 
@@ -126,7 +134,11 @@ docker compose ps
 # HiveServer2 (Beeline，容器内执行)
 docker compose exec hiveserver2 beeline -u jdbc:hive2://localhost:10000
 
-# Trino CLI（无密码认证，本地开发环境）
+# Spark Thrift Server (需启用 thrift profile，可用宿主机 DBeaver/DataGrip 连 127.0.0.1:10001)
+docker compose --profile thrift up -d spark-thrift-server
+docker compose exec spark-thrift-server /opt/spark/bin/beeline -u jdbc:hive2://127.0.0.1:10001
+
+# Trino CLI（内置 hive / iceberg / mysql / tpch / tpcds 等 Catalog）
 docker compose exec trino-coordinator trino --server http://127.0.0.1:8099
 
 # Spark（容器内执行，Driver 运行在 Docker 网络中以连通 HDFS/HMS/Worker）
@@ -305,7 +317,7 @@ bootstrap.sh 会自动创建并验证以下外表 Catalog（所有步骤幂等�
 | --- | --- | --- |
 | mysql_fed | jdbc | 内置 MySQL federation_demo.users |
 | hive_fed | hms | bigdata 模块 Hive Metastore demo.users（数据在 HDFS） |
-| paimon_fed | paimon | bigdata 模块 Paimon demo.events（HMS 注册，数据在 HDFS） |
+| paimon_fed | paimon | bigdata 模块 Paimon lake.events（HMS 注册，数据在 HDFS） |
 
 hive_fed 和 paimon_fed 依赖 bigdata 模块运行（两模块共享 doris-bigdata-federation 外部网络）；bigdata 未启动时自动跳过，先执行 bigdata/bootstrap.sh 再重跑本模块 bootstrap 即可补齐。
 
@@ -426,9 +438,9 @@ Prometheus + Grafana 监控栈。
 cd monitor && ./bootstrap.sh
 ```
 
-Prometheus 抓取配置见 prometheus/prometheus.yml：除自身外，默认抓取 [fdb/](./fdb) 模块的 fdb-exporter:9444（job foundationdb，fdb 未启动时该 target 显示 DOWN 不影响其他 job），可按需继续添加 target。
+Prometheus 抓取配置见 prometheus/prometheus.yml：除自身外，默认抓取 fdb/ 模块的 fdb-exporter:9444（job foundationdb）以及 bigdata/ 模块的 Spark 内置 Prometheus 端点（job spark-master / spark-applications / spark-workers / spark-thrift-executors；未启动的模块或 profile 显示 DOWN 不影响其他 job），可按需继续添加 target。
 
-Grafana 通过 grafana/provisioning/ 自动配置：Prometheus 数据源（uid prometheus）与 grafana/dashboards/ 下的仪表盘（当前含 FoundationDB，来自 aikoven/foundationdb-exporter 仓库自带面板）。Grafana 用户名默认为 admin，随机密码由 bootstrap.sh 写入 monitor/.env 的 GRAFANA_ADMIN_PASSWORD；Prometheus 默认仅绑定本机且未启用认证。
+Grafana 通过 grafana/provisioning/ 自动配置：Prometheus 数据源（uid prometheus）与 grafana/dashboards/ 下的仪表盘（当前含 FoundationDB 与 Spark (Bigdata)）。Grafana 用户名默认为 admin，随机密码由 bootstrap.sh 写入 monitor/.env 的 GRAFANA_ADMIN_PASSWORD；Prometheus 默认仅绑定本机且未启用认证。
 
 其他模块接入监控的方式：服务加入本模块的 monitor_monitor 网络（external: true），再在 prometheus/prometheus.yml 添加对应 job 即可（fdb/ 模块即采用该方式，其 bootstrap.sh 会在网络不存在时自动拉起本模块）。
 

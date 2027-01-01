@@ -1,0 +1,140 @@
+{
+  "uid": "spark-bigdata",
+  "title": "Spark (Bigdata)",
+  "tags": ["bigdata", "spark"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": { "from": "now-30m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Alive Workers",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "metrics_master_aliveWorkers_Value", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Running Apps",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "metrics_master_apps_Value", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Waiting Apps",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "metrics_master_waitingApps_Value", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Active Executors",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "sum(metrics_worker_executors_Value)", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Worker Cores (Used vs Free)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [
+        { "expr": "metrics_worker_coresUsed_Value", "legendFormat": "{{instance}} used", "refId": "A" },
+        { "expr": "metrics_worker_coresFree_Value", "legendFormat": "{{instance}} free", "refId": "B" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Worker Memory MB (Used vs Free)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "decmbytes" } },
+      "targets": [
+        { "expr": "metrics_worker_memUsed_MB_Value", "legendFormat": "{{instance}} used", "refId": "A" },
+        { "expr": "metrics_worker_memFree_MB_Value", "legendFormat": "{{instance}} free", "refId": "B" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Thrift Server Executor Memory Used",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "targets": [
+        {
+          "expr": "metrics_executor_memoryUsed_bytes",
+          "legendFormat": "exec {{executor_id}} used",
+          "refId": "A"
+        },
+        {
+          "expr": "metrics_executor_maxMemory_bytes",
+          "legendFormat": "exec {{executor_id}} max",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Thrift Server Shuffle Read / Write Rate",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "fieldConfig": { "defaults": { "unit": "Bps" } },
+      "targets": [
+        {
+          "expr": "rate(metrics_executor_totalShuffleRead_bytes_total[1m])",
+          "legendFormat": "exec {{executor_id}} shuffle read",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(metrics_executor_totalShuffleWrite_bytes_total[1m])",
+          "legendFormat": "exec {{executor_id}} shuffle write",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Thrift Server Task Duration & GC Time Rate",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "expr": "rate(metrics_executor_totalDuration_seconds_total[1m])",
+          "legendFormat": "exec {{executor_id}} task time",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(metrics_executor_totalGCTime_seconds_total[1m])",
+          "legendFormat": "exec {{executor_id}} GC time",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Thrift Server Completed Tasks Rate",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "targets": [
+        {
+          "expr": "rate(metrics_executor_completedTasks_total[1m])",
+          "legendFormat": "exec {{executor_id}} completed/s",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

@@ -129,15 +129,15 @@ lake_federation_ready() {
         doris_mysql_auth -N -e "SELECT COUNT(*) FROM paimon_fed.lake.events" >/dev/null 2>&1
 }
 
-if [ "$START_SERVICES" = true ]; then
-    echo "==> 准备跨模块联邦网络（供本集群访问 bigdata 的 Hive/HDFS）..."
-    if docker network inspect "$FEDERATION_NETWORK" >/dev/null 2>&1; then
-        log_skip "${FEDERATION_NETWORK} 已存在"
-    else
-        docker network create "$FEDERATION_NETWORK" >/dev/null
-        log_ok "联邦网络 ${FEDERATION_NETWORK} 已创建"
-    fi
+echo "==> 准备跨模块联邦网络（供本集群访问 bigdata 的 Hive/HDFS）..."
+if docker network inspect "$FEDERATION_NETWORK" >/dev/null 2>&1; then
+    log_skip "${FEDERATION_NETWORK} 已存在"
+else
+    docker network create "$FEDERATION_NETWORK" >/dev/null
+    log_ok "联邦网络 ${FEDERATION_NETWORK} 已创建"
+fi
 
+if [ "$START_SERVICES" = true ]; then
     echo "==> 启动 Doris 集群（1 FE + 2 BE + MySQL 外部数据源）..."
     docker compose up -d
     wait_until "FE 就绪" 60 2 fe_ready || die "请查看日志: docker compose logs fe"

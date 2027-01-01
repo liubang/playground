@@ -54,7 +54,12 @@ bootstrap_handle_reset() {
 gen_secret() {
     local length="${1:-20}" secret
     [[ "$length" =~ ^[1-9][0-9]*$ ]] || die "无效的密钥长度: $length"
-    secret="$(docker run --rm alpine:3 sh -c "tr -dc A-Za-z0-9 </dev/urandom | head -c '$length'")"
+    if command -v openssl >/dev/null 2>&1; then
+        # 生成足量随机字节再过滤字母数字，有限流不会在 pipefail 下触发 SIGPIPE
+        secret="$(openssl rand -base64 $((length * 3)) | tr -dc 'A-Za-z0-9' | cut -c1-"$length")"
+    else
+        secret="$(docker run --rm alpine:3 sh -c "tr -dc A-Za-z0-9 </dev/urandom | head -c '$length'")"
+    fi
     [ "${#secret}" -eq "$length" ] || die "随机密钥生成失败"
     printf '%s' "$secret"
 }

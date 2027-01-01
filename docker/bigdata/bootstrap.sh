@@ -86,6 +86,14 @@ else
     log_ok "联邦网络 ${FEDERATION_NETWORK} 已创建"
 fi
 
+echo "==> 准备监控网络（供 monitor 模块 Prometheus 抓取 Spark 指标）..."
+if docker network inspect monitor_monitor >/dev/null 2>&1; then
+    log_skip "monitor_monitor 网络已存在"
+else
+    echo "  未检测到 monitor_monitor，正在自动启动 monitor 模块（Prometheus + Grafana）..."
+    "$SCRIPT_DIR/../monitor/bootstrap.sh" </dev/null
+fi
+
 service_healthy() {
     local service="$1" container status
     container="$(docker compose ps -q "$service" 2>/dev/null)" || return 1
@@ -133,12 +141,13 @@ if [ "$START_SERVICES" = true ]; then
     show_compose_status
     printf '\n==> Web UI:\n'
     echo "  HDFS NameNode         http://localhost:9870"
-    echo "  HiveServer2           http://localhost:10002  (需启用 COMPOSE_PROFILES=hive)"
+    echo "  HiveServer2           http://localhost:10002  (profile: hive)"
     echo "  Spark Master          http://localhost:8080"
-    echo "  Spark Worker          http://localhost:8081"
-    echo "  Spark App UI          http://localhost:4040   (活跃 spark-sql/shell 任务时)"
+    echo "  Spark Worker          http://localhost:8081   (multi-worker 时另含 8082)"
+    echo "  Spark App UI          http://localhost:4040   (活跃 spark-sql/shell；thrift profile 为 4041)"
     echo "  Spark History Server  http://localhost:18080"
     echo "  Trino Coordinator     http://localhost:8099"
+    echo "  Prometheus / Grafana  http://localhost:9090 / http://localhost:3000"
     echo ""
     echo "完成！可使用 docker compose ps 确认全部服务状态。"
 else

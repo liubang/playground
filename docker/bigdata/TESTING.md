@@ -227,7 +227,7 @@ trino --server localhost:8099
 
 ```sql
 SHOW CATALOGS;
--- 预期: hive, iceberg, mysql, system
+-- 预期: hive, iceberg, mysql, system, tpcds, tpch
 
 SHOW SCHEMAS IN mysql;
 -- 预期: information_schema, biz, metastore, ...
@@ -466,7 +466,7 @@ docker compose exec trino-coordinator trino --server http://127.0.0.1:8099
 ### 5.2 基础查询
 
 ```sql
--- catalogs（hive / iceberg / mysql / system）
+-- catalogs（hive / iceberg / mysql / system / tpcds / tpch）
 SHOW CATALOGS;
 
 -- 节点状态（coordinator + worker）
@@ -557,7 +557,7 @@ docker compose exec trino-coordinator trino --server http://127.0.0.1:8099 \
   --execute "SELECT node_id, coordinator, state FROM system.runtime.nodes; SHOW CATALOGS;"
 ```
 
-预期：自定义插件在 Coordinator 和 Worker 各加载一次，两个节点均为 active，并保留 hive、iceberg、mysql、system Catalog。新增 Connector 时还应验证对应 Catalog 出现在 SHOW CATALOGS 中。
+预期：自定义插件在 Coordinator 和 Worker 各加载一次，两个节点均为 active，并保留 hive、iceberg、mysql、system、tpcds、tpch Catalog。新增 Connector 时还应验证对应 Catalog 出现在 SHOW CATALOGS 中。
 
 ### 5.8 清理
 

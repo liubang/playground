@@ -29,3 +29,21 @@ scrape_configs:
         labels:
           cluster: "docker"
           namespace: "docker"
+  # Bigdata Spark 集群（../bigdata 模块）：通过内置 PrometheusServlet 暴露指标。
+  # bigdata 或可选 profile 未启动时对应 target 显示 DOWN，不影响其他 job。
+  - job_name: "spark-master"
+    metrics_path: "/metrics/master/prometheus/"
+    static_configs:
+      - targets: ["spark-master:8080"]
+  - job_name: "spark-applications"
+    metrics_path: "/metrics/applications/prometheus/"
+    static_configs:
+      - targets: ["spark-master:8080"]
+  - job_name: "spark-workers"
+    metrics_path: "/metrics/prometheus/"
+    static_configs:
+      - targets: ["spark-worker:8081", "spark-worker-2:8081"]
+  - job_name: "spark-thrift-executors"
+    metrics_path: "/metrics/executors/prometheus/"
+    static_configs:
+      - targets: ["spark-thrift-server:4040"]

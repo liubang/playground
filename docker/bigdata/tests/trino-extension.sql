@@ -11,7 +11,7 @@ SELECT IF(
     fail('expected one active coordinator and one active worker'))
 FROM system.runtime.nodes;
 SELECT IF(
-    array_sort(array_agg(catalog_name)) = ARRAY['hive', 'iceberg', 'mysql', 'system'],
+    array_sort(array_agg(catalog_name)) = ARRAY['hive', 'iceberg', 'mysql', 'system', 'tpcds', 'tpch'],
     true,
     fail('catalog set is incomplete'))
 FROM system.metadata.catalogs;
