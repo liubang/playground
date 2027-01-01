@@ -13,7 +13,7 @@ BUILD_SYSTEM="${BUILD_SYSTEM:-bazel}"
 MAVEN_IMAGE="${MAVEN_IMAGE:-maven:3.9-eclipse-temurin-23}"
 MAVEN_CACHE_VOLUME="${MAVEN_CACHE_VOLUME:-playground-maven-cache}"
 TIMEOUT_SECONDS="${E2E_TIMEOUT_SECONDS:-600}"
-COMPOSE=(docker compose --profile hive --project-directory "$BIGDATA_DIR" -f "$BIGDATA_DIR/docker-compose.yml")
+COMPOSE=(docker compose --project-directory "$BIGDATA_DIR" -f "$BIGDATA_DIR/docker-compose.yml")
 
 log() { printf '\n==> %s\n' "$*"; }
 fail() {
@@ -21,7 +21,8 @@ fail() {
     exit 1
 }
 require_cmd() { command -v "$1" >/dev/null 2>&1 || fail "missing command: $1"; }
-compose() { "${COMPOSE[@]}" "$@"; }
+# 固定 COMPOSE_PROFILES=hive，避免本地 .env 启用 multi-worker 时干扰节点数断言
+compose() { COMPOSE_PROFILES=hive "${COMPOSE[@]}" "$@"; }
 
 on_error() {
     local status=$?
@@ -193,9 +194,9 @@ main() {
     start) start_cluster ;;
     test) run_tests ;;
     clean) clean_artifacts ;;
-    down) compose down ;;
+    down) "${COMPOSE[@]}" --profile '*' down ;;
     reset)
-        compose down -v
+        "${COMPOSE[@]}" --profile '*' down -v
         clean_artifacts
         ;;
     *)

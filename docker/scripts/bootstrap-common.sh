@@ -46,7 +46,7 @@ bootstrap_check_dependencies() {
 bootstrap_handle_reset() {
     [ "$RESET" = true ] || return 0
     echo "==> --reset: 清除所有 volume 和配置..."
-    docker compose down -v 2>/dev/null || true
+    docker compose --profile '*' down -v 2>/dev/null || true
     rm -f .env
     log_ok "已清除所有 volume 和配置"
 }
