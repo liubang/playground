@@ -22,24 +22,24 @@ runs:
       run: |
         mkdir -p "${{ inputs.output-dir }}"
         if [ "${{ inputs.status }}" = "failure" ]; then
-          echo '{"schemaVersion":1,"label":"${{ inputs.label }}","message":"failed","color":"red"}' > "${{ inputs.output-dir }}/badge.json"
+          echo '{"schemaVersion":1,"label":"${{ inputs.label }}","message":"failed","color":"cb2431"}' > "${{ inputs.output-dir }}/badge.json"
           echo "Badge: ${{ inputs.label }} failed (red)"
         else
           SUMMARY=$(lcov --rc branch_coverage=1 --summary "${{ inputs.lcov-file }}" 2>&1)
           COVERAGE=$(echo "$SUMMARY" | grep "lines" | awk '{print $2}' | tr -d '%')
           BRANCH=$(echo "$SUMMARY" | grep "branches" | awk '{print $2}' | tr -d '%')
           if [ "$(echo "$COVERAGE >= 80" | bc)" -eq 1 ]; then
-            COLOR="brightgreen"
+            COLOR="2ea44f"
           elif [ "$(echo "$COVERAGE >= 60" | bc)" -eq 1 ]; then
-            COLOR="yellow"
+            COLOR="d29922"
           else
-            COLOR="red"
+            COLOR="cb2431"
           fi
-          if [ -n "$BRANCH" ] && [ "$BRANCH" != "" ]; then
+          if [[ "$BRANCH" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
             MSG="${COVERAGE}% (branch: ${BRANCH}%)"
           else
             MSG="${COVERAGE}%"
           fi
           echo "{\"schemaVersion\":1,\"label\":\"${{ inputs.label }}\",\"message\":\"${MSG}\",\"color\":\"${COLOR}\"}" > "${{ inputs.output-dir }}/badge.json"
-          echo "Badge: ${{ inputs.label }} ${COVERAGE}% (branch: ${BRANCH:-N/A}%) [${COLOR}]"
+          echo "Badge: ${{ inputs.label }} ${MSG} [${COLOR}]"
         fi

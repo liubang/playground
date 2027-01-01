@@ -34,12 +34,12 @@ jobs:
         if: steps.test.outcome == 'success'
         run: |
           mkdir -p coverage-python
-          echo '{"schemaVersion":1,"label":"Python","message":"passing","color":"brightgreen"}' > coverage-python/badge.json
+          echo '{"schemaVersion":1,"label":"Python","message":"passing","color":"2ea44f"}' > coverage-python/badge.json
       - name: generate failure badge
         if: steps.test.outcome == 'failure'
         run: |
           mkdir -p coverage-python
-          echo '{"schemaVersion":1,"label":"Python","message":"failed","color":"red"}' > coverage-python/badge.json
+          echo '{"schemaVersion":1,"label":"Python","message":"failed","color":"cb2431"}' > coverage-python/badge.json
       - name: Deploy
         uses: peaceiris/actions-gh-pages@v4
         if: ${{ github.ref == 'refs/heads/main' }}
