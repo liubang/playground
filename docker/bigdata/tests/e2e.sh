@@ -13,7 +13,7 @@ BUILD_SYSTEM="${BUILD_SYSTEM:-bazel}"
 MAVEN_IMAGE="${MAVEN_IMAGE:-maven:3.9-eclipse-temurin-23}"
 MAVEN_CACHE_VOLUME="${MAVEN_CACHE_VOLUME:-playground-maven-cache}"
 TIMEOUT_SECONDS="${E2E_TIMEOUT_SECONDS:-600}"
-COMPOSE=(docker compose --project-directory "$BIGDATA_DIR" -f "$BIGDATA_DIR/docker-compose.yml")
+COMPOSE=(docker compose --profile hive --project-directory "$BIGDATA_DIR" -f "$BIGDATA_DIR/docker-compose.yml")
 
 log() { printf '\n==> %s\n' "$*"; }
 fail() {
@@ -108,18 +108,24 @@ trino_ready() {
     [[ "$output" == "2" ]]
 }
 
+spark_history_has_apps() {
+    local apps
+    apps="$(compose exec -T spark-history curl -sf http://127.0.0.1:18080/api/v1/applications 2>/dev/null)" || return 1
+    grep -q '"id"' <<<"$apps"
+}
+
 start_cluster() {
     log "Preparing framework dependencies and local credentials"
     "$BIGDATA_DIR/bootstrap.sh" --no-start
     log "Rebuilding Spark nodes and the Trino extension image"
     compose up -d --build --force-recreate
     local service
-    for service in namenode datanode mysql hivemetastore hiveserver2 spark-master spark-worker trino-coordinator trino-worker-1; do
+    for service in namenode datanode mysql hivemetastore hiveserver2 spark-master spark-worker spark-history trino-coordinator trino-worker-1; do
         wait_for "$service" service_ready "$service"
     done
     wait_for "one live HDFS DataNode" hdfs_ready
-    compose exec -T namenode hdfs dfs -mkdir -p /user/hive/warehouse /tmp
-    compose exec -T namenode hdfs dfs -chmod -R 777 /user/hive/warehouse /tmp
+    compose exec -T namenode hdfs dfs -mkdir -p /user/hive/warehouse /tmp /spark-events
+    compose exec -T namenode hdfs dfs -chmod -R 777 /user/hive/warehouse /tmp /spark-events
     wait_for "two active Trino nodes" trino_ready
 }
 
@@ -134,6 +140,9 @@ run_tests() {
     log "Testing persistent Spark UDF from a fresh session"
     compose exec -T spark-master /opt/spark/bin/spark-sql --master spark://spark-master:7077 \
         -f /opt/spark/e2e-spark-persistent-validation.sql
+
+    log "Checking Spark History Server recorded completed applications"
+    wait_for "Spark History Server application list" spark_history_has_apps
 
     log "Checking Trino plugin installation on coordinator and worker"
     local service logs

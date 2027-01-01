@@ -45,19 +45,20 @@ PUBLIC_BIND_ADDR 对应 MySQL、Doris SQL、Grafana、Hermes Dashboard 等有认
 
 | 服务 | 镜像 | 宿主机端口 |
 | --- | --- | --- |
-| HDFS NameNode | bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8 | 9870 (Web UI), 9000 (RPC) |
-| HDFS DataNode | bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8 | — |
+| HDFS NameNode | apache/hadoop:3.4.1 | 9870 (Web UI), 9000 (RPC) |
+| HDFS DataNode | apache/hadoop:3.4.1 | — |
 | MySQL | mysql:8.3 | 3307 (映射自容器 3306) |
 | Hive Metastore | apache/hive:4.0.0 | 9083 |
-| HiveServer2 | apache/hive:4.0.0 | 10000 (Thrift), 10002 (Web UI) |
-| Spark Master | apache/spark:4.0.2-scala2.13-java17-python3-r-ubuntu | 8080 (Web UI), 7077 (RPC) |
+| HiveServer2（可选，profile hive） | apache/hive:4.0.0 | 10000 (Thrift), 10002 (Web UI) |
+| Spark Master | apache/spark:4.0.2-scala2.13-java17-python3-r-ubuntu | 8080 (Web UI), 7077 (RPC), 4040 (App UI) |
 | Spark Worker | apache/spark:4.0.2-scala2.13-java17-python3-r-ubuntu | 8081 (Web UI) |
+| Spark History Server | apache/spark:4.0.2-scala2.13-java17-python3-r-ubuntu | 18080 (Web UI) |
 | Trino Coordinator | trinodb/trino:468 | 8099 |
 | Trino Worker | trinodb/trino:468 | 8199 |
 
 ### 资源需求
 
-deploy.resources.limits 配置的资源上限总计约 27 GB 内存和 19 CPU 核心（不是启动后的固定占用，可按本机资源调整）。
+deploy.resources.limits 配置的资源上限总计约 29 GB 内存和 20 CPU 核心（不是启动后的固定占用，可按本机资源调整）。如平时仅使用 Spark / Trino / Iceberg，可在 .env 中清空 COMPOSE_PROFILES= 以关闭 HiveServer2，节省约 1-2 GB 内存。
 
 ### 启动步骤
 
@@ -97,9 +98,9 @@ curl -fL -o spark/jars/iceberg-spark-runtime-4.0_2.13-1.10.0.jar \
 # 4. 启动所有服务
 docker compose up -d
 
-# 5. 初始化 HDFS warehouse 目录（bootstrap.sh 会自动执行）
-docker compose exec namenode hdfs dfs -mkdir -p /user/hive/warehouse /tmp
-docker compose exec namenode hdfs dfs -chmod -R 777 /user/hive/warehouse /tmp
+# 5. 初始化 HDFS warehouse / spark-events 目录（bootstrap.sh 会自动执行）
+docker compose exec namenode hdfs dfs -mkdir -p /user/hive/warehouse /tmp /spark-events
+docker compose exec namenode hdfs dfs -chmod -R 777 /user/hive/warehouse /tmp /spark-events
 
 # 6. 查看状态
 docker compose ps
@@ -115,20 +116,22 @@ docker compose ps
 | HiveServer2 | http://localhost:10002 |
 | Spark Master | http://localhost:8080 |
 | Spark Worker | http://localhost:8081 |
+| Spark App UI（活跃任务时） | http://localhost:4040 |
+| Spark History Server | http://localhost:18080 |
 | Trino Coordinator | http://localhost:8099 |
 
 ### 连接方式
 
 ```bash
-# HiveServer2 (Beeline)
-beeline -u jdbc:hive2://localhost:10000
+# HiveServer2 (Beeline，容器内执行)
+docker compose exec hiveserver2 beeline -u jdbc:hive2://localhost:10000
 
 # Trino CLI（无密码认证，本地开发环境）
-trino --server localhost:8099
+docker compose exec trino-coordinator trino --server http://127.0.0.1:8099
 
-# Spark（从宿主机）
-spark-shell --master spark://localhost:7077
-spark-sql --master spark://localhost:7077
+# Spark（容器内执行，Driver 运行在 Docker 网络中以连通 HDFS/HMS/Worker）
+docker compose exec spark-master /opt/spark/bin/spark-shell --master spark://spark-master:7077
+docker compose exec spark-master /opt/spark/bin/spark-sql --master spark://spark-master:7077
 ```
 
 ### Apache Iceberg
@@ -171,7 +174,7 @@ CALL iceberg.system.expire_snapshots('default.orders', TIMESTAMP '2026-06-01 00:
 | --- | --- |
 | .env | 敏感信息（密码、密钥），不提交到 Git |
 | .env.example | 环境变量模板，可提交到 Git |
-| hadoop.env | Hadoop 核心 / HDFS 配置（bde2020 镜像格式） |
+| hadoop.env | Hadoop 核心 / HDFS 配置（apache/hadoop:3.4.1 envtoconf 格式） |
 | hive/conf/ | Hive 配置文件（hive-site.xml、core-site.xml、hdfs-site.xml） |
 | hive/lib/ | Hive 依赖 jar（MySQL 驱动，gitignore） |
 | spark/conf/ | Spark 配置（spark-defaults.conf） |

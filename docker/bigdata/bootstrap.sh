@@ -19,6 +19,10 @@ bootstrap_handle_reset
 echo "==> 准备 .env..."
 if [ -f .env ]; then
     log_skip ".env 已存在，不覆盖"
+    if ! grep -q '^COMPOSE_PROFILES=' .env; then
+        printf 'COMPOSE_PROFILES=hive\n' >>.env
+        log_ok ".env 已补充 COMPOSE_PROFILES=hive（清空可关闭 HiveServer2 节省内存）"
+    fi
 else
     echo ""
     echo "首次初始化，请设置数据库密码"
@@ -35,6 +39,7 @@ else
         MYSQL_USER "hive" \
         MYSQL_PASSWORD "$MYSQL_PASSWORD_VAL" \
         TRINO_SHARED_SECRET "$TRINO_SHARED_SECRET_VAL" \
+        COMPOSE_PROFILES "hive" \
         PUBLIC_BIND_ADDR "$PUBLIC_BIND_ADDR" \
         INTERNAL_BIND_ADDR "$INTERNAL_BIND_ADDR"
     log_ok ".env 已生成（模式: ${BIND_MODE}，公开入口: ${PUBLIC_BIND_ADDR}，内部服务: ${INTERNAL_BIND_ADDR}）"
@@ -73,52 +78,69 @@ else
     log_ok "下载完成 ${PAIMON_JAR}"
 fi
 
-mysql_healthy() {
-    docker compose ps mysql | grep -q "healthy"
+echo "==> 准备跨模块联邦网络（供 Doris 集群访问 Hive/HDFS）..."
+if docker network inspect "$FEDERATION_NETWORK" >/dev/null 2>&1; then
+    log_skip "${FEDERATION_NETWORK} 已存在"
+else
+    docker network create "$FEDERATION_NETWORK" >/dev/null
+    log_ok "联邦网络 ${FEDERATION_NETWORK} 已创建"
+fi
+
+service_healthy() {
+    local service="$1" container status
+    container="$(docker compose ps -q "$service" 2>/dev/null)" || return 1
+    [ -n "$container" ] || return 1
+    status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container" 2>/dev/null)" || return 1
+    [ "$status" = "healthy" ]
 }
 
-spark_healthy() {
-    docker compose ps spark-master | grep -q "healthy"
+hdfs_datanode_ready() {
+    local report
+    report="$(docker compose exec -T namenode hdfs dfsadmin -report 2>/dev/null)" || return 1
+    grep -Eq '^[[:space:]]*Live datanodes \(1\):' <<<"$report"
 }
 
 if [ "$START_SERVICES" = true ]; then
-    echo "==> 准备跨模块联邦网络（供 Doris 集群访问 Hive/HDFS）..."
-    if docker network inspect "$FEDERATION_NETWORK" >/dev/null 2>&1; then
-        log_skip "${FEDERATION_NETWORK} 已存在"
-    else
-        docker network create "$FEDERATION_NETWORK" >/dev/null
-        log_ok "联邦网络 ${FEDERATION_NETWORK} 已创建"
-    fi
-
     compose_start
-    wait_until "MySQL 就绪" 30 2 mysql_healthy || die "MySQL 启动失败"
+    wait_until "MySQL 就绪" 40 3 service_healthy mysql || die "MySQL 启动失败"
+    wait_until "HDFS NameNode 就绪" 40 3 service_healthy namenode || die "HDFS NameNode 启动失败"
+    wait_until "HDFS DataNode 注册并上线" 40 3 hdfs_datanode_ready || die "HDFS DataNode 未注册"
 
     echo "==> 初始化 HDFS 目录..."
-    docker compose exec -T namenode hdfs dfs -mkdir -p /user/hive/warehouse /tmp 2>/dev/null &&
-        docker compose exec -T namenode hdfs dfs -chmod -R 777 /user/hive/warehouse /tmp 2>/dev/null &&
-        log_ok "HDFS warehouse 目录已创建" ||
-        log_skip "HDFS 目录创建跳过（NameNode 可能尚未就绪）"
+    docker compose exec -T namenode hdfs dfs -mkdir -p /user/hive/warehouse /tmp /spark-events &&
+        docker compose exec -T namenode hdfs dfs -chmod -R 777 /user/hive/warehouse /tmp /spark-events &&
+        log_ok "HDFS warehouse / tmp / spark-events 目录已就绪" ||
+        die "HDFS 目录创建失败，请检查 namenode 日志"
+
+    wait_until "Hive Metastore 就绪" 60 3 service_healthy hivemetastore || die "Hive Metastore 启动失败"
+    wait_until "Spark Master 就绪" 40 3 service_healthy spark-master || die "Spark Master 启动失败"
+    wait_until "Spark History Server 就绪" 40 3 service_healthy spark-history ||
+        log_warn "Spark History Server 仍在启动中，可稍后检查 http://localhost:18080"
 
     echo "==> 初始化联邦查询示例数据（Hive 维度表 + Paimon 明细表）..."
-    if wait_until "Spark Master 就绪" 30 2 spark_healthy; then
-        docker cp tests/federation-seed.sql "$(docker compose ps -q spark-master):/tmp/federation-seed.sql"
-        docker compose exec -T spark-master /opt/spark/bin/spark-sql --master 'local[2]' \
-            -f /tmp/federation-seed.sql >/dev/null 2>&1 &&
-            log_ok "demo.users（Hive）与 paimon.lake.events（Paimon）已就绪" ||
-            log_warn "示例数据初始化失败，可稍后手动执行: docker compose exec spark-master /opt/spark/bin/spark-sql --master 'local[2]' -f /tmp/federation-seed.sql"
+    docker cp tests/federation-seed.sql "$(docker compose ps -q spark-master):/tmp/federation-seed.sql"
+    SEED_LOG="$(mktemp)"
+    if docker compose exec -T spark-master /opt/spark/bin/spark-sql --master 'local[2]' \
+        -f /tmp/federation-seed.sql >"$SEED_LOG" 2>&1; then
+        log_ok "demo.users（Hive）与 paimon.lake.events（Paimon）已就绪"
     else
-        log_skip "Spark 未就绪，示例数据初始化跳过（可重跑 bootstrap.sh 补齐）"
+        log_warn "示例数据初始化失败（最后 20 行日志如下）："
+        tail -n 20 "$SEED_LOG" >&2 || true
+        log_warn "可稍后手动执行: docker compose exec spark-master /opt/spark/bin/spark-sql --master 'local[2]' -f /tmp/federation-seed.sql"
     fi
+    rm -f "$SEED_LOG"
 
     show_compose_status
     printf '\n==> Web UI:\n'
-    echo "  HDFS NameNode     http://localhost:9870"
-    echo "  HiveServer2       http://localhost:10002"
-    echo "  Spark Master      http://localhost:8080"
-    echo "  Spark Worker      http://localhost:8081"
-    echo "  Trino Coordinator http://localhost:8099"
+    echo "  HDFS NameNode         http://localhost:9870"
+    echo "  HiveServer2           http://localhost:10002  (需启用 COMPOSE_PROFILES=hive)"
+    echo "  Spark Master          http://localhost:8080"
+    echo "  Spark Worker          http://localhost:8081"
+    echo "  Spark App UI          http://localhost:4040   (活跃 spark-sql/shell 任务时)"
+    echo "  Spark History Server  http://localhost:18080"
+    echo "  Trino Coordinator     http://localhost:8099"
     echo ""
-    echo "完成！首次启动请等待 healthcheck 通过（约 1-2 分钟）。"
+    echo "完成！可使用 docker compose ps 确认全部服务状态。"
 else
     print_no_start
 fi

@@ -44,8 +44,8 @@ docker compose ps
 ### 0.2 端口连通性检查
 
 ```bash
-# HDFS NameNode Web UI
-curl -s -o /dev/null -w "%{http_code}" http://localhost:9870
+# HDFS NameNode Web UI（Hadoop 3.4 会 302 跳转到 /dfshealth.html，加 -L 跟随）
+curl -sL -o /dev/null -w "%{http_code}" http://localhost:9870
 # 预期: 200
 
 # HiveServer2 Thrift (macOS 自带 nc)
@@ -58,6 +58,10 @@ nc -z localhost 9083 && echo "OK"
 
 # Spark Master Web UI
 curl -s -o /dev/null -w "%{http_code}" http://localhost:8080
+# 预期: 200
+
+# Spark History Server Web UI
+curl -s -o /dev/null -w "%{http_code}" http://localhost:18080
 # 预期: 200
 
 # Trino Coordinator
@@ -404,7 +408,8 @@ docker exec -it hiveserver2 beeline -u "jdbc:hive2://localhost:10000" \
 浏览器打开 http://localhost:8080，确认：
 
 - Workers 列表有 1 个 Worker 在线
-- Worker 的 Cores 和 Memory 正确识别（4 cores, 8g）
+- Worker 的 Cores 和 Memory 正确识别（4 cores, 6g）
+- 访问 Spark History Server http://localhost:18080，能看到已完成的 Spark SQL / Shell 应用记录（点击进入即可查看 SQL DAG、Stages、Task Summary Metrics）
 
 ### 4.5 自定义数据格式扩展测试
 
@@ -469,9 +474,9 @@ SELECT node_id, state, coordinator FROM system.runtime.nodes;
 -- 预期: 2 行，coordinator-1 (true), worker-1 (false)，state 均 active
 ```
 
-### 5.3 Trino 通过 Hive catalog 查询表
+### 5.3 Trino 通过 Hive catalog 读写表
 
-> 重要限制：由于 Hive 4.0 Metastore 默认将非 ACID 事务表转换为 EXTERNAL_TABLE，而 Trino Hive connector 不允许写入 EXTERNAL_TABLE，因此 Trino **只能读取** Hive 表，无法执行 INSERT/UPDATE/DELETE。如需通过 Trino 写入数据，请使用 Iceberg catalog（见第 6 节）。
+> 说明：Hive 4.0 Metastore 默认将非 ACID 事务表转换为 EXTERNAL_TABLE；本环境已在 extensions/trino/catalogs/hive.properties 中启用 hive.non-managed-table-writes-enabled=true，因此 Trino 可以直接向 Hive 表执行 INSERT。如需 ACID UPDATE/DELETE 与 Time Travel，请使用 Iceberg catalog（见第 6 节）。
 
 ```sql
 -- Trino 可以通过 hive catalog 查询 Hive 表
@@ -481,10 +486,9 @@ SELECT node_id, state, coordinator FROM system.runtime.nodes;
 -- SELECT * FROM hive.test_db.employees ORDER BY salary DESC;
 ```
 
-### 5.4 Trino 通过 Hive catalog 建表（只读场景）
+### 5.4 Trino 通过 Hive catalog 建表并写入
 
 ```sql
--- 以下演示 Trino 建表功能，但请注意：由于 Hive 4.0 的限制，INSERT 会失败
 CREATE SCHEMA IF NOT EXISTS hive.trino_test;
 
 CREATE TABLE hive.trino_test.products (
@@ -494,8 +498,10 @@ CREATE TABLE hive.trino_test.products (
 )
 WITH (format = 'TEXTFILE');
 
--- ⚠️ INSERT 会报错 "Cannot write to non-managed Hive table"
--- INSERT INTO hive.trino_test.products VALUES (1, 'Laptop', 1200.00);
+INSERT INTO hive.trino_test.products VALUES (1, 'Laptop', 1200.00);
+
+SELECT * FROM hive.trino_test.products;
+-- 预期: 1 | Laptop | 1200.0
 
 -- 验证 Hive 可以看到这张表
 -- docker exec -it hiveserver2 beeline -u "jdbc:hive2://localhost:10000" -e "SHOW TABLES IN trino_test;"
@@ -1250,7 +1256,7 @@ docker compose down -v    # -v 删除所有 volume
 | Hive 建表失败 | Metastore 未就绪 | 执行 docker compose logs hivemetastore 检查 |
 | Spark 看不到 Hive 表 | hive-site.xml 未挂载 | 确认 docker-compose.yml volumes 配置 |
 | Trino 看不到 Iceberg 表 | catalog 配置错误 | 检查 extensions/trino/catalogs/iceberg.properties |
-| Trino 无法写入 Hive 表 | Hive 4.0 默认建表为 EXTERNAL_TABLE | Trino Hive connector 不允许写入外部表；如需写入请使用 Iceberg catalog |
+| Trino 无法写入 Hive 表 | Hive 4.0 默认建表为 EXTERNAL_TABLE | 确认 extensions/trino/catalogs/hive.properties 已开启 hive.non-managed-table-writes-enabled=true；如需 ACID UPDATE/DELETE 请使用 Iceberg catalog |
 | Trino 查 MySQL 报表不存在 | hive 用户无权访问 root 创建的库 | 在 MySQL 中执行 GRANT ALL PRIVILEGES ON biz.* TO 'hive'@'%' |
 | Spark 看不到 Iceberg 表 | iceberg jar 未下载 | 运行 ./bootstrap.sh 重新下载 |
 | Spark 读写 Paimon 报 ClassNotFound | paimon jar 未下载 | 运行 ./bootstrap.sh 重新下载 spark/jars/paimon-spark-4.0-*.jar |
