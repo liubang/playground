@@ -517,7 +517,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
 
     private func scrollableForm(_ sections: [NSView]) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = SettingsFormScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -1024,6 +1024,25 @@ private final class SettingsFormRow: NSView {
         guard let control = linkedSwitch, control.isEnabled else { return }
         control.state = control.state == .on ? .off : .on
         control.sendAction(control.action, to: control.target)
+    }
+}
+
+private final class SettingsFormScrollView: NSScrollView {
+    private var isRelayoutingDocument = false
+
+    override func tile() {
+        let widthBefore = contentView.frame.width
+        super.tile()
+        // Under legacy scrollbars (e.g. external mouse or headless macOS CI),
+        // tile() can unhide the vertical scroller and shrink contentView after
+        // Auto Layout has already sized documentView. Converge document width
+        // immediately so it does not overflow horizontally by the scroller width.
+        guard !isRelayoutingDocument, documentView != nil,
+              abs(contentView.frame.width - widthBefore) > 0.5
+        else { return }
+        isRelayoutingDocument = true
+        defer { isRelayoutingDocument = false }
+        contentView.layoutSubtreeIfNeeded()
     }
 }
 

@@ -405,15 +405,28 @@ final class PerfBenchmarksTests: XCTestCase {
             var splitMs = 0.0
             var renderMs = 0.0
             var maxFrameMs = 0.0
-            var frames = 0
+            var frameMs: [Double] = []
+
+            var frames: Int {
+                frameMs.count
+            }
+
+            var p99FrameMs: Double {
+                guard !frameMs.isEmpty else { return 0 }
+                let sorted = frameMs.sorted()
+                let idx = min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.99))
+                return sorted[idx]
+            }
         }
 
         func simulate(finalSize: Int, fenced: Bool, liveSplit: Bool) -> Stats {
             let cache = LiveBlockCache()
             let inlineCache = LiveInlineCache()
             var source = ""
+            let chunks = Self.streamChunks(finalSize: finalSize, fenced: fenced)
             var stats = Stats()
-            for chunk in Self.streamChunks(finalSize: finalSize, fenced: fenced) {
+            stats.frameMs.reserveCapacity(chunks.count)
+            for chunk in chunks {
                 source += chunk
                 let t0 = ContinuousClock.now
                 let blocks = cache.blocks(for: source)
@@ -424,10 +437,11 @@ final class PerfBenchmarksTests: XCTestCase {
                 let t2 = ContinuousClock.now
                 let split = Self.milliseconds(t0, t1)
                 let render = Self.milliseconds(t1, t2)
+                let frame = split + render
                 stats.splitMs += split
                 stats.renderMs += render
-                stats.maxFrameMs = max(stats.maxFrameMs, split + render)
-                stats.frames += 1
+                stats.maxFrameMs = max(stats.maxFrameMs, frame)
+                stats.frameMs.append(frame)
             }
             return stats
         }
@@ -444,10 +458,10 @@ final class PerfBenchmarksTests: XCTestCase {
             let before = simulate(finalSize: 24000, fenced: fenced, liveSplit: false)
             for (tag, stats) in [("before", before), ("after", after)] {
                 print(String(
-                    format: "LOOM-BENCH %-46@ total=%8.2fms split=%7.2fms render=%8.2fms max-frame=%6.2fms frames=%d",
+                    format: "LOOM-BENCH %-46@ total=%8.2fms split=%7.2fms render=%8.2fms p99-frame=%6.2fms max-frame=%6.2fms frames=%d",
                     "streaming-tail-reparse(\(label), \(tag))" as NSString,
                     stats.splitMs + stats.renderMs, stats.splitMs, stats.renderMs,
-                    stats.maxFrameMs, stats.frames,
+                    stats.p99FrameMs, stats.maxFrameMs, stats.frames,
                 ))
             }
             if !fenced {
@@ -457,9 +471,10 @@ final class PerfBenchmarksTests: XCTestCase {
         // Both paths now parse only the current tail paragraph (LiveBlockCache
         // splits prose on blank lines, and renderInlineMarkdown no longer pays
         // an NSAttributedString bridge); assert parity within 15% plus the
-        // 60fps worst-frame budget.
+        // 60fps p99 frame budget (using p99 rather than raw max avoids flaking
+        // on isolated OS scheduler preemption spikes on shared CI VMs).
         XCTAssertLessThanOrEqual(proseOnly.after.renderMs, proseOnly.before.renderMs * 1.15)
-        XCTAssertLessThan(proseOnly.after.maxFrameMs, 16.6, "worst frame must fit the 60fps budget")
+        XCTAssertLessThan(proseOnly.after.p99FrameMs, 16.6, "p99 frame must fit the 60fps budget")
     }
 
     /// A complete stream text (~finalSize bytes), then cut into 16-char

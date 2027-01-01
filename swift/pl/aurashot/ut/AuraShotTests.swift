@@ -213,39 +213,46 @@ final class ShotThemeTests: XCTestCase {
 final class SettingsFormLayoutTests: XCTestCase {
     func testAllPagesFitTheMinimumWidthAndDenseFormsCanScroll() async throws {
         try await MainActor.run {
-            // Lay out real settings views offscreen; don't launch the menu-bar app.
-            let controller = SettingsWindowController()
-            let content = controller.buildContent()
-            content.frame = NSRect(origin: .zero, size: SettingsWindowController.minimumContentSize)
+            // Exercise both overlay (trackpad) and legacy (mouse / headless CI)
+            // scrollbars so vertical scroller reservation never leaves the
+            // document wider than the viewport.
+            for scrollerStyle in [NSScroller.Style.overlay, .legacy] {
+                // Lay out real settings views offscreen; don't launch the menu-bar app.
+                let controller = SettingsWindowController()
+                let content = controller.buildContent()
+                content.frame = NSRect(origin: .zero, size: SettingsWindowController.minimumContentSize)
 
-            let pages: [(title: String, switches: Int, recorders: Int, scrolls: Bool)] = [
-                ("通用", 1, 0, false), ("截图", 1, 3, true), ("存储", 1, 0, true),
-                ("文字识别", 0, 0, true), ("翻译", 0, 0, true),
-            ]
-            for (title, switchCount, recorderCount, scrolls) in pages {
-                let selector = try XCTUnwrap(Self.descendants(of: content, matching: NSButton.self)
-                    .first { $0.title == title })
-                selector.performClick(nil)
-                content.layoutSubtreeIfNeeded()
-
-                let viewport = try XCTUnwrap(Self.descendants(of: content, matching: NSScrollView.self).first)
-                let document = try XCTUnwrap(viewport.documentView)
-                XCTAssertGreaterThan(viewport.contentSize.width, 0, title)
-                XCTAssertEqual(document.frame.width, viewport.contentSize.width, accuracy: 1, title)
-                XCTAssertEqual(document.frame.height > viewport.contentSize.height, scrolls, title)
-                if scrolls {
-                    let bottom = document.frame.height - viewport.contentSize.height
-                    viewport.contentView.scroll(to: NSPoint(x: 0, y: bottom))
-                    viewport.reflectScrolledClipView(viewport.contentView)
+                let pages: [(title: String, switches: Int, recorders: Int, scrolls: Bool)] = [
+                    ("通用", 1, 0, false), ("截图", 1, 3, true), ("存储", 1, 0, true),
+                    ("文字识别", 0, 0, true), ("翻译", 0, 0, true),
+                ]
+                for (title, switchCount, recorderCount, scrolls) in pages {
+                    let selector = try XCTUnwrap(Self.descendants(of: content, matching: NSButton.self)
+                        .first { $0.title == title })
+                    selector.performClick(nil)
+                    let viewport = try XCTUnwrap(Self.descendants(of: content, matching: NSScrollView.self).first)
+                    viewport.scrollerStyle = scrollerStyle
                     content.layoutSubtreeIfNeeded()
-                    XCTAssertEqual(viewport.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1, title)
-                }
-                XCTAssertEqual(Self.descendants(of: document, matching: NSSwitch.self).count, switchCount, title)
-                XCTAssertEqual(Self.descendants(of: document, matching: HotkeyRecorderView.self).count, recorderCount, title)
-                if title == "翻译" {
-                    let key = try XCTUnwrap(Self.descendants(of: document, matching: NSSecureTextField.self).first)
-                    XCTAssertGreaterThan(key.frame.width, 100)
-                    XCTAssertTrue(key.stringValue.isEmpty)
+
+                    let document = try XCTUnwrap(viewport.documentView)
+                    let label = "\(title) (\(scrollerStyle == .legacy ? "legacy" : "overlay"))"
+                    XCTAssertGreaterThan(viewport.contentSize.width, 0, label)
+                    XCTAssertEqual(document.frame.width, viewport.contentSize.width, accuracy: 1, label)
+                    XCTAssertEqual(document.frame.height > viewport.contentSize.height, scrolls, label)
+                    if scrolls {
+                        let bottom = document.frame.height - viewport.contentSize.height
+                        viewport.contentView.scroll(to: NSPoint(x: 0, y: bottom))
+                        viewport.reflectScrolledClipView(viewport.contentView)
+                        content.layoutSubtreeIfNeeded()
+                        XCTAssertEqual(viewport.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1, label)
+                    }
+                    XCTAssertEqual(Self.descendants(of: document, matching: NSSwitch.self).count, switchCount, label)
+                    XCTAssertEqual(Self.descendants(of: document, matching: HotkeyRecorderView.self).count, recorderCount, label)
+                    if title == "翻译" {
+                        let key = try XCTUnwrap(Self.descendants(of: document, matching: NSSecureTextField.self).first)
+                        XCTAssertGreaterThan(key.frame.width, 100)
+                        XCTAssertTrue(key.stringValue.isEmpty)
+                    }
                 }
             }
         }
