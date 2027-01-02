@@ -1,0 +1,206 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+
+<html lang="en">
+
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+  <title>LCOV - coverage_filtered.dat - sstv2/cpp/pl/sstv2/file_system.h</title>
+  <link rel="stylesheet" type="text/css" href="../../../../gcov.css">
+</head>
+
+<body>
+
+          <table width="100%" border=0 cellspacing=0 cellpadding=0>
+            <tr><td class="title">LCOV - code coverage report</td></tr>
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+
+            <tr>
+              <td width="100%">
+                <table cellpadding=1 border=0 width="100%">
+          <tr>
+            <td width="10%" class="headerItem">Current view:</td>
+            <td width="10%" class="headerValue"><a href="../../../../index.html">top level</a> - <a href="index.html">sstv2/cpp/pl/sstv2</a> - file_system.h<span style="font-size: 80%;"> (source / <a href="file_system.h.func-c.html">functions</a>)</span></td>
+            <td width="5%"></td>
+            <td width="5%"></td>
+            <td width="5%" class="headerCovTableHead">Coverage</td>
+            <td width="5%" class="headerCovTableHead" title="Covered + Uncovered code">Total</td>
+            <td width="5%" class="headerCovTableHead" title="Exercised code only">Hit</td>
+          </tr>
+          <tr>
+            <td class="headerItem">Test:</td>
+            <td class="headerValue">coverage_filtered.dat</td>
+            <td></td>
+            <td class="headerItem">Lines:</td>
+            <td class="headerCovTableEntryMed">85.7&nbsp;%</td>
+            <td class="headerCovTableEntry">7</td>
+            <td class="headerCovTableEntry">6</td>
+          </tr>
+          <tr>
+            <td class="headerItem">Test Date:</td>
+            <td class="headerValue">2027-01-02 20:57:29</td>
+            <td></td>
+            <td class="headerItem">Functions:</td>
+            <td class="headerCovTableEntryHi">100.0&nbsp;%</td>
+            <td class="headerCovTableEntry">2</td>
+            <td class="headerCovTableEntry">2</td>
+          </tr>
+          <tr>
+            <td></td>
+            <td></td>
+            <td></td>
+            <td class="headerItem">Branches:</td>
+            <td class="headerCovTableEntryLo">60.0&nbsp;%</td>
+            <td class="headerCovTableEntry">10</td>
+            <td class="headerCovTableEntry">6</td>
+          </tr>
+                  <tr><td><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+                </table>
+              </td>
+            </tr>
+
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+          </table>
+
+          <table cellpadding=0 cellspacing=0 border=0>
+            <tr>
+              <td><br></td>
+            </tr>
+            <tr>
+              <td>
+<pre class="sourceHeading">             Branch data     Line data    Source code</pre>
+<pre class="source">
+<span id="L1"><span class="lineNum">       1</span>                 :             : // Copyright (c) 2027 The Authors. All rights reserved.</span>
+<span id="L2"><span class="lineNum">       2</span>                 :             : //</span>
+<span id="L3"><span class="lineNum">       3</span>                 :             : // Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);</span>
+<span id="L4"><span class="lineNum">       4</span>                 :             : // you may not use this file except in compliance with the License.</span>
+<span id="L5"><span class="lineNum">       5</span>                 :             : // You may obtain a copy of the License at</span>
+<span id="L6"><span class="lineNum">       6</span>                 :             : //</span>
+<span id="L7"><span class="lineNum">       7</span>                 :             : //      https://www.apache.org/licenses/LICENSE-2.0</span>
+<span id="L8"><span class="lineNum">       8</span>                 :             : //</span>
+<span id="L9"><span class="lineNum">       9</span>                 :             : // Unless required by applicable law or agreed to in writing, software</span>
+<span id="L10"><span class="lineNum">      10</span>                 :             : // distributed under the License is distributed on an &quot;AS IS&quot; BASIS,</span>
+<span id="L11"><span class="lineNum">      11</span>                 :             : // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.</span>
+<span id="L12"><span class="lineNum">      12</span>                 :             : // See the License for the specific language governing permissions and</span>
+<span id="L13"><span class="lineNum">      13</span>                 :             : // limitations under the License.</span>
+<span id="L14"><span class="lineNum">      14</span>                 :             : </span>
+<span id="L15"><span class="lineNum">      15</span>                 :             : #pragma once</span>
+<span id="L16"><span class="lineNum">      16</span>                 :             : </span>
+<span id="L17"><span class="lineNum">      17</span>                 :             : #include &lt;cstddef&gt;</span>
+<span id="L18"><span class="lineNum">      18</span>                 :             : #include &lt;cstdint&gt;</span>
+<span id="L19"><span class="lineNum">      19</span>                 :             : #include &lt;memory&gt;</span>
+<span id="L20"><span class="lineNum">      20</span>                 :             : #include &lt;string&gt;</span>
+<span id="L21"><span class="lineNum">      21</span>                 :             : #include &lt;string_view&gt;</span>
+<span id="L22"><span class="lineNum">      22</span>                 :             : </span>
+<span id="L23"><span class="lineNum">      23</span>                 :             : #include &quot;cpp/pl/status/result.h&quot;</span>
+<span id="L24"><span class="lineNum">      24</span>                 :             : </span>
+<span id="L25"><span class="lineNum">      25</span>                 :             : namespace pl::sstv2 {</span>
+<span id="L26"><span class="lineNum">      26</span>                 :             : </span>
+<span id="L27"><span class="lineNum">      27</span>                 :             : // Abstract stateless, thread-safe 64-bit random-access file reader.</span>
+<span id="L28"><span class="lineNum">      28</span>                 :             : // Implementations (Local POSIX pread, HDFS hdfsPread, S3 range-GET, etc.) MUST allow</span>
+<span id="L29"><span class="lineNum">      29</span>                 :             : // concurrent calls to readInto() / readExact() from multiple threads without external locking.</span>
+<span id="L30"><span class="lineNum">      30</span>                 :             : class RandomAccessFile {</span>
+<span id="L31"><span class="lineNum">      31</span>                 :             : public:</span>
+<span id="L32"><span class="lineNum">      32</span>                 :             :     virtual ~RandomAccessFile() = default;</span>
+<span id="L33"><span class="lineNum">      33</span>                 :             : </span>
+<span id="L34"><span class="lineNum">      34</span>                 :             :     [[nodiscard]] virtual uint64_t size() const = 0;</span>
+<span id="L35"><span class="lineNum">      35</span>                 :             : </span>
+<span id="L36"><span class="lineNum">      36</span>                 :             :     // Read exactly `length` bytes starting at `offset` into `dst`.</span>
+<span id="L37"><span class="lineNum">      37</span>                 :             :     virtual Result&lt;Void&gt; readInto(uint64_t offset, char* dst, size_t length) const = 0;</span>
+<span id="L38"><span class="lineNum">      38</span>                 :             : </span>
+<span id="L39"><span class="lineNum">      39</span>                 :             :     // Optional zero-copy memory-mapped view of the entire file (empty if unsupported).</span>
+<span id="L40"><span class="lineNum">      40</span>                 :<span class="tlaGNC tlaBgGNC">        6973 :     [[nodiscard]] virtual std::string_view mmapView() const noexcept { return {}; }</span></span>
+<span id="L41"><span class="lineNum">      41</span>                 :             : </span>
+<span id="L42"><span class="lineNum">      42</span>                 :             :     // Convenience helper allocating a std::string of `length` bytes.</span>
+<span id="L43"><span class="lineNum">      43</span>                 :<span class="tlaGNC">       13889 :     virtual Result&lt;std::string&gt; readExact(uint64_t offset, uint64_t length) const {</span></span>
+<span id="L44"><span class="lineNum">      44</span>   [<span class="tlaGBC" title="Branch 0 was taken 13887 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 6 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 13882 times"> + </span>]:<span class="tlaGNC">       13889 :         if (offset &gt; size() || length &gt; size() - offset) {</span></span>
+<span id="L45"><span class="lineNum">      45</span>                 :<span class="tlaGNC">           6 :             return makeError(StatusCode::kDataCorruption, &quot;read region out of file bounds&quot;);</span></span>
+<span id="L46"><span class="lineNum">      46</span>                 :             :         }</span>
+<span id="L47"><span class="lineNum">      47</span>                 :             :         std::string out(static_cast&lt;size_t&gt;(length), '\0');</span>
+<span id="L48"><span class="lineNum">      48</span>         [<span class="tlaGBC" title="Branch 0 was taken 13885 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       13885 :         if (length &gt; 0) {</span></span>
+<span id="L49"><span class="lineNum">      49</span>   [<span class="tlaGBC" title="Branch 0 was taken 13878 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaGBC" title="Branch 3 was taken 13878 times"> + </span>]:<span class="tlaGNC">       13885 :             if (auto r = readInto(offset, out.data(), static_cast&lt;size_t&gt;(length)); r.hasError()) {</span></span>
+<span id="L50"><span class="lineNum">      50</span>                 :<span class="tlaUNC tlaBgUNC">           0 :                 return makeError(std::move(r.error()));</span></span>
+<span id="L51"><span class="lineNum">      51</span>                 :             :             }</span>
+<span id="L52"><span class="lineNum">      52</span>                 :             :         }</span>
+<span id="L53"><span class="lineNum">      53</span>                 :             :         return out;</span>
+<span id="L54"><span class="lineNum">      54</span>                 :             :     }</span>
+<span id="L55"><span class="lineNum">      55</span>                 :             : };</span>
+<span id="L56"><span class="lineNum">      56</span>                 :             : </span>
+<span id="L57"><span class="lineNum">      57</span>                 :             : // Abstract sequential / append-only writable file.</span>
+<span id="L58"><span class="lineNum">      58</span>                 :             : // Matches append-only storage engines (Local FS, HDFS, AFS, object stores).</span>
+<span id="L59"><span class="lineNum">      59</span>                 :             : class WritableFile {</span>
+<span id="L60"><span class="lineNum">      60</span>                 :             : public:</span>
+<span id="L61"><span class="lineNum">      61</span>                 :             :     virtual ~WritableFile() = default;</span>
+<span id="L62"><span class="lineNum">      62</span>                 :             : </span>
+<span id="L63"><span class="lineNum">      63</span>                 :             :     // Current logical byte offset (bytes written so far, or initial EOF + appended bytes).</span>
+<span id="L64"><span class="lineNum">      64</span>                 :             :     [[nodiscard]] virtual uint64_t offset() const = 0;</span>
+<span id="L65"><span class="lineNum">      65</span>                 :             : </span>
+<span id="L66"><span class="lineNum">      66</span>                 :             :     virtual Result&lt;Void&gt; append(std::string_view data) = 0;</span>
+<span id="L67"><span class="lineNum">      67</span>                 :             :     virtual Result&lt;Void&gt; flush() = 0;</span>
+<span id="L68"><span class="lineNum">      68</span>                 :             :     virtual Result&lt;Void&gt; sync() = 0;</span>
+<span id="L69"><span class="lineNum">      69</span>                 :             :     virtual Result&lt;Void&gt; close() = 0;</span>
+<span id="L70"><span class="lineNum">      70</span>                 :             : };</span>
+<span id="L71"><span class="lineNum">      71</span>                 :             : </span>
+<span id="L72"><span class="lineNum">      72</span>                 :             : // Abstract FileSystem interface decoupling SSTableV2 from underlying storage backends.</span>
+<span id="L73"><span class="lineNum">      73</span>                 :             : // Paths are opaque strings so both local POSIX paths (&quot;/data/a.key&quot;) and DFS URIs</span>
+<span id="L74"><span class="lineNum">      74</span>                 :             : // (&quot;hdfs://cluster/table/a.key&quot;, &quot;s3://bucket/a.key&quot;) work seamlessly.</span>
+<span id="L75"><span class="lineNum">      75</span>                 :             : class FileSystem {</span>
+<span id="L76"><span class="lineNum">      76</span>                 :             : public:</span>
+<span id="L77"><span class="lineNum">      77</span>                 :             :     virtual ~FileSystem() = default;</span>
+<span id="L78"><span class="lineNum">      78</span>                 :             : </span>
+<span id="L79"><span class="lineNum">      79</span>                 :             :     // Human-readable scheme/backend identifier (e.g., &quot;local&quot;, &quot;memory&quot;, &quot;hdfs&quot;, &quot;s3&quot;).</span>
+<span id="L80"><span class="lineNum">      80</span>                 :             :     [[nodiscard]] virtual std::string_view name() const = 0;</span>
+<span id="L81"><span class="lineNum">      81</span>                 :             : </span>
+<span id="L82"><span class="lineNum">      82</span>                 :             :     virtual Result&lt;std::shared_ptr&lt;RandomAccessFile&gt;&gt; openRandomAccess(std::string_view path) = 0;</span>
+<span id="L83"><span class="lineNum">      83</span>                 :             : </span>
+<span id="L84"><span class="lineNum">      84</span>                 :             :     // Create or truncate a file for sequential writes (creates parent directories as needed).</span>
+<span id="L85"><span class="lineNum">      85</span>                 :             :     virtual Result&lt;std::unique_ptr&lt;WritableFile&gt;&gt; createWritable(std::string_view path) = 0;</span>
+<span id="L86"><span class="lineNum">      86</span>                 :             : </span>
+<span id="L87"><span class="lineNum">      87</span>                 :             :     // Open an existing file for append-only writes at EOF (used for metadata append updates).</span>
+<span id="L88"><span class="lineNum">      88</span>                 :             :     // Backends that do not support append (e.g., immutable object stores) may return</span>
+<span id="L89"><span class="lineNum">      89</span>                 :             :     // StatusCode::kNotImplemented.</span>
+<span id="L90"><span class="lineNum">      90</span>                 :             :     virtual Result&lt;std::unique_ptr&lt;WritableFile&gt;&gt; openAppendable(std::string_view path) = 0;</span>
+<span id="L91"><span class="lineNum">      91</span>                 :             : </span>
+<span id="L92"><span class="lineNum">      92</span>                 :             :     virtual Result&lt;bool&gt; exists(std::string_view path) = 0;</span>
+<span id="L93"><span class="lineNum">      93</span>                 :             :     virtual Result&lt;uint64_t&gt; fileSize(std::string_view path) = 0;</span>
+<span id="L94"><span class="lineNum">      94</span>                 :             :     virtual Result&lt;Void&gt; createDirectories(std::string_view dir) = 0;</span>
+<span id="L95"><span class="lineNum">      95</span>                 :             :     virtual Result&lt;Void&gt; remove(std::string_view path) = 0;</span>
+<span id="L96"><span class="lineNum">      96</span>                 :             :     virtual Result&lt;Void&gt; rename(std::string_view old_path, std::string_view new_path) = 0;</span>
+<span id="L97"><span class="lineNum">      97</span>                 :             : </span>
+<span id="L98"><span class="lineNum">      98</span>                 :             :     // URI-aware path utilities (default implementation handles both POSIX paths and scheme://</span>
+<span id="L99"><span class="lineNum">      99</span>                 :             :     // URIs).</span>
+<span id="L100"><span class="lineNum">     100</span>                 :             :     [[nodiscard]] virtual bool isAbsolutePath(std::string_view path) const;</span>
+<span id="L101"><span class="lineNum">     101</span>                 :             :     [[nodiscard]] virtual std::string parentPath(std::string_view path) const;</span>
+<span id="L102"><span class="lineNum">     102</span>                 :             :     [[nodiscard]] virtual std::string fileName(std::string_view path) const;</span>
+<span id="L103"><span class="lineNum">     103</span>                 :             :     [[nodiscard]] virtual std::string fileStem(std::string_view path) const;</span>
+<span id="L104"><span class="lineNum">     104</span>                 :             :     [[nodiscard]] virtual std::string joinPath(std::string_view dir, std::string_view child) const;</span>
+<span id="L105"><span class="lineNum">     105</span>                 :             : };</span>
+<span id="L106"><span class="lineNum">     106</span>                 :             : </span>
+<span id="L107"><span class="lineNum">     107</span>                 :             : using FileSystemPtr = std::shared_ptr&lt;FileSystem&gt;;</span>
+<span id="L108"><span class="lineNum">     108</span>                 :             : </span>
+<span id="L109"><span class="lineNum">     109</span>                 :             : // Default POSIX local filesystem implementation (singleton, thread-safe).</span>
+<span id="L110"><span class="lineNum">     110</span>                 :             : FileSystemPtr defaultLocalFileSystem();</span>
+<span id="L111"><span class="lineNum">     111</span>                 :             : </span>
+<span id="L112"><span class="lineNum">     112</span>                 :             : // Create a fresh LocalFileSystem instance with optional write buffer size.</span>
+<span id="L113"><span class="lineNum">     113</span>                 :             : FileSystemPtr createLocalFileSystem(size_t write_buffer_size = 64 * 1024);</span>
+<span id="L114"><span class="lineNum">     114</span>                 :             : </span>
+<span id="L115"><span class="lineNum">     115</span>                 :             : // Create a LocalFileSystem backed by read-only mmap() for zero-copy random reads and column scans.</span>
+<span id="L116"><span class="lineNum">     116</span>                 :             : FileSystemPtr createMmapLocalFileSystem(size_t write_buffer_size = 64 * 1024);</span>
+<span id="L117"><span class="lineNum">     117</span>                 :             : </span>
+<span id="L118"><span class="lineNum">     118</span>                 :             : // Create a thread-safe in-memory FileSystem (useful for unit tests and as a DFS adapter reference).</span>
+<span id="L119"><span class="lineNum">     119</span>                 :             : FileSystemPtr createInMemoryFileSystem();</span>
+<span id="L120"><span class="lineNum">     120</span>                 :             : </span>
+<span id="L121"><span class="lineNum">     121</span>                 :             : } // namespace pl::sstv2</span>
+        </pre>
+              </td>
+            </tr>
+          </table>
+          <br>
+
+          <table width="100%" border=0 cellspacing=0 cellpadding=0>
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+            <tr><td class="versionInfo">Generated by: <a href="https://github.com//linux-test-project/lcov" target="_parent">LCOV version 2.0-1</a></td></tr>
+          </table>
+          <br>
+
+</body>
+</html>

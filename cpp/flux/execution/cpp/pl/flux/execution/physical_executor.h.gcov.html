@@ -37,7 +37,7 @@
           </tr>
           <tr>
             <td class="headerItem">Test Date:</td>
-            <td class="headerValue">2026-12-28 22:35:34</td>
+            <td class="headerValue">2027-01-02 20:57:29</td>
             <td></td>
             <td class="headerItem">Functions:</td>
             <td class="headerCovTableEntryHi">100.0&nbsp;%</td>
@@ -173,7 +173,7 @@
 <span id="L102"><span class="lineNum">     102</span>                 :             :     virtual absl::StatusOr&lt;std::optional&lt;runtime::Page&gt;&gt; NextPage() = 0;</span>
 <span id="L103"><span class="lineNum">     103</span>                 :<span class="tlaGNC tlaBgGNC">           8 :     virtual void Cancel() {}</span></span>
 <span id="L104"><span class="lineNum">     104</span>                 :<span class="tlaGNC">         158 :     virtual void CollectSplitStats(std::vector&lt;connector::ConnectorSplitStats&gt;*) const {}</span></span>
-<span id="L105"><span class="lineNum">     105</span>                 :<span class="tlaGNC">         507 :     virtual void CollectAccumulatorStats(std::vector&lt;AccumulatorStats&gt;*) const {}</span></span>
+<span id="L105"><span class="lineNum">     105</span>                 :<span class="tlaGNC">         508 :     virtual void CollectAccumulatorStats(std::vector&lt;AccumulatorStats&gt;*) const {}</span></span>
 <span id="L106"><span class="lineNum">     106</span>                 :<span class="tlaGNC">         321 :     virtual void CollectExchangePartitionStats(std::vector&lt;ExchangePartitionStats&gt;*) const {}</span></span>
 <span id="L107"><span class="lineNum">     107</span>                 :             : };</span>
 <span id="L108"><span class="lineNum">     108</span>                 :             : </span>
@@ -193,17 +193,17 @@
 <span id="L122"><span class="lineNum">     122</span>                 :<span class="tlaGNC">         209 :         producer_count_ = std::max&lt;size_t&gt;(1, producer_count);</span></span>
 <span id="L123"><span class="lineNum">     123</span>                 :<span class="tlaGNC">         208 :     }</span></span>
 <span id="L124"><span class="lineNum">     124</span>                 :             : </span>
-<span id="L125"><span class="lineNum">     125</span>                 :<span class="tlaGNC">        2088 :     absl::Status AddPage(runtime::Page page) {</span></span>
-<span id="L126"><span class="lineNum">     126</span>                 :<span class="tlaGNC">        2088 :         const size_t page_bytes = EstimatePageBytes(page);</span></span>
-<span id="L127"><span class="lineNum">     127</span>                 :<span class="tlaGNC">        2088 :         std::unique_lock&lt;std::mutex&gt; lock(mu_);</span></span>
-<span id="L128"><span class="lineNum">     128</span>         [<span class="tlaGBC" title="Branch 0 was taken 2088 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        2088 :         cv_.wait(lock, [this, page_bytes]() {</span></span>
-<span id="L129"><span class="lineNum">     129</span>   [<span class="tlaGBC" title="Branch 0 was taken 2095 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 3 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 2093 times"> + </span> :<span class="tlaGNC">        2098 :             return closed_ || finished_ || error_.has_value() ||</span></span>
-<span class="lineNum">        </span>          <span class="tlaUNC" title="Branch 4 was not taken"> - </span><span class="tlaGBC" title="Branch 5 was taken 2093 times"> + </span>]
-<span id="L130"><span class="lineNum">     130</span>   [<span class="tlaGBC" title="Branch 0 was taken 2083 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 10 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 502 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 1581 times"> + </span>]:<span class="tlaGNC">        2093 :                    (pages_.size() &lt; max_pages_ &amp;&amp;</span></span>
-<span id="L131"><span class="lineNum">     131</span>         [<span class="tlaGBC" title="Branch 0 was taken 1581 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        1581 :                     (pages_.empty() || buffered_bytes_ + page_bytes &lt;= max_buffered_bytes_));</span></span>
+<span id="L125"><span class="lineNum">     125</span>                 :<span class="tlaGNC">        2090 :     absl::Status AddPage(runtime::Page page) {</span></span>
+<span id="L126"><span class="lineNum">     126</span>                 :<span class="tlaGNC">        2090 :         const size_t page_bytes = EstimatePageBytes(page);</span></span>
+<span id="L127"><span class="lineNum">     127</span>                 :<span class="tlaGNC">        2090 :         std::unique_lock&lt;std::mutex&gt; lock(mu_);</span></span>
+<span id="L128"><span class="lineNum">     128</span>         [<span class="tlaGBC" title="Branch 0 was taken 2090 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        2090 :         cv_.wait(lock, [this, page_bytes]() {</span></span>
+<span id="L129"><span class="lineNum">     129</span>   [<span class="tlaGBC" title="Branch 0 was taken 2090 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 5 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 2088 times"> + </span> :<span class="tlaGNC">        2095 :             return closed_ || finished_ || error_.has_value() ||</span></span>
+<span class="lineNum">        </span>          <span class="tlaUNC" title="Branch 4 was not taken"> - </span><span class="tlaGBC" title="Branch 5 was taken 2088 times"> + </span>]
+<span id="L130"><span class="lineNum">     130</span>   [<span class="tlaGBC" title="Branch 0 was taken 2083 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 5 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 473 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 1610 times"> + </span>]:<span class="tlaGNC">        2088 :                    (pages_.size() &lt; max_pages_ &amp;&amp;</span></span>
+<span id="L131"><span class="lineNum">     131</span>         [<span class="tlaGBC" title="Branch 0 was taken 1610 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        1610 :                     (pages_.empty() || buffered_bytes_ + page_bytes &lt;= max_buffered_bytes_));</span></span>
 <span id="L132"><span class="lineNum">     132</span>                 :             :         });</span>
-<span id="L133"><span class="lineNum">     133</span>         [<span class="tlaGBC" title="Branch 0 was taken 3 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2085 times"> + </span>]:<span class="tlaGNC">        2088 :         if (closed_) {</span></span>
-<span id="L134"><span class="lineNum">     134</span>         [<span class="tlaGBC" title="Branch 0 was taken 3 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           3 :             return absl::FailedPreconditionError(&quot;exchange buffer is closed&quot;);</span></span>
+<span id="L133"><span class="lineNum">     133</span>         [<span class="tlaGBC" title="Branch 0 was taken 5 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2085 times"> + </span>]:<span class="tlaGNC">        2090 :         if (closed_) {</span></span>
+<span id="L134"><span class="lineNum">     134</span>         [<span class="tlaGBC" title="Branch 0 was taken 5 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           5 :             return absl::FailedPreconditionError(&quot;exchange buffer is closed&quot;);</span></span>
 <span id="L135"><span class="lineNum">     135</span>                 :             :         }</span>
 <span id="L136"><span class="lineNum">     136</span>         [<span class="tlaGBC" title="Branch 0 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2083 times"> + </span>]:<span class="tlaGNC">        2085 :         if (finished_) {</span></span>
 <span id="L137"><span class="lineNum">     137</span>   [<span class="tlaGBC" title="Branch 0 was taken 2 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">           2 :             return absl::FailedPreconditionError(&quot;exchange buffer is finished&quot;);</span></span>
@@ -219,9 +219,9 @@
 <span id="L147"><span class="lineNum">     147</span>                 :             :         return absl::OkStatus();</span>
 <span id="L148"><span class="lineNum">     148</span>                 :             :     }</span>
 <span id="L149"><span class="lineNum">     149</span>                 :             : </span>
-<span id="L150"><span class="lineNum">     150</span>                 :<span class="tlaGNC">        1213 :     absl::StatusOr&lt;std::optional&lt;runtime::Page&gt;&gt; PopPage() {</span></span>
-<span id="L151"><span class="lineNum">     151</span>                 :<span class="tlaGNC">        1213 :         std::unique_lock&lt;std::mutex&gt; lock(mu_);</span></span>
-<span id="L152"><span class="lineNum">     152</span>   [<span class="tlaGBC" title="Branch 0 was taken 808 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1055 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 650 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 158 times"> + </span> :<span class="tlaGNC">        3076 :         cv_.wait(lock, [this]() { return !pages_.empty() || finished_ || error_.has_value(); });</span></span>
+<span id="L150"><span class="lineNum">     150</span>                 :<span class="tlaGNC">        1212 :     absl::StatusOr&lt;std::optional&lt;runtime::Page&gt;&gt; PopPage() {</span></span>
+<span id="L151"><span class="lineNum">     151</span>                 :<span class="tlaGNC">        1212 :         std::unique_lock&lt;std::mutex&gt; lock(mu_);</span></span>
+<span id="L152"><span class="lineNum">     152</span>   [<span class="tlaGBC" title="Branch 0 was taken 746 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1055 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 588 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 158 times"> + </span> :<span class="tlaGNC">        3014 :         cv_.wait(lock, [this]() { return !pages_.empty() || finished_ || error_.has_value(); });</span></span>
 <span class="lineNum">        </span>          <span class="tlaGBC" title="Branch 4 was taken 1213 times"> + </span><span class="tlaUNC" title="Branch 5 was not taken"> - </span>]
 <span id="L153"><span class="lineNum">     153</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 1 was taken 1212 times"> + </span>]:<span class="tlaGNC">        1213 :         if (error_.has_value()) {</span></span>
 <span id="L154"><span class="lineNum">     154</span>   [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">           2 :             return absl::FailedPreconditionError(*error_);</span></span>
@@ -230,13 +230,13 @@
 <span id="L157"><span class="lineNum">     157</span>                 :             :             return std::nullopt;</span>
 <span id="L158"><span class="lineNum">     158</span>                 :             :         }</span>
 <span id="L159"><span class="lineNum">     159</span>                 :<span class="tlaGNC">        1055 :         runtime::Page page = std::move(pages_.front());</span></span>
-<span id="L160"><span class="lineNum">     160</span>                 :<span class="tlaGNC">        1055 :         pages_.pop_front();</span></span>
+<span id="L160"><span class="lineNum">     160</span>                 :<span class="tlaGNC">        1054 :         pages_.pop_front();</span></span>
 <span id="L161"><span class="lineNum">     161</span>         [<span class="tlaGBC" title="Branch 0 was taken 1055 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        1055 :         const size_t page_bytes = EstimatePageBytes(page);</span></span>
 <span id="L162"><span class="lineNum">     162</span>         [<span class="tlaGBC" title="Branch 0 was taken 1055 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        1055 :         buffered_bytes_ = page_bytes &gt; buffered_bytes_ ? 0 : buffered_bytes_ - page_bytes;</span></span>
 <span id="L163"><span class="lineNum">     163</span>         [<span class="tlaGBC" title="Branch 0 was taken 1055 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        1055 :         lock.unlock();</span></span>
 <span id="L164"><span class="lineNum">     164</span>                 :<span class="tlaGNC">        1055 :         cv_.notify_all();</span></span>
 <span id="L165"><span class="lineNum">     165</span>                 :             :         return page;</span>
-<span id="L166"><span class="lineNum">     166</span>                 :<span class="tlaGNC">        1054 :     }</span></span>
+<span id="L166"><span class="lineNum">     166</span>                 :<span class="tlaGNC">        1055 :     }</span></span>
 <span id="L167"><span class="lineNum">     167</span>                 :             : </span>
 <span id="L168"><span class="lineNum">     168</span>                 :<span class="tlaGNC">           4 :     [[nodiscard]] size_t page_count() const {</span></span>
 <span id="L169"><span class="lineNum">     169</span>                 :<span class="tlaGNC">           4 :         std::scoped_lock lock(mu_);</span></span>

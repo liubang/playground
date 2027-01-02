@@ -37,7 +37,7 @@
           </tr>
           <tr>
             <td class="headerItem">Test Date:</td>
-            <td class="headerValue">2026-12-28 22:35:34</td>
+            <td class="headerValue">2027-01-02 20:57:29</td>
             <td></td>
             <td class="headerItem">Functions:</td>
             <td class="headerCovTableEntryHi">95.7&nbsp;%</td>
@@ -203,12 +203,12 @@
 <span id="L132"><span class="lineNum">     132</span>                 :             : </span>
 <span id="L133"><span class="lineNum">     133</span>                 :<span class="tlaGNC">         518 : Driver::Driver(Pipeline pipeline) : pipeline_(std::move(pipeline)) {}</span></span>
 <span id="L134"><span class="lineNum">     134</span>                 :             : </span>
-<span id="L135"><span class="lineNum">     135</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 514 times"> + </span>]:<span class="tlaGNC">         514 : absl::Status Driver::RunToSink(const PageSink&amp; sink) const {</span></span>
-<span id="L136"><span class="lineNum">     136</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 514 times"> + </span>]:<span class="tlaGNC">         514 :     if (pipeline_.root == nullptr) {</span></span>
+<span id="L135"><span class="lineNum">     135</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 517 times"> + </span>]:<span class="tlaGNC">         517 : absl::Status Driver::RunToSink(const PageSink&amp; sink) const {</span></span>
+<span id="L136"><span class="lineNum">     136</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 517 times"> + </span>]:<span class="tlaGNC">         517 :     if (pipeline_.root == nullptr) {</span></span>
 <span id="L137"><span class="lineNum">     137</span>                 :<span class="tlaUNC tlaBgUNC">           0 :         return absl::InvalidArgumentError(&quot;pipeline has no root operator&quot;);</span></span>
 <span id="L138"><span class="lineNum">     138</span>                 :             :     }</span>
 <span id="L139"><span class="lineNum">     139</span>                 :             :     while (true) {</span>
-<span id="L140"><span class="lineNum">     140</span>                 :<span class="tlaGNC tlaBgGNC">        2209 :         auto page_or = pipeline_.root-&gt;NextPage();</span></span>
+<span id="L140"><span class="lineNum">     140</span>                 :<span class="tlaGNC tlaBgGNC">        2212 :         auto page_or = pipeline_.root-&gt;NextPage();</span></span>
 <span id="L141"><span class="lineNum">     141</span>         [<span class="tlaGBC" title="Branch 0 was taken 9 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2204 times"> + </span>]:<span class="tlaGNC">        2213 :         if (!page_or.ok()) {</span></span>
 <span id="L142"><span class="lineNum">     142</span>         [<span class="tlaGBC" title="Branch 0 was taken 9 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           9 :             pipeline_.root-&gt;Cancel();</span></span>
 <span id="L143"><span class="lineNum">     143</span>         [<span class="tlaGBC" title="Branch 0 was taken 9 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           9 :             FailPipelineStats(pipeline_.stats, page_or.status());</span></span>
@@ -218,15 +218,15 @@
 <span id="L147"><span class="lineNum">     147</span>                 :             :             break;</span>
 <span id="L148"><span class="lineNum">     148</span>                 :             :         }</span>
 <span id="L149"><span class="lineNum">     149</span>         [<span class="tlaGBC" title="Branch 0 was taken 1696 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        1696 :         AddPipelineStatsPage(pipeline_.stats, page_or-&gt;value());</span></span>
-<span id="L150"><span class="lineNum">     150</span>   [<span class="tlaGBC" title="Branch 0 was taken 1696 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 3 was taken 1693 times"> + </span>]:<span class="tlaGNC">        1696 :         auto status = sink(std::move(page_or-&gt;value()));</span></span>
-<span id="L151"><span class="lineNum">     151</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 1 was taken 1693 times"> + </span>]:<span class="tlaGNC">        1694 :         if (!status.ok()) {</span></span>
+<span id="L150"><span class="lineNum">     150</span>   [<span class="tlaGBC" title="Branch 0 was taken 1696 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 3 was taken 1695 times"> + </span>]:<span class="tlaGNC">        1696 :         auto status = sink(std::move(page_or-&gt;value()));</span></span>
+<span id="L151"><span class="lineNum">     151</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 1 was taken 1695 times"> + </span>]:<span class="tlaGNC">        1696 :         if (!status.ok()) {</span></span>
 <span id="L152"><span class="lineNum">     152</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           1 :             pipeline_.root-&gt;Cancel();</span></span>
 <span id="L153"><span class="lineNum">     153</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           1 :             FailPipelineStats(pipeline_.stats, status);</span></span>
 <span id="L154"><span class="lineNum">     154</span>                 :             :             return status;</span>
 <span id="L155"><span class="lineNum">     155</span>                 :             :         }</span>
 <span id="L156"><span class="lineNum">     156</span>                 :             :     }</span>
-<span id="L157"><span class="lineNum">     157</span>         [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         507 :     std::vector&lt;connector::ConnectorSplitStats&gt; split_stats;</span></span>
-<span id="L158"><span class="lineNum">     158</span>         [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         507 :     pipeline_.root-&gt;CollectSplitStats(&amp;split_stats);</span></span>
+<span id="L157"><span class="lineNum">     157</span>         [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         508 :     std::vector&lt;connector::ConnectorSplitStats&gt; split_stats;</span></span>
+<span id="L158"><span class="lineNum">     158</span>         [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         508 :     pipeline_.root-&gt;CollectSplitStats(&amp;split_stats);</span></span>
 <span id="L159"><span class="lineNum">     159</span>         [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         508 :     AddPipelineSplitStats(pipeline_.stats, split_stats);</span></span>
 <span id="L160"><span class="lineNum">     160</span>         [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         508 :     std::vector&lt;AccumulatorStats&gt; accumulator_stats;</span></span>
 <span id="L161"><span class="lineNum">     161</span>         [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         508 :     pipeline_.root-&gt;CollectAccumulatorStats(&amp;accumulator_stats);</span></span>
@@ -449,12 +449,12 @@
 <span id="L373"><span class="lineNum">     373</span>   [<span class="tlaGBC" title="Branch 0 was taken 369 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 139 times"> + </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaGBC" title="Branch 3 was taken 369 times"> + </span> :<span class="tlaGNC">         508 :             item.role == &quot;root&quot; || item.pipeline_id == &quot;main&quot; || task.pipelines.size() == 1;</span></span>
 <span class="lineNum">        </span>          <span class="tlaUNC" title="Branch 4 was not taken"> - </span><span class="tlaGBC" title="Branch 5 was taken 369 times"> + </span>]
 <span id="L374"><span class="lineNum">     374</span>                 :             :         const bool collect_output = running_pipeline.collect_output;</span>
-<span id="L375"><span class="lineNum">     375</span>   [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">        1522 :         running_pipeline.value = executor.Submit([driver_task = std::move(item),</span></span>
+<span id="L375"><span class="lineNum">     375</span>   [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">        1524 :         running_pipeline.value = executor.Submit([driver_task = std::move(item),</span></span>
 <span id="L376"><span class="lineNum">     376</span>                 :<span class="tlaGNC">        1016 :                                                   collect_output]() mutable</span></span>
 <span id="L377"><span class="lineNum">     377</span>                 :             :                                                      -&gt; absl::StatusOr&lt;runtime::TableValue&gt; {</span>
 <span id="L378"><span class="lineNum">     378</span>                 :             :             runtime::TableValue table;</span>
 <span id="L379"><span class="lineNum">     379</span>                 :             :             auto status =</span>
-<span id="L380"><span class="lineNum">     380</span>   [<span class="tlaGBC" title="Branch 0 was taken 506 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 504 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 4 times"> + </span> :<span class="tlaGNC">        1018 :                 Driver(std::move(driver_task.pipeline)).RunToSink([&amp;](const runtime::Page&amp; page) {</span></span>
+<span id="L380"><span class="lineNum">     380</span>   [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 504 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 4 times"> + </span> :<span class="tlaGNC">        1020 :                 Driver(std::move(driver_task.pipeline)).RunToSink([&amp;](const runtime::Page&amp; page) {</span></span>
 <span class="lineNum">        </span>          <span class="tlaGBC" title="Branch 4 was taken 4 times"> + </span><span class="tlaGBC" title="Branch 5 was taken 500 times"> + </span>]
 <span id="L381"><span class="lineNum">     381</span>         [<span class="tlaGBC" title="Branch 0 was taken 480 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 167 times"> + </span>]:<span class="tlaGNC">         647 :                     if (!collect_output) {</span></span>
 <span id="L382"><span class="lineNum">     382</span>                 :             :                         return absl::OkStatus();</span>
@@ -471,12 +471,12 @@
 <span id="L393"><span class="lineNum">     393</span>                 :             :                                       std::make_move_iterator(next.rows.end()));</span>
 <span id="L394"><span class="lineNum">     394</span>                 :<span class="tlaGNC">         167 :                     table.plan = next.plan;</span></span>
 <span id="L395"><span class="lineNum">     395</span>                 :             :                     return absl::OkStatus();</span>
-<span id="L396"><span class="lineNum">     396</span>         [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         673 :                 });</span></span>
+<span id="L396"><span class="lineNum">     396</span>         [<span class="tlaGBC" title="Branch 0 was taken 508 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         675 :                 });</span></span>
 <span id="L397"><span class="lineNum">     397</span>         [<span class="tlaGBC" title="Branch 0 was taken 4 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 504 times"> + </span>]:<span class="tlaGNC">         508 :             if (!status.ok()) {</span></span>
 <span id="L398"><span class="lineNum">     398</span>                 :             :                 return status;</span>
 <span id="L399"><span class="lineNum">     399</span>                 :             :             }</span>
 <span id="L400"><span class="lineNum">     400</span>                 :             :             return table;</span>
-<span id="L401"><span class="lineNum">     401</span>                 :<span class="tlaGNC">        1015 :         });</span></span>
+<span id="L401"><span class="lineNum">     401</span>                 :<span class="tlaGNC">        1016 :         });</span></span>
 <span id="L402"><span class="lineNum">     402</span>                 :             :         running.push_back(std::move(running_pipeline));</span>
 <span id="L403"><span class="lineNum">     403</span>                 :<span class="tlaGNC">         508 :     }</span></span>
 <span id="L404"><span class="lineNum">     404</span>                 :             : </span>

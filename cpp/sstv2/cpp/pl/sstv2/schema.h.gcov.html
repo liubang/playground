@@ -1,0 +1,267 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+
+<html lang="en">
+
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+  <title>LCOV - coverage_filtered.dat - sstv2/cpp/pl/sstv2/schema.h</title>
+  <link rel="stylesheet" type="text/css" href="../../../../gcov.css">
+</head>
+
+<body>
+
+          <table width="100%" border=0 cellspacing=0 cellpadding=0>
+            <tr><td class="title">LCOV - code coverage report</td></tr>
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+
+            <tr>
+              <td width="100%">
+                <table cellpadding=1 border=0 width="100%">
+          <tr>
+            <td width="10%" class="headerItem">Current view:</td>
+            <td width="10%" class="headerValue"><a href="../../../../index.html">top level</a> - <a href="index.html">sstv2/cpp/pl/sstv2</a> - schema.h<span style="font-size: 80%;"> (source / <a href="schema.h.func-c.html">functions</a>)</span></td>
+            <td width="5%"></td>
+            <td width="5%"></td>
+            <td width="5%" class="headerCovTableHead">Coverage</td>
+            <td width="5%" class="headerCovTableHead" title="Covered + Uncovered code">Total</td>
+            <td width="5%" class="headerCovTableHead" title="Exercised code only">Hit</td>
+          </tr>
+          <tr>
+            <td class="headerItem">Test:</td>
+            <td class="headerValue">coverage_filtered.dat</td>
+            <td></td>
+            <td class="headerItem">Lines:</td>
+            <td class="headerCovTableEntryHi">100.0&nbsp;%</td>
+            <td class="headerCovTableEntry">25</td>
+            <td class="headerCovTableEntry">25</td>
+          </tr>
+          <tr>
+            <td class="headerItem">Test Date:</td>
+            <td class="headerValue">2027-01-02 20:57:29</td>
+            <td></td>
+            <td class="headerItem">Functions:</td>
+            <td class="headerCovTableEntryHi">100.0&nbsp;%</td>
+            <td class="headerCovTableEntry">1</td>
+            <td class="headerCovTableEntry">1</td>
+          </tr>
+          <tr>
+            <td></td>
+            <td></td>
+            <td></td>
+            <td class="headerItem">Branches:</td>
+            <td class="headerCovTableEntryLo">54.9&nbsp;%</td>
+            <td class="headerCovTableEntry">102</td>
+            <td class="headerCovTableEntry">56</td>
+          </tr>
+                  <tr><td><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+                </table>
+              </td>
+            </tr>
+
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+          </table>
+
+          <table cellpadding=0 cellspacing=0 border=0>
+            <tr>
+              <td><br></td>
+            </tr>
+            <tr>
+              <td>
+<pre class="sourceHeading">             Branch data     Line data    Source code</pre>
+<pre class="source">
+<span id="L1"><span class="lineNum">       1</span>                 :             : // Copyright (c) 2027 The Authors. All rights reserved.</span>
+<span id="L2"><span class="lineNum">       2</span>                 :             : //</span>
+<span id="L3"><span class="lineNum">       3</span>                 :             : // Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);</span>
+<span id="L4"><span class="lineNum">       4</span>                 :             : // you may not use this file except in compliance with the License.</span>
+<span id="L5"><span class="lineNum">       5</span>                 :             : // You may obtain a copy of the License at</span>
+<span id="L6"><span class="lineNum">       6</span>                 :             : //</span>
+<span id="L7"><span class="lineNum">       7</span>                 :             : //      https://www.apache.org/licenses/LICENSE-2.0</span>
+<span id="L8"><span class="lineNum">       8</span>                 :             : //</span>
+<span id="L9"><span class="lineNum">       9</span>                 :             : // Unless required by applicable law or agreed to in writing, software</span>
+<span id="L10"><span class="lineNum">      10</span>                 :             : // distributed under the License is distributed on an &quot;AS IS&quot; BASIS,</span>
+<span id="L11"><span class="lineNum">      11</span>                 :             : // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.</span>
+<span id="L12"><span class="lineNum">      12</span>                 :             : // See the License for the specific language governing permissions and</span>
+<span id="L13"><span class="lineNum">      13</span>                 :             : // limitations under the License.</span>
+<span id="L14"><span class="lineNum">      14</span>                 :             : </span>
+<span id="L15"><span class="lineNum">      15</span>                 :             : #pragma once</span>
+<span id="L16"><span class="lineNum">      16</span>                 :             : </span>
+<span id="L17"><span class="lineNum">      17</span>                 :             : #include &lt;cstdint&gt;</span>
+<span id="L18"><span class="lineNum">      18</span>                 :             : #include &lt;string&gt;</span>
+<span id="L19"><span class="lineNum">      19</span>                 :             : #include &lt;string_view&gt;</span>
+<span id="L20"><span class="lineNum">      20</span>                 :             : #include &lt;vector&gt;</span>
+<span id="L21"><span class="lineNum">      21</span>                 :             : </span>
+<span id="L22"><span class="lineNum">      22</span>                 :             : #include &quot;cpp/pl/sstv2/types.h&quot;</span>
+<span id="L23"><span class="lineNum">      23</span>                 :             : #include &quot;cpp/pl/status/result.h&quot;</span>
+<span id="L24"><span class="lineNum">      24</span>                 :             : </span>
+<span id="L25"><span class="lineNum">      25</span>                 :             : namespace pl::sstv2 {</span>
+<span id="L26"><span class="lineNum">      26</span>                 :             : </span>
+<span id="L27"><span class="lineNum">      27</span>                 :             : // Special filename tokens defined by SSTableV2 spec:</span>
+<span id="L28"><span class="lineNum">      28</span>                 :             : // &quot;@1&quot;: value is embedded inside the current DataBlock's DataTable (Section 4.3).</span>
+<span id="L29"><span class="lineNum">      29</span>                 :             : // &quot;@2&quot;: pointer refers to a block inside the current Key file (Section 4.5).</span>
+<span id="L30"><span class="lineNum">      30</span>                 :             : inline constexpr std::string_view kEmbeddedFilename = &quot;@1&quot;;</span>
+<span id="L31"><span class="lineNum">      31</span>                 :             : inline constexpr std::string_view kCurrentKeyFilename = &quot;@2&quot;;</span>
+<span id="L32"><span class="lineNum">      32</span>                 :             : </span>
+<span id="L33"><span class="lineNum">      33</span>                 :             : // Section 2.5 Figure 20: Internal table Flag layout (64-bit unsigned, low 10 bits defined).</span>
+<span id="L34"><span class="lineNum">      34</span>                 :             : // Bits [7:0] : DT (DataType code, 0..255)</span>
+<span id="L35"><span class="lineNum">      35</span>                 :             : // Bit  8     : C  (Checksum present: 1=present, 0=none; in IndexBlock must be 0)</span>
+<span id="L36"><span class="lineNum">      36</span>                 :             : // Bit  9     : B  (Bool value when DT==kBool: 1=TRUE, 0=FALSE; otherwise 0)</span>
+<span id="L37"><span class="lineNum">      37</span>                 :             : struct RowFlag {</span>
+<span id="L38"><span class="lineNum">      38</span>                 :             :     static constexpr uint64_t kDataTypeMask = 0xFFULL;</span>
+<span id="L39"><span class="lineNum">      39</span>                 :             :     static constexpr uint64_t kChecksumBit = 1ULL &lt;&lt; 8;</span>
+<span id="L40"><span class="lineNum">      40</span>                 :             :     static constexpr uint64_t kBoolBit = 1ULL &lt;&lt; 9;</span>
+<span id="L41"><span class="lineNum">      41</span>                 :             : </span>
+<span id="L42"><span class="lineNum">      42</span>                 :             :     static constexpr uint64_t encode(DataType dt, bool has_checksum, bool bool_value = false) {</span>
+<span id="L43"><span class="lineNum">      43</span>                 :<span class="tlaGNC tlaBgGNC">       45747 :         uint64_t flag = static_cast&lt;uint64_t&gt;(static_cast&lt;uint8_t&gt;(dt)) &amp; kDataTypeMask;</span></span>
+<span id="L44"><span class="lineNum">      44</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 1 was taken 45728 times"> + </span>]:<span class="tlaGNC">       45729 :         if (has_checksum) {</span></span>
+<span id="L45"><span class="lineNum">      45</span>                 :<span class="tlaGNC">          19 :             flag |= kChecksumBit;</span></span>
+<span id="L46"><span class="lineNum">      46</span>                 :             :         }</span>
+<span id="L47"><span class="lineNum">      47</span>         [<span class="tlaGBC" title="Branch 0 was taken 138 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 45609 times"> + </span>]:<span class="tlaGNC">       45747 :         if (dt == DataType::kBool &amp;&amp; bool_value) {</span></span>
+<span id="L48"><span class="lineNum">      48</span>                 :<span class="tlaGNC">         135 :             flag |= kBoolBit;</span></span>
+<span id="L49"><span class="lineNum">      49</span>                 :             :         }</span>
+<span id="L50"><span class="lineNum">      50</span>                 :             :         return flag;</span>
+<span id="L51"><span class="lineNum">      51</span>                 :             :     }</span>
+<span id="L52"><span class="lineNum">      52</span>                 :             : </span>
+<span id="L53"><span class="lineNum">      53</span>                 :             :     static constexpr DataType dataType(uint64_t flag) {</span>
+<span id="L54"><span class="lineNum">      54</span>   [<span class="tlaGBC" title="Branch 0 was taken 820 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 28032 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 4090 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 22544 times"> + </span> :<span class="tlaGNC">      148693 :         return static_cast&lt;DataType&gt;(flag &amp; kDataTypeMask);</span></span>
+<span class="lineNum">        </span>          <span class="tlaGBC" title="Branch 4 was taken 560 times"> + </span><span class="tlaGBC" title="Branch 5 was taken 46812 times"> + </span>]
+<span id="L55"><span class="lineNum">      55</span>                 :             :     }</span>
+<span id="L56"><span class="lineNum">      56</span>                 :             : </span>
+<span id="L57"><span class="lineNum">      57</span>   [<span class="tlaGBC" title="Branch 0 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 23232 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 464 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">       23699 :     static constexpr bool hasChecksum(uint64_t flag) { return (flag &amp; kChecksumBit) != 0ULL; }</span></span>
+<span class="lineNum">        </span> <span class="tlaUNC" title="Branch 4 was not taken"> - </span><span class="tlaUNC" title="Branch 5 was not taken"> - </span><span class="tlaUNC" title="Branch 6 was not taken"> - </span><span class="tlaUNC" title="Branch 7 was not taken"> - </span><span class="tlaUNC" title="Branch 8 was not taken"> - </span> 
+<span class="lineNum">        </span> <span class="tlaUNC" title="Branch 9 was not taken"> - </span><span class="tlaUNC" title="Branch 10 was not taken"> - </span><span class="tlaUNC" title="Branch 11 was not taken"> - </span><span class="tlaGBC" title="Branch 12 was taken 1 time"> + </span><span class="tlaUNC" title="Branch 13 was not taken"> - </span> 
+<span class="lineNum">        </span>          <span class="tlaUNC" title="Branch 14 was not taken"> - </span><span class="tlaUNC" title="Branch 15 was not taken"> - </span>]
+<span id="L58"><span class="lineNum">      58</span>                 :             : </span>
+<span id="L59"><span class="lineNum">      59</span>         [<span class="tlaGBC" title="Branch 0 was taken 464 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        1241 :     static constexpr bool boolValue(uint64_t flag) { return (flag &amp; kBoolBit) != 0ULL; }</span></span>
+<span id="L60"><span class="lineNum">      60</span>                 :             : };</span>
+<span id="L61"><span class="lineNum">      61</span>                 :             : </span>
+<span id="L62"><span class="lineNum">      62</span>   [<span class="tlaGBC" title="Branch 0 was taken 88 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">        1412 : struct ColumnSchema {</span></span>
+<span id="L63"><span class="lineNum">      63</span>                 :             :     std::string name;</span>
+<span id="L64"><span class="lineNum">      64</span>                 :             :     DataType type{DataType::kNone};</span>
+<span id="L65"><span class="lineNum">      65</span>                 :             :     bool ascend{true};</span>
+<span id="L66"><span class="lineNum">      66</span>                 :             : </span>
+<span id="L67"><span class="lineNum">      67</span>                 :             :     bool operator==(const ColumnSchema&amp;) const = default;</span>
+<span id="L68"><span class="lineNum">      68</span>                 :             : };</span>
+<span id="L69"><span class="lineNum">      69</span>                 :             : </span>
+<span id="L70"><span class="lineNum">      70</span>                 :             : // Section 2.2 &amp; 6.2: External schema supplied by the user.</span>
+<span id="L71"><span class="lineNum">      71</span>                 :             : // Layout: [row_key cols (1+)] [Version (kVersion, desc)] [OpType (kUInt8, asc)] [Value (dynamic)]</span>
+<span id="L72"><span class="lineNum">      72</span>                 :             : struct ExternalSchema {</span>
+<span id="L73"><span class="lineNum">      73</span>                 :             :     std::vector&lt;ColumnSchema&gt; row_key_columns;</span>
+<span id="L74"><span class="lineNum">      74</span>                 :             :     std::string version_column_name{&quot;Version&quot;};</span>
+<span id="L75"><span class="lineNum">      75</span>                 :             :     bool version_ascend{false}; // Spec default: Version descending (latest first).</span>
+<span id="L76"><span class="lineNum">      76</span>                 :             :     std::string optype_column_name{&quot;OpType&quot;};</span>
+<span id="L77"><span class="lineNum">      77</span>                 :             :     bool optype_ascend{true}; // Spec default: OpType ascending.</span>
+<span id="L78"><span class="lineNum">      78</span>                 :             :     std::string value_column_name{&quot;Value&quot;};</span>
+<span id="L79"><span class="lineNum">      79</span>                 :             : </span>
+<span id="L80"><span class="lineNum">      80</span>                 :             :     // Column indices (0-based into all_key) included in row checksum calculation.</span>
+<span id="L81"><span class="lineNum">      81</span>                 :             :     std::vector&lt;uint64_t&gt; checksum_key;</span>
+<span id="L82"><span class="lineNum">      82</span>                 :             :     // Row key prefix length for sharding metadata (1-based count or last index; stored as UInt64).</span>
+<span id="L83"><span class="lineNum">      83</span>                 :             :     uint64_t split_key{0};</span>
+<span id="L84"><span class="lineNum">      84</span>                 :             : </span>
+<span id="L85"><span class="lineNum">      85</span>                 :             :     [[nodiscard]] Result&lt;Void&gt; validate() const;</span>
+<span id="L86"><span class="lineNum">      86</span>                 :             :     [[nodiscard]] size_t rowKeyCount() const { return row_key_columns.size(); }</span>
+<span id="L87"><span class="lineNum">      87</span>                 :<span class="tlaGNC">          24 :     [[nodiscard]] size_t allKeyCount() const { return row_key_columns.size() + 2; }</span></span>
+<span id="L88"><span class="lineNum">      88</span>                 :             : };</span>
+<span id="L89"><span class="lineNum">      89</span>                 :             : </span>
+<span id="L90"><span class="lineNum">      90</span>                 :             : // Section 2.2 &amp; 6.2: Internal schema persisted in the key file.</span>
+<span id="L91"><span class="lineNum">      91</span>                 :             : // Columns: [all_key...] [Flag(UInt64), Filename(String), Offset(UInt64), Length(UInt64),</span>
+<span id="L92"><span class="lineNum">      92</span>                 :             : // Checksum(UInt64)]</span>
+<span id="L93"><span class="lineNum">      93</span>                 :<span class="tlaGNC">         225 : struct InternalSchema {</span></span>
+<span id="L94"><span class="lineNum">      94</span>                 :             :     std::vector&lt;ColumnSchema&gt; columns;</span>
+<span id="L95"><span class="lineNum">      95</span>                 :             :     std::vector&lt;uint64_t&gt; checksum_key;</span>
+<span id="L96"><span class="lineNum">      96</span>                 :             :     uint64_t split_key{0};</span>
+<span id="L97"><span class="lineNum">      97</span>                 :             :     uint64_t version_key{0}; // index of Version column</span>
+<span id="L98"><span class="lineNum">      98</span>                 :             :     uint64_t system_key{0};  // index where system key starts (== row_key_count)</span>
+<span id="L99"><span class="lineNum">      99</span>                 :             :     uint64_t non_key{0};     // index of Flag column (== all_key_count)</span>
+<span id="L100"><span class="lineNum">     100</span>                 :             : </span>
+<span id="L101"><span class="lineNum">     101</span>                 :             :     static Result&lt;InternalSchema&gt; fromExternal(const ExternalSchema&amp; ext);</span>
+<span id="L102"><span class="lineNum">     102</span>                 :             :     [[nodiscard]] Result&lt;Void&gt; validate() const;</span>
+<span id="L103"><span class="lineNum">     103</span>                 :             : </span>
+<span id="L104"><span class="lineNum">     104</span>   [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 2 was taken 3 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">         331 :     [[nodiscard]] size_t rowKeyCount() const { return static_cast&lt;size_t&gt;(system_key); }</span></span>
+<span class="lineNum">        </span>          <span class="tlaUNC" title="Branch 4 was not taken"> - </span><span class="tlaUNC" title="Branch 5 was not taken"> - </span>]
+<span id="L105"><span class="lineNum">     105</span>   [<span class="tlaGBC" title="Branch 0 was taken 68370 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 22470 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 23248 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">      470880 :     [[nodiscard]] size_t allKeyCount() const { return static_cast&lt;size_t&gt;(non_key); }</span></span>
+<span class="lineNum">        </span> <span class="tlaGBC" title="Branch 4 was taken 488 times"> + </span><span class="tlaUNC" title="Branch 5 was not taken"> - </span><span class="tlaGBC" title="Branch 6 was taken 874 times"> + </span><span class="tlaUNC" title="Branch 7 was not taken"> - </span><span class="tlaGBC" title="Branch 8 was taken 96987 times"> + </span> 
+<span class="lineNum">        </span>             <span class="tlaGBC" title="Branch 9 was taken 185821 times"> + </span>]
+<span id="L106"><span class="lineNum">     106</span>   [<span class="tlaGBC" title="Branch 0 was taken 488 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 874 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">       70417 :     [[nodiscard]] size_t flagColIndex() const { return static_cast&lt;size_t&gt;(non_key); }</span></span>
+<span id="L107"><span class="lineNum">     107</span>   [<span class="tlaGBC" title="Branch 0 was taken 519 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 874 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">      115596 :     [[nodiscard]] size_t filenameColIndex() const { return static_cast&lt;size_t&gt;(non_key + 1); }</span></span>
+<span class="lineNum">        </span>    <span class="tlaGBC" title="Branch 4 was taken 22407 times"> + </span><span class="tlaUNC" title="Branch 5 was not taken"> - </span><span class="tlaGBC" title="Branch 6 was taken 46456 times"> + </span><span class="tlaGBC" title="Branch 7 was taken 45334 times"> + </span>]
+<span id="L108"><span class="lineNum">     108</span>   [<span class="tlaGBC" title="Branch 0 was taken 519 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 874 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">      209805 :     [[nodiscard]] size_t offsetColIndex() const { return static_cast&lt;size_t&gt;(non_key + 2); }</span></span>
+<span class="lineNum">        </span> <span class="tlaGBC" title="Branch 4 was taken 23224 times"> + </span><span class="tlaUNC" title="Branch 5 was not taken"> - </span><span class="tlaGBC" title="Branch 6 was taken 45835 times"> + </span><span class="tlaUNC" title="Branch 7 was not taken"> - </span><span class="tlaGBC" title="Branch 8 was taken 46455 times"> + </span> 
+<span class="lineNum">        </span>             <span class="tlaGBC" title="Branch 9 was taken 92911 times"> + </span>]
+<span id="L109"><span class="lineNum">     109</span>   [<span class="tlaGBC" title="Branch 0 was taken 519 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 874 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">      163363 :     [[nodiscard]] size_t lengthColIndex() const { return static_cast&lt;size_t&gt;(non_key + 3); }</span></span>
+<span class="lineNum">        </span> <span class="tlaGBC" title="Branch 4 was taken 23232 times"> + </span><span class="tlaUNC" title="Branch 5 was not taken"> - </span><span class="tlaGBC" title="Branch 6 was taken 45838 times"> + </span><span class="tlaUNC" title="Branch 7 was not taken"> - </span><span class="tlaGBC" title="Branch 8 was taken 46456 times"> + </span> 
+<span class="lineNum">        </span>             <span class="tlaGBC" title="Branch 9 was taken 46455 times"> + </span>]
+<span id="L110"><span class="lineNum">     110</span>   [<span class="tlaGBC" title="Branch 0 was taken 519 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 874 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">       47850 :     [[nodiscard]] size_t checksumColIndex() const { return static_cast&lt;size_t&gt;(non_key + 4); }</span></span>
+<span class="lineNum">        </span>    <span class="tlaGBC" title="Branch 4 was taken 2 times"> + </span><span class="tlaUNC" title="Branch 5 was not taken"> - </span><span class="tlaGBC" title="Branch 6 was taken 46455 times"> + </span><span class="tlaUNC" title="Branch 7 was not taken"> - </span>]
+<span id="L111"><span class="lineNum">     111</span>                 :             :     [[nodiscard]] size_t columnCount() const { return columns.size(); }</span>
+<span id="L112"><span class="lineNum">     112</span>                 :             : };</span>
+<span id="L113"><span class="lineNum">     113</span>                 :             : </span>
+<span id="L114"><span class="lineNum">     114</span>                 :             : // User row passed to writer / returned by reader.</span>
+<span id="L115"><span class="lineNum">     115</span>         [<span class="tlaUNC" title="Branch 0 was not executed"> # </span><span class="tlaUNC" title="Branch 1 was not executed"> # </span>]:<span class="tlaGNC">      219122 : struct UserRow {</span></span>
+<span id="L116"><span class="lineNum">     116</span>                 :             :     // Length must equal schema.allKeyCount(); each element matches the column's DataType.</span>
+<span id="L117"><span class="lineNum">     117</span>                 :<span class="tlaGNC">        7608 :     std::vector&lt;Value&gt; all_key;</span></span>
+<span id="L118"><span class="lineNum">     118</span>                 :<span class="tlaGNC">        7615 :     Value value;</span></span>
+<span id="L119"><span class="lineNum">     119</span>                 :             : </span>
+<span id="L120"><span class="lineNum">     120</span>   [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 7615 times"> + </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaGBC" title="Branch 3 was taken 7615 times"> + </span>]:<span class="tlaGNC">        7608 :     bool operator==(const UserRow&amp;) const = default;</span></span>
+<span id="L121"><span class="lineNum">     121</span>                 :             : };</span>
+<span id="L122"><span class="lineNum">     122</span>                 :             : </span>
+<span id="L123"><span class="lineNum">     123</span>                 :             : // Internal row stored in DataBlock / IndexBlock.</span>
+<span id="L124"><span class="lineNum">     124</span>   [<span class="tlaGBC" title="Branch 0 was taken 637 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 142 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 45587 times"> + </span>]:<span class="tlaGNC">       47836 : struct InternalRow {</span></span>
+<span id="L125"><span class="lineNum">     125</span>                 :             :     std::vector&lt;Value&gt; all_key;</span>
+<span id="L126"><span class="lineNum">     126</span>                 :             :     uint64_t flag{0};</span>
+<span id="L127"><span class="lineNum">     127</span>                 :             :     std::string filename;</span>
+<span id="L128"><span class="lineNum">     128</span>                 :             :     uint64_t offset{0};</span>
+<span id="L129"><span class="lineNum">     129</span>                 :             :     uint64_t length{0};</span>
+<span id="L130"><span class="lineNum">     130</span>                 :             :     uint64_t checksum{0};</span>
+<span id="L131"><span class="lineNum">     131</span>                 :             : };</span>
+<span id="L132"><span class="lineNum">     132</span>                 :             : </span>
+<span id="L133"><span class="lineNum">     133</span>                 :             : // Key comparison respecting each column's ascend/descend order.</span>
+<span id="L134"><span class="lineNum">     134</span>                 :             : int compareKeys(const InternalSchema&amp; schema,</span>
+<span id="L135"><span class="lineNum">     135</span>                 :             :                 const std::vector&lt;Value&gt;&amp; lhs,</span>
+<span id="L136"><span class="lineNum">     136</span>                 :             :                 const std::vector&lt;Value&gt;&amp; rhs,</span>
+<span id="L137"><span class="lineNum">     137</span>                 :             :                 size_t num_columns);</span>
+<span id="L138"><span class="lineNum">     138</span>                 :             : </span>
+<span id="L139"><span class="lineNum">     139</span>                 :             : inline int compareAllKeys(const InternalSchema&amp; schema,</span>
+<span id="L140"><span class="lineNum">     140</span>                 :             :                           const std::vector&lt;Value&gt;&amp; lhs,</span>
+<span id="L141"><span class="lineNum">     141</span>                 :             :                           const std::vector&lt;Value&gt;&amp; rhs) {</span>
+<span id="L142"><span class="lineNum">     142</span>         [<span class="tlaGBC" title="Branch 0 was taken 465 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       49732 :     return compareKeys(schema, lhs, rhs, schema.allKeyCount());</span></span>
+<span id="L143"><span class="lineNum">     143</span>                 :             : }</span>
+<span id="L144"><span class="lineNum">     144</span>                 :             : </span>
+<span id="L145"><span class="lineNum">     145</span>                 :             : inline int compareRowKeys(const InternalSchema&amp; schema,</span>
+<span id="L146"><span class="lineNum">     146</span>                 :             :                           const std::vector&lt;Value&gt;&amp; lhs,</span>
+<span id="L147"><span class="lineNum">     147</span>                 :             :                           const std::vector&lt;Value&gt;&amp; rhs) {</span>
+<span id="L148"><span class="lineNum">     148</span>         [<span class="tlaGBC" title="Branch 0 was taken 45824 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       45824 :     return compareKeys(schema, lhs, rhs, schema.rowKeyCount());</span></span>
+<span id="L149"><span class="lineNum">     149</span>                 :             : }</span>
+<span id="L150"><span class="lineNum">     150</span>                 :             : </span>
+<span id="L151"><span class="lineNum">     151</span>                 :             : // Compare key subset (specified by column indices), respecting each column's ordering.</span>
+<span id="L152"><span class="lineNum">     152</span>                 :             : int compareKeySubset(const InternalSchema&amp; schema,</span>
+<span id="L153"><span class="lineNum">     153</span>                 :             :                      const std::vector&lt;Value&gt;&amp; lhs,</span>
+<span id="L154"><span class="lineNum">     154</span>                 :             :                      const std::vector&lt;Value&gt;&amp; rhs,</span>
+<span id="L155"><span class="lineNum">     155</span>                 :             :                      const std::vector&lt;uint64_t&gt;&amp; col_indices);</span>
+<span id="L156"><span class="lineNum">     156</span>                 :             : </span>
+<span id="L157"><span class="lineNum">     157</span>                 :             : // Serialize/deserialize a key tuple (used for Statistics KeyMin/KeyMax/MinMaxKey).</span>
+<span id="L158"><span class="lineNum">     158</span>                 :             : std::string encodeKeyTuple(const std::vector&lt;Value&gt;&amp; key_values);</span>
+<span id="L159"><span class="lineNum">     159</span>                 :             : Result&lt;std::vector&lt;Value&gt;&gt; decodeKeyTuple(std::string_view data);</span>
+<span id="L160"><span class="lineNum">     160</span>                 :             : </span>
+<span id="L161"><span class="lineNum">     161</span>                 :             : // Compute Section 2.5 row CRC-64 over configured ChecksumKey columns + value.</span>
+<span id="L162"><span class="lineNum">     162</span>                 :             : uint64_t computeRowChecksum(const InternalSchema&amp; schema,</span>
+<span id="L163"><span class="lineNum">     163</span>                 :             :                             const std::vector&lt;Value&gt;&amp; all_key,</span>
+<span id="L164"><span class="lineNum">     164</span>                 :             :                             const Value&amp; value);</span>
+<span id="L165"><span class="lineNum">     165</span>                 :             : </span>
+<span id="L166"><span class="lineNum">     166</span>                 :             : // Validate all_key column count and types against schema.</span>
+<span id="L167"><span class="lineNum">     167</span>                 :             : Result&lt;Void&gt; validateAllKey(const InternalSchema&amp; schema, const std::vector&lt;Value&gt;&amp; all_key);</span>
+<span id="L168"><span class="lineNum">     168</span>                 :             : </span>
+<span id="L169"><span class="lineNum">     169</span>                 :             : } // namespace pl::sstv2</span>
+        </pre>
+              </td>
+            </tr>
+          </table>
+          <br>
+
+          <table width="100%" border=0 cellspacing=0 cellpadding=0>
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+            <tr><td class="versionInfo">Generated by: <a href="https://github.com//linux-test-project/lcov" target="_parent">LCOV version 2.0-1</a></td></tr>
+          </table>
+          <br>
+
+</body>
+</html>

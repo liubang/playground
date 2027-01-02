@@ -37,7 +37,7 @@
           </tr>
           <tr>
             <td class="headerItem">Test Date:</td>
-            <td class="headerValue">2026-12-28 22:35:34</td>
+            <td class="headerValue">2027-01-02 20:57:29</td>
             <td></td>
             <td class="headerItem">Functions:</td>
             <td class="headerCovTableEntryHi">92.8&nbsp;%</td>
@@ -406,19 +406,19 @@
 <span id="L327"><span class="lineNum">     327</span>                 :<span class="tlaGNC">          25 : absl::StatusOr&lt;mysql::any_connection&gt; open_connection(asio::io_context* ctx,</span></span>
 <span id="L328"><span class="lineNum">     328</span>                 :             :                                                       const std::string&amp; dsn) {</span>
 <span id="L329"><span class="lineNum">     329</span>                 :<span class="tlaGNC">          25 :     auto config_or = ParseMySQLDsn(dsn);</span></span>
-<span id="L330"><span class="lineNum">     330</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 25 times"> + </span>]:<span class="tlaGNC">          25 :     if (!config_or.ok()) {</span></span>
+<span id="L330"><span class="lineNum">     330</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 24 times"> + </span>]:<span class="tlaGNC">          24 :     if (!config_or.ok()) {</span></span>
 <span id="L331"><span class="lineNum">     331</span>                 :             :         return config_or.status();</span>
 <span id="L332"><span class="lineNum">     332</span>                 :             :     }</span>
 <span id="L333"><span class="lineNum">     333</span>                 :             : </span>
-<span id="L334"><span class="lineNum">     334</span>                 :<span class="tlaGNC">          25 :     mysql::connect_params params;</span></span>
-<span id="L335"><span class="lineNum">     335</span>   [<span class="tlaGBC" title="Branch 0 was taken 25 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaGBC" title="Branch 3 was taken 25 times"> + </span>]:<span class="tlaGNC">          50 :     params.server_address.emplace_host_and_port(config_or-&gt;host, config_or-&gt;port);</span></span>
+<span id="L334"><span class="lineNum">     334</span>                 :<span class="tlaGNC">          24 :     mysql::connect_params params;</span></span>
+<span id="L335"><span class="lineNum">     335</span>   [<span class="tlaGBC" title="Branch 0 was taken 24 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaGBC" title="Branch 3 was taken 25 times"> + </span>]:<span class="tlaGNC">          50 :     params.server_address.emplace_host_and_port(config_or-&gt;host, config_or-&gt;port);</span></span>
 <span id="L336"><span class="lineNum">     336</span>                 :             :     params.username = config_or-&gt;user;</span>
 <span id="L337"><span class="lineNum">     337</span>                 :             :     params.password = config_or-&gt;password;</span>
 <span id="L338"><span class="lineNum">     338</span>                 :             :     params.database = config_or-&gt;database;</span>
-<span id="L339"><span class="lineNum">     339</span>         [<span class="tlaGBC" title="Branch 0 was taken 25 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          25 :     params.ssl = config_or-&gt;ssl ? mysql::ssl_mode::enable : mysql::ssl_mode::disable;</span></span>
+<span id="L339"><span class="lineNum">     339</span>         [<span class="tlaGBC" title="Branch 0 was taken 25 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          24 :     params.ssl = config_or-&gt;ssl ? mysql::ssl_mode::enable : mysql::ssl_mode::disable;</span></span>
 <span id="L340"><span class="lineNum">     340</span>                 :             : </span>
 <span id="L341"><span class="lineNum">     341</span>                 :             :     try {</span>
-<span id="L342"><span class="lineNum">     342</span>         [<span class="tlaGBC" title="Branch 0 was taken 25 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          25 :         mysql::any_connection conn(*ctx);</span></span>
+<span id="L342"><span class="lineNum">     342</span>         [<span class="tlaGBC" title="Branch 0 was taken 25 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          24 :         mysql::any_connection conn(*ctx);</span></span>
 <span id="L343"><span class="lineNum">     343</span>         [<span class="tlaGBC" title="Branch 0 was taken 25 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          25 :         conn.connect(params);</span></span>
 <span id="L344"><span class="lineNum">     344</span>                 :             :         conn.set_meta_mode(mysql::metadata_mode::full);</span>
 <span id="L345"><span class="lineNum">     345</span>                 :             :         mysql::results result;</span>
@@ -1478,13 +1478,13 @@
 <span id="L1360"><span class="lineNum">    1360</span>                 :<span class="tlaGNC">          26 :       options_(options) {</span></span>
 <span id="L1361"><span class="lineNum">    1361</span>                 :<span class="tlaGNC">          13 :     impl_-&gt;request = std::move(request);</span></span>
 <span id="L1362"><span class="lineNum">    1362</span>                 :             :     impl_-&gt;split_column = std::move(split_column);</span>
-<span id="L1363"><span class="lineNum">    1363</span>                 :<span class="tlaGNC">          13 :     impl_-&gt;split_lower = split_lower;</span></span>
-<span id="L1364"><span class="lineNum">    1364</span>                 :<span class="tlaGNC">          13 :     impl_-&gt;split_upper = split_upper;</span></span>
-<span id="L1365"><span class="lineNum">    1365</span>                 :<span class="tlaGNC">          13 :     stats_.split_id = split_id;</span></span>
-<span id="L1366"><span class="lineNum">    1366</span>                 :<span class="tlaGNC">          13 : }</span></span>
+<span id="L1363"><span class="lineNum">    1363</span>                 :<span class="tlaGNC">          12 :     impl_-&gt;split_lower = split_lower;</span></span>
+<span id="L1364"><span class="lineNum">    1364</span>                 :<span class="tlaGNC">          12 :     impl_-&gt;split_upper = split_upper;</span></span>
+<span id="L1365"><span class="lineNum">    1365</span>                 :<span class="tlaGNC">          12 :     stats_.split_id = split_id;</span></span>
+<span id="L1366"><span class="lineNum">    1366</span>                 :<span class="tlaGNC">          12 : }</span></span>
 <span id="L1367"><span class="lineNum">    1367</span>                 :             : </span>
-<span id="L1368"><span class="lineNum">    1368</span>                 :<span class="tlaGNC">          13 : absl::Status MySQLPageSource::Initialize() {</span></span>
-<span id="L1369"><span class="lineNum">    1369</span>                 :<span class="tlaGNC">          13 :     const auto connect_started = Clock::now();</span></span>
+<span id="L1368"><span class="lineNum">    1368</span>                 :<span class="tlaGNC">          12 : absl::Status MySQLPageSource::Initialize() {</span></span>
+<span id="L1369"><span class="lineNum">    1369</span>                 :<span class="tlaGNC">          12 :     const auto connect_started = Clock::now();</span></span>
 <span id="L1370"><span class="lineNum">    1370</span>                 :<span class="tlaGNC">          13 :     auto conn_or = open_connection(&amp;impl_-&gt;ctx, dsn_);</span></span>
 <span id="L1371"><span class="lineNum">    1371</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 13 times"> + </span>]:<span class="tlaGNC">          13 :     stats_.connect_time_ms += elapsed_ms(connect_started);</span></span>
 <span id="L1372"><span class="lineNum">    1372</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 13 times"> + </span>]:<span class="tlaGNC">          13 :     if (!conn_or.ok()) {</span></span>
@@ -1722,10 +1722,10 @@
 <span id="L1595"><span class="lineNum">    1595</span>         [<span class="tlaUNC" title="Branch 0 was not executed"> # </span><span class="tlaUNC" title="Branch 1 was not executed"> # </span>]:<span class="tlaUNC">           0 :                       &lt;&lt; '\n';</span></span>
 <span id="L1596"><span class="lineNum">    1596</span>                 :             :         }</span>
 <span id="L1597"><span class="lineNum">    1597</span>                 :             :     }</span>
-<span id="L1598"><span class="lineNum">    1598</span>         [<span class="tlaGBC" title="Branch 0 was taken 20 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC tlaBgGNC">          20 :     auto runtime = std::make_unique&lt;ConnectorRuntime&gt;();</span></span>
-<span id="L1599"><span class="lineNum">    1599</span>         [<span class="tlaGBC" title="Branch 0 was taken 20 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          20 :     runtime-&gt;metadata = std::make_unique&lt;MySQLConnectorMetadata&gt;(spec, pool);</span></span>
+<span id="L1598"><span class="lineNum">    1598</span>         [<span class="tlaGBC" title="Branch 0 was taken 19 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC tlaBgGNC">          18 :     auto runtime = std::make_unique&lt;ConnectorRuntime&gt;();</span></span>
+<span id="L1599"><span class="lineNum">    1599</span>         [<span class="tlaGBC" title="Branch 0 was taken 20 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          19 :     runtime-&gt;metadata = std::make_unique&lt;MySQLConnectorMetadata&gt;(spec, pool);</span></span>
 <span id="L1600"><span class="lineNum">    1600</span>         [<span class="tlaGBC" title="Branch 0 was taken 20 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          20 :     runtime-&gt;split_manager = std::make_unique&lt;MySQLSplitManager&gt;(options, pool);</span></span>
-<span id="L1601"><span class="lineNum">    1601</span>   [<span class="tlaGBC" title="Branch 0 was taken 20 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 20 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">          20 :     runtime-&gt;page_source_provider = std::make_unique&lt;MySQLPageSourceProvider&gt;(options, pool);</span></span>
+<span id="L1601"><span class="lineNum">    1601</span>   [<span class="tlaGBC" title="Branch 0 was taken 20 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 19 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">          20 :     runtime-&gt;page_source_provider = std::make_unique&lt;MySQLPageSourceProvider&gt;(options, pool);</span></span>
 <span id="L1602"><span class="lineNum">    1602</span>                 :<span class="tlaGNC">          20 :     return runtime;</span></span>
 <span id="L1603"><span class="lineNum">    1603</span>                 :<span class="tlaUNC tlaBgUNC">           0 : }</span></span>
 <span id="L1604"><span class="lineNum">    1604</span>                 :             : </span>

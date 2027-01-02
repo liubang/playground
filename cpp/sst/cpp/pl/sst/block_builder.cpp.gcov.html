@@ -37,7 +37,7 @@
           </tr>
           <tr>
             <td class="headerItem">Test Date:</td>
-            <td class="headerValue">2026-12-28 22:35:34</td>
+            <td class="headerValue">2027-01-02 20:57:29</td>
             <td></td>
             <td class="headerItem">Functions:</td>
             <td class="headerCovTableEntryHi">100.0&nbsp;%</td>
@@ -112,8 +112,8 @@
 <span id="L41"><span class="lineNum">      41</span>                 :             :         // 计算当前rowkey和前一个rowkey的最大公共前缀</span>
 <span id="L42"><span class="lineNum">      42</span>                 :             :         const uint32_t min_length =</span>
 <span id="L43"><span class="lineNum">      43</span>                 :<span class="tlaGNC">      211907 :             static_cast&lt;uint32_t&gt;(std::min(last_key_pice.size(), rowkey.size()));</span></span>
-<span id="L44"><span class="lineNum">      44</span>   [<span class="tlaGBC" title="Branch 0 was taken 5381805 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 199739 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 5369637 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 12168 times"> + </span>]:<span class="tlaGNC">     5581544 :         while (shared &lt; min_length &amp;&amp; (last_key_pice[shared] == rowkey[shared])) {</span></span>
-<span id="L45"><span class="lineNum">      45</span>                 :<span class="tlaGNC">     5369637 :             shared++;</span></span>
+<span id="L44"><span class="lineNum">      44</span>   [<span class="tlaGBC" title="Branch 0 was taken 5381839 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 199739 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 5369671 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 12168 times"> + </span>]:<span class="tlaGNC">     5581578 :         while (shared &lt; min_length &amp;&amp; (last_key_pice[shared] == rowkey[shared])) {</span></span>
+<span id="L45"><span class="lineNum">      45</span>                 :<span class="tlaGNC">     5369671 :             shared++;</span></span>
 <span id="L46"><span class="lineNum">      46</span>                 :             :         }</span>
 <span id="L47"><span class="lineNum">      47</span>                 :             :     } else {</span>
 <span id="L48"><span class="lineNum">      48</span>         [<span class="tlaGBC" title="Branch 0 was taken 12495 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       12495 :         restarts_.push_back(static_cast&lt;uint32_t&gt;(buffer_.size()));</span></span>

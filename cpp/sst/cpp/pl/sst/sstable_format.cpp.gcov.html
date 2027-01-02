@@ -37,7 +37,7 @@
           </tr>
           <tr>
             <td class="headerItem">Test Date:</td>
-            <td class="headerValue">2026-12-28 22:35:34</td>
+            <td class="headerValue">2027-01-02 20:57:29</td>
             <td></td>
             <td class="headerItem">Functions:</td>
             <td class="headerCovTableEntryHi">100.0&nbsp;%</td>
@@ -111,12 +111,12 @@
 <span id="L40"><span class="lineNum">      40</span>                 :<span class="tlaGNC">        3111 :     encodeInt(dst, size_);</span></span>
 <span id="L41"><span class="lineNum">      41</span>                 :<span class="tlaGNC">        3111 : }</span></span>
 <span id="L42"><span class="lineNum">      42</span>                 :             : </span>
-<span id="L43"><span class="lineNum">      43</span>         [<span class="tlaGBC" title="Branch 0 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 7554 times"> + </span>]:<span class="tlaGNC">        7556 : Result&lt;Void&gt; BlockHandle::decodeFrom(std::string_view input) {</span></span>
-<span id="L44"><span class="lineNum">      44</span>         [<span class="tlaGBC" title="Branch 0 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 7554 times"> + </span>]:<span class="tlaGNC">        7556 :     if (input.size() &lt; 16) {</span></span>
+<span id="L43"><span class="lineNum">      43</span>         [<span class="tlaGBC" title="Branch 0 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 6665 times"> + </span>]:<span class="tlaGNC">        6667 : Result&lt;Void&gt; BlockHandle::decodeFrom(std::string_view input) {</span></span>
+<span id="L44"><span class="lineNum">      44</span>         [<span class="tlaGBC" title="Branch 0 was taken 2 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 6665 times"> + </span>]:<span class="tlaGNC">        6667 :     if (input.size() &lt; 16) {</span></span>
 <span id="L45"><span class="lineNum">      45</span>                 :<span class="tlaGNC">           4 :         return makeError(StatusCode::kDataCorruption, &quot;bad block handle&quot;);</span></span>
 <span id="L46"><span class="lineNum">      46</span>                 :             :     }</span>
-<span id="L47"><span class="lineNum">      47</span>                 :<span class="tlaGNC">        7554 :     offset_ = decodeInt&lt;uint64_t&gt;(input.data());</span></span>
-<span id="L48"><span class="lineNum">      48</span>                 :<span class="tlaGNC">        7554 :     size_ = decodeInt&lt;uint64_t&gt;(input.data() + 8);</span></span>
+<span id="L47"><span class="lineNum">      47</span>                 :<span class="tlaGNC">        6665 :     offset_ = decodeInt&lt;uint64_t&gt;(input.data());</span></span>
+<span id="L48"><span class="lineNum">      48</span>                 :<span class="tlaGNC">        6665 :     size_ = decodeInt&lt;uint64_t&gt;(input.data() + 8);</span></span>
 <span id="L49"><span class="lineNum">      49</span>                 :             :     RETURN_VOID;</span>
 <span id="L50"><span class="lineNum">      50</span>                 :             : }</span>
 <span id="L51"><span class="lineNum">      51</span>                 :             : </span>
@@ -278,43 +278,43 @@
 <span id="L206"><span class="lineNum">     206</span>                 :             :     RETURN_VOID;</span>
 <span id="L207"><span class="lineNum">     207</span>                 :             : }</span>
 <span id="L208"><span class="lineNum">     208</span>                 :             : </span>
-<span id="L209"><span class="lineNum">     209</span>                 :<span class="tlaGNC">        6544 : Result&lt;BlockContents&gt; BlockReader::readBlock(const FileSystemRef&amp; reader,</span></span>
+<span id="L209"><span class="lineNum">     209</span>                 :<span class="tlaGNC">        5655 : Result&lt;BlockContents&gt; BlockReader::readBlock(const FileSystemRef&amp; reader,</span></span>
 <span id="L210"><span class="lineNum">     210</span>                 :             :                                              const FileDescriptorRef&amp; fd,</span>
 <span id="L211"><span class="lineNum">     211</span>                 :             :                                              const BlockHandle&amp; handle) {</span>
 <span id="L212"><span class="lineNum">     212</span>                 :             :     // read block trailer</span>
 <span id="L213"><span class="lineNum">     213</span>                 :             :     auto s = static_cast&lt;std::size_t&gt;(handle.size());</span>
-<span id="L214"><span class="lineNum">     214</span>                 :<span class="tlaGNC">        6544 :     std::string raw_buf(s + BLOCK_TRAILER_LEN, '\0');</span></span>
+<span id="L214"><span class="lineNum">     214</span>                 :<span class="tlaGNC">        5655 :     std::string raw_buf(s + BLOCK_TRAILER_LEN, '\0');</span></span>
 <span id="L215"><span class="lineNum">     215</span>                 :             : </span>
-<span id="L216"><span class="lineNum">     216</span>         [<span class="tlaGBC" title="Branch 0 was taken 6544 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        6544 :     std::string_view content;</span></span>
-<span id="L217"><span class="lineNum">     217</span>         [<span class="tlaGBC" title="Branch 0 was taken 6544 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        6544 :     auto result = reader-&gt;pread(fd, handle.offset(), raw_buf.size(), raw_buf.data(), &amp;content);</span></span>
-<span id="L218"><span class="lineNum">     218</span>   [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 6544 times"> + </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">        6544 :     RETURN_AND_LOG_ON_ERROR(result);</span></span>
+<span id="L216"><span class="lineNum">     216</span>         [<span class="tlaGBC" title="Branch 0 was taken 5655 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        5655 :     std::string_view content;</span></span>
+<span id="L217"><span class="lineNum">     217</span>         [<span class="tlaGBC" title="Branch 0 was taken 5655 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        5655 :     auto result = reader-&gt;pread(fd, handle.offset(), raw_buf.size(), raw_buf.data(), &amp;content);</span></span>
+<span id="L218"><span class="lineNum">     218</span>   [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 5655 times"> + </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">        5655 :     RETURN_AND_LOG_ON_ERROR(result);</span></span>
 <span class="lineNum">        </span>          <span class="tlaUNC" title="Branch 4 was not taken"> - </span><span class="tlaUNC" title="Branch 5 was not taken"> - </span>]
 <span id="L219"><span class="lineNum">     219</span>                 :             : </span>
 <span id="L220"><span class="lineNum">     220</span>                 :             :     // invalid content</span>
-<span id="L221"><span class="lineNum">     221</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 6544 times"> + </span>]:<span class="tlaGNC">        6544 :     if (content.size() != s + BLOCK_TRAILER_LEN) {</span></span>
+<span id="L221"><span class="lineNum">     221</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 5655 times"> + </span>]:<span class="tlaGNC">        5655 :     if (content.size() != s + BLOCK_TRAILER_LEN) {</span></span>
 <span id="L222"><span class="lineNum">     222</span>         [<span class="tlaUNC" title="Branch 0 was not executed"> # </span><span class="tlaUNC" title="Branch 1 was not executed"> # </span>]:<span class="tlaUNC tlaBgUNC">           0 :         return makeError(StatusCode::kDataCorruption, &quot;invalid block&quot;);</span></span>
 <span id="L223"><span class="lineNum">     223</span>                 :             :     }</span>
 <span id="L224"><span class="lineNum">     224</span>                 :             : </span>
 <span id="L225"><span class="lineNum">     225</span>                 :             :     // crc check</span>
 <span id="L226"><span class="lineNum">     226</span>                 :             :     const char* data = content.data();</span>
-<span id="L227"><span class="lineNum">     227</span>         [<span class="tlaGBC" title="Branch 0 was taken 6544 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC tlaBgGNC">        6544 :     auto crc = decodeInt&lt;uint32_t&gt;(data + s + 1);</span></span>
+<span id="L227"><span class="lineNum">     227</span>         [<span class="tlaGBC" title="Branch 0 was taken 5655 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC tlaBgGNC">        5655 :     auto crc = decodeInt&lt;uint32_t&gt;(data + s + 1);</span></span>
 <span id="L228"><span class="lineNum">     228</span>                 :             :     auto actual_crc = ::crc32c::Crc32c(data, s);</span>
-<span id="L229"><span class="lineNum">     229</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 6544 times"> + </span>]:<span class="tlaGNC">        6544 :     if (crc != actual_crc) {</span></span>
+<span id="L229"><span class="lineNum">     229</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 5655 times"> + </span>]:<span class="tlaGNC">        5655 :     if (crc != actual_crc) {</span></span>
 <span id="L230"><span class="lineNum">     230</span>         [<span class="tlaUNC" title="Branch 0 was not executed"> # </span><span class="tlaUNC" title="Branch 1 was not executed"> # </span>]:<span class="tlaUNC tlaBgUNC">           0 :         return makeError(StatusCode::kDataCorruption, &quot;crc error&quot;);</span></span>
 <span id="L231"><span class="lineNum">     231</span>                 :             :     }</span>
 <span id="L232"><span class="lineNum">     232</span>                 :             : </span>
-<span id="L233"><span class="lineNum">     233</span>                 :<span class="tlaGNC tlaBgGNC">        6544 :     auto compression_type = static_cast&lt;CompressionType&gt;(data[s]);</span></span>
-<span id="L234"><span class="lineNum">     234</span>         [<span class="tlaGBC" title="Branch 0 was taken 6544 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        6544 :     auto adapter_result = createCompressionAdapter(compression_type);</span></span>
-<span id="L235"><span class="lineNum">     235</span>   [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 1 was taken 6543 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 1 time"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">        6547 :     RETURN_AND_LOG_ON_ERROR(adapter_result);</span></span>
+<span id="L233"><span class="lineNum">     233</span>                 :<span class="tlaGNC tlaBgGNC">        5655 :     auto compression_type = static_cast&lt;CompressionType&gt;(data[s]);</span></span>
+<span id="L234"><span class="lineNum">     234</span>         [<span class="tlaGBC" title="Branch 0 was taken 5655 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        5655 :     auto adapter_result = createCompressionAdapter(compression_type);</span></span>
+<span id="L235"><span class="lineNum">     235</span>   [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 1 was taken 5654 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 1 time"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span> :<span class="tlaGNC">        5658 :     RETURN_AND_LOG_ON_ERROR(adapter_result);</span></span>
 <span class="lineNum">        </span>          <span class="tlaGBC" title="Branch 4 was taken 1 time"> + </span><span class="tlaUNC" title="Branch 5 was not taken"> - </span>]
 <span id="L236"><span class="lineNum">     236</span>                 :             : </span>
 <span id="L237"><span class="lineNum">     237</span>                 :             :     BlockContents block_contents;</span>
-<span id="L238"><span class="lineNum">     238</span>         [<span class="tlaGBC" title="Branch 0 was taken 6543 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        6543 :     block_contents.cachable = true;</span></span>
+<span id="L238"><span class="lineNum">     238</span>         [<span class="tlaGBC" title="Branch 0 was taken 5654 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        5654 :     block_contents.cachable = true;</span></span>
 <span id="L239"><span class="lineNum">     239</span>                 :             : </span>
-<span id="L240"><span class="lineNum">     240</span>         [<span class="tlaGBC" title="Branch 0 was taken 4484 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2059 times"> + </span>]:<span class="tlaGNC">        6543 :     if (adapter_result.value() == nullptr) {</span></span>
+<span id="L240"><span class="lineNum">     240</span>         [<span class="tlaGBC" title="Branch 0 was taken 3595 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2059 times"> + </span>]:<span class="tlaGNC">        5654 :     if (adapter_result.value() == nullptr) {</span></span>
 <span id="L241"><span class="lineNum">     241</span>                 :             :         // CompressionType::NONE: strip trailer in place and transfer ownership with zero copy.</span>
 <span id="L242"><span class="lineNum">     242</span>                 :             :         raw_buf.resize(s);</span>
-<span id="L243"><span class="lineNum">     243</span>                 :<span class="tlaGNC">        4484 :         block_contents.owned_data = std::move(raw_buf);</span></span>
+<span id="L243"><span class="lineNum">     243</span>                 :<span class="tlaGNC">        3595 :         block_contents.owned_data = std::move(raw_buf);</span></span>
 <span id="L244"><span class="lineNum">     244</span>                 :             :     } else {</span>
 <span id="L245"><span class="lineNum">     245</span>         [<span class="tlaGBC" title="Branch 0 was taken 2059 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        2059 :         auto uncompress_result = adapter_result.value()-&gt;uncompress(std::string_view(data, s),</span></span>
 <span id="L246"><span class="lineNum">     246</span>   [<span class="tlaGBC" title="Branch 0 was taken 2059 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 3 was taken 2058 times"> + </span>]:<span class="tlaGNC">        2059 :                                                                     &amp;block_contents.owned_data);</span></span>

@@ -1,0 +1,411 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+
+<html lang="en">
+
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+  <title>LCOV - coverage_filtered.dat - sstv2/cpp/pl/sstv2/prefix_compress.cpp</title>
+  <link rel="stylesheet" type="text/css" href="../../../../gcov.css">
+</head>
+
+<body>
+
+          <table width="100%" border=0 cellspacing=0 cellpadding=0>
+            <tr><td class="title">LCOV - code coverage report</td></tr>
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+
+            <tr>
+              <td width="100%">
+                <table cellpadding=1 border=0 width="100%">
+          <tr>
+            <td width="10%" class="headerItem">Current view:</td>
+            <td width="10%" class="headerValue"><a href="../../../../index.html">top level</a> - <a href="index.html">sstv2/cpp/pl/sstv2</a> - prefix_compress.cpp<span style="font-size: 80%;"> (source / <a href="prefix_compress.cpp.func-c.html">functions</a>)</span></td>
+            <td width="5%"></td>
+            <td width="5%"></td>
+            <td width="5%" class="headerCovTableHead">Coverage</td>
+            <td width="5%" class="headerCovTableHead" title="Covered + Uncovered code">Total</td>
+            <td width="5%" class="headerCovTableHead" title="Exercised code only">Hit</td>
+          </tr>
+          <tr>
+            <td class="headerItem">Test:</td>
+            <td class="headerValue">coverage_filtered.dat</td>
+            <td></td>
+            <td class="headerItem">Lines:</td>
+            <td class="headerCovTableEntryHi">93.8&nbsp;%</td>
+            <td class="headerCovTableEntry">146</td>
+            <td class="headerCovTableEntry">137</td>
+          </tr>
+          <tr>
+            <td class="headerItem">Test Date:</td>
+            <td class="headerValue">2027-01-02 20:57:29</td>
+            <td></td>
+            <td class="headerItem">Functions:</td>
+            <td class="headerCovTableEntryHi">100.0&nbsp;%</td>
+            <td class="headerCovTableEntry">6</td>
+            <td class="headerCovTableEntry">6</td>
+          </tr>
+          <tr>
+            <td></td>
+            <td></td>
+            <td></td>
+            <td class="headerItem">Branches:</td>
+            <td class="headerCovTableEntryLo">72.2&nbsp;%</td>
+            <td class="headerCovTableEntry">194</td>
+            <td class="headerCovTableEntry">140</td>
+          </tr>
+                  <tr><td><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+                </table>
+              </td>
+            </tr>
+
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+          </table>
+
+          <table cellpadding=0 cellspacing=0 border=0>
+            <tr>
+              <td><br></td>
+            </tr>
+            <tr>
+              <td>
+<pre class="sourceHeading">             Branch data     Line data    Source code</pre>
+<pre class="source">
+<span id="L1"><span class="lineNum">       1</span>                 :             : // Copyright (c) 2027 The Authors. All rights reserved.</span>
+<span id="L2"><span class="lineNum">       2</span>                 :             : //</span>
+<span id="L3"><span class="lineNum">       3</span>                 :             : // Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);</span>
+<span id="L4"><span class="lineNum">       4</span>                 :             : // you may not use this file except in compliance with the License.</span>
+<span id="L5"><span class="lineNum">       5</span>                 :             : // You may obtain a copy of the License at</span>
+<span id="L6"><span class="lineNum">       6</span>                 :             : //</span>
+<span id="L7"><span class="lineNum">       7</span>                 :             : //      https://www.apache.org/licenses/LICENSE-2.0</span>
+<span id="L8"><span class="lineNum">       8</span>                 :             : //</span>
+<span id="L9"><span class="lineNum">       9</span>                 :             : // Unless required by applicable law or agreed to in writing, software</span>
+<span id="L10"><span class="lineNum">      10</span>                 :             : // distributed under the License is distributed on an &quot;AS IS&quot; BASIS,</span>
+<span id="L11"><span class="lineNum">      11</span>                 :             : // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.</span>
+<span id="L12"><span class="lineNum">      12</span>                 :             : // See the License for the specific language governing permissions and</span>
+<span id="L13"><span class="lineNum">      13</span>                 :             : // limitations under the License.</span>
+<span id="L14"><span class="lineNum">      14</span>                 :             : </span>
+<span id="L15"><span class="lineNum">      15</span>                 :             : #include &quot;cpp/pl/sstv2/prefix_compress.h&quot;</span>
+<span id="L16"><span class="lineNum">      16</span>                 :             : </span>
+<span id="L17"><span class="lineNum">      17</span>                 :             : #include &lt;algorithm&gt;</span>
+<span id="L18"><span class="lineNum">      18</span>                 :             : #include &lt;cstring&gt;</span>
+<span id="L19"><span class="lineNum">      19</span>                 :             : #include &lt;unordered_map&gt;</span>
+<span id="L20"><span class="lineNum">      20</span>                 :             : </span>
+<span id="L21"><span class="lineNum">      21</span>                 :             : namespace pl::sstv2 {</span>
+<span id="L22"><span class="lineNum">      22</span>                 :             : </span>
+<span id="L23"><span class="lineNum">      23</span>                 :             : namespace {</span>
+<span id="L24"><span class="lineNum">      24</span>                 :             : </span>
+<span id="L25"><span class="lineNum">      25</span>                 :             : size_t commonPrefixLength(std::string_view a, std::string_view b) {</span>
+<span id="L26"><span class="lineNum">      26</span>                 :             :     const size_t n = std::min(a.size(), b.size());</span>
+<span id="L27"><span class="lineNum">      27</span>                 :             :     size_t i = 0;</span>
+<span id="L28"><span class="lineNum">      28</span>   [<span class="tlaGBC" title="Branch 0 was taken 994663 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 16 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 976406 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 18257 times"> + </span> :<span class="tlaGNC tlaBgGNC">     3210206 :     while (i &lt; n &amp;&amp; a[i] == b[i]) {</span></span>
+<span class="lineNum">        </span> <span class="tlaGBC" title="Branch 4 was taken 1091603 times"> + </span><span class="tlaGBC" title="Branch 5 was taken 20501 times"> + </span><span class="tlaGBC" title="Branch 6 was taken 1091579 times"> + </span><span class="tlaGBC" title="Branch 7 was taken 24 times"> + </span><span class="tlaGBC" title="Branch 8 was taken 1103407 times"> + </span> 
+<span class="lineNum">        </span>       <span class="tlaGBC" title="Branch 9 was taken 16 times"> + </span><span class="tlaGBC" title="Branch 10 was taken 1081633 times"> + </span><span class="tlaGBC" title="Branch 11 was taken 21774 times"> + </span>]
+<span id="L29"><span class="lineNum">      29</span>                 :<span class="tlaGNC">     3149618 :         ++i;</span></span>
+<span id="L30"><span class="lineNum">      30</span>                 :             :     }</span>
+<span id="L31"><span class="lineNum">      31</span>                 :             :     return i;</span>
+<span id="L32"><span class="lineNum">      32</span>                 :             : }</span>
+<span id="L33"><span class="lineNum">      33</span>                 :             : </span>
+<span id="L34"><span class="lineNum">      34</span>                 :             : // Section 4.2.1: Partition sorted unique strings using LCP polyline local minima and zeros.</span>
+<span id="L35"><span class="lineNum">      35</span>                 :             : // Footnote 9: If a flat local minimum has multiple equal points, pick the last one as boundary.</span>
+<span id="L36"><span class="lineNum">      36</span>         [<span class="tlaGBC" title="Branch 0 was taken 475 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         475 : std::vector&lt;std::pair&lt;size_t, size_t&gt;&gt; partitionByLcp(const std::vector&lt;std::string&gt;&amp; sorted) {</span></span>
+<span id="L37"><span class="lineNum">      37</span>                 :             :     const size_t m = sorted.size();</span>
+<span id="L38"><span class="lineNum">      38</span>                 :<span class="tlaGNC">         475 :     std::vector&lt;std::pair&lt;size_t, size_t&gt;&gt; groups;</span></span>
+<span id="L39"><span class="lineNum">      39</span>         [<span class="tlaGBC" title="Branch 0 was taken 475 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         475 :     if (m == 0) {</span></span>
+<span id="L40"><span class="lineNum">      40</span>                 :             :         return groups;</span>
+<span id="L41"><span class="lineNum">      41</span>                 :             :     }</span>
+<span id="L42"><span class="lineNum">      42</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 475 times"> + </span>]:<span class="tlaGNC">         475 :     if (m == 1) {</span></span>
+<span id="L43"><span class="lineNum">      43</span>         [<span class="tlaUNC" title="Branch 0 was not executed"> # </span><span class="tlaUNC" title="Branch 1 was not executed"> # </span>]:<span class="tlaUNC tlaBgUNC">           0 :         groups.emplace_back(0, 1);</span></span>
+<span id="L44"><span class="lineNum">      44</span>                 :<span class="tlaUNC">           0 :         return groups;</span></span>
+<span id="L45"><span class="lineNum">      45</span>                 :             :     }</span>
+<span id="L46"><span class="lineNum">      46</span>                 :             : </span>
+<span id="L47"><span class="lineNum">      47</span>         [<span class="tlaGBC" title="Branch 0 was taken 473 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC tlaBgGNC">         475 :     std::vector&lt;size_t&gt; lcp(m, 0);</span></span>
+<span id="L48"><span class="lineNum">      48</span>         [<span class="tlaGBC" title="Branch 0 was taken 21790 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 473 times"> + </span>]:<span class="tlaGNC">       22263 :     for (size_t i = 1; i &lt; m; ++i) {</span></span>
+<span id="L49"><span class="lineNum">      49</span>                 :<span class="tlaGNC">       43580 :         lcp[i] = commonPrefixLength(sorted[i - 1], sorted[i]);</span></span>
+<span id="L50"><span class="lineNum">      50</span>                 :             :     }</span>
+<span id="L51"><span class="lineNum">      51</span>                 :             : </span>
+<span id="L52"><span class="lineNum">      52</span>                 :<span class="tlaGNC">         473 :     std::vector&lt;size_t&gt; boundaries;</span></span>
+<span id="L53"><span class="lineNum">      53</span>         [<span class="tlaGBC" title="Branch 0 was taken 475 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         473 :     boundaries.push_back(0);</span></span>
+<span id="L54"><span class="lineNum">      54</span>                 :             : </span>
+<span id="L55"><span class="lineNum">      55</span>                 :<span class="tlaGNC">         475 :     size_t i = 1;</span></span>
+<span id="L56"><span class="lineNum">      56</span>         [<span class="tlaGBC" title="Branch 0 was taken 21795 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 475 times"> + </span>]:<span class="tlaGNC">       22270 :     while (i &lt; m) {</span></span>
+<span id="L57"><span class="lineNum">      57</span>         [<span class="tlaGBC" title="Branch 0 was taken 1516 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 20279 times"> + </span>]:<span class="tlaGNC">       21795 :         if (lcp[i] == 0) {</span></span>
+<span id="L58"><span class="lineNum">      58</span>         [<span class="tlaGBC" title="Branch 0 was taken 1516 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        1516 :             boundaries.push_back(i);</span></span>
+<span id="L59"><span class="lineNum">      59</span>                 :<span class="tlaGNC">        1516 :             ++i;</span></span>
+<span id="L60"><span class="lineNum">      60</span>                 :<span class="tlaGNC">        1516 :             continue;</span></span>
+<span id="L61"><span class="lineNum">      61</span>                 :             :         }</span>
+<span id="L62"><span class="lineNum">      62</span>                 :             :         // Look for local minimum: previous was strictly greater (or declining), then plateau, then</span>
+<span id="L63"><span class="lineNum">      63</span>                 :             :         // strictly rises.</span>
+<span id="L64"><span class="lineNum">      64</span>   [<span class="tlaGBC" title="Branch 0 was taken 20274 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 5 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 2021 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 18253 times"> + </span>]:<span class="tlaGNC">       20279 :         if (i &gt;= 2 &amp;&amp; lcp[i] &lt; lcp[i - 1]) {</span></span>
+<span id="L65"><span class="lineNum">      65</span>                 :<span class="tlaGNC">        2021 :             size_t j = i;</span></span>
+<span id="L66"><span class="lineNum">      66</span>   [<span class="tlaGBC" title="Branch 0 was taken 2009 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 15 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 2006 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 3 times"> + </span>]:<span class="tlaGNC">        2024 :             while (j + 1 &lt; m &amp;&amp; lcp[j + 1] == lcp[i]) {</span></span>
+<span id="L67"><span class="lineNum">      67</span>                 :<span class="tlaGNC">           3 :                 ++j;</span></span>
+<span id="L68"><span class="lineNum">      68</span>                 :             :             }</span>
+<span id="L69"><span class="lineNum">      69</span>   [<span class="tlaGBC" title="Branch 0 was taken 2006 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 15 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 3 was taken 2005 times"> + </span>]:<span class="tlaGNC">        2021 :             if (j + 1 &lt; m &amp;&amp; lcp[j + 1] &gt; lcp[i]) {</span></span>
+<span id="L70"><span class="lineNum">      70</span>                 :             :                 // Local minimum (or flat bottom); pick last point `j` as next group's start.</span>
+<span id="L71"><span class="lineNum">      71</span>         [<span class="tlaGBC" title="Branch 0 was taken 2005 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        2005 :                 boundaries.push_back(j);</span></span>
+<span id="L72"><span class="lineNum">      72</span>                 :<span class="tlaGNC">        2005 :                 i = j + 1;</span></span>
+<span id="L73"><span class="lineNum">      73</span>                 :<span class="tlaGNC">        2005 :                 continue;</span></span>
+<span id="L74"><span class="lineNum">      74</span>                 :             :             }</span>
+<span id="L75"><span class="lineNum">      75</span>                 :             :         }</span>
+<span id="L76"><span class="lineNum">      76</span>                 :<span class="tlaGNC">       18274 :         ++i;</span></span>
+<span id="L77"><span class="lineNum">      77</span>                 :             :     }</span>
+<span id="L78"><span class="lineNum">      78</span>                 :             : </span>
+<span id="L79"><span class="lineNum">      79</span>         [<span class="tlaGBC" title="Branch 0 was taken 3997 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 474 times"> + </span>]:<span class="tlaGNC">        4471 :     for (size_t b = 0; b &lt; boundaries.size(); ++b) {</span></span>
+<span id="L80"><span class="lineNum">      80</span>                 :<span class="tlaGNC">        3997 :         const size_t start = boundaries[b];</span></span>
+<span id="L81"><span class="lineNum">      81</span>         [<span class="tlaGBC" title="Branch 0 was taken 3522 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 475 times"> + </span>]:<span class="tlaGNC">        3997 :         const size_t end = (b + 1 &lt; boundaries.size()) ? boundaries[b + 1] : m;</span></span>
+<span id="L82"><span class="lineNum">      82</span>         [<span class="tlaGBC" title="Branch 0 was taken 3995 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2 times"> + </span>]:<span class="tlaGNC">        3997 :         if (start &lt; end) {</span></span>
+<span id="L83"><span class="lineNum">      83</span>         [<span class="tlaGBC" title="Branch 0 was taken 3994 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        3995 :             groups.emplace_back(start, end);</span></span>
+<span id="L84"><span class="lineNum">      84</span>                 :             :         }</span>
+<span id="L85"><span class="lineNum">      85</span>                 :             :     }</span>
+<span id="L86"><span class="lineNum">      86</span>                 :             :     return groups;</span>
+<span id="L87"><span class="lineNum">      87</span>                 :             : }</span>
+<span id="L88"><span class="lineNum">      88</span>                 :             : </span>
+<span id="L89"><span class="lineNum">      89</span>                 :<span class="tlaGNC">       44542 : struct SplitEntry {</span></span>
+<span id="L90"><span class="lineNum">      90</span>                 :             :     size_t rep_index{0};</span>
+<span id="L91"><span class="lineNum">      91</span>                 :             :     size_t matched_len{0};</span>
+<span id="L92"><span class="lineNum">      92</span>                 :             :     std::string remainder;</span>
+<span id="L93"><span class="lineNum">      93</span>                 :             : };</span>
+<span id="L94"><span class="lineNum">      94</span>                 :             : </span>
+<span id="L95"><span class="lineNum">      95</span>                 :<span class="tlaGNC">         475 : struct RoundSplit {</span></span>
+<span id="L96"><span class="lineNum">      96</span>                 :             :     // Pool strings committed in this round (sorted unique).</span>
+<span id="L97"><span class="lineNum">      97</span>                 :             :     std::vector&lt;std::string&gt; first_half;</span>
+<span id="L98"><span class="lineNum">      98</span>                 :             :     // Map each input string to (index in first_half, prefix_len, remainder).</span>
+<span id="L99"><span class="lineNum">      99</span>                 :             :     std::unordered_map&lt;std::string, SplitEntry&gt; mapping;</span>
+<span id="L100"><span class="lineNum">     100</span>                 :             :     // Remaining non-empty unique strings for next round.</span>
+<span id="L101"><span class="lineNum">     101</span>                 :             :     std::vector&lt;std::string&gt; second_half;</span>
+<span id="L102"><span class="lineNum">     102</span>                 :             :     size_t total_bytes{0};</span>
+<span id="L103"><span class="lineNum">     103</span>                 :             : };</span>
+<span id="L104"><span class="lineNum">     104</span>                 :             : </span>
+<span id="L105"><span class="lineNum">     105</span>         [<span class="tlaGBC" title="Branch 0 was taken 475 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         475 : RoundSplit runSingleRound(const std::vector&lt;std::string&gt;&amp; sorted_unique) {</span></span>
+<span id="L106"><span class="lineNum">     106</span>                 :             :     RoundSplit split;</span>
+<span id="L107"><span class="lineNum">     107</span>         [<span class="tlaGBC" title="Branch 0 was taken 475 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         475 :     auto groups = partitionByLcp(sorted_unique);</span></span>
+<span id="L108"><span class="lineNum">     108</span>                 :             : </span>
+<span id="L109"><span class="lineNum">     109</span>                 :             :     std::unordered_map&lt;std::string, size_t&gt; first_index;</span>
+<span id="L110"><span class="lineNum">     110</span>                 :             :     std::unordered_map&lt;std::string, bool&gt; second_set;</span>
+<span id="L111"><span class="lineNum">     111</span>                 :             : </span>
+<span id="L112"><span class="lineNum">     112</span>                 :<span class="tlaGNC">        3997 :     auto internFirst = [&amp;](const std::string&amp; s) -&gt; size_t {</span></span>
+<span id="L113"><span class="lineNum">     113</span>                 :<span class="tlaGNC">        3997 :         auto [it, inserted] = first_index.emplace(s, split.first_half.size());</span></span>
+<span id="L114"><span class="lineNum">     114</span>         [<span class="tlaGBC" title="Branch 0 was taken 3997 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        3995 :         if (inserted) {</span></span>
+<span id="L115"><span class="lineNum">     115</span>                 :<span class="tlaGNC">        3997 :             split.first_half.push_back(s);</span></span>
+<span id="L116"><span class="lineNum">     116</span>                 :<span class="tlaGNC">        3997 :             split.total_bytes += s.size();</span></span>
+<span id="L117"><span class="lineNum">     117</span>                 :             :         }</span>
+<span id="L118"><span class="lineNum">     118</span>                 :<span class="tlaGNC">        3995 :         return it-&gt;second;</span></span>
+<span id="L119"><span class="lineNum">     119</span>                 :<span class="tlaGNC">         475 :     };</span></span>
+<span id="L120"><span class="lineNum">     120</span>                 :             : </span>
+<span id="L121"><span class="lineNum">     121</span>         [<span class="tlaGBC" title="Branch 0 was taken 3996 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 475 times"> + </span>]:<span class="tlaGNC">        4471 :     for (const auto&amp; [start, end] : groups) {</span></span>
+<span id="L122"><span class="lineNum">     122</span>         [<span class="tlaGBC" title="Branch 0 was taken 1746 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2250 times"> + </span>]:<span class="tlaGNC">        3996 :         if (end - start == 1) {</span></span>
+<span id="L123"><span class="lineNum">     123</span>                 :             :             const std::string&amp; s = sorted_unique[start];</span>
+<span id="L124"><span class="lineNum">     124</span>         [<span class="tlaGBC" title="Branch 0 was taken 1746 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        1746 :             const size_t idx = internFirst(s);</span></span>
+<span id="L125"><span class="lineNum">     125</span>         [<span class="tlaGBC" title="Branch 0 was taken 1745 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        1746 :             split.mapping.emplace(s, SplitEntry{idx, s.size(), {}});</span></span>
+<span id="L126"><span class="lineNum">     126</span>                 :<span class="tlaGNC">        1745 :             continue;</span></span>
+<span id="L127"><span class="lineNum">     127</span>                 :<span class="tlaGNC">        1744 :         }</span></span>
+<span id="L128"><span class="lineNum">     128</span>                 :             : </span>
+<span id="L129"><span class="lineNum">     129</span>                 :             :         // Take the longest LCP between adjacent elements in this group as representative prefix.</span>
+<span id="L130"><span class="lineNum">     130</span>                 :             :         size_t best_lcp = 0;</span>
+<span id="L131"><span class="lineNum">     131</span>                 :<span class="tlaGNC">        2250 :         size_t best_idx = start + 1;</span></span>
+<span id="L132"><span class="lineNum">     132</span>         [<span class="tlaGBC" title="Branch 0 was taken 18273 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2250 times"> + </span>]:<span class="tlaGNC">       20523 :         for (size_t i = start + 1; i &lt; end; ++i) {</span></span>
+<span id="L133"><span class="lineNum">     133</span>                 :<span class="tlaGNC">       18273 :             const size_t l = commonPrefixLength(sorted_unique[i - 1], sorted_unique[i]);</span></span>
+<span id="L134"><span class="lineNum">     134</span>         [<span class="tlaGBC" title="Branch 0 was taken 2257 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 16016 times"> + </span>]:<span class="tlaGNC">       18273 :             if (l &gt; best_lcp) {</span></span>
+<span id="L135"><span class="lineNum">     135</span>                 :             :                 best_lcp = l;</span>
+<span id="L136"><span class="lineNum">     136</span>                 :             :                 best_idx = i;</span>
+<span id="L137"><span class="lineNum">     137</span>                 :             :             }</span>
+<span id="L138"><span class="lineNum">     138</span>                 :             :         }</span>
+<span id="L139"><span class="lineNum">     139</span>                 :             : </span>
+<span id="L140"><span class="lineNum">     140</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 2250 times"> + </span>]:<span class="tlaGNC">        2250 :         if (best_lcp == 0) {</span></span>
+<span id="L141"><span class="lineNum">     141</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaUNC tlaBgUNC">           0 :             for (size_t i = start; i &lt; end; ++i) {</span></span>
+<span id="L142"><span class="lineNum">     142</span>                 :             :                 const std::string&amp; s = sorted_unique[i];</span>
+<span id="L143"><span class="lineNum">     143</span>         [<span class="tlaUNC" title="Branch 0 was not executed"> # </span><span class="tlaUNC" title="Branch 1 was not executed"> # </span>]:<span class="tlaUNC">           0 :                 const size_t idx = internFirst(s);</span></span>
+<span id="L144"><span class="lineNum">     144</span>         [<span class="tlaUNC" title="Branch 0 was not executed"> # </span><span class="tlaUNC" title="Branch 1 was not executed"> # </span>]:<span class="tlaUNC">           0 :                 split.mapping.emplace(s, SplitEntry{idx, s.size(), {}});</span></span>
+<span id="L145"><span class="lineNum">     145</span>                 :             :             }</span>
+<span id="L146"><span class="lineNum">     146</span>                 :<span class="tlaGNC tlaBgGNC">           1 :             continue;</span></span>
+<span id="L147"><span class="lineNum">     147</span>                 :<span class="tlaGNC">           1 :         }</span></span>
+<span id="L148"><span class="lineNum">     148</span>                 :             : </span>
+<span id="L149"><span class="lineNum">     149</span>         [<span class="tlaGBC" title="Branch 0 was taken 2251 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        2250 :         const std::string rep = sorted_unique[best_idx].substr(0, best_lcp);</span></span>
+<span id="L150"><span class="lineNum">     150</span>         [<span class="tlaGBC" title="Branch 0 was taken 2251 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        2251 :         const size_t rep_idx = internFirst(rep);</span></span>
+<span id="L151"><span class="lineNum">     151</span>                 :             : </span>
+<span id="L152"><span class="lineNum">     152</span>         [<span class="tlaGBC" title="Branch 0 was taken 20525 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2251 times"> + </span>]:<span class="tlaGNC">       22776 :         for (size_t i = start; i &lt; end; ++i) {</span></span>
+<span id="L153"><span class="lineNum">     153</span>                 :             :             const std::string&amp; s = sorted_unique[i];</span>
+<span id="L154"><span class="lineNum">     154</span>                 :             :             const size_t matched = commonPrefixLength(s, rep);</span>
+<span id="L155"><span class="lineNum">     155</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 20525 times"> + </span>]:<span class="tlaGNC">       20525 :             if (matched == 0) {</span></span>
+<span id="L156"><span class="lineNum">     156</span>         [<span class="tlaUNC" title="Branch 0 was not executed"> # </span><span class="tlaUNC" title="Branch 1 was not executed"> # </span>]:<span class="tlaUNC tlaBgUNC">           0 :                 const size_t idx = internFirst(s);</span></span>
+<span id="L157"><span class="lineNum">     157</span>         [<span class="tlaUNC" title="Branch 0 was not executed"> # </span><span class="tlaUNC" title="Branch 1 was not executed"> # </span>]:<span class="tlaUNC">           0 :                 split.mapping.emplace(s, SplitEntry{idx, s.size(), {}});</span></span>
+<span id="L158"><span class="lineNum">     158</span>                 :             :             } else {</span>
+<span id="L159"><span class="lineNum">     159</span>         [<span class="tlaGBC" title="Branch 0 was taken 20525 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC tlaBgGNC">       20525 :                 std::string rem = s.substr(matched);</span></span>
+<span id="L160"><span class="lineNum">     160</span>         [<span class="tlaGBC" title="Branch 0 was taken 20509 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 16 times"> + </span>]:<span class="tlaGNC">       20525 :                 if (!rem.empty()) {</span></span>
+<span id="L161"><span class="lineNum">     161</span>                 :<span class="tlaGNC">       20508 :                     second_set[rem] = true;</span></span>
+<span id="L162"><span class="lineNum">     162</span>                 :             :                 }</span>
+<span id="L163"><span class="lineNum">     163</span>                 :<span class="tlaGNC">       41049 :                 split.mapping.emplace(s, SplitEntry{rep_idx, matched, std::move(rem)});</span></span>
+<span id="L164"><span class="lineNum">     164</span>                 :             :             }</span>
+<span id="L165"><span class="lineNum">     165</span>                 :             :         }</span>
+<span id="L166"><span class="lineNum">     166</span>                 :             :     }</span>
+<span id="L167"><span class="lineNum">     167</span>                 :             : </span>
+<span id="L168"><span class="lineNum">     168</span>         [<span class="tlaGBC" title="Branch 0 was taken 474 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         475 :     split.second_half.reserve(second_set.size());</span></span>
+<span id="L169"><span class="lineNum">     169</span>         [<span class="tlaGBC" title="Branch 0 was taken 932 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 475 times"> + </span>]:<span class="tlaGNC">        1407 :     for (const auto&amp; [s, _] : second_set) {</span></span>
+<span id="L170"><span class="lineNum">     170</span>         [<span class="tlaGBC" title="Branch 0 was taken 933 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         932 :         split.second_half.push_back(s);</span></span>
+<span id="L171"><span class="lineNum">     171</span>                 :<span class="tlaGNC">         933 :         split.total_bytes += s.size();</span></span>
+<span id="L172"><span class="lineNum">     172</span>                 :             :     }</span>
+<span id="L173"><span class="lineNum">     173</span>                 :<span class="tlaGNC">         475 :     std::sort(split.second_half.begin(), split.second_half.end());</span></span>
+<span id="L174"><span class="lineNum">     174</span>                 :<span class="tlaGNC">         475 :     return split;</span></span>
+<span id="L175"><span class="lineNum">     175</span>                 :<span class="tlaUNC tlaBgUNC">           0 : }</span></span>
+<span id="L176"><span class="lineNum">     176</span>                 :             : </span>
+<span id="L177"><span class="lineNum">     177</span>                 :             : } // namespace</span>
+<span id="L178"><span class="lineNum">     178</span>                 :             : </span>
+<span id="L179"><span class="lineNum">     179</span>         [<span class="tlaGBC" title="Branch 0 was taken 312 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC tlaBgGNC">         312 : MultiPrefixCompressResult multiPrefixCompress(const std::vector&lt;std::string&gt;&amp; items,</span></span>
+<span id="L180"><span class="lineNum">     180</span>                 :             :                                               const MultiPrefixCompressOptions&amp; options) {</span>
+<span id="L181"><span class="lineNum">     181</span>                 :             :     MultiPrefixCompressResult res;</span>
+<span id="L182"><span class="lineNum">     182</span>                 :             :     const uint8_t max_rounds = std::min(options.max_rounds, kMaxPrefixCompressRounds);</span>
+<span id="L183"><span class="lineNum">     183</span>                 :             : </span>
+<span id="L184"><span class="lineNum">     184</span>                 :             :     // Collect sorted unique non-empty strings.</span>
+<span id="L185"><span class="lineNum">     185</span>         [<span class="tlaGBC" title="Branch 0 was taken 312 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         312 :     std::vector&lt;std::string&gt; current;</span></span>
+<span id="L186"><span class="lineNum">     186</span>         [<span class="tlaGBC" title="Branch 0 was taken 312 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         312 :     current.reserve(items.size());</span></span>
+<span id="L187"><span class="lineNum">     187</span>         [<span class="tlaGBC" title="Branch 0 was taken 21493 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 312 times"> + </span>]:<span class="tlaGNC">       21805 :     for (const auto&amp; s : items) {</span></span>
+<span id="L188"><span class="lineNum">     188</span>         [<span class="tlaGBC" title="Branch 0 was taken 21408 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 85 times"> + </span>]:<span class="tlaGNC">       21493 :         if (!s.empty()) {</span></span>
+<span id="L189"><span class="lineNum">     189</span>         [<span class="tlaGBC" title="Branch 0 was taken 21408 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       21408 :             current.push_back(s);</span></span>
+<span id="L190"><span class="lineNum">     190</span>                 :             :         }</span>
+<span id="L191"><span class="lineNum">     191</span>                 :             :     }</span>
+<span id="L192"><span class="lineNum">     192</span>                 :<span class="tlaGNC">         311 :     std::sort(current.begin(), current.end());</span></span>
+<span id="L193"><span class="lineNum">     193</span>                 :<span class="tlaGNC">         312 :     current.erase(std::unique(current.begin(), current.end()), current.end());</span></span>
+<span id="L194"><span class="lineNum">     194</span>                 :             : </span>
+<span id="L195"><span class="lineNum">     195</span>                 :             :     // Track per-round mapping so we can emit exact fragment chains for every input item.</span>
+<span id="L196"><span class="lineNum">     196</span>                 :             :     struct CommittedRound {</span>
+<span id="L197"><span class="lineNum">     197</span>                 :             :         std::vector&lt;std::string&gt; reps;</span>
+<span id="L198"><span class="lineNum">     198</span>                 :             :         std::unordered_map&lt;std::string, SplitEntry&gt; mapping;</span>
+<span id="L199"><span class="lineNum">     199</span>                 :             :     };</span>
+<span id="L200"><span class="lineNum">     200</span>                 :<span class="tlaGNC">         312 :     std::vector&lt;CommittedRound&gt; committed_rounds;</span></span>
+<span id="L201"><span class="lineNum">     201</span>                 :<span class="tlaGNC">         312 :     std::vector&lt;std::string&gt; committed_pool_entries;</span></span>
+<span id="L202"><span class="lineNum">     202</span>                 :             : </span>
+<span id="L203"><span class="lineNum">     203</span>                 :             :     size_t prev_bytes = 0;</span>
+<span id="L204"><span class="lineNum">     204</span>         [<span class="tlaGBC" title="Branch 0 was taken 21403 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 312 times"> + </span>]:<span class="tlaGNC">       21715 :     for (const auto&amp; s : current) {</span></span>
+<span id="L205"><span class="lineNum">     205</span>                 :<span class="tlaGNC">       21403 :         prev_bytes += s.size();</span></span>
+<span id="L206"><span class="lineNum">     206</span>                 :             :     }</span>
+<span id="L207"><span class="lineNum">     207</span>                 :             : </span>
+<span id="L208"><span class="lineNum">     208</span>   [<span class="tlaGBC" title="Branch 0 was taken 545 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 474 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 71 times"> + </span>]:<span class="tlaGNC">         545 :     for (uint8_t r = 0; r &lt; max_rounds &amp;&amp; current.size() &gt; 1; ++r) {</span></span>
+<span id="L209"><span class="lineNum">     209</span>         [<span class="tlaGBC" title="Branch 0 was taken 475 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         474 :         RoundSplit split = runSingleRound(current);</span></span>
+<span id="L210"><span class="lineNum">     210</span>   [<span class="tlaGBC" title="Branch 0 was taken 241 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 234 times"> + </span><span class="tlaUNC" title="Branch 2 was not taken"> - </span><span class="tlaGBC" title="Branch 3 was taken 241 times"> + </span>]:<span class="tlaGNC">         475 :         if (split.second_half.empty() &amp;&amp; split.total_bytes &gt;= prev_bytes) {</span></span>
+<span id="L211"><span class="lineNum">     211</span>                 :             :             break;</span>
+<span id="L212"><span class="lineNum">     212</span>                 :             :         }</span>
+<span id="L213"><span class="lineNum">     213</span>                 :             :         // Check convergence ratio: stop if compression did not shrink sufficiently.</span>
+<span id="L214"><span class="lineNum">     214</span>         [<span class="tlaGBC" title="Branch 0 was taken 234 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         234 :         if (prev_bytes &gt; 0 &amp;&amp;</span></span>
+<span id="L215"><span class="lineNum">     215</span>                 :<span class="tlaGNC">         234 :             static_cast&lt;double&gt;(split.total_bytes) / static_cast&lt;double&gt;(prev_bytes) &gt;</span></span>
+<span id="L216"><span class="lineNum">     216</span>         [<span class="tlaGBC" title="Branch 0 was taken 234 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         234 :                 options.converge_ratio) {</span></span>
+<span id="L217"><span class="lineNum">     217</span>                 :             :             break;</span>
+<span id="L218"><span class="lineNum">     218</span>                 :             :         }</span>
+<span id="L219"><span class="lineNum">     219</span>                 :             : </span>
+<span id="L220"><span class="lineNum">     220</span>         [<span class="tlaGBC" title="Branch 0 was taken 234 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         234 :         committed_pool_entries.insert(</span></span>
+<span id="L221"><span class="lineNum">     221</span>                 :             :             committed_pool_entries.end(), split.first_half.begin(), split.first_half.end());</span>
+<span id="L222"><span class="lineNum">     222</span>                 :             :         committed_rounds.push_back(</span>
+<span id="L223"><span class="lineNum">     223</span>                 :<span class="tlaGNC">         234 :             CommittedRound{std::move(split.first_half), std::move(split.mapping)});</span></span>
+<span id="L224"><span class="lineNum">     224</span>                 :             :         current = std::move(split.second_half);</span>
+<span id="L225"><span class="lineNum">     225</span>                 :             : </span>
+<span id="L226"><span class="lineNum">     226</span>                 :             :         prev_bytes = 0;</span>
+<span id="L227"><span class="lineNum">     227</span>         [<span class="tlaGBC" title="Branch 0 was taken 931 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 233 times"> + </span>]:<span class="tlaGNC">        1164 :         for (const auto&amp; s : current) {</span></span>
+<span id="L228"><span class="lineNum">     228</span>                 :<span class="tlaGNC">         931 :             prev_bytes += s.size();</span></span>
+<span id="L229"><span class="lineNum">     229</span>                 :             :         }</span>
+<span id="L230"><span class="lineNum">     230</span>         [<span class="tlaGBC" title="Branch 0 was taken 233 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         233 :         if (current.empty()) {</span></span>
+<span id="L231"><span class="lineNum">     231</span>                 :             :             break;</span>
+<span id="L232"><span class="lineNum">     232</span>                 :             :         }</span>
+<span id="L233"><span class="lineNum">     233</span>                 :<span class="tlaGNC">         474 :     }</span></span>
+<span id="L234"><span class="lineNum">     234</span>                 :             : </span>
+<span id="L235"><span class="lineNum">     235</span>                 :             :     // Remaining `current` entries go into the final pool.</span>
+<span id="L236"><span class="lineNum">     236</span>         [<span class="tlaGBC" title="Branch 0 was taken 311 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">         312 :     committed_pool_entries.insert(committed_pool_entries.end(), current.begin(), current.end());</span></span>
+<span id="L237"><span class="lineNum">     237</span>                 :             : </span>
+<span id="L238"><span class="lineNum">     238</span>                 :             :     // Deduplicate final pool entries while keeping deterministic order.</span>
+<span id="L239"><span class="lineNum">     239</span>                 :             :     std::unordered_map&lt;std::string, uint64_t&gt; pool_offsets;</span>
+<span id="L240"><span class="lineNum">     240</span>         [<span class="tlaGBC" title="Branch 0 was taken 4068 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 312 times"> + </span>]:<span class="tlaGNC">        4380 :     for (const auto&amp; entry : committed_pool_entries) {</span></span>
+<span id="L241"><span class="lineNum">     241</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 4068 times"> + </span>]:<span class="tlaGNC">        4068 :         if (entry.empty()) {</span></span>
+<span id="L242"><span class="lineNum">     242</span>                 :<span class="tlaUNC tlaBgUNC">           0 :             continue;</span></span>
+<span id="L243"><span class="lineNum">     243</span>                 :             :         }</span>
+<span id="L244"><span class="lineNum">     244</span>         [<span class="tlaGBC" title="Branch 0 was taken 4067 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2 times"> + </span>]:<span class="tlaGNC tlaBgGNC">        4069 :         if (pool_offsets.find(entry) == pool_offsets.end()) {</span></span>
+<span id="L245"><span class="lineNum">     245</span>         [<span class="tlaGBC" title="Branch 0 was taken 4067 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        4067 :             const uint64_t off = res.pool.size();</span></span>
+<span id="L246"><span class="lineNum">     246</span>                 :             :             pool_offsets.emplace(entry, off);</span>
+<span id="L247"><span class="lineNum">     247</span>         [<span class="tlaGBC" title="Branch 0 was taken 4067 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        4067 :             res.pool.append(entry);</span></span>
+<span id="L248"><span class="lineNum">     248</span>                 :             :         }</span>
+<span id="L249"><span class="lineNum">     249</span>                 :             :     }</span>
+<span id="L250"><span class="lineNum">     250</span>                 :             : </span>
+<span id="L251"><span class="lineNum">     251</span>                 :<span class="tlaGNC">         312 :     res.rounds = static_cast&lt;uint8_t&gt;(committed_rounds.size());</span></span>
+<span id="L252"><span class="lineNum">     252</span>                 :<span class="tlaGNC">         312 :     const size_t num_slots = static_cast&lt;size_t&gt;(res.rounds) + 1U;</span></span>
+<span id="L253"><span class="lineNum">     253</span>   [<span class="tlaGBC" title="Branch 0 was taken 312 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 312 times"> + </span><span class="tlaUNC" title="Branch 3 was not taken"> - </span>]:<span class="tlaGNC">         312 :     res.segments.resize(items.size(), std::vector&lt;PrefixSegment&gt;(num_slots));</span></span>
+<span id="L254"><span class="lineNum">     254</span>                 :             : </span>
+<span id="L255"><span class="lineNum">     255</span>         [<span class="tlaGBC" title="Branch 0 was taken 21495 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 312 times"> + </span>]:<span class="tlaGNC">       21807 :     for (size_t i = 0; i &lt; items.size(); ++i) {</span></span>
+<span id="L256"><span class="lineNum">     256</span>         [<span class="tlaGBC" title="Branch 0 was taken 21494 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       21495 :         std::string cur = items[i];</span></span>
+<span id="L257"><span class="lineNum">     257</span>                 :             :         size_t slot = 0;</span>
+<span id="L258"><span class="lineNum">     258</span>   [<span class="tlaGBC" title="Branch 0 was taken 21341 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 21398 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 21244 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 97 times"> + </span>]:<span class="tlaGNC">       42739 :         for (size_t r = 0; r &lt; committed_rounds.size() &amp;&amp; !cur.empty(); ++r) {</span></span>
+<span id="L259"><span class="lineNum">     259</span>                 :             :             auto it = committed_rounds[r].mapping.find(cur);</span>
+<span id="L260"><span class="lineNum">     260</span>         [<span class="tlaGBC" title="Branch 0 was taken 21245 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       21245 :             if (it == committed_rounds[r].mapping.end()) {</span></span>
+<span id="L261"><span class="lineNum">     261</span>                 :             :                 break;</span>
+<span id="L262"><span class="lineNum">     262</span>                 :             :             }</span>
+<span id="L263"><span class="lineNum">     263</span>                 :             :             const SplitEntry&amp; entry = it-&gt;second;</span>
+<span id="L264"><span class="lineNum">     264</span>         [<span class="tlaGBC" title="Branch 0 was taken 21246 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       21245 :             const std::string&amp; rep = committed_rounds[r].reps[entry.rep_index];</span></span>
+<span id="L265"><span class="lineNum">     265</span>                 :<span class="tlaGNC">       21246 :             res.segments[i][slot] = PrefixSegment{pool_offsets.at(rep), entry.matched_len};</span></span>
+<span id="L266"><span class="lineNum">     266</span>                 :<span class="tlaGNC">       21246 :             ++slot;</span></span>
+<span id="L267"><span class="lineNum">     267</span>         [<span class="tlaGBC" title="Branch 0 was taken 21245 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       21246 :             cur = entry.remainder;</span></span>
+<span id="L268"><span class="lineNum">     268</span>                 :             :         }</span>
+<span id="L269"><span class="lineNum">     269</span>         [<span class="tlaGBC" title="Branch 0 was taken 20672 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 823 times"> + </span>]:<span class="tlaGNC">       21495 :         if (!cur.empty()) {</span></span>
+<span id="L270"><span class="lineNum">     270</span>                 :<span class="tlaGNC">       20672 :             res.segments[i][slot] = PrefixSegment{pool_offsets.at(cur), cur.size()};</span></span>
+<span id="L271"><span class="lineNum">     271</span>                 :             :         }</span>
+<span id="L272"><span class="lineNum">     272</span>                 :             :     }</span>
+<span id="L273"><span class="lineNum">     273</span>                 :<span class="tlaGNC">         312 :     return res;</span></span>
+<span id="L274"><span class="lineNum">     274</span>                 :<span class="tlaGNC">         312 : }</span></span>
+<span id="L275"><span class="lineNum">     275</span>                 :             : </span>
+<span id="L276"><span class="lineNum">     276</span>                 :<span class="tlaGNC">          18 : std::string reconstructFromSegments(std::string_view block_data,</span></span>
+<span id="L277"><span class="lineNum">     277</span>                 :             :                                     const std::vector&lt;PrefixSegment&gt;&amp; segments) {</span>
+<span id="L278"><span class="lineNum">     278</span>                 :             :     size_t total = 0;</span>
+<span id="L279"><span class="lineNum">     279</span>         [<span class="tlaGBC" title="Branch 0 was taken 54 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 18 times"> + </span>]:<span class="tlaGNC">          72 :     for (const auto&amp; seg : segments) {</span></span>
+<span id="L280"><span class="lineNum">     280</span>                 :<span class="tlaGNC">          54 :         total += static_cast&lt;size_t&gt;(seg.length);</span></span>
+<span id="L281"><span class="lineNum">     281</span>                 :             :     }</span>
+<span id="L282"><span class="lineNum">     282</span>                 :             :     std::string out;</span>
+<span id="L283"><span class="lineNum">     283</span>         [<span class="tlaGBC" title="Branch 0 was taken 18 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          18 :     out.reserve(total);</span></span>
+<span id="L284"><span class="lineNum">     284</span>         [<span class="tlaGBC" title="Branch 0 was taken 54 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 18 times"> + </span>]:<span class="tlaGNC">          72 :     for (const auto&amp; seg : segments) {</span></span>
+<span id="L285"><span class="lineNum">     285</span>         [<span class="tlaGBC" title="Branch 0 was taken 23 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 31 times"> + </span>]:<span class="tlaGNC">          54 :         if (seg.length == 0) {</span></span>
+<span id="L286"><span class="lineNum">     286</span>                 :<span class="tlaGNC">          23 :             continue;</span></span>
+<span id="L287"><span class="lineNum">     287</span>                 :             :         }</span>
+<span id="L288"><span class="lineNum">     288</span>                 :             :         out.append(</span>
+<span id="L289"><span class="lineNum">     289</span>         [<span class="tlaGBC" title="Branch 0 was taken 31 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">          62 :             block_data.substr(static_cast&lt;size_t&gt;(seg.offset), static_cast&lt;size_t&gt;(seg.length)));</span></span>
+<span id="L290"><span class="lineNum">     290</span>                 :             :     }</span>
+<span id="L291"><span class="lineNum">     291</span>                 :<span class="tlaGNC">          18 :     return out;</span></span>
+<span id="L292"><span class="lineNum">     292</span>                 :             : }</span>
+<span id="L293"><span class="lineNum">     293</span>                 :             : </span>
+<span id="L294"><span class="lineNum">     294</span>                 :<span class="tlaGNC">         324 : int compareSegmentedBytes(std::string_view block_data,</span></span>
+<span id="L295"><span class="lineNum">     295</span>                 :             :                           const std::vector&lt;PrefixSegment&gt;&amp; segments,</span>
+<span id="L296"><span class="lineNum">     296</span>                 :             :                           std::string_view target) {</span>
+<span id="L297"><span class="lineNum">     297</span>                 :             :     size_t target_pos = 0;</span>
+<span id="L298"><span class="lineNum">     298</span>         [<span class="tlaGBC" title="Branch 0 was taken 445 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 55 times"> + </span>]:<span class="tlaGNC">         500 :     for (const auto&amp; seg : segments) {</span></span>
+<span id="L299"><span class="lineNum">     299</span>         [<span class="tlaGBC" title="Branch 0 was taken 114 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 331 times"> + </span>]:<span class="tlaGNC">         445 :         if (seg.length == 0) {</span></span>
+<span id="L300"><span class="lineNum">     300</span>                 :<span class="tlaGNC">         114 :             continue;</span></span>
+<span id="L301"><span class="lineNum">     301</span>                 :             :         }</span>
+<span id="L302"><span class="lineNum">     302</span>                 :             :         const std::string_view chunk =</span>
+<span id="L303"><span class="lineNum">     303</span>                 :<span class="tlaGNC">         331 :             block_data.substr(static_cast&lt;size_t&gt;(seg.offset), static_cast&lt;size_t&gt;(seg.length));</span></span>
+<span id="L304"><span class="lineNum">     304</span>         [<span class="tlaGBC" title="Branch 0 was taken 311 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 20 times"> + </span>]:<span class="tlaGNC">         331 :         const size_t rem_target = target.size() - target_pos;</span></span>
+<span id="L305"><span class="lineNum">     305</span>                 :             :         const size_t cmp_len = std::min(chunk.size(), rem_target);</span>
+<span id="L306"><span class="lineNum">     306</span>         [<span class="tlaGBC" title="Branch 0 was taken 311 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 20 times"> + </span>]:<span class="tlaGNC">         331 :         if (cmp_len &gt; 0) {</span></span>
+<span id="L307"><span class="lineNum">     307</span>                 :<span class="tlaGNC">         311 :             const int c = std::memcmp(chunk.data(), target.data() + target_pos, cmp_len);</span></span>
+<span id="L308"><span class="lineNum">     308</span>         [<span class="tlaGBC" title="Branch 0 was taken 232 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 79 times"> + </span>]:<span class="tlaGNC">         311 :             if (c != 0) {</span></span>
+<span id="L309"><span class="lineNum">     309</span>         [<span class="tlaGBC" title="Branch 0 was taken 116 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 116 times"> + </span>]:<span class="tlaGNC">         385 :                 return c &lt; 0 ? -1 : 1;</span></span>
+<span id="L310"><span class="lineNum">     310</span>                 :             :             }</span>
+<span id="L311"><span class="lineNum">     311</span>                 :             :         }</span>
+<span id="L312"><span class="lineNum">     312</span>                 :<span class="tlaGNC">          99 :         target_pos += cmp_len;</span></span>
+<span id="L313"><span class="lineNum">     313</span>         [<span class="tlaGBC" title="Branch 0 was taken 62 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 37 times"> + </span>]:<span class="tlaGNC">          99 :         if (chunk.size() &gt; rem_target) {</span></span>
+<span id="L314"><span class="lineNum">     314</span>                 :             :             // Segmented string has extra bytes beyond target.</span>
+<span id="L315"><span class="lineNum">     315</span>                 :             :             return 1;</span>
+<span id="L316"><span class="lineNum">     316</span>                 :             :         }</span>
+<span id="L317"><span class="lineNum">     317</span>                 :             :     }</span>
+<span id="L318"><span class="lineNum">     318</span>         [<span class="tlaGBC" title="Branch 0 was taken 37 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 18 times"> + </span>]:<span class="tlaGNC">          55 :     if (target_pos &lt; target.size()) {</span></span>
+<span id="L319"><span class="lineNum">     319</span>                 :<span class="tlaGNC">          37 :         return -1;</span></span>
+<span id="L320"><span class="lineNum">     320</span>                 :             :     }</span>
+<span id="L321"><span class="lineNum">     321</span>                 :             :     return 0;</span>
+<span id="L322"><span class="lineNum">     322</span>                 :             : }</span>
+<span id="L323"><span class="lineNum">     323</span>                 :             : </span>
+<span id="L324"><span class="lineNum">     324</span>                 :             : } // namespace pl::sstv2</span>
+        </pre>
+              </td>
+            </tr>
+          </table>
+          <br>
+
+          <table width="100%" border=0 cellspacing=0 cellpadding=0>
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+            <tr><td class="versionInfo">Generated by: <a href="https://github.com//linux-test-project/lcov" target="_parent">LCOV version 2.0-1</a></td></tr>
+          </table>
+          <br>
+
+</body>
+</html>

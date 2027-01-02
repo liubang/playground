@@ -1,0 +1,399 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+
+<html lang="en">
+
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+  <title>LCOV - coverage_filtered.dat - sstv2/cpp/pl/sstv2/encoding.cpp</title>
+  <link rel="stylesheet" type="text/css" href="../../../../gcov.css">
+</head>
+
+<body>
+
+          <table width="100%" border=0 cellspacing=0 cellpadding=0>
+            <tr><td class="title">LCOV - code coverage report</td></tr>
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+
+            <tr>
+              <td width="100%">
+                <table cellpadding=1 border=0 width="100%">
+          <tr>
+            <td width="10%" class="headerItem">Current view:</td>
+            <td width="10%" class="headerValue"><a href="../../../../index.html">top level</a> - <a href="index.html">sstv2/cpp/pl/sstv2</a> - encoding.cpp<span style="font-size: 80%;"> (source / <a href="encoding.cpp.func-c.html">functions</a>)</span></td>
+            <td width="5%"></td>
+            <td width="5%"></td>
+            <td width="5%" class="headerCovTableHead">Coverage</td>
+            <td width="5%" class="headerCovTableHead" title="Covered + Uncovered code">Total</td>
+            <td width="5%" class="headerCovTableHead" title="Exercised code only">Hit</td>
+          </tr>
+          <tr>
+            <td class="headerItem">Test:</td>
+            <td class="headerValue">coverage_filtered.dat</td>
+            <td></td>
+            <td class="headerItem">Lines:</td>
+            <td class="headerCovTableEntryHi">96.4&nbsp;%</td>
+            <td class="headerCovTableEntry">165</td>
+            <td class="headerCovTableEntry">159</td>
+          </tr>
+          <tr>
+            <td class="headerItem">Test Date:</td>
+            <td class="headerValue">2027-01-02 20:57:29</td>
+            <td></td>
+            <td class="headerItem">Functions:</td>
+            <td class="headerCovTableEntryHi">100.0&nbsp;%</td>
+            <td class="headerCovTableEntry">12</td>
+            <td class="headerCovTableEntry">12</td>
+          </tr>
+          <tr>
+            <td></td>
+            <td></td>
+            <td></td>
+            <td class="headerItem">Branches:</td>
+            <td class="headerCovTableEntryMed">86.8&nbsp;%</td>
+            <td class="headerCovTableEntry">106</td>
+            <td class="headerCovTableEntry">92</td>
+          </tr>
+                  <tr><td><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+                </table>
+              </td>
+            </tr>
+
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+          </table>
+
+          <table cellpadding=0 cellspacing=0 border=0>
+            <tr>
+              <td><br></td>
+            </tr>
+            <tr>
+              <td>
+<pre class="sourceHeading">             Branch data     Line data    Source code</pre>
+<pre class="source">
+<span id="L1"><span class="lineNum">       1</span>                 :             : // Copyright (c) 2027 The Authors. All rights reserved.</span>
+<span id="L2"><span class="lineNum">       2</span>                 :             : //</span>
+<span id="L3"><span class="lineNum">       3</span>                 :             : // Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);</span>
+<span id="L4"><span class="lineNum">       4</span>                 :             : // you may not use this file except in compliance with the License.</span>
+<span id="L5"><span class="lineNum">       5</span>                 :             : // You may obtain a copy of the License at</span>
+<span id="L6"><span class="lineNum">       6</span>                 :             : //</span>
+<span id="L7"><span class="lineNum">       7</span>                 :             : //      https://www.apache.org/licenses/LICENSE-2.0</span>
+<span id="L8"><span class="lineNum">       8</span>                 :             : //</span>
+<span id="L9"><span class="lineNum">       9</span>                 :             : // Unless required by applicable law or agreed to in writing, software</span>
+<span id="L10"><span class="lineNum">      10</span>                 :             : // distributed under the License is distributed on an &quot;AS IS&quot; BASIS,</span>
+<span id="L11"><span class="lineNum">      11</span>                 :             : // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.</span>
+<span id="L12"><span class="lineNum">      12</span>                 :             : // See the License for the specific language governing permissions and</span>
+<span id="L13"><span class="lineNum">      13</span>                 :             : // limitations under the License.</span>
+<span id="L14"><span class="lineNum">      14</span>                 :             : </span>
+<span id="L15"><span class="lineNum">      15</span>                 :             : #include &quot;cpp/pl/sstv2/encoding.h&quot;</span>
+<span id="L16"><span class="lineNum">      16</span>                 :             : </span>
+<span id="L17"><span class="lineNum">      17</span>                 :             : #include &lt;algorithm&gt;</span>
+<span id="L18"><span class="lineNum">      18</span>                 :             : #include &lt;bit&gt;</span>
+<span id="L19"><span class="lineNum">      19</span>                 :             : #include &lt;isa-l/crc64.h&gt;</span>
+<span id="L20"><span class="lineNum">      20</span>                 :             : </span>
+<span id="L21"><span class="lineNum">      21</span>                 :             : namespace pl::sstv2 {</span>
+<span id="L22"><span class="lineNum">      22</span>                 :             : </span>
+<span id="L23"><span class="lineNum">      23</span>                 :<span class="tlaGNC tlaBgGNC">      176979 : size_t encodeVarint64(uint8_t* dst, uint64_t value) {</span></span>
+<span id="L24"><span class="lineNum">      24</span>                 :             :     size_t n = 0;</span>
+<span id="L25"><span class="lineNum">      25</span>         [<span class="tlaGBC" title="Branch 0 was taken 106572 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 176979 times"> + </span>]:<span class="tlaGNC">      283551 :     while (value &gt;= 0x80ULL) {</span></span>
+<span id="L26"><span class="lineNum">      26</span>                 :<span class="tlaGNC">      106572 :         dst[n++] = static_cast&lt;uint8_t&gt;((value &amp; 0x7FULL) | 0x80ULL);</span></span>
+<span id="L27"><span class="lineNum">      27</span>                 :<span class="tlaGNC">      106572 :         value &gt;&gt;= 7;</span></span>
+<span id="L28"><span class="lineNum">      28</span>                 :             :     }</span>
+<span id="L29"><span class="lineNum">      29</span>                 :<span class="tlaGNC">      176979 :     dst[n++] = static_cast&lt;uint8_t&gt;(value);</span></span>
+<span id="L30"><span class="lineNum">      30</span>                 :<span class="tlaGNC">      176979 :     return n;</span></span>
+<span id="L31"><span class="lineNum">      31</span>                 :             : }</span>
+<span id="L32"><span class="lineNum">      32</span>                 :             : </span>
+<span id="L33"><span class="lineNum">      33</span>                 :<span class="tlaGNC">      176961 : void appendVarint64(std::string* dst, uint64_t value) {</span></span>
+<span id="L34"><span class="lineNum">      34</span>                 :             :     uint8_t buf[kMaxVarint64Length];</span>
+<span id="L35"><span class="lineNum">      35</span>                 :<span class="tlaGNC">      176961 :     const size_t n = encodeVarint64(buf, value);</span></span>
+<span id="L36"><span class="lineNum">      36</span>                 :<span class="tlaGNC">      176981 :     dst-&gt;append(reinterpret_cast&lt;const char*&gt;(buf), n);</span></span>
+<span id="L37"><span class="lineNum">      37</span>                 :<span class="tlaGNC">      176948 : }</span></span>
+<span id="L38"><span class="lineNum">      38</span>                 :             : </span>
+<span id="L39"><span class="lineNum">      39</span>                 :<span class="tlaGNC">       24311 : size_t varint64Length(uint64_t value) {</span></span>
+<span id="L40"><span class="lineNum">      40</span>         [<span class="tlaGBC" title="Branch 0 was taken 24310 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaGNC">       24311 :     if (value == 0) {</span></span>
+<span id="L41"><span class="lineNum">      41</span>                 :             :         return 1;</span>
+<span id="L42"><span class="lineNum">      42</span>                 :             :     }</span>
+<span id="L43"><span class="lineNum">      43</span>                 :<span class="tlaGNC">       24310 :     return static_cast&lt;size_t&gt;((static_cast&lt;unsigned&gt;(std::bit_width(value)) + 6U) / 7U);</span></span>
+<span id="L44"><span class="lineNum">      44</span>                 :             : }</span>
+<span id="L45"><span class="lineNum">      45</span>                 :             : </span>
+<span id="L46"><span class="lineNum">      46</span>                 :<span class="tlaGNC">      916258 : Result&lt;uint64_t&gt; decodeVarint64At(const uint8_t* data, size_t size, size_t* pos) {</span></span>
+<span id="L47"><span class="lineNum">      47</span>                 :<span class="tlaGNC">      916258 :     size_t i = *pos;</span></span>
+<span id="L48"><span class="lineNum">      48</span>   [<span class="tlaGBC" title="Branch 0 was taken 916109 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 149 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 210926 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 705183 times"> + </span>]:<span class="tlaGNC">      916258 :     if (i &lt; size &amp;&amp; (data[i] &amp; 0x80U) == 0U) {</span></span>
+<span id="L49"><span class="lineNum">      49</span>                 :<span class="tlaGNC">      705183 :         *pos = i + 1;</span></span>
+<span id="L50"><span class="lineNum">      50</span>                 :             :         return data[i];</span>
+<span id="L51"><span class="lineNum">      51</span>                 :             :     }</span>
+<span id="L52"><span class="lineNum">      52</span>                 :             :     uint64_t result = 0;</span>
+<span id="L53"><span class="lineNum">      53</span>                 :             :     unsigned shift = 0;</span>
+<span id="L54"><span class="lineNum">      54</span>         [<span class="tlaGBC" title="Branch 0 was taken 455986 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">      455986 :     while (i &lt; size &amp;&amp; shift &lt; 64U) {</span></span>
+<span id="L55"><span class="lineNum">      55</span>                 :<span class="tlaGNC">      455986 :         const uint8_t byte = data[i++];</span></span>
+<span id="L56"><span class="lineNum">      56</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 455986 times"> + </span>]:<span class="tlaGNC">      455986 :         if (shift == 63U &amp;&amp; byte &gt; 1U) {</span></span>
+<span id="L57"><span class="lineNum">      57</span>                 :<span class="tlaUNC tlaBgUNC">           0 :             return makeError(StatusCode::kDataCorruption, &quot;varint64 overflow&quot;);</span></span>
+<span id="L58"><span class="lineNum">      58</span>                 :             :         }</span>
+<span id="L59"><span class="lineNum">      59</span>                 :<span class="tlaGNC tlaBgGNC">      455986 :         result |= static_cast&lt;uint64_t&gt;(byte &amp; 0x7FU) &lt;&lt; shift;</span></span>
+<span id="L60"><span class="lineNum">      60</span>         [<span class="tlaGBC" title="Branch 0 was taken 211075 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 244911 times"> + </span>]:<span class="tlaGNC">      455986 :         if ((byte &amp; 0x80U) == 0U) {</span></span>
+<span id="L61"><span class="lineNum">      61</span>                 :<span class="tlaGNC">      211075 :             *pos = i;</span></span>
+<span id="L62"><span class="lineNum">      62</span>                 :             :             return result;</span>
+<span id="L63"><span class="lineNum">      63</span>                 :             :         }</span>
+<span id="L64"><span class="lineNum">      64</span>                 :<span class="tlaGNC">      244911 :         shift += 7U;</span></span>
+<span id="L65"><span class="lineNum">      65</span>                 :             :     }</span>
+<span id="L66"><span class="lineNum">      66</span>                 :<span class="tlaUNC tlaBgUNC">           0 :     return makeError(StatusCode::kDataCorruption, &quot;truncated or invalid varint64&quot;);</span></span>
+<span id="L67"><span class="lineNum">      67</span>                 :             : }</span>
+<span id="L68"><span class="lineNum">      68</span>                 :             : </span>
+<span id="L69"><span class="lineNum">      69</span>                 :<span class="tlaGNC tlaBgGNC">      913653 : Result&lt;uint64_t&gt; decodeVarint64(std::string_view* input) {</span></span>
+<span id="L70"><span class="lineNum">      70</span>                 :<span class="tlaGNC">      913653 :     size_t pos = 0;</span></span>
+<span id="L71"><span class="lineNum">      71</span>                 :             :     auto res =</span>
+<span id="L72"><span class="lineNum">      72</span>                 :<span class="tlaGNC">      913653 :         decodeVarint64At(reinterpret_cast&lt;const uint8_t*&gt;(input-&gt;data()), input-&gt;size(), &amp;pos);</span></span>
+<span id="L73"><span class="lineNum">      73</span>         [<span class="tlaGBC" title="Branch 0 was taken 915198 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">      915198 :     if (res.hasError()) {</span></span>
+<span id="L74"><span class="lineNum">      74</span>                 :             :         return res;</span>
+<span id="L75"><span class="lineNum">      75</span>                 :             :     }</span>
+<span id="L76"><span class="lineNum">      76</span>                 :<span class="tlaGNC">      915198 :     input-&gt;remove_prefix(pos);</span></span>
+<span id="L77"><span class="lineNum">      77</span>                 :<span class="tlaGNC">      915198 :     return res;</span></span>
+<span id="L78"><span class="lineNum">      78</span>                 :             : }</span>
+<span id="L79"><span class="lineNum">      79</span>                 :             : </span>
+<span id="L80"><span class="lineNum">      80</span>                 :<span class="tlaGNC">       44837 : uint64_t crc64Update(uint64_t crc, const void* data, size_t len) {</span></span>
+<span id="L81"><span class="lineNum">      81</span>         [<span class="tlaGBC" title="Branch 0 was taken 44861 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       44837 :     if (len == 0) {</span></span>
+<span id="L82"><span class="lineNum">      82</span>                 :             :         return crc;</span>
+<span id="L83"><span class="lineNum">      83</span>                 :             :     }</span>
+<span id="L84"><span class="lineNum">      84</span>                 :<span class="tlaGNC">       44861 :     return crc64_ecma_refl(crc, static_cast&lt;const unsigned char*&gt;(data), len);</span></span>
+<span id="L85"><span class="lineNum">      85</span>                 :             : }</span>
+<span id="L86"><span class="lineNum">      86</span>                 :             : </span>
+<span id="L87"><span class="lineNum">      87</span>                 :<span class="tlaGNC">         174 : uint64_t crc64(const void* data, size_t len) {</span></span>
+<span id="L88"><span class="lineNum">      88</span>                 :<span class="tlaGNC">         174 :     return crc64Update(0, data, len);</span></span>
+<span id="L89"><span class="lineNum">      89</span>                 :             : }</span>
+<span id="L90"><span class="lineNum">      90</span>                 :             : </span>
+<span id="L91"><span class="lineNum">      91</span>                 :<span class="tlaGNC">      139578 : uint8_t bitWidthForMax(uint64_t max_value) {</span></span>
+<span id="L92"><span class="lineNum">      92</span>         [<span class="tlaGBC" title="Branch 0 was taken 125316 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 14262 times"> + </span>]:<span class="tlaGNC">      139578 :     if (max_value == 0) {</span></span>
+<span id="L93"><span class="lineNum">      93</span>                 :             :         return 0;</span>
+<span id="L94"><span class="lineNum">      94</span>                 :             :     }</span>
+<span id="L95"><span class="lineNum">      95</span>                 :<span class="tlaGNC">      125316 :     return static_cast&lt;uint8_t&gt;(std::bit_width(max_value));</span></span>
+<span id="L96"><span class="lineNum">      96</span>                 :             : }</span>
+<span id="L97"><span class="lineNum">      97</span>                 :             : </span>
+<span id="L98"><span class="lineNum">      98</span>         [<span class="tlaGBC" title="Branch 0 was taken 13908 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 24771 times"> + </span>]:<span class="tlaGNC">       38679 : BitPackWriter::BitPackWriter(uint8_t bit_width, size_t expected_count) : bit_width_(bit_width) {</span></span>
+<span id="L99"><span class="lineNum">      99</span>                 :             :     if (expected_count &gt; 0 &amp;&amp; bit_width &gt; 0) {</span>
+<span id="L100"><span class="lineNum">     100</span>         [<span class="tlaGBC" title="Branch 0 was taken 13907 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">       13908 :         buffer_.reserve(bitPackedByteSize(expected_count, bit_width));</span></span>
+<span id="L101"><span class="lineNum">     101</span>                 :             :     }</span>
+<span id="L102"><span class="lineNum">     102</span>                 :<span class="tlaGNC">       38678 : }</span></span>
+<span id="L103"><span class="lineNum">     103</span>                 :             : </span>
+<span id="L104"><span class="lineNum">     104</span>                 :<span class="tlaGNC">      241582 : void BitPackWriter::append(uint64_t value) {</span></span>
+<span id="L105"><span class="lineNum">     105</span>         [<span class="tlaGBC" title="Branch 0 was taken 41261 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 200321 times"> + </span>]:<span class="tlaGNC">      241582 :     if (bit_width_ == 0) {</span></span>
+<span id="L106"><span class="lineNum">     106</span>                 :<span class="tlaGNC">       41261 :         ++count_;</span></span>
+<span id="L107"><span class="lineNum">     107</span>                 :<span class="tlaGNC">       41846 :         return;</span></span>
+<span id="L108"><span class="lineNum">     108</span>                 :             :     }</span>
+<span id="L109"><span class="lineNum">     109</span>                 :<span class="tlaGNC">      200321 :     const size_t bit_offset = count_ * bit_width_;</span></span>
+<span id="L110"><span class="lineNum">     110</span>                 :<span class="tlaGNC">      200321 :     const size_t byte_idx = bit_offset &gt;&gt; 3U;</span></span>
+<span id="L111"><span class="lineNum">     111</span>                 :<span class="tlaGNC">      200321 :     const unsigned bit_in_byte = static_cast&lt;unsigned&gt;(bit_offset &amp; 7U);</span></span>
+<span id="L112"><span class="lineNum">     112</span>         [<span class="tlaGBC" title="Branch 0 was taken 105264 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 95057 times"> + </span>]:<span class="tlaGNC">      200321 :     const size_t required_bytes = (bit_offset + bit_width_ + 7U) &gt;&gt; 3U;</span></span>
+<span id="L113"><span class="lineNum">     113</span>         [<span class="tlaGBC" title="Branch 0 was taken 105264 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 95057 times"> + </span>]:<span class="tlaGNC">      200321 :     if (buffer_.size() &lt; required_bytes) {</span></span>
+<span id="L114"><span class="lineNum">     114</span>                 :<span class="tlaGNC">      105264 :         buffer_.resize(required_bytes, 0);</span></span>
+<span id="L115"><span class="lineNum">     115</span>                 :             :     }</span>
+<span id="L116"><span class="lineNum">     116</span>                 :             : </span>
+<span id="L117"><span class="lineNum">     117</span>         [<span class="tlaGBC" title="Branch 0 was taken 200004 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 317 times"> + </span>]:<span class="tlaGNC">      200321 :     const uint64_t masked = (bit_width_ == 64U) ? value : (value &amp; ((1ULL &lt;&lt; bit_width_) - 1ULL));</span></span>
+<span id="L118"><span class="lineNum">     118</span>                 :             : </span>
+<span id="L119"><span class="lineNum">     119</span>                 :             :     // Fast 64-bit unaligned word path when bit_in_byte + bit_width &lt;= 64 and buffer has 8 bytes.</span>
+<span id="L120"><span class="lineNum">     120</span>   [<span class="tlaGBC" title="Branch 0 was taken 200240 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 81 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 585 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 199655 times"> + </span>]:<span class="tlaGNC">      200321 :     if (bit_in_byte + bit_width_ &lt;= 64U &amp;&amp; byte_idx + sizeof(uint64_t) &lt;= buffer_.size()) {</span></span>
+<span id="L121"><span class="lineNum">     121</span>                 :             :         uint64_t word = 0;</span>
+<span id="L122"><span class="lineNum">     122</span>                 :<span class="tlaGNC">         585 :         std::memcpy(&amp;word, buffer_.data() + byte_idx, sizeof(word));</span></span>
+<span id="L123"><span class="lineNum">     123</span>                 :<span class="tlaGNC">         585 :         word |= (masked &lt;&lt; bit_in_byte);</span></span>
+<span id="L124"><span class="lineNum">     124</span>                 :             :         std::memcpy(buffer_.data() + byte_idx, &amp;word, sizeof(word));</span>
+<span id="L125"><span class="lineNum">     125</span>                 :<span class="tlaGNC">         585 :         ++count_;</span></span>
+<span id="L126"><span class="lineNum">     126</span>                 :             :         return;</span>
+<span id="L127"><span class="lineNum">     127</span>                 :             :     }</span>
+<span id="L128"><span class="lineNum">     128</span>                 :             : </span>
+<span id="L129"><span class="lineNum">     129</span>                 :             :     // General byte-wise fallback (also handles tail bytes and bit_in_byte + bit_width &gt; 64).</span>
+<span id="L130"><span class="lineNum">     130</span>                 :<span class="tlaGNC">      199736 :     size_t remaining = bit_width_;</span></span>
+<span id="L131"><span class="lineNum">     131</span>                 :             :     size_t cur_bit = bit_offset;</span>
+<span id="L132"><span class="lineNum">     132</span>                 :             :     uint64_t cur_val = masked;</span>
+<span id="L133"><span class="lineNum">     133</span>         [<span class="tlaGBC" title="Branch 0 was taken 260596 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 199736 times"> + </span>]:<span class="tlaGNC">      460332 :     while (remaining &gt; 0) {</span></span>
+<span id="L134"><span class="lineNum">     134</span>                 :<span class="tlaGNC">      260596 :         const size_t bi = cur_bit &gt;&gt; 3U;</span></span>
+<span id="L135"><span class="lineNum">     135</span>                 :<span class="tlaGNC">      260596 :         const unsigned bib = static_cast&lt;unsigned&gt;(cur_bit &amp; 7U);</span></span>
+<span id="L136"><span class="lineNum">     136</span>                 :<span class="tlaGNC">      260596 :         const size_t chunk = std::min&lt;size_t&gt;(remaining, 8U - bib);</span></span>
+<span id="L137"><span class="lineNum">     137</span>                 :<span class="tlaGNC">      260596 :         const uint8_t mask = static_cast&lt;uint8_t&gt;((1U &lt;&lt; chunk) - 1U);</span></span>
+<span id="L138"><span class="lineNum">     138</span>                 :<span class="tlaGNC">      260596 :         buffer_[bi] |= static_cast&lt;uint8_t&gt;((cur_val &amp; mask) &lt;&lt; bib);</span></span>
+<span id="L139"><span class="lineNum">     139</span>                 :<span class="tlaGNC">      260596 :         cur_val &gt;&gt;= chunk;</span></span>
+<span id="L140"><span class="lineNum">     140</span>                 :<span class="tlaGNC">      260596 :         cur_bit += chunk;</span></span>
+<span id="L141"><span class="lineNum">     141</span>                 :<span class="tlaGNC">      260596 :         remaining -= chunk;</span></span>
+<span id="L142"><span class="lineNum">     142</span>                 :             :     }</span>
+<span id="L143"><span class="lineNum">     143</span>                 :<span class="tlaGNC">      199736 :     ++count_;</span></span>
+<span id="L144"><span class="lineNum">     144</span>                 :             : }</span>
+<span id="L145"><span class="lineNum">     145</span>                 :             : </span>
+<span id="L146"><span class="lineNum">     146</span>                 :<span class="tlaGNC">      796305 : uint64_t readBitPacked(const uint8_t* data, size_t data_len, uint8_t bit_width, size_t index) {</span></span>
+<span id="L147"><span class="lineNum">     147</span>         [<span class="tlaGBC" title="Branch 0 was taken 718064 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 78241 times"> + </span>]:<span class="tlaGNC">      796305 :     if (bit_width == 0) {</span></span>
+<span id="L148"><span class="lineNum">     148</span>                 :             :         return 0;</span>
+<span id="L149"><span class="lineNum">     149</span>                 :             :     }</span>
+<span id="L150"><span class="lineNum">     150</span>                 :<span class="tlaGNC">      718064 :     const size_t bit_offset = index * bit_width;</span></span>
+<span id="L151"><span class="lineNum">     151</span>                 :<span class="tlaGNC">      718064 :     const size_t byte_idx = bit_offset &gt;&gt; 3U;</span></span>
+<span id="L152"><span class="lineNum">     152</span>                 :<span class="tlaGNC">      718064 :     const unsigned bit_in_byte = static_cast&lt;unsigned&gt;(bit_offset &amp; 7U);</span></span>
+<span id="L153"><span class="lineNum">     153</span>                 :             : </span>
+<span id="L154"><span class="lineNum">     154</span>                 :             :     // Fast 64-bit single-load path (covers virtually all interior elements when bit_width &lt;= 57).</span>
+<span id="L155"><span class="lineNum">     155</span>   [<span class="tlaGBC" title="Branch 0 was taken 717601 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 463 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 277226 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 440375 times"> + </span>]:<span class="tlaGNC">      718064 :     if (bit_in_byte + bit_width &lt;= 64U &amp;&amp; byte_idx + sizeof(uint64_t) &lt;= data_len) {</span></span>
+<span id="L156"><span class="lineNum">     156</span>                 :             :         uint64_t word = 0;</span>
+<span id="L157"><span class="lineNum">     157</span>         [<span class="tlaGBC" title="Branch 0 was taken 276659 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 567 times"> + </span>]:<span class="tlaGNC">      277226 :         std::memcpy(&amp;word, data + byte_idx, sizeof(word));</span></span>
+<span id="L158"><span class="lineNum">     158</span>                 :<span class="tlaGNC">      277226 :         const uint64_t shifted = word &gt;&gt; bit_in_byte;</span></span>
+<span id="L159"><span class="lineNum">     159</span>         [<span class="tlaGBC" title="Branch 0 was taken 276659 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 567 times"> + </span>]:<span class="tlaGNC">      277226 :         return (bit_width == 64U) ? shifted : (shifted &amp; ((1ULL &lt;&lt; bit_width) - 1ULL));</span></span>
+<span id="L160"><span class="lineNum">     160</span>                 :             :     }</span>
+<span id="L161"><span class="lineNum">     161</span>                 :             : </span>
+<span id="L162"><span class="lineNum">     162</span>                 :<span class="tlaGNC">      440838 :     size_t remaining = bit_width;</span></span>
+<span id="L163"><span class="lineNum">     163</span>                 :             :     size_t cur_bit = bit_offset;</span>
+<span id="L164"><span class="lineNum">     164</span>                 :             :     uint64_t result = 0;</span>
+<span id="L165"><span class="lineNum">     165</span>                 :             :     unsigned shift = 0;</span>
+<span id="L166"><span class="lineNum">     166</span>         [<span class="tlaGBC" title="Branch 0 was taken 638119 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 440838 times"> + </span>]:<span class="tlaGNC">     1078957 :     while (remaining &gt; 0) {</span></span>
+<span id="L167"><span class="lineNum">     167</span>                 :<span class="tlaGNC">      638119 :         const size_t bi = cur_bit &gt;&gt; 3U;</span></span>
+<span id="L168"><span class="lineNum">     168</span>         [<span class="tlaGBC" title="Branch 0 was taken 638119 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">      638119 :         if (bi &gt;= data_len) {</span></span>
+<span id="L169"><span class="lineNum">     169</span>                 :             :             break;</span>
+<span id="L170"><span class="lineNum">     170</span>                 :             :         }</span>
+<span id="L171"><span class="lineNum">     171</span>                 :<span class="tlaGNC">      638119 :         const unsigned bib = static_cast&lt;unsigned&gt;(cur_bit &amp; 7U);</span></span>
+<span id="L172"><span class="lineNum">     172</span>                 :<span class="tlaGNC">      638119 :         const size_t chunk = std::min&lt;size_t&gt;(remaining, 8U - bib);</span></span>
+<span id="L173"><span class="lineNum">     173</span>                 :<span class="tlaGNC">      638119 :         const uint8_t mask = static_cast&lt;uint8_t&gt;((1U &lt;&lt; chunk) - 1U);</span></span>
+<span id="L174"><span class="lineNum">     174</span>                 :<span class="tlaGNC">      638119 :         const uint64_t bits = static_cast&lt;uint64_t&gt;((data[bi] &gt;&gt; bib) &amp; mask);</span></span>
+<span id="L175"><span class="lineNum">     175</span>                 :<span class="tlaGNC">      638119 :         result |= (bits &lt;&lt; shift);</span></span>
+<span id="L176"><span class="lineNum">     176</span>                 :<span class="tlaGNC">      638119 :         cur_bit += chunk;</span></span>
+<span id="L177"><span class="lineNum">     177</span>                 :<span class="tlaGNC">      638119 :         shift += static_cast&lt;unsigned&gt;(chunk);</span></span>
+<span id="L178"><span class="lineNum">     178</span>                 :<span class="tlaGNC">      638119 :         remaining -= chunk;</span></span>
+<span id="L179"><span class="lineNum">     179</span>                 :             :     }</span>
+<span id="L180"><span class="lineNum">     180</span>                 :             :     return result;</span>
+<span id="L181"><span class="lineNum">     181</span>                 :             : }</span>
+<span id="L182"><span class="lineNum">     182</span>                 :             : </span>
+<span id="L183"><span class="lineNum">     183</span>                 :<span class="tlaGNC">        2660 : void readBitPackedBatch(</span></span>
+<span id="L184"><span class="lineNum">     184</span>                 :             :     const uint8_t* data, size_t data_len, uint8_t bit_width, size_t count, uint64_t* out) {</span>
+<span id="L185"><span class="lineNum">     185</span>         [<span class="tlaGBC" title="Branch 0 was taken 2660 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">        2660 :     if (count == 0) {</span></span>
+<span id="L186"><span class="lineNum">     186</span>                 :             :         return;</span>
+<span id="L187"><span class="lineNum">     187</span>                 :             :     }</span>
+<span id="L188"><span class="lineNum">     188</span>         [<span class="tlaGBC" title="Branch 0 was taken 298 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 2362 times"> + </span>]:<span class="tlaGNC">        2660 :     if (bit_width == 0) {</span></span>
+<span id="L189"><span class="lineNum">     189</span>                 :<span class="tlaGNC">         298 :         std::memset(out, 0, count * sizeof(uint64_t));</span></span>
+<span id="L190"><span class="lineNum">     190</span>                 :<span class="tlaGNC">         298 :         return;</span></span>
+<span id="L191"><span class="lineNum">     191</span>                 :             :     }</span>
+<span id="L192"><span class="lineNum">     192</span>   [<span class="tlaGBC" title="Branch 0 was taken 1049 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 2 was taken 46 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 66 times"> + </span> :<span class="tlaGNC">        2362 :     switch (bit_width) {</span></span>
+<span class="lineNum">        </span>    <span class="tlaGBC" title="Branch 4 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 5 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 6 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 7 was taken 1197 times"> + </span>]
+<span id="L193"><span class="lineNum">     193</span>                 :<span class="tlaGNC">        1049 :         case 1: {</span></span>
+<span id="L194"><span class="lineNum">     194</span>                 :             :             size_t i = 0;</span>
+<span id="L195"><span class="lineNum">     195</span>                 :<span class="tlaGNC">        1049 :             const size_t full_bytes = std::min(count &gt;&gt; 3U, data_len);</span></span>
+<span id="L196"><span class="lineNum">     196</span>         [<span class="tlaGBC" title="Branch 0 was taken 166 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1049 times"> + </span>]:<span class="tlaGNC">        1215 :             for (size_t b = 0; b &lt; full_bytes; ++b) {</span></span>
+<span id="L197"><span class="lineNum">     197</span>                 :<span class="tlaGNC">         166 :                 const uint8_t v = data[b];</span></span>
+<span id="L198"><span class="lineNum">     198</span>                 :<span class="tlaGNC">         166 :                 out[i + 0] = (v &gt;&gt; 0) &amp; 1U;</span></span>
+<span id="L199"><span class="lineNum">     199</span>                 :<span class="tlaGNC">         166 :                 out[i + 1] = (v &gt;&gt; 1) &amp; 1U;</span></span>
+<span id="L200"><span class="lineNum">     200</span>                 :<span class="tlaGNC">         166 :                 out[i + 2] = (v &gt;&gt; 2) &amp; 1U;</span></span>
+<span id="L201"><span class="lineNum">     201</span>                 :<span class="tlaGNC">         166 :                 out[i + 3] = (v &gt;&gt; 3) &amp; 1U;</span></span>
+<span id="L202"><span class="lineNum">     202</span>                 :<span class="tlaGNC">         166 :                 out[i + 4] = (v &gt;&gt; 4) &amp; 1U;</span></span>
+<span id="L203"><span class="lineNum">     203</span>                 :<span class="tlaGNC">         166 :                 out[i + 5] = (v &gt;&gt; 5) &amp; 1U;</span></span>
+<span id="L204"><span class="lineNum">     204</span>                 :<span class="tlaGNC">         166 :                 out[i + 6] = (v &gt;&gt; 6) &amp; 1U;</span></span>
+<span id="L205"><span class="lineNum">     205</span>                 :<span class="tlaGNC">         166 :                 out[i + 7] = (v &gt;&gt; 7) &amp; 1U;</span></span>
+<span id="L206"><span class="lineNum">     206</span>                 :<span class="tlaGNC">         166 :                 i += 8;</span></span>
+<span id="L207"><span class="lineNum">     207</span>                 :             :             }</span>
+<span id="L208"><span class="lineNum">     208</span>         [<span class="tlaGBC" title="Branch 0 was taken 6257 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1049 times"> + </span>]:<span class="tlaGNC">        7306 :             for (; i &lt; count; ++i) {</span></span>
+<span id="L209"><span class="lineNum">     209</span>                 :<span class="tlaGNC">        6257 :                 out[i] = readBitPacked(data, data_len, 1, i);</span></span>
+<span id="L210"><span class="lineNum">     210</span>                 :             :             }</span>
+<span id="L211"><span class="lineNum">     211</span>                 :             :             return;</span>
+<span id="L212"><span class="lineNum">     212</span>                 :             :         }</span>
+<span id="L213"><span class="lineNum">     213</span>                 :<span class="tlaGNC">           1 :         case 2: {</span></span>
+<span id="L214"><span class="lineNum">     214</span>                 :             :             size_t i = 0;</span>
+<span id="L215"><span class="lineNum">     215</span>                 :<span class="tlaGNC">           1 :             const size_t full_bytes = std::min(count &gt;&gt; 2U, data_len);</span></span>
+<span id="L216"><span class="lineNum">     216</span>         [<span class="tlaGBC" title="Branch 0 was taken 9 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaGNC">          10 :             for (size_t b = 0; b &lt; full_bytes; ++b) {</span></span>
+<span id="L217"><span class="lineNum">     217</span>                 :<span class="tlaGNC">           9 :                 const uint8_t v = data[b];</span></span>
+<span id="L218"><span class="lineNum">     218</span>                 :<span class="tlaGNC">           9 :                 out[i + 0] = (v &gt;&gt; 0) &amp; 3U;</span></span>
+<span id="L219"><span class="lineNum">     219</span>                 :<span class="tlaGNC">           9 :                 out[i + 1] = (v &gt;&gt; 2) &amp; 3U;</span></span>
+<span id="L220"><span class="lineNum">     220</span>                 :<span class="tlaGNC">           9 :                 out[i + 2] = (v &gt;&gt; 4) &amp; 3U;</span></span>
+<span id="L221"><span class="lineNum">     221</span>                 :<span class="tlaGNC">           9 :                 out[i + 3] = (v &gt;&gt; 6) &amp; 3U;</span></span>
+<span id="L222"><span class="lineNum">     222</span>                 :<span class="tlaGNC">           9 :                 i += 4;</span></span>
+<span id="L223"><span class="lineNum">     223</span>                 :             :             }</span>
+<span id="L224"><span class="lineNum">     224</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaGNC">           2 :             for (; i &lt; count; ++i) {</span></span>
+<span id="L225"><span class="lineNum">     225</span>                 :<span class="tlaGNC">           1 :                 out[i] = readBitPacked(data, data_len, 2, i);</span></span>
+<span id="L226"><span class="lineNum">     226</span>                 :             :             }</span>
+<span id="L227"><span class="lineNum">     227</span>                 :             :             return;</span>
+<span id="L228"><span class="lineNum">     228</span>                 :             :         }</span>
+<span id="L229"><span class="lineNum">     229</span>                 :<span class="tlaGNC">          46 :         case 4: {</span></span>
+<span id="L230"><span class="lineNum">     230</span>                 :             :             size_t i = 0;</span>
+<span id="L231"><span class="lineNum">     231</span>                 :<span class="tlaGNC">          46 :             const size_t full_bytes = std::min(count &gt;&gt; 1U, data_len);</span></span>
+<span id="L232"><span class="lineNum">     232</span>         [<span class="tlaGBC" title="Branch 0 was taken 10085 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 46 times"> + </span>]:<span class="tlaGNC">       10131 :             for (size_t b = 0; b &lt; full_bytes; ++b) {</span></span>
+<span id="L233"><span class="lineNum">     233</span>                 :<span class="tlaGNC">       10085 :                 const uint8_t v = data[b];</span></span>
+<span id="L234"><span class="lineNum">     234</span>                 :<span class="tlaGNC">       10085 :                 out[i + 0] = v &amp; 0xFU;</span></span>
+<span id="L235"><span class="lineNum">     235</span>                 :<span class="tlaGNC">       10085 :                 out[i + 1] = v &gt;&gt; 4U;</span></span>
+<span id="L236"><span class="lineNum">     236</span>                 :<span class="tlaGNC">       10085 :                 i += 2;</span></span>
+<span id="L237"><span class="lineNum">     237</span>                 :             :             }</span>
+<span id="L238"><span class="lineNum">     238</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaGBC" title="Branch 1 was taken 46 times"> + </span>]:<span class="tlaGNC">          47 :             for (; i &lt; count; ++i) {</span></span>
+<span id="L239"><span class="lineNum">     239</span>                 :<span class="tlaGNC">           1 :                 out[i] = readBitPacked(data, data_len, 4, i);</span></span>
+<span id="L240"><span class="lineNum">     240</span>                 :             :             }</span>
+<span id="L241"><span class="lineNum">     241</span>                 :             :             return;</span>
+<span id="L242"><span class="lineNum">     242</span>                 :             :         }</span>
+<span id="L243"><span class="lineNum">     243</span>                 :             :         case 8: {</span>
+<span id="L244"><span class="lineNum">     244</span>                 :             :             const size_t n = std::min(count, data_len);</span>
+<span id="L245"><span class="lineNum">     245</span>         [<span class="tlaGBC" title="Branch 0 was taken 1339 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 66 times"> + </span>]:<span class="tlaGNC">        1405 :             for (size_t i = 0; i &lt; n; ++i) {</span></span>
+<span id="L246"><span class="lineNum">     246</span>                 :<span class="tlaGNC">        1339 :                 out[i] = data[i];</span></span>
+<span id="L247"><span class="lineNum">     247</span>                 :             :             }</span>
+<span id="L248"><span class="lineNum">     248</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 66 times"> + </span>]:<span class="tlaGNC">          66 :             for (size_t i = n; i &lt; count; ++i) {</span></span>
+<span id="L249"><span class="lineNum">     249</span>                 :<span class="tlaUNC tlaBgUNC">           0 :                 out[i] = 0;</span></span>
+<span id="L250"><span class="lineNum">     250</span>                 :             :             }</span>
+<span id="L251"><span class="lineNum">     251</span>                 :             :             return;</span>
+<span id="L252"><span class="lineNum">     252</span>                 :             :         }</span>
+<span id="L253"><span class="lineNum">     253</span>                 :<span class="tlaGNC tlaBgGNC">           1 :         case 16: {</span></span>
+<span id="L254"><span class="lineNum">     254</span>                 :<span class="tlaGNC">           1 :             const size_t n = std::min(count, data_len / 2U);</span></span>
+<span id="L255"><span class="lineNum">     255</span>         [<span class="tlaGBC" title="Branch 0 was taken 37 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaGNC">          38 :             for (size_t i = 0; i &lt; n; ++i) {</span></span>
+<span id="L256"><span class="lineNum">     256</span>                 :             :                 uint16_t v = 0;</span>
+<span id="L257"><span class="lineNum">     257</span>                 :<span class="tlaGNC">          37 :                 std::memcpy(&amp;v, data + i * 2U, sizeof(v));</span></span>
+<span id="L258"><span class="lineNum">     258</span>                 :<span class="tlaGNC">          37 :                 out[i] = v;</span></span>
+<span id="L259"><span class="lineNum">     259</span>                 :             :             }</span>
+<span id="L260"><span class="lineNum">     260</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaGNC">           1 :             for (size_t i = n; i &lt; count; ++i) {</span></span>
+<span id="L261"><span class="lineNum">     261</span>                 :<span class="tlaUNC tlaBgUNC">           0 :                 out[i] = readBitPacked(data, data_len, 16, i);</span></span>
+<span id="L262"><span class="lineNum">     262</span>                 :             :             }</span>
+<span id="L263"><span class="lineNum">     263</span>                 :             :             return;</span>
+<span id="L264"><span class="lineNum">     264</span>                 :             :         }</span>
+<span id="L265"><span class="lineNum">     265</span>                 :<span class="tlaGNC tlaBgGNC">           1 :         case 32: {</span></span>
+<span id="L266"><span class="lineNum">     266</span>                 :<span class="tlaGNC">           1 :             const size_t n = std::min(count, data_len / 4U);</span></span>
+<span id="L267"><span class="lineNum">     267</span>         [<span class="tlaGBC" title="Branch 0 was taken 37 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaGNC">          38 :             for (size_t i = 0; i &lt; n; ++i) {</span></span>
+<span id="L268"><span class="lineNum">     268</span>                 :             :                 uint32_t v = 0;</span>
+<span id="L269"><span class="lineNum">     269</span>                 :<span class="tlaGNC">          37 :                 std::memcpy(&amp;v, data + i * 4U, sizeof(v));</span></span>
+<span id="L270"><span class="lineNum">     270</span>                 :<span class="tlaGNC">          37 :                 out[i] = v;</span></span>
+<span id="L271"><span class="lineNum">     271</span>                 :             :             }</span>
+<span id="L272"><span class="lineNum">     272</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaGNC">           1 :             for (size_t i = n; i &lt; count; ++i) {</span></span>
+<span id="L273"><span class="lineNum">     273</span>                 :<span class="tlaUNC tlaBgUNC">           0 :                 out[i] = readBitPacked(data, data_len, 32, i);</span></span>
+<span id="L274"><span class="lineNum">     274</span>                 :             :             }</span>
+<span id="L275"><span class="lineNum">     275</span>                 :             :             return;</span>
+<span id="L276"><span class="lineNum">     276</span>                 :             :         }</span>
+<span id="L277"><span class="lineNum">     277</span>                 :<span class="tlaGNC tlaBgGNC">           1 :         case 64: {</span></span>
+<span id="L278"><span class="lineNum">     278</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           1 :             const size_t n = std::min(count, data_len / 8U);</span></span>
+<span id="L279"><span class="lineNum">     279</span>         [<span class="tlaGBC" title="Branch 0 was taken 1 time"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span>]:<span class="tlaGNC">           1 :             if (n &gt; 0) {</span></span>
+<span id="L280"><span class="lineNum">     280</span>                 :<span class="tlaGNC">           1 :                 std::memcpy(out, data, n * sizeof(uint64_t));</span></span>
+<span id="L281"><span class="lineNum">     281</span>                 :             :             }</span>
+<span id="L282"><span class="lineNum">     282</span>         [<span class="tlaUNC" title="Branch 0 was not taken"> - </span><span class="tlaGBC" title="Branch 1 was taken 1 time"> + </span>]:<span class="tlaGNC">           1 :             for (size_t i = n; i &lt; count; ++i) {</span></span>
+<span id="L283"><span class="lineNum">     283</span>                 :<span class="tlaUNC tlaBgUNC">           0 :                 out[i] = readBitPacked(data, data_len, 64, i);</span></span>
+<span id="L284"><span class="lineNum">     284</span>                 :             :             }</span>
+<span id="L285"><span class="lineNum">     285</span>                 :             :             return;</span>
+<span id="L286"><span class="lineNum">     286</span>                 :             :         }</span>
+<span id="L287"><span class="lineNum">     287</span>                 :             :         default:</span>
+<span id="L288"><span class="lineNum">     288</span>                 :             :             break;</span>
+<span id="L289"><span class="lineNum">     289</span>                 :             :     }</span>
+<span id="L290"><span class="lineNum">     290</span>                 :             : </span>
+<span id="L291"><span class="lineNum">     291</span>                 :             :     // General fast path: bit_width &lt;= 57 guarantees single 64-bit load covers any interior item.</span>
+<span id="L292"><span class="lineNum">     292</span>   [<span class="tlaGBC" title="Branch 0 was taken 1191 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 6 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 1089 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 102 times"> + </span>]:<span class="tlaGNC tlaBgGNC">        1197 :     if (bit_width &lt;= 57U &amp;&amp; data_len &gt;= sizeof(uint64_t)) {</span></span>
+<span id="L293"><span class="lineNum">     293</span>                 :<span class="tlaGNC">         102 :         const uint64_t mask = (1ULL &lt;&lt; bit_width) - 1ULL;</span></span>
+<span id="L294"><span class="lineNum">     294</span>                 :<span class="tlaGNC">         102 :         const size_t safe_bit_limit = (data_len - sizeof(uint64_t)) * 8U;</span></span>
+<span id="L295"><span class="lineNum">     295</span>                 :             :         size_t i = 0;</span>
+<span id="L296"><span class="lineNum">     296</span>                 :             :         size_t bit_off = 0;</span>
+<span id="L297"><span class="lineNum">     297</span>   [<span class="tlaGBC" title="Branch 0 was taken 21860 times"> + </span><span class="tlaUNC" title="Branch 1 was not taken"> - </span><span class="tlaGBC" title="Branch 2 was taken 21758 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 102 times"> + </span>]:<span class="tlaGNC">       21860 :         for (; i &lt; count &amp;&amp; bit_off &lt;= safe_bit_limit; ++i, bit_off += bit_width) {</span></span>
+<span id="L298"><span class="lineNum">     298</span>                 :             :             uint64_t w = 0;</span>
+<span id="L299"><span class="lineNum">     299</span>                 :<span class="tlaGNC">       21758 :             std::memcpy(&amp;w, data + (bit_off &gt;&gt; 3U), sizeof(w));</span></span>
+<span id="L300"><span class="lineNum">     300</span>                 :<span class="tlaGNC">       21758 :             out[i] = (w &gt;&gt; (bit_off &amp; 7U)) &amp; mask;</span></span>
+<span id="L301"><span class="lineNum">     301</span>                 :             :         }</span>
+<span id="L302"><span class="lineNum">     302</span>         [<span class="tlaGBC" title="Branch 0 was taken 397 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 102 times"> + </span>]:<span class="tlaGNC">         499 :         for (; i &lt; count; ++i) {</span></span>
+<span id="L303"><span class="lineNum">     303</span>                 :<span class="tlaGNC">         397 :             out[i] = readBitPacked(data, data_len, bit_width, i);</span></span>
+<span id="L304"><span class="lineNum">     304</span>                 :             :         }</span>
+<span id="L305"><span class="lineNum">     305</span>                 :             :         return;</span>
+<span id="L306"><span class="lineNum">     306</span>                 :             :     }</span>
+<span id="L307"><span class="lineNum">     307</span>                 :             : </span>
+<span id="L308"><span class="lineNum">     308</span>         [<span class="tlaGBC" title="Branch 0 was taken 6768 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1095 times"> + </span>]:<span class="tlaGNC">        7863 :     for (size_t i = 0; i &lt; count; ++i) {</span></span>
+<span id="L309"><span class="lineNum">     309</span>                 :<span class="tlaGNC">        6768 :         out[i] = readBitPacked(data, data_len, bit_width, i);</span></span>
+<span id="L310"><span class="lineNum">     310</span>                 :             :     }</span>
+<span id="L311"><span class="lineNum">     311</span>                 :             : }</span>
+<span id="L312"><span class="lineNum">     312</span>                 :             : </span>
+<span id="L313"><span class="lineNum">     313</span>                 :             : } // namespace pl::sstv2</span>
+        </pre>
+              </td>
+            </tr>
+          </table>
+          <br>
+
+          <table width="100%" border=0 cellspacing=0 cellpadding=0>
+            <tr><td class="ruler"><img src="../../../../glass.png" width=3 height=3 alt=""></td></tr>
+            <tr><td class="versionInfo">Generated by: <a href="https://github.com//linux-test-project/lcov" target="_parent">LCOV version 2.0-1</a></td></tr>
+          </table>
+          <br>
+
+</body>
+</html>

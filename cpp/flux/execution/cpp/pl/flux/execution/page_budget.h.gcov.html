@@ -37,7 +37,7 @@
           </tr>
           <tr>
             <td class="headerItem">Test Date:</td>
-            <td class="headerValue">2026-12-28 22:35:34</td>
+            <td class="headerValue">2027-01-02 20:57:29</td>
             <td></td>
             <td class="headerItem">Functions:</td>
             <td class="headerCovTableEntryHi">100.0&nbsp;%</td>
@@ -95,13 +95,13 @@
 <span id="L24"><span class="lineNum">      24</span>                 :             : </span>
 <span id="L25"><span class="lineNum">      25</span>                 :             : namespace pl::flux::execution {</span>
 <span id="L26"><span class="lineNum">      26</span>                 :             : </span>
-<span id="L27"><span class="lineNum">      27</span>   [<span class="tlaGBC" title="Branch 0 was taken 1420609 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 10015 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 86549 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 1516891 times"> + </span>]:<span class="tlaGNC tlaBgGNC">     3034064 : inline size_t EstimateValueBytes(const runtime::Value&amp; value) {</span></span>
-<span id="L28"><span class="lineNum">      28</span>   [<span class="tlaGBC" title="Branch 0 was taken 1420609 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 10015 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 86549 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 1516891 times"> + </span>]:<span class="tlaGNC">     3034064 :     switch (value.type()) {</span></span>
-<span id="L29"><span class="lineNum">      29</span>                 :<span class="tlaGNC">     1420609 :         case runtime::Value::Type::String:</span></span>
-<span id="L30"><span class="lineNum">      30</span>                 :<span class="tlaGNC">     1420609 :             return value.as_string().size();</span></span>
-<span id="L31"><span class="lineNum">      31</span>                 :<span class="tlaGNC">       10015 :         case runtime::Value::Type::Time:</span></span>
-<span id="L32"><span class="lineNum">      32</span>                 :<span class="tlaGNC">       10015 :             return value.as_time().literal.size();</span></span>
-<span id="L33"><span class="lineNum">      33</span>                 :<span class="tlaGNC">       86549 :         case runtime::Value::Type::Array:</span></span>
+<span id="L27"><span class="lineNum">      27</span>   [<span class="tlaGBC" title="Branch 0 was taken 1421085 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 10002 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 86548 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 1514620 times"> + </span>]:<span class="tlaGNC tlaBgGNC">     3032255 : inline size_t EstimateValueBytes(const runtime::Value&amp; value) {</span></span>
+<span id="L28"><span class="lineNum">      28</span>   [<span class="tlaGBC" title="Branch 0 was taken 1421085 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 10002 times"> + </span><span class="tlaGBC" title="Branch 2 was taken 86548 times"> + </span><span class="tlaGBC" title="Branch 3 was taken 1514620 times"> + </span>]:<span class="tlaGNC">     3032255 :     switch (value.type()) {</span></span>
+<span id="L29"><span class="lineNum">      29</span>                 :<span class="tlaGNC">     1421085 :         case runtime::Value::Type::String:</span></span>
+<span id="L30"><span class="lineNum">      30</span>                 :<span class="tlaGNC">     1421085 :             return value.as_string().size();</span></span>
+<span id="L31"><span class="lineNum">      31</span>                 :<span class="tlaGNC">       10002 :         case runtime::Value::Type::Time:</span></span>
+<span id="L32"><span class="lineNum">      32</span>                 :<span class="tlaGNC">       10002 :             return value.as_time().literal.size();</span></span>
+<span id="L33"><span class="lineNum">      33</span>                 :<span class="tlaGNC">       86548 :         case runtime::Value::Type::Array:</span></span>
 <span id="L34"><span class="lineNum">      34</span>                 :             :         case runtime::Value::Type::Object:</span>
 <span id="L35"><span class="lineNum">      35</span>                 :             :         case runtime::Value::Type::Function:</span>
 <span id="L36"><span class="lineNum">      36</span>                 :             :         case runtime::Value::Type::Table:</span>
@@ -111,20 +111,20 @@
 <span id="L40"><span class="lineNum">      40</span>                 :             :     }</span>
 <span id="L41"><span class="lineNum">      41</span>                 :             : }</span>
 <span id="L42"><span class="lineNum">      42</span>                 :             : </span>
-<span id="L43"><span class="lineNum">      43</span>                 :<span class="tlaGNC">        6152 : inline size_t EstimatePageBytes(const runtime::Page&amp; page) {</span></span>
-<span id="L44"><span class="lineNum">      44</span>                 :<span class="tlaGNC">        6152 :     size_t bytes = sizeof(runtime::Page);</span></span>
-<span id="L45"><span class="lineNum">      45</span>         [<span class="tlaGBC" title="Branch 0 was taken 481852 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 6154 times"> + </span>]:<span class="tlaGNC">      488006 :     for (const auto&amp; chunk : page.chunks) {</span></span>
-<span id="L46"><span class="lineNum">      46</span>                 :<span class="tlaGNC">      481852 :         bytes += sizeof(runtime::PageChunk);</span></span>
-<span id="L47"><span class="lineNum">      47</span>                 :<span class="tlaGNC">      481852 :         bytes += chunk.columns.size() * sizeof(runtime::ColumnVector);</span></span>
-<span id="L48"><span class="lineNum">      48</span>         [<span class="tlaGBC" title="Branch 0 was taken 1112658 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 481854 times"> + </span>]:<span class="tlaGNC">     1594512 :         for (const auto&amp; column : chunk.columns) {</span></span>
-<span id="L49"><span class="lineNum">      49</span>                 :<span class="tlaGNC">     1112658 :             bytes += column.name.size();</span></span>
-<span id="L50"><span class="lineNum">      50</span>                 :<span class="tlaGNC">     1112658 :             bytes += column.values.capacity() * sizeof(runtime::Value);</span></span>
-<span id="L51"><span class="lineNum">      51</span>         [<span class="tlaGBC" title="Branch 0 was taken 3029649 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1112660 times"> + </span>]:<span class="tlaGNC">     4142309 :             for (const auto&amp; value : column.values) {</span></span>
-<span id="L52"><span class="lineNum">      52</span>                 :<span class="tlaGNC">     3029649 :                 bytes += EstimateValueBytes(value);</span></span>
+<span id="L43"><span class="lineNum">      43</span>                 :<span class="tlaGNC">        6156 : inline size_t EstimatePageBytes(const runtime::Page&amp; page) {</span></span>
+<span id="L44"><span class="lineNum">      44</span>                 :<span class="tlaGNC">        6156 :     size_t bytes = sizeof(runtime::Page);</span></span>
+<span id="L45"><span class="lineNum">      45</span>         [<span class="tlaGBC" title="Branch 0 was taken 481802 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 6156 times"> + </span>]:<span class="tlaGNC">      487958 :     for (const auto&amp; chunk : page.chunks) {</span></span>
+<span id="L46"><span class="lineNum">      46</span>                 :<span class="tlaGNC">      481802 :         bytes += sizeof(runtime::PageChunk);</span></span>
+<span id="L47"><span class="lineNum">      47</span>                 :<span class="tlaGNC">      481802 :         bytes += chunk.columns.size() * sizeof(runtime::ColumnVector);</span></span>
+<span id="L48"><span class="lineNum">      48</span>         [<span class="tlaGBC" title="Branch 0 was taken 1112967 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 481802 times"> + </span>]:<span class="tlaGNC">     1594769 :         for (const auto&amp; column : chunk.columns) {</span></span>
+<span id="L49"><span class="lineNum">      49</span>                 :<span class="tlaGNC">     1112967 :             bytes += column.name.size();</span></span>
+<span id="L50"><span class="lineNum">      50</span>                 :<span class="tlaGNC">     1112967 :             bytes += column.values.capacity() * sizeof(runtime::Value);</span></span>
+<span id="L51"><span class="lineNum">      51</span>         [<span class="tlaGBC" title="Branch 0 was taken 3028939 times"> + </span><span class="tlaGBC" title="Branch 1 was taken 1112967 times"> + </span>]:<span class="tlaGNC">     4141906 :             for (const auto&amp; value : column.values) {</span></span>
+<span id="L52"><span class="lineNum">      52</span>                 :<span class="tlaGNC">     3028939 :                 bytes += EstimateValueBytes(value);</span></span>
 <span id="L53"><span class="lineNum">      53</span>                 :             :             }</span>
 <span id="L54"><span class="lineNum">      54</span>                 :             :         }</span>
 <span id="L55"><span class="lineNum">      55</span>                 :             :     }</span>
-<span id="L56"><span class="lineNum">      56</span>                 :<span class="tlaGNC">        6154 :     return std::max&lt;size_t&gt;(bytes, 1);</span></span>
+<span id="L56"><span class="lineNum">      56</span>                 :<span class="tlaGNC">        6156 :     return std::max&lt;size_t&gt;(bytes, 1);</span></span>
 <span id="L57"><span class="lineNum">      57</span>                 :             : }</span>
 <span id="L58"><span class="lineNum">      58</span>                 :             : </span>
 <span id="L59"><span class="lineNum">      59</span>                 :             : } // namespace pl::flux::execution</span>
